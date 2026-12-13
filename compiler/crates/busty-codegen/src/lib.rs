@@ -915,6 +915,138 @@ pub fn glue_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}.glue_{def}")
 }
 
+/// One aggregate whose drop glue is a function of its own.
+///
+/// A release has to be resumable — a destructor that panics half way through a
+/// vector's elements leaves a tail the unwinder has to finish — and the only place
+/// a release cursor can live for the unwinder to read it is a function's own frame.
+/// So every aggregate whose release can be interrupted is released by a function
+/// that pushes an unwind record, and no aggregate is released inline by a frame
+/// that has no record of its own for it. A struct and an enum already have a symbol
+/// of their own (their def); a tuple and an array have none, so they take one from
+/// their row or their place in the module's worklist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GlueShape {
+    Adt(DefId),
+    Tuple(u32),
+    Array { elem: busty_store::ElemTy, len: u64 },
+    /// A vector released *behind* another owner — the value inside an `Rc` or an
+    /// `Arc`, or a box's pointee. A vector a binding owns is released by the frame
+    /// that holds it, with the frame's own record; one behind a counted handle is
+    /// released by the handle's glue, and that glue needs a function whose frame
+    /// can hold the cursor.
+    Vec(busty_store::ElemTy),
+}
+
+impl GlueShape {
+    /// The symbol this shape's glue is defined and called under. A tuple is keyed
+    /// by its row and an array by its place in the worklist: two arrays of the same
+    /// element differ only by a length, which is not a symbol character.
+    fn symbol(&self, prefix: &str, at: usize) -> String {
+        match *self {
+            GlueShape::Adt(def) => glue_symbol(prefix, def),
+            GlueShape::Tuple(row) => format!("{prefix}.glue_t{row}"),
+            GlueShape::Array { .. } => format!("{prefix}.glue_r{at}"),
+            GlueShape::Vec(_) => format!("{prefix}.glue_v{at}"),
+        }
+    }
+}
+
+/// The aggregate glues this module emits, and the requests for them.
+///
+/// A body asks for a tuple's or an array's glue while it is being written, and a
+/// glue asks for the glues of the aggregates it holds, so the requests are
+/// collected as they arrive and the functions emitted after the body. A shape is
+/// emitted once: `struct S { next: Box<S> }` names its own glue through a box, and
+/// the second request finds the first.
+#[derive(Default)]
+struct Glues {
+    shapes: Vec<GlueShape>,
+    /// How many of `shapes` have their text in `text` already.
+    emitted: usize,
+    /// The definitions, in emission order, appended after the body.
+    text: String,
+    /// The entry counts whose record type the module declares. Two glues with four
+    /// entries share `%uw.grec4`, and one type name may be defined only once.
+    record_types: std::collections::BTreeSet<usize>,
+}
+
+impl Glues {
+    /// The symbol for one shape, adding it to the worklist the first time it is
+    /// asked for.
+    fn request(&mut self, shape: GlueShape) -> usize {
+        match self.shapes.iter().position(|known| *known == shape) {
+            Some(at) => at,
+            None => {
+                self.shapes.push(shape);
+                self.shapes.len() - 1
+            }
+        }
+    }
+}
+
+/// Whether releasing a value of this type can be interrupted by a panic: a
+/// `Drop::drop` this crate or another wrote, a vector element's glue, the dropper
+/// of an owned trait object. A plain `free` and a `malloc` cannot unwind, so a
+/// `Vec<i64>` or a `Box<i64>` field cannot either, and a glue whose fields are all
+/// of that kind owns no record — the walker has nothing it could resume.
+///
+/// `seen` is the types already being asked about, so a layout that reaches itself
+/// through a box terminates here rather than in a recursion the compiler's own
+/// stack would end.
+fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
+    match ty {
+        Ty::Dyn { owned: true, .. } => true,
+        // The element's glue runs inside the loop, so an element whose own release
+        // can panic can interrupt this one. A `Vec` element is never a `Vec`
+        // itself: a vector of vectors is refused.
+        Ty::Vec { elem } => {
+            let elem = elem.ty();
+            needs_glue(item, elem) && release_can_panic(item, elem, seen)
+        }
+        Ty::Box(pointee) => item
+            .pointees
+            .get(pointee as usize)
+            .copied()
+            .is_some_and(|pointee| release_can_panic(item, pointee, seen)),
+        Ty::Array { elem, len } => len > 0 && release_can_panic(item, elem.ty(), seen),
+        Ty::Option { elem } => release_can_panic(item, elem.ty(), seen),
+        Ty::Tuple(row) => item
+            .tuples
+            .get(row as usize)
+            .is_some_and(|elements| elements.iter().any(|element| release_can_panic(item, *element, seen))),
+        Ty::Adt(def) => {
+            // A counted handle releases the value it counts and then its block, so a
+            // payload whose destructor panics interrupts the handle's release.
+            if matches!(
+                item.builtin_kind(def),
+                Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
+            ) {
+                let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+                return needs_glue(item, value_ty) && release_can_panic(item, value_ty, seen);
+            }
+            // The value's own `Drop::drop` is code nobody here can read.
+            if drop_method(item, def).is_some() {
+                return true;
+            }
+            if seen.contains(&def) {
+                return false;
+            }
+            seen.push(def);
+            let any = item.layout(def).is_some_and(|layout| {
+                layout
+                    .variants
+                    .iter()
+                    .flat_map(|variant| variant.fields.iter().copied())
+                    .any(|field| needs_glue(item, field) && release_can_panic(item, field, seen))
+            });
+            seen.pop();
+            any
+        }
+        _ => false,
+    }
+}
+
 /// Where one vtable's constant sits in a module, by its row. Private, like the
 /// glue beside it: two modules that build the same object each emit their own copy
 /// of the same table, and neither is visible to the linker's one-definition rule.
@@ -1652,12 +1784,6 @@ impl LlvmBackend {
         let has_catch = item.mir.blocks.iter().any(|block| {
             block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::CatchUnwind { .. })))
         });
-        let needs_unwind = !unwind.is_empty()
-            || !panics.is_empty()
-            || needs_panic_message
-            || needs_panic_intrinsic
-            || has_catch
-            || used_intrinsics.contains(&Intrinsic::Exit);
 
         // One glue function per type that owns something. A type reached only
         // through a box is one of these too: the caller loads the address and
@@ -1686,6 +1812,22 @@ impl LlvmBackend {
         // a borrow-only accessor over a box-owning struct still emits that type's
         // glue — so the declaration follows the glue as well as the body.
         let glue_frees = glue_defs.iter().any(|def| adt_frees(item, *def, &mut Vec::new()));
+        // Whether any glue this module emits pushes an unwind record, which decides
+        // whether the module carries the walker at all: a release that runs inside
+        // a call is resumed by the called function's own record, and the called
+        // function can only carry one when the runtime is in this module.
+        let glue_unwind = {
+            let mut seen = Vec::new();
+            glue_defs.iter().any(|def| release_can_panic(item, Ty::Adt(*def), &mut seen))
+                || item.mir.locals.iter().any(|ty| release_can_panic(item, *ty, &mut seen))
+        };
+        let needs_unwind = !unwind.is_empty()
+            || !panics.is_empty()
+            || needs_panic_message
+            || needs_panic_intrinsic
+            || has_catch
+            || used_intrinsics.contains(&Intrinsic::Exit)
+            || glue_unwind;
         // A table's dropper ends in `free`, so a module that builds one needs the
         // allocator's declarations even when its own body never allocates.
         let needs_heap = glue_frees || !vtables.is_empty() || item.mir.blocks.iter().any(|block| {
@@ -1796,23 +1938,14 @@ impl LlvmBackend {
             ir.push('\n');
         }
 
+        // The aggregate glues this module emits: seeded with every type the
+        // module names and grown by the tuples and arrays the body and the glues
+        // ask for. They are emitted after the body, so a shape a release reaches
+        // can add itself while the module is being written; a call to a function
+        // defined later in the module is an ordinary forward reference.
+        let mut glues = Glues::default();
         for def in &glue_defs {
-            let mut glue_temps = TempCounter { next: 0, scratch: Vec::new(), stem: "g" };
-            // Private to this module: one glue function per module that names the
-            // type, so two modules emitting the same type never collide at link.
-            ir.push_str(&format!(
-                "define internal void @{}(ptr noundef %p) {{\n",
-                glue_symbol(item.prefix, *def)
-            ));
-            // The body is generated first: a slot it needs is declared in the
-            // entry block, never where it is used.
-            let mut body = String::new();
-            emit_adt_glue(item, *def, "%p", &mut glue_temps, &mut body)?;
-            ir.push_str("entry:\n");
-            let slots = glue_temps.take_scratch();
-            ir.push_str(&slots);
-            ir.push_str(&body);
-            ir.push_str("  ret void\n}\n\n");
+            glues.request(GlueShape::Adt(*def));
         }
         // One table per trait object this body builds. Slot 0 is the dropper for the
         // concrete type — the only code that knows how big the allocation is — and
@@ -1838,7 +1971,7 @@ impl LlvmBackend {
             // A type whose fields own nothing has no glue function to call; the
             // allocation is still the object's to release.
             if needs_glue(item, Ty::Adt(table.concrete)) {
-                emit_drop(item, Ty::Adt(table.concrete), "%p".to_owned(), &mut drop_temps, &mut body)?;
+                emit_drop(item, Ty::Adt(table.concrete), "%p".to_owned(), &mut drop_temps, &mut body, &mut glues)?;
             }
             body.push_str("  call void @free(ptr %p)\n");
             ir.push_str("entry:\n");
@@ -1925,7 +2058,17 @@ impl LlvmBackend {
                 // clang rejects `%u0` beside `u0:`.
                 let mut cleanup = TempCounter { next: 0, scratch: Vec::new(), stem: "cl" };
                 let mut body = String::new();
-                emit_unwind_cleanup(item, &unwind, &mut cleanup, &mut body)?;
+                let entries: Vec<(RecordRelease, bool, bool)> = unwind
+                    .iter()
+                    .map(|(local, flag, from)| {
+                        (
+                            RecordRelease::Value(item.mir.locals[local.0 as usize]),
+                            flag.is_some(),
+                            from.is_some(),
+                        )
+                    })
+                    .collect();
+                emit_record_cleanup(item, &entries, "%record", "%uw.rec", &mut cleanup, &mut body, &mut glues)?;
                 // The record's shape is this module's, so its cleanup is internal
                 // and the walker reaches it through the pointer the record carries.
                 ir.push_str("define internal void @__busty_unwind_cleanup(ptr %record) {\n");
@@ -2131,7 +2274,7 @@ impl LlvmBackend {
                         if !needs_glue(item, ty) {
                             continue;
                         }
-                        emit_drop(item, ty, pointer, &mut temps, &mut ir)?;
+                        emit_drop(item, ty, pointer, &mut temps, &mut ir, &mut glues)?;
                         continue;
                     }
                     // The value was moved out of the box: its allocation is
@@ -2151,7 +2294,7 @@ impl LlvmBackend {
                         // The element the store overwrites is released first, as
                         // an assignment to a local releases what it held.
                         if needs_glue(item, element_ty) {
-                            emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir)?;
+                            emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir, &mut glues)?;
                         }
                         let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
                         if item.llvm(ty) != "void" {
@@ -2180,7 +2323,7 @@ impl LlvmBackend {
                             return Err(format!("a clear of a `{}`, which holds no vector", ty.name()));
                         };
                         let cursor = format!("%l{}", from.0);
-                        emit_vec_element_drops(item, elem.ty(), &pointer, Some(&cursor), &mut temps, &mut ir)?;
+                        emit_vec_element_drops(item, elem.ty(), &pointer, Some(&cursor), &mut temps, &mut ir, &mut glues)?;
                         let (_, len_slot, _) = vec_words_at(&pointer, &mut temps, &mut ir);
                         ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
                         continue;
@@ -2190,7 +2333,7 @@ impl LlvmBackend {
                     // a release a destructor interrupted resumes after itself.
                     Statement::DropVec { base, from } => {
                         let cursor = format!("%l{}", from.0);
-                        emit_vec_free_from(item, base, Some(&cursor), &mut temps, &mut ir)?;
+                        emit_vec_free_from(item, base, Some(&cursor), &mut temps, &mut ir, &mut glues)?;
                         continue;
                     }
                     Statement::ReleaseVec { base } => {
@@ -3372,7 +3515,7 @@ impl LlvmBackend {
                                 // A `std` primitive: the call is the instruction, so
                                 // nothing is declared and nothing is called.
                                 if let Some(name) = item.intrinsic(*def) {
-                                    intrinsic_call(item, name, *def, args, *dest, &mut temps, &mut ir)?;
+                                    intrinsic_call(item, name, *def, args, *dest, &mut temps, &mut ir, &mut glues)?;
                                     continue;
                                 }
                                 let Some(sig) = item.sig(*def) else {
@@ -3613,6 +3756,24 @@ impl LlvmBackend {
                 escape_c_bytes(bytes)
             ));
         }
+        // The aggregate glues last, and the records their cleanups read before
+        // them: a shape a release reaches adds itself to the worklist while the
+        // module is being written, and a call to a function defined later in the
+        // module is a forward reference the assembler resolves.
+        while glues.emitted < glues.shapes.len() {
+            let at = glues.emitted;
+            glues.emitted += 1;
+            let shape = glues.shapes[at];
+            let mut text = String::new();
+            emit_shape_glue(item, shape, at, &mut glues, &mut text)?;
+            glues.text.push_str(&text);
+        }
+        for entries in glues.record_types.iter() {
+            ir.push_str(&format!(
+                "%uw.grec{entries} = type {{ ptr, ptr, [{entries} x ptr], [{entries} x ptr], [{entries} x ptr] }}\n"
+            ));
+        }
+        ir.push_str(&glues.text);
         check_store_widths(&ir)?;
         Ok(())
     }
@@ -4216,6 +4377,8 @@ fn emit_refcount_release(
     pointer: &str,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
+    plan: Option<&GluePlan>,
 ) -> Result<(), String> {
     let (strong_at, weak_at) = refcount_offsets(item, value_ty);
     let block = temps.next();
@@ -4241,6 +4404,9 @@ fn emit_refcount_release(
         ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
         ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{none}\n"));
         ir.push_str(&format!("{freed}:\n"));
+        if let Some(tail) = plan.and_then(|plan| plan.tail()) {
+            ir.push_str(&format!("  store i1 false, ptr %{}\n", tail.flag));
+        }
         ir.push_str(&format!("  call void @free(ptr %{block})\n"));
         ir.push_str(&format!("  br label %{none}\n"));
         ir.push_str(&format!("{none}:\n"));
@@ -4273,7 +4439,8 @@ fn emit_refcount_release(
         ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
     } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
-        emit_drop(item, value_ty, format!("%{block}"), temps, ir)?;
+        let entry = plan.and_then(|plan| plan.counted_value());
+        emit_field_release(item, RecordRelease::Value(value_ty), &format!("%{block}"), entry, temps, ir, glues)?;
     }
     // The implicit weak every strong handle owns.
     let weak_slot = temps.next();
@@ -4288,6 +4455,9 @@ fn emit_refcount_release(
     ir.push_str(&format!("  %{weak_last} = icmp eq i64 %{weak_previous}, 1\n"));
     ir.push_str(&format!("  br i1 %{weak_last}, label %{freed}, label %{done}\n"));
     ir.push_str(&format!("{freed}:\n"));
+    if let Some(tail) = plan.and_then(|plan| plan.tail()) {
+        ir.push_str(&format!("  store i1 false, ptr %{}\n", tail.flag));
+    }
     ir.push_str(&format!("  call void @free(ptr %{block})\n"));
     ir.push_str(&format!("  br label %{done}\n"));
     ir.push_str(&format!("{done}:\n"));
@@ -4307,6 +4477,8 @@ fn emit_arc_release(
     pointer: &str,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
+    plan: Option<&GluePlan>,
 ) -> Result<(), String> {
     let count_at = allocation_count_offset(item, value_ty);
     let block = temps.next();
@@ -4331,7 +4503,16 @@ fn emit_arc_release(
         ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
     } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
-        emit_drop(item, value_ty, format!("%{block}"), temps, ir)?;
+        let entry = plan.and_then(|plan| plan.counted_value());
+        emit_field_release(item, RecordRelease::Value(value_ty), &format!("%{block}"), entry, temps, ir, glues)?;
+    }
+    // The block's own entry: the weak count every strong handle owns, then the
+    // block back to the allocator. Its flag is cleared before the free, so the
+    // walker can never free a block this path already gave back — the payload above
+    // is the one step that can panic between the two, and it is why they are two
+    // entries rather than one.
+    if let Some(tail) = plan.and_then(|plan| plan.tail()) {
+        ir.push_str(&format!("  store i1 false, ptr %{}\n", tail.flag));
     }
     ir.push_str(&format!("  call void @free(ptr %{block})\n"));
     ir.push_str(&format!("  br label %{done}\n"));
@@ -4420,6 +4601,7 @@ fn intrinsic_call(
     dest: Local,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
 ) -> Result<(), String> {
     let sig = item.sig(def).cloned();
     let param = |index: usize| -> Ty { sig.as_ref().and_then(|sig| sig.params.get(index).copied()).unwrap_or(Ty::Unit) };
@@ -4886,7 +5068,7 @@ fn intrinsic_call(
                 let slot = temps.next();
                 ir.push_str(&format!("  %{slot} = alloca {text}, align {}\n", align_of(item, value_ty)));
                 ir.push_str(&format!("  store {text} {value}, ptr %{slot}\n"));
-                emit_drop(item, value_ty, format!("%{slot}"), temps, ir)?;
+                emit_drop(item, value_ty, format!("%{slot}"), temps, ir, glues)?;
             }
         }
         // A `Mutex` is one pointer to the value it holds. There is no exclusion to
@@ -5286,6 +5468,7 @@ fn emit_drop(
     pointer: String,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
 ) -> Result<(), String> {
     match ty {
         Ty::Box(id) => {
@@ -5295,36 +5478,27 @@ fn emit_drop(
             let loaded = temps.next();
             ir.push_str(&format!("  %{loaded} = load ptr, ptr {pointer}\n"));
             if needs_glue(item, pointee) {
-                emit_drop(item, pointee, format!("%{loaded}"), temps, ir)?;
+                emit_drop(item, pointee, format!("%{loaded}"), temps, ir, glues)?;
             }
             ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
         }
-        // An array releases every element it holds, in order.
+        // An array and a tuple release their fields through a function of their
+        // own, like a struct: a frame that inlined the release would have no
+        // record for the walker to resume it from, and a destructor that panicked
+        // half way through would leave the fields behind it unreleased.
         Ty::Array { elem, len } => {
-            for index in 0..len {
-                let address = temps.next();
-                ir.push_str(&format!(
-                    "  %{address} = getelementptr inbounds {}, ptr {pointer}, i64 0, i64 {index}\n",
-                    item.llvm(ty)
-                ));
-                emit_drop(item, elem.ty(), format!("%{address}"), temps, ir)?;
-            }
+            let at = glues.request(GlueShape::Array { elem, len });
+            ir.push_str(&format!(
+                "  call void @{}(ptr noundef {pointer})\n",
+                glues.shapes[at].symbol(item.prefix, at)
+            ));
         }
-        // A tuple releases the elements that own something, in declaration order,
-        // which is the order its fields sit in.
-        Ty::Tuple(index) => {
-            let elements = item.tuples.get(index as usize).cloned().unwrap_or_default();
-            for (at, element) in elements.iter().enumerate() {
-                if !needs_glue(item, *element) {
-                    continue;
-                }
-                let address = temps.next();
-                ir.push_str(&format!(
-                    "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {at}\n",
-                    item.llvm(ty)
-                ));
-                emit_drop(item, *element, format!("%{address}"), temps, ir)?;
-            }
+        Ty::Tuple(row) => {
+            let at = glues.request(GlueShape::Tuple(row));
+            ir.push_str(&format!(
+                "  call void @{}(ptr noundef {pointer})\n",
+                glues.shapes[at].symbol(item.prefix, at)
+            ));
         }
         // A trait object that owns its value: slot 0 of the table the value carries
         // is the dropper for the concrete type, and it is the only thing at this
@@ -5359,15 +5533,22 @@ fn emit_drop(
                 ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
                 let payload = temps.next();
                 ir.push_str(&format!("  %{payload} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 1\n"));
-                emit_drop(item, element, format!("%{payload}"), temps, ir)?;
+                emit_drop(item, element, format!("%{payload}"), temps, ir, glues)?;
                 ir.push_str(&format!("  br label %{done}\n{done}:\n"));
             }
         }
         // A vector held by something else — a struct's field, a tuple's element —
-        // releases its live elements and its buffer where it sits. It has no cursor
-        // of its own: this release is the one a struct's glue runs, and its
-        // progress lives only in this loop.
-        Ty::Vec { elem } => emit_vec_release(item, elem, &pointer, None, temps, ir)?,
+        // releases its live elements and its buffer where it sits. A glue that
+        // owns one passes its own cursor, so the release it started is the one the
+        // walker resumes; a frame's inline release has none, but then the frame's
+        // record carries the entry that resumes it.
+        Ty::Vec { elem } => {
+            let at = glues.request(GlueShape::Vec(elem));
+            ir.push_str(&format!(
+                "  call void @{}(ptr noundef {pointer})\n",
+                glues.shapes[at].symbol(item.prefix, at)
+            ));
+        }
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop.
         Ty::Adt(def) => {
@@ -5381,6 +5562,440 @@ fn emit_drop(
     Ok(())
 }
 
+/// One aggregate's glue, complete: the function, and — when its release can be
+/// interrupted — the cleanup its own record names. Both go into `text`, which the
+/// module appends after the body it is emitted for.
+fn emit_shape_glue(
+    item: &CodegenItem<'_>,
+    shape: GlueShape,
+    at: usize,
+    glues: &mut Glues,
+    text: &mut String,
+) -> Result<(), String> {
+    let symbol = shape.symbol(item.prefix, at);
+    let fields = shape_fields(item, shape)?;
+    let mut temps = TempCounter { next: 0, scratch: Vec::new(), stem: "g" };
+    // Only a release a panic can interrupt needs the record: a `Vec<i64>` field's
+    // release is one `free`, and no panic can interrupt it. A type with a
+    // `Drop::drop` of its own needs one whatever its fields are, because the
+    // destructor can panic before a single field is released and rustc still drops
+    // them.
+    let own_drop = matches!(shape, GlueShape::Adt(def) if drop_method(item, def).is_some());
+    let interruptible = own_drop || fields.iter().any(|field| release_can_panic(item, field.ty(), &mut Vec::new()));
+    let record_ty = format!("%uw.grec{}", fields.len());
+    let plan = if interruptible {
+        glues.record_types.insert(fields.len());
+        let record = temps.slot(&record_ty);
+        let previous = temps.next();
+        let mut entries = Vec::with_capacity(fields.len());
+        for field in &fields {
+            let flag = temps.slot("i1");
+            // One cursor per field, not one per glue: two vector fields with one
+            // shared word would leave the second field's resume reading the first's
+            // final position.
+            let cursor = matches!(field.ty(), Ty::Vec { .. } | Ty::Array { .. }).then(|| temps.slot("i64"));
+            entries.push((*field, GlueEntry { flag, cursor }));
+        }
+        Some(GluePlan { record, record_ty: record_ty.clone(), previous, fields: entries })
+    } else {
+        None
+    };
+    let mut body = String::new();
+    if let Some(plan) = plan.as_ref() {
+        emit_record_push(item, shape, plan, at, &mut temps, &mut body)?;
+    }
+    match shape {
+        GlueShape::Adt(def) => emit_adt_glue(item, def, "%p", &mut temps, &mut body, glues, plan.as_ref())?,
+        GlueShape::Tuple(_) => {
+            // Every element the release gives up is pending from here on, and each
+            // clears its own flag as it is given up: that is what lets the walk
+            // finish a tuple whose third element's destructor panicked.
+            if let Some(plan) = plan.as_ref() {
+                for (_, entry) in &plan.fields {
+                    body.push_str(&format!("  store i1 true, ptr %{}\n", entry.flag));
+                }
+            }
+            for field in &fields {
+                let address = shape_field_address(item, shape, field, "%p", &mut temps, &mut body);
+                let entry = plan.as_ref().and_then(|plan| plan.entry(field));
+                emit_field_release(item, field.release, &address, entry, &mut temps, &mut body, glues)?;
+            }
+        }
+        // An array and a vector released behind another owner: one loop from a
+        // cursor, and for a vector the buffer after it.
+        GlueShape::Array { .. } | GlueShape::Vec(_) => {
+            let field = fields.first().ok_or("a loop shape with no field")?;
+            let entry = plan.as_ref().and_then(|plan| plan.entry(field));
+            if let Some(entry) = entry {
+                body.push_str(&format!("  store i1 true, ptr %{}\n", entry.flag));
+            }
+            match field.ty() {
+                Ty::Vec { elem } => {
+                    let cursor = match entry.and_then(|entry| entry.cursor.clone()) {
+                        Some(cursor) => cursor,
+                        None => temps.slot("i64"),
+                    };
+                    body.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+                    emit_vec_release(item, elem, "%p", Some(&format!("%{cursor}")), &mut temps, &mut body, glues)?;
+                }
+                Ty::Array { elem, len } => {
+                    let cursor = match entry.and_then(|entry| entry.cursor.clone()) {
+                        Some(cursor) => cursor,
+                        None => temps.slot("i64"),
+                    };
+                    body.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+                    emit_array_element_drops(item, elem.ty(), len, "%p", Some(&format!("%{cursor}")), &mut temps, &mut body, glues)?;
+                }
+                other => return Err(format!("a loop shape of a `{}`", other.name())),
+            }
+            if let Some(entry) = entry {
+                body.push_str(&format!("  store i1 false, ptr %{}\n", entry.flag));
+            }
+        }
+    }
+    if let Some(plan) = plan.as_ref() {
+        // The frame is leaving with its release finished: a later panic must not
+        // walk a record whose slots name fields that are already given up. The
+        // flags would answer that a second time, but the chain is what the walker
+        // follows first.
+        body.push_str(&format!("  store ptr %{}, ptr @busty_unwind_top\n", plan.previous));
+    }
+    let slots = temps.take_scratch();
+    text.push_str(&format!("define internal void @{symbol}(ptr noundef %p) {{\nentry:\n"));
+    text.push_str(&slots);
+    text.push_str(&body);
+    text.push_str("  ret void\n}\n\n");
+    let Some(plan) = plan else { return Ok(()) };
+    let cleanup = format!("{}.uwg{at}", item.prefix);
+    let mut cleanup_temps = TempCounter { next: 0, scratch: Vec::new(), stem: "kc" };
+    let entries: Vec<(RecordRelease, bool, bool)> = plan
+        .fields
+        .iter()
+        .map(|(field, entry)| (field.release, true, entry.cursor.is_some()))
+        .collect();
+    let mut cleanup_body = String::new();
+    emit_record_cleanup(item, &entries, "%record", &plan.record_ty, &mut cleanup_temps, &mut cleanup_body, glues)?;
+    text.push_str(&format!("define internal void @{cleanup}(ptr %record) {{\nentry:\n"));
+    text.push_str(&cleanup_temps.take_scratch());
+    text.push_str(&cleanup_body);
+    text.push_str("}\n\n");
+    Ok(())
+}
+
+/// Push the record a glue's release is resumed by: this glue's cleanup, then one
+/// address, one flag and one cursor per field it is about to give up. The flags
+/// themselves are set where the release starts — before a struct's `Drop::drop`, so
+/// a destructor that panics still leaves its fields to this record, and per arm of
+/// an enum's switch, because until the tag is read nobody knows which payload is
+/// live.
+fn emit_record_push(
+    item: &CodegenItem<'_>,
+    shape: GlueShape,
+    plan: &GluePlan,
+    at: usize,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    ir.push_str(&format!("  %{} = load ptr, ptr @busty_unwind_top\n", plan.previous));
+    ir.push_str(&format!("  store ptr %{}, ptr %{}\n", plan.previous, plan.record));
+    let cleanup = temps.next();
+    ir.push_str(&format!(
+        "  %{cleanup} = getelementptr inbounds {}, ptr %{}, i32 0, i32 1\n",
+        plan.record_ty, plan.record
+    ));
+    ir.push_str(&format!("  store ptr @{}.uwg{at}, ptr %{cleanup}\n", item.prefix));
+    for (index, (field, entry)) in plan.fields.iter().enumerate() {
+        // A counted handle's block is not at the handle: the value and its tail both
+        // live behind the one word the handle holds, and an entry that named the
+        // handle would have the walk read a vector's header out of a `Rc`.
+        let address = match (shape, field.release) {
+            (GlueShape::Adt(def), RecordRelease::Value(_)) if is_counted_handle(item, def) => {
+                let block = temps.next();
+                ir.push_str(&format!("  %{block} = load ptr, ptr %p\n"));
+                format!("%{block}")
+            }
+            _ => shape_field_address(item, shape, field, "%p", temps, ir),
+        };
+        let slot = temps.next();
+        ir.push_str(&format!(
+            "  %{slot} = getelementptr inbounds {}, ptr %{}, i32 0, i32 2, i32 {index}\n",
+            plan.record_ty, plan.record
+        ));
+        ir.push_str(&format!("  store ptr {address}, ptr %{slot}\n"));
+        let flag_slot = temps.next();
+        ir.push_str(&format!(
+            "  %{flag_slot} = getelementptr inbounds {}, ptr %{}, i32 0, i32 3, i32 {index}\n",
+            plan.record_ty, plan.record
+        ));
+        ir.push_str(&format!("  store ptr %{}, ptr %{flag_slot}\n", entry.flag));
+        let cursor_slot = temps.next();
+        ir.push_str(&format!(
+            "  %{cursor_slot} = getelementptr inbounds {}, ptr %{}, i32 0, i32 4, i32 {index}\n",
+            plan.record_ty, plan.record
+        ));
+        match entry.cursor.as_deref() {
+            // Every cursor starts at the first element: a field whose release the
+            // panic never reached resumes from the front, and a field whose release
+            // it did resumes from the word the loop had just written.
+            Some(cursor) => {
+                ir.push_str(&format!("  store ptr %{cursor}, ptr %{cursor_slot}\n"));
+                ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+            }
+            None => ir.push_str(&format!("  store ptr null, ptr %{cursor_slot}\n")),
+        }
+    }
+    ir.push_str(&format!("  store ptr %{}, ptr @busty_unwind_top\n", plan.record));
+    Ok(())
+}
+
+/// What one record entry releases.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RecordRelease {
+    /// A value of this type at the entry's address: its glue, or — for a vector or
+    /// an array — its elements from the entry's cursor and then the buffer.
+    Value(Ty),
+    /// The end of a counted handle's block: the implicit weak count every strong
+    /// handle owns, and the block back to the allocator when that was the last of
+    /// them. It is a step of its own because a payload whose destructor panics must
+    /// not take the block with it — rustc frees the block of an `Arc` whose value
+    /// panicked, which is what makes the leak a leak and not the price of a panic.
+    ///
+    /// `weak_at` is where the weak count sits, which only an `Rc` has: an `Arc`'s
+    /// block is the value and one strong count, so its tail is the `free` alone.
+    HandleTail { weak_at: Option<u64> },
+}
+
+/// One field a shape's release gives up, at the place the record names it.
+#[derive(Clone, Copy)]
+struct GlueField {
+    /// The variant it belongs to: 0 for a struct, a tuple, an array or a vector.
+    variant: usize,
+    /// Its index in the shape's LLVM type, as the release's own `getelementptr`
+    /// spells it — or nothing when the value *is* the shape, which is a vector's
+    /// header, an array's first element and a counted handle's own address.
+    slot: Option<u32>,
+    release: RecordRelease,
+}
+
+impl GlueField {
+    /// The type the release is of, for the questions answered at compile time.
+    fn ty(&self) -> Ty {
+        match self.release {
+            RecordRelease::Value(ty) => ty,
+            RecordRelease::HandleTail { .. } => Ty::Unit,
+        }
+    }
+}
+
+/// One entry of a glue's own unwind record: the flag that says the field is still
+/// this value's to release, and the cursor a vector's or an array's element loop
+/// was holding when the panic came.
+struct GlueEntry {
+    flag: String,
+    cursor: Option<String>,
+}
+
+/// The record a glue function pushes around its release, shaped exactly like a
+/// frame's: the previous record, this glue's cleanup, then one address, one flag
+/// and one cursor per field. It is what makes a release inside a *call* resumable:
+/// the caller's record cannot name the fields of a value whose layout only the
+/// glue knows, and the caller's flag for the value is already false by the time the
+/// glue is entered.
+struct GluePlan {
+    record: String,
+    record_ty: String,
+    previous: String,
+    fields: Vec<(GlueField, GlueEntry)>,
+}
+
+impl GluePlan {
+    /// The entry of the value a counted handle counts, when that value has a
+    /// release of its own.
+    fn counted_value(&self) -> Option<&GlueEntry> {
+        self.fields.iter().find_map(|(field, entry)| match field.release {
+            RecordRelease::Value(_) => Some(entry),
+            RecordRelease::HandleTail { .. } => None,
+        })
+    }
+
+    /// The entry of the handle's tail: the weak count and the block.
+    fn tail(&self) -> Option<&GlueEntry> {
+        self.fields.iter().find_map(|(field, entry)| match field.release {
+            RecordRelease::HandleTail { .. } => Some(entry),
+            RecordRelease::Value(_) => None,
+        })
+    }
+
+    fn entry(&self, field: &GlueField) -> Option<&GlueEntry> {
+        self.fields
+            .iter()
+            .find(|(known, _)| {
+                known.variant == field.variant && known.slot == field.slot && known.release == field.release
+            })
+            .map(|(_, entry)| entry)
+    }
+}
+
+/// The fields a shape's release gives up, in release order: the owning fields of a
+/// struct, every variant's owning fields of an enum, a tuple's owning elements, or
+/// the array itself — whose elements are released by one loop rather than one entry
+/// each, because a `[T; 1000]` would otherwise cost a thousand record slots.
+fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueField>, String> {
+    Ok(match shape {
+        // A counted handle gives up two things in order: the value inside the block
+        // and then the block itself. They are separate entries because the payload's
+        // destructor can panic, and rustc still frees the block of an `Arc` whose
+        // value panicked.
+        GlueShape::Adt(def)
+            if matches!(
+                item.builtin_kind(def),
+                Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
+            ) =>
+        {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            let weak_at = match item.builtin_kind(def) {
+                Some(busty_store::BuiltinKind::Arc) => None,
+                _ => Some(refcount_offsets(item, value_ty).1),
+            };
+            let mut fields = Vec::new();
+            if !matches!(value_ty, Ty::String) && needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+                fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::Value(value_ty) });
+            }
+            fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::HandleTail { weak_at } });
+            fields
+        }
+        GlueShape::Adt(def) => {
+            let Some(layout) = item.layout(def) else {
+                return Err(format!("no layout for def {def}"));
+            };
+            let mut fields = Vec::new();
+            for (variant, row) in layout.variants.iter().enumerate() {
+                for (field, field_ty) in row.fields.iter().enumerate() {
+                    if !needs_glue(item, *field_ty) {
+                        continue;
+                    }
+                    let slot = if layout.has_tag {
+                        layout
+                            .llvm_index(variant as u32, field as u32)
+                            .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?
+                    } else {
+                        field as u32
+                    };
+                    fields.push(GlueField { variant, slot: Some(slot), release: RecordRelease::Value(*field_ty) });
+                }
+                // A struct has one variant to walk; an enum's other arms are
+                // reached only by the switch the tag drives.
+                if !layout.has_tag {
+                    break;
+                }
+            }
+            fields
+        }
+        GlueShape::Tuple(row) => item
+            .tuples
+            .get(row as usize)
+            .map(|elements| {
+                elements
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, element)| needs_glue(item, **element))
+                    .map(|(at, element)| GlueField { variant: 0, slot: Some(at as u32), release: RecordRelease::Value(*element) })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        GlueShape::Array { elem, len } => {
+            vec![GlueField { variant: 0, slot: None, release: RecordRelease::Value(Ty::Array { elem, len }) }]
+        }
+        GlueShape::Vec(elem) => vec![GlueField { variant: 0, slot: None, release: RecordRelease::Value(Ty::Vec { elem }) }],
+    })
+}
+
+/// Whether a def is one of the counted handles: `Rc`, `Weak` or `Arc`.
+fn is_counted_handle(item: &CodegenItem<'_>, def: DefId) -> bool {
+    matches!(
+        item.builtin_kind(def),
+        Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
+    )
+}
+
+/// The address of one field of a shape whose value sits at `pointer`.
+fn shape_field_address(
+    item: &CodegenItem<'_>,
+    shape: GlueShape,
+    field: &GlueField,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> String {
+    let Some(slot) = field.slot else {
+        return pointer.to_owned();
+    };
+    let at = temps.next();
+    let ty = match shape {
+        GlueShape::Adt(def) => Ty::Adt(def),
+        GlueShape::Tuple(row) => Ty::Tuple(row),
+        GlueShape::Array { elem, len } => Ty::Array { elem, len },
+        GlueShape::Vec(elem) => Ty::Vec { elem },
+    };
+    ir.push_str(&format!(
+        "  %{at} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
+        item.llvm(ty),
+    ));
+    format!("%{at}")
+}
+
+/// Release one field of a shape, with the progress the plan needs: a flag that says
+/// the field is still pending — cleared once the field is given up — and, for a
+/// release that is a loop over elements, the cursor that says how far it got.
+///
+/// The flag clears *before* a release that is one call and *after* one that is a
+/// loop, which is the rule a binding's flag already follows: a call that panics
+/// must not be entered twice, and a loop that panics has elements still its own.
+fn emit_field_release(
+    item: &CodegenItem<'_>,
+    release: RecordRelease,
+    address: &str,
+    entry: Option<&GlueEntry>,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    let ty = match release {
+        RecordRelease::Value(ty) => ty,
+        RecordRelease::HandleTail { .. } => {
+            return Err("a handle's tail is released by the handle's own glue".to_owned());
+        }
+    };
+    let var = match (ty, entry) {
+        (Ty::Vec { elem }, Some(entry)) => {
+            let cursor = entry.cursor.as_deref().ok_or("a vector entry with no cursor")?;
+            ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+            emit_vec_release(item, elem, address, Some(&format!("%{cursor}")), temps, ir, glues)?;
+            Some(&entry.flag)
+        }
+        (Ty::Array { elem, len }, Some(entry)) => {
+            let cursor = entry.cursor.as_deref().ok_or("an array entry with no cursor")?;
+            ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+            emit_array_element_drops(item, elem.ty(), len, address, Some(&format!("%{cursor}")), temps, ir, glues)?;
+            Some(&entry.flag)
+        }
+        (_, Some(entry)) => {
+            ir.push_str(&format!("  store i1 false, ptr %{}\n", entry.flag));
+            None
+        }
+        (_, None) => None,
+    };
+    if var.is_none() {
+        emit_drop(item, ty, address.to_owned(), temps, ir, glues)?;
+    }
+    // A loop's flag clears after it: the elements it gave back are not the
+    // vector's, but a later field of this value still is.
+    if let Some(flag) = var {
+        ir.push_str(&format!("  store i1 false, ptr %{flag}\n"));
+    }
+    Ok(())
+}
+
 /// The body of one type's own glue: the type's `Drop::drop` first, then its
 /// fields, or the live variant's payload for an enum. Every nested owner is
 /// released through `emit_drop`, which calls into another type's glue function.
@@ -5390,11 +6005,23 @@ fn emit_adt_glue(
     pointer: &str,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
+    plan: Option<&GluePlan>,
 ) -> Result<(), String> {
     let ty = Ty::Adt(def);
     let Some(layout) = item.layout(def).cloned() else {
         return Err(format!("no layout for def {def}"));
     };
+    // A struct's fields are pending the moment its glue is entered, before the
+    // value's own `Drop::drop`: rustc drops the fields of a value whose destructor
+    // panicked, which is the difference between releasing a `Box` field and losing
+    // it. An enum waits for the tag, because which payload is live is what the tag
+    // says and a panic before that read leaves it unanswered.
+    if let Some(plan) = plan.filter(|_| !layout.has_tag && !layout.is_zst()) {
+        for (_, entry) in plan.fields.iter().filter(|(field, _)| field.variant == 0) {
+            ir.push_str(&format!("  store i1 true, ptr %{}\n", entry.flag));
+        }
+    }
     if let Some(method) = drop_method(item, def) {
         // `Drop::drop(&mut self)`: the value's own address is the receiver.
         ir.push_str(&format!(
@@ -5418,14 +6045,14 @@ fn emit_adt_glue(
     // allocation, and the count that comes off here is the handle's.
     if let Some(kind @ (busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)) = item.builtin_kind(def) {
         let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        emit_refcount_release(item, kind, value_ty, pointer, temps, ir)?;
+        emit_refcount_release(item, kind, value_ty, pointer, temps, ir, glues, plan)?;
         return Ok(());
     }
     // An `Arc` is one counted handle: the block it names is the allocation, and
     // the count that comes off here is the handle's.
     if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
         let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        emit_arc_release(item, value_ty, pointer, temps, ir)?;
+        emit_arc_release(item, value_ty, pointer, temps, ir, glues, plan)?;
         return Ok(());
     }
     if layout.is_zst() {
@@ -5441,7 +6068,8 @@ fn emit_adt_glue(
                 "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
                 item.llvm(ty)
             ));
-            emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: Some(field as u32), release: RecordRelease::Value(*field_ty) }));
+            emit_field_release(item, RecordRelease::Value(*field_ty), &format!("%{address}"), entry, temps, ir, glues)?;
         }
         return Ok(());
     }
@@ -5467,6 +6095,13 @@ fn emit_adt_glue(
     ir.push_str(&format!("  switch i32 %{tag}, label %{end} [ {} ]\n", arms.join(" ")));
     for (index, variant) in layout.variants.iter().enumerate() {
         ir.push_str(&format!("{label}:\n", label = labels[index]));
+        // Only the live arm's fields are pending: the other arms' entries stay
+        // false, so the cleanup leaves their slots alone.
+        if let Some(plan) = plan {
+            for (_, entry) in plan.fields.iter().filter(|(field, _)| field.variant == index) {
+                ir.push_str(&format!("  store i1 true, ptr %{}\n", entry.flag));
+            }
+        }
         for (field, field_ty) in variant.fields.iter().enumerate() {
             if !needs_glue(item, *field_ty) {
                 continue;
@@ -5479,7 +6114,8 @@ fn emit_adt_glue(
                 "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
                 item.llvm(ty)
             ));
-            emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: index, slot: Some(slot), release: RecordRelease::Value(*field_ty) }));
+            emit_field_release(item, RecordRelease::Value(*field_ty), &format!("%{address}"), entry, temps, ir, glues)?;
         }
         ir.push_str(&format!("  br label %{end}\n"));
     }
@@ -5487,90 +6123,153 @@ fn emit_adt_glue(
     Ok(())
 }
 
-/// One frame's cleanup, run by the walker: every value the frame still owns,
-/// newest first, each read through the record the walker carries in. A drop flag
-/// is loaded rather than assumed, because the panic may have happened before a
-/// binding was written or after one was moved out of — and it is cleared before
-/// the glue runs, so a `Drop::drop` that panics releases its value once.
-fn emit_unwind_cleanup(
+/// One cleanup, run by the walker: every value the record still says is held,
+/// in the order the record lists them, each read through the record the walker
+/// carries in. A drop flag is loaded rather than assumed, because the panic may
+/// have happened before a binding was written or after one was moved out of — and
+/// it is cleared before the glue runs, so a `Drop::drop` that panics releases its
+/// value once.
+///
+/// A frame's cleanup and a glue's are the same walk over the same record shape.
+/// That is the whole reason a glue pushes a record: entering the glue is one call,
+/// and the caller's flag for the value is false before it, so nothing above the
+/// glue can name the fields the glue is half way through.
+fn emit_record_cleanup(
     item: &CodegenItem<'_>,
-    unwind: &[(Local, Option<Local>, Option<Local>)],
+    entries: &[(RecordRelease, bool, bool)],
+    record: &str,
+    record_ty: &str,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
 ) -> Result<(), String> {
     ir.push_str("  br label %u0\n");
-    for (index, (local, flag, from)) in unwind.iter().enumerate() {
-        let ty = item.mir.locals[local.0 as usize];
+    for (index, (ty, has_flag, has_cursor)) in entries.iter().enumerate() {
         let next = format!("u{}", index + 1);
         ir.push_str(&format!("u{index}:\n"));
         let slot = temps.next();
         ir.push_str(&format!(
-            "  %{slot} = getelementptr inbounds %uw.rec, ptr %record, i32 0, i32 2, i32 {index}\n"
+            "  %{slot} = getelementptr inbounds {record_ty}, ptr {record}, i32 0, i32 2, i32 {index}\n"
         ));
         let address = temps.next();
         ir.push_str(&format!("  %{address} = load ptr, ptr %{slot}\n"));
-        match flag {
-            Some(_) => {
-                let flag_slot = temps.next();
-                ir.push_str(&format!(
-                    "  %{flag_slot} = getelementptr inbounds %uw.rec, ptr %record, i32 0, i32 3, i32 {index}\n"
-                ));
-                let flag_at = temps.next();
-                ir.push_str(&format!("  %{flag_at} = load ptr, ptr %{flag_slot}\n"));
-                let held = temps.next();
-                ir.push_str(&format!("  %{held} = load i1, ptr %{flag_at}\n"));
-                ir.push_str(&format!("  br i1 %{held}, label %d{index}, label %{next}\n"));
-                ir.push_str(&format!("d{index}:\n"));
-                ir.push_str(&format!("  store i1 false, ptr %{flag_at}\n"));
-                // A vector resumes at its own cursor even on the flagged path: the
-                // flag says the buffer is still this binding's, and the cursor says
-                // how much of it an interrupted release already gave back.
-                match ty {
-                    Ty::Vec { elem } => {
-                        let cursor = emit_unwind_cursor(index, from, temps, ir);
-                        emit_vec_element_drops(item, elem.ty(), &format!("%{address}"), cursor.as_deref(), temps, ir)?;
-                        emit_unwind_free(&format!("%{address}"), temps, ir);
-                    }
-                    _ => emit_drop(item, ty, format!("%{address}"), temps, ir)?,
-                }
-                ir.push_str(&format!("  br label %{next}\n"));
-            }
-            None => {
-                // A vector has no drop flag, so its release is unconditional here.
-                // What keeps that safe is upstream: the plan holds a vector binding
-                // only while the checker's move record says it still owns its
-                // buffer. `free` of a null buffer releases nothing, which is what
-                // an emptied vector's words are. The elements are still the
-                // vector's: a panic inside a scope releases the live ones before
-                // the buffer goes, as rustc's unwinder does.
-                let Ty::Vec { elem } = ty else {
-                    return Err(format!("an unwind release of a `{}`, which holds no vector", ty.name()));
-                };
-                let cursor = emit_unwind_cursor(index, from, temps, ir);
-                emit_vec_element_drops(item, elem.ty(), &format!("%{address}"), cursor.as_deref(), temps, ir)?;
-                emit_unwind_free(&format!("%{address}"), temps, ir);
-                ir.push_str(&format!("  br label %{next}\n"));
-            }
+        if !has_flag {
+            emit_record_release(item, *ty, &format!("%{address}"), None, index, record, record_ty, temps, ir, glues)?;
+            ir.push_str(&format!("  br label %{next}\n"));
+            continue;
         }
+        let flag_slot = temps.next();
+        ir.push_str(&format!(
+            "  %{flag_slot} = getelementptr inbounds {record_ty}, ptr {record}, i32 0, i32 3, i32 {index}\n"
+        ));
+        let flag_at = temps.next();
+        ir.push_str(&format!("  %{flag_at} = load ptr, ptr %{flag_slot}\n"));
+        let held = temps.next();
+        ir.push_str(&format!("  %{held} = load i1, ptr %{flag_at}\n"));
+        ir.push_str(&format!("  br i1 %{held}, label %d{index}, label %{next}\n"));
+        ir.push_str(&format!("d{index}:\n"));
+        ir.push_str(&format!("  store i1 false, ptr %{flag_at}\n"));
+        emit_record_release(
+            item,
+            *ty,
+            &format!("%{address}"),
+            has_cursor.then_some(index),
+            index,
+            record,
+            record_ty,
+            temps,
+            ir,
+            glues,
+        )?;
+        ir.push_str(&format!("  br label %{next}\n"));
     }
-    ir.push_str(&format!("u{}:\n  ret void\n", unwind.len()));
+    ir.push_str(&format!("u{}:\n  ret void\n", entries.len()));
     Ok(())
 }
 
-/// Where an interrupted release resumes, read from the unwind record: the address
-/// of the release cursor the plan named for this entry, or nothing when the entry
-/// carries no cursor and the release starts at the first element.
+/// The release one record entry stands for, from the cursor the record carries for
+/// it when it carries one.
+#[allow(clippy::too_many_arguments)]
+fn emit_record_release(
+    item: &CodegenItem<'_>,
+    release: RecordRelease,
+    address: &str,
+    cursor_index: Option<usize>,
+    index: usize,
+    record: &str,
+    record_ty: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    let cursor = cursor_index.map(|_| emit_unwind_cursor(index, true, record, record_ty, temps, ir));
+    match release {
+        // A vector resumes at its own cursor: the flag says the buffer is still
+        // this binding's, and the cursor says how much of it an interrupted release
+        // already gave back.
+        RecordRelease::Value(Ty::Vec { elem }) => {
+            let cursor = cursor.flatten();
+            emit_vec_element_drops(item, elem.ty(), address, cursor.as_deref(), temps, ir, glues)?;
+            emit_unwind_free(address, temps, ir);
+        }
+        // An array's elements are one loop with a cursor of their own, for the same
+        // reason: a shape with a thousand of them must not carry a thousand record
+        // slots.
+        RecordRelease::Value(Ty::Array { elem, len }) => {
+            let cursor = cursor.flatten();
+            emit_array_element_drops(item, elem.ty(), len, address, cursor.as_deref(), temps, ir, glues)?;
+        }
+        // The handle's tail, read from the handle's own address: the weak count, and
+        // the block when it was the last. A block freed twice is memory corruption,
+        // so the entry's flag — cleared before this runs — is what makes the normal
+        // path and this one exclusive.
+        RecordRelease::HandleTail { weak_at: None } => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {address}\n"));
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+        }
+        RecordRelease::HandleTail { weak_at: Some(weak_at) } => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {address}\n"));
+            let slot = temps.next();
+            let previous = temps.next();
+            let next = temps.next();
+            let last = temps.next();
+            let freed = temps.label();
+            let done = temps.label();
+            ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
+            ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
+            ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
+            ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{done}\n"));
+            ir.push_str(&format!("{freed}:\n"));
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{done}:\n"));
+        }
+        RecordRelease::Value(ty) => emit_drop(item, ty, address.to_owned(), temps, ir, glues)?,
+    }
+    Ok(())
+}
+
+/// The record slot that holds one entry's release cursor, as the address of the
+/// word the release advances — or nothing when the entry carries no cursor and the
+/// release starts at the first element.
 fn emit_unwind_cursor(
     index: usize,
-    from: &Option<Local>,
+    has_cursor: bool,
+    record: &str,
+    record_ty: &str,
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Option<String> {
-    let from = (*from)?;
-    let _ = from;
+    if !has_cursor {
+        return None;
+    }
     let cursor_slot = temps.next();
     ir.push_str(&format!(
-        "  %{cursor_slot} = getelementptr inbounds %uw.rec, ptr %record, i32 0, i32 4, i32 {index}\n"
+        "  %{cursor_slot} = getelementptr inbounds {record_ty}, ptr {record}, i32 0, i32 4, i32 {index}\n"
     ));
     let cursor_at = temps.next();
     ir.push_str(&format!("  %{cursor_at} = load ptr, ptr %{cursor_slot}\n"));
@@ -5741,8 +6440,9 @@ fn emit_vec_release(
     cursor: Option<&str>,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
 ) -> Result<(), String> {
-    emit_vec_element_drops(item, elem.ty(), pointer, cursor, temps, ir)?;
+    emit_vec_element_drops(item, elem.ty(), pointer, cursor, temps, ir, glues)?;
     let (data_slot, len_slot, cap_slot) = vec_words_at(pointer, temps, ir);
     let data = temps.next();
     ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
@@ -5775,6 +6475,7 @@ fn emit_vec_element_drops(
     cursor: Option<&str>,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
 ) -> Result<(), String> {
     if !needs_glue(item, elem_ty) {
         return Ok(());
@@ -5814,7 +6515,65 @@ fn emit_vec_element_drops(
     let next = temps.next();
     ir.push_str(&format!("  %{next} = add i64 %{at}, 1\n"));
     ir.push_str(&format!("  store i64 %{next}, ptr {cursor}\n"));
-    emit_drop(item, elem_ty, element, temps, ir)?;
+    emit_drop(item, elem_ty, element, temps, ir, glues)?;
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
+}
+
+/// An array's elements' glue, from the release's cursor on: one loop over a
+/// constant bound. It is the vector's loop with the length fixed — an array cannot
+/// own a buffer, so there is nothing to free and the cursor exists only so an
+/// interrupted release can resume at the element after the one whose destructor
+/// panicked.
+#[allow(clippy::too_many_arguments)]
+fn emit_array_element_drops(
+    item: &CodegenItem<'_>,
+    elem_ty: Ty,
+    len: u64,
+    pointer: &str,
+    cursor: Option<&str>,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    if !needs_glue(item, elem_ty) || len == 0 {
+        return Ok(());
+    }
+    // A frame that reaches here with no cursor of its own starts at the first
+    // element: its slot is this cleanup's, zeroed where it is declared.
+    let cursor = match cursor {
+        Some(cursor) => cursor.to_owned(),
+        None => {
+            let slot = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{slot}\n"));
+            format!("%{slot}")
+        }
+    };
+    let head = temps.next();
+    let body = temps.next();
+    let done = temps.next();
+    ir.push_str(&format!("  br label %{head}\n{head}:\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = load i64, ptr {cursor}\n"));
+    let has = temps.next();
+    ir.push_str(&format!("  %{has} = icmp ult i64 %{at}, {len}\n"));
+    ir.push_str(&format!("  br i1 %{has}, label %{body}, label %{done}\n{body}:\n"));
+    let element = match item.llvm(elem_ty).as_str() {
+        "void" => pointer.to_owned(),
+        shape => {
+            let address = temps.next();
+            ir.push_str(&format!(
+                "  %{address} = getelementptr inbounds [{} x {shape}], ptr {pointer}, i64 0, i64 %{at}\n",
+                len
+            ));
+            format!("%{address}")
+        }
+    };
+    let next = temps.next();
+    ir.push_str(&format!("  %{next} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{next}, ptr {cursor}\n"));
+    emit_drop(item, elem_ty, element, temps, ir, glues)?;
     ir.push_str(&format!("  br label %{head}\n"));
     ir.push_str(&format!("{done}:\n"));
     Ok(())
@@ -6699,10 +7458,11 @@ fn emit_vec_free_from(
     cursor: Option<&str>,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
 ) -> Result<(), String> {
     let (pointer, ty) = place_address(item, base, temps, ir)?;
     match ty {
-        Ty::Vec { elem } => emit_vec_release(item, elem, &pointer, cursor, temps, ir),
+        Ty::Vec { elem } => emit_vec_release(item, elem, &pointer, cursor, temps, ir, glues),
         Ty::String => emit_free(item, base, temps, ir),
         other => Err(format!("a free of a `{}`, which holds no vector", other.name())),
     }
