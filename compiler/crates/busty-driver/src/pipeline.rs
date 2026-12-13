@@ -3134,6 +3134,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         Some(externs) => externs,
         None => return finish(s, inv, None),
     };
+    // A dependency's `#[macro_export]` macros, handed to expansion before the walk:
+    // `use dep::name;` binds one and the arms of one of `dep`'s macros may invoke
+    // another of its own. This is the crate's whole macro surface, and it is read
+    // from the image rather than from the dependency again.
+    for (krate, index) in &externs.crates {
+        let macros: Vec<(String, String)> = index.macros.iter().map(|mac| (mac.name.clone(), mac.body.clone())).collect();
+        if !macros.is_empty() {
+            s.expansion.import_macros(krate, &macros);
+        }
+    }
     if inv.codegen.incremental.is_some() {
         s.diags.push(busty_diag::Diagnostic::warning(
             None,
@@ -4160,7 +4170,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let preludes = s.preludes();
-        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &mut s.diags);
+        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &*s.expansion, &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -4492,6 +4502,7 @@ fn metadata_image(
     store: &mut Store,
     res: &mut busty_resolve::Resolution,
     preludes: &[FileId],
+    expansion: &dyn busty_syntax::Expand,
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -4834,14 +4845,31 @@ fn metadata_image(
             }
         }
     }
-    // The macros `#[macro_export]` put at the crate root. Only the name: a macro's
-    // tokens are not a type or an item, and nothing here expands another crate's
-    // macro — the record is what lets a dependent's `use dep::m;` be refused as a
-    // macro rather than as a name that does not exist.
+    // The macros `#[macro_export]` put at the crate root, with the arms they expand
+    // with. The body comes from the expander rather than from `res`, which carries
+    // the name and not the tokens, and it is asked for after the whole walk: a
+    // definition written below its use in this file is still one a dependent may
+    // invoke, so the image cannot depend on the order the defining file wrote them
+    // in. A name `res` recorded as exported that the expander has no arms for is
+    // published by name only — a dependent's `use` is then refused with the shape
+    // that stopped it instead of "cannot find", which would claim the crate does
+    // not export a name it does.
+    let bodies: Vec<(String, String)> = expansion.exported_macros();
     for (name, _, exported) in &res.macros {
-        if *exported {
-            index.macros.push(name.clone());
+        if !exported {
+            continue;
         }
+        let body = bodies.iter().find(|(recorded, _)| recorded == name).map(|(_, body)| body.clone());
+        if body.is_none() {
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the macro `{name}` is `#[macro_export]`ed and this build could not read its arms, so this crate's metadata image names it without its tokens: a dependent cannot invoke it"
+                ),
+            ));
+        }
+        index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.unwrap_or_default() });
     }
     // The public re-exports: an item the crate re-exported answers to the path the
     // `pub use` gave it as well as the module it was written in, and the image lists

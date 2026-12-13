@@ -1063,14 +1063,22 @@ pub struct ExternImage {
     /// The public items the image could not carry, with the shape that withheld
     /// them, by the path *inside* that dependency (`inner::Holder`, `Named`).
     pub withheld: Vec<(String, busty_meta::MetaShape)>,
-    /// The `#[macro_export]` names the dependency put at its crate root.
-    pub macros: Vec<String>,
+    /// The `#[macro_export]` macros the dependency put at its crate root, by name,
+    /// with whether the image carried the arms. A name the image carries arms for
+    /// is one a `use` binds; a name it carries without arms is one a `use` is
+    /// refused by, with the reason.
+    pub macros: Vec<(String, bool)>,
 }
 
 impl ExternImage {
     /// The shape that kept `path` (a path inside the dependency) out of its image.
     pub fn withheld(&self, path: &str) -> Option<busty_meta::MetaShape> {
         self.withheld.iter().find(|(item, _)| item == path).map(|(_, shape)| *shape)
+    }
+
+    /// Whether the dependency exports a macro `name` whose arms the image carried.
+    pub fn macro_with_arms(&self, name: &str) -> bool {
+        self.macros.iter().any(|(exported, arms)| exported == name && *arms)
     }
 }
 
@@ -1445,6 +1453,22 @@ impl Resolution {
         }
     }
 
+    /// The module a crate name roots: an `--extern` crate this build read an image
+    /// for, or one of the crates it ships. A module of the crate's own that happens
+    /// to share the name is not a crate and never answers one — a `::name` path
+    /// names the crate or nothing, which is what makes `$crate` in an imported
+    /// macro unambiguous.
+    fn crate_root_named(&self, store: &Store, name: &str) -> Option<ModuleId> {
+        if matches!(name, "crate" | "self" | "super" | "") {
+            return None;
+        }
+        if let Some(root) = self.floor_root(name) {
+            return Some(root);
+        }
+        let root = self.child(store, CRATE_ROOT, name)?.module;
+        self.extern_images.iter().any(|image| image.root == root).then_some(root)
+    }
+
     /// Why a name inside a dependency's image is not one this crate can spell,
     /// when the image says the dependency *does* export it: the shape that
     /// withheld it, or the macro it is. `None` when the dependency does not export
@@ -1463,15 +1487,23 @@ impl Resolution {
             ));
         }
         // `#[macro_export]` puts a macro at the dependency's crate root and nowhere
-        // else: a path naming one is a macro, and a macro's tokens are not an item
-        // any image carries.
-        if at_root && image.macros.iter().any(|mac| mac == last) {
+        // else: a path naming one is a macro, and a macro's *name* is not an item
+        // this crate can reach with an item path. An image that carried the arms is
+        // answered by the import rule in `resolve_import` and never reaches here; a
+        // name it recorded without them is refused by that shape.
+        if at_root && image.macros.iter().any(|(exported, arms)| exported == last && !*arms) {
             return Some(format!(
-                "`{last}` is a macro `{}` exports, and this build's metadata image carries no macros: a macro's tokens are not an item, so a dependent cannot invoke one",
+                "`{last}` is a macro `{}` exports, and this build's metadata image carries no arms for it: a macro a dependent cannot invoke",
                 image.krate
             ));
         }
         None
+    }
+
+    /// Whether `last` is a `#[macro_export]` macro of the dependency `module` roots
+    /// whose arms its image carried — the one shape a `use` of a macro binds.
+    pub fn extern_macro_with_arms(&self, module: ModuleId, last: &str) -> bool {
+        self.extern_image_of(module).is_some_and(|(image, inside)| inside.is_empty() && image.macro_with_arms(last))
     }
 
     /// The trait a method call could be answered by when the trait is one a
@@ -1840,35 +1872,41 @@ impl Resolution {
             return Ok((from, 0));
         }
         // A leading `::` is carried as its own first segment, so every position —
-        // a type, an expression, a pattern — answers it the same way: it names an
-        // external crate, and this build loads no crate but its own.
+        // a type, an expression, a pattern — answers it the same way: it names a
+        // crate, and it is the *crate*, not a module of the caller's that happens to
+        // share the name. That distinction is why `$crate` in a macro re-read from
+        // another crate's metadata is written `::dep` rather than `dep`: a module
+        // called `dep` at the call site must not answer it.
         if segments[0] == "::" {
-            return Err(PathError {
-                code: Code::RESOLVE_FAILED,
-                message: format!(
-                    "a path starting with `::` names a crate, and `{}` is not one this build can name",
-                    segments.get(1).cloned().unwrap_or_default()
-                ),
-            });
+            let named = segments.get(1).cloned().unwrap_or_default();
+            return match self.crate_root_named(store, &named) {
+                Some(root) => Ok((root, 2)),
+                None => Err(PathError {
+                    code: Code::RESOLVE_FAILED,
+                    message: format!("a path starting with `::` names a crate, and `{named}` is not one this build can name"),
+                }),
+            };
         }
         if leading {
-            // `::name` is an external crate's name and nothing else, and this
-            // build loads no crate but its own. The keywords are not crate names:
-            // rustc refuses a global path that starts with one, and it is a
-            // resolve failure rather than an unresolved import.
+            // `::name` is a crate's name and nothing else. The keywords are not
+            // crate names: rustc refuses a global path that starts with one, and it
+            // is a resolve failure rather than an unresolved import.
             if matches!(segments[0].as_str(), "crate" | "self" | "super") {
                 return Err(PathError {
                     code: Code::RESOLVE_FAILED,
                     message: format!("global paths cannot start with `{}`", segments[0]),
                 });
             }
-            return Err(PathError {
-                code: Code::RESOLVE_FAILED,
-                message: format!(
-                    "a path starting with `::` names a crate, and `{}` is not one this build can name",
-                    segments[0]
-                ),
-            });
+            return match self.crate_root_named(store, &segments[0]) {
+                Some(root) => Ok((root, 1)),
+                None => Err(PathError {
+                    code: Code::RESOLVE_FAILED,
+                    message: format!(
+                        "a path starting with `::` names a crate, and `{}` is not one this build can name",
+                        segments[0]
+                    ),
+                }),
+            };
         }
         let mut module = from;
         let mut consumed = 0;
@@ -6137,7 +6175,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             krate: krate.name.clone(),
             root,
             withheld: krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).collect(),
-            macros: krate.macros.clone(),
+            macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
         });
     }
 }
@@ -7110,6 +7148,14 @@ pub fn resolve_leaf(
     if builtin_type_import(res, module, last) {
         return Ok((Target { module: None, defs: Vec::new() }, name));
     }
+    // `use dep::name;` for a `#[macro_export]` macro `dep`'s image carried the arms
+    // of. A macro is a name in a namespace of its own — there is no item row to
+    // bind, and no def the rest of this crate could reach it through — so the
+    // import binds nothing here and expansion has already registered the arms under
+    // the bound name, which is where an invocation of it is answered.
+    if res.extern_macro_with_arms(module, last) {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
     // `use core::arch::asm;` imports a builtin *macro*, not an item: expansion
@@ -7330,10 +7376,19 @@ fn leaf_modules(
                 module = child.module;
             }
             None if written.len() == 1 && consumed == 0 => {
-                // A `use`'s first segment that names no module here is a crate's
-                // name — `use std::fmt;` — and this build reads no crate's
-                // metadata. Refused by name rather than reported unresolved, which
-                // would claim rustc refuses a program it accepts.
+                // A `use` path's first segment can name a crate: `use dep::x;`
+                // written in a *nested* module still reaches the dependency, which
+                // is why a `use` written below the crate root is not resolved
+                // against the module it sits in. A plain local module needs
+                // `crate::` there, and rustc says so too.
+                if let Some(root) = res.crate_root_named(store, segment) {
+                    module = root;
+                    continue;
+                }
+                // A crate this build loaded no image for: `use std::fmt;` is a crate
+                // this compiler ships, and one it has no image of is refused by name
+                // rather than reported unresolved, which would claim rustc refuses a
+                // program it accepts.
                 return Err(PathError {
                     code: Code::UNSUPPORTED,
                     message: format!(
