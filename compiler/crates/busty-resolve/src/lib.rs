@@ -2495,6 +2495,22 @@ impl Resolution {
     /// becomes its argument and an applied type keeps its arguments substituted, so
     /// `Pair<T>`'s fields read as `Pair<i32>`'s fields while the arguments may
     /// still be open. This is the type a body is checked in.
+    ///
+    /// This is the *second* place a `Ty` is walked under an instantiation —
+    /// `subst_ty` serves a declared type, and this serves the shape a call is
+    /// checked against — so every `Ty` variant a shape can hold belongs in the match
+    /// below, not only the ones a program has needed so far. An arm missing here
+    /// leaves the callee's own parameter inside the shape, and the argument then
+    /// meets `T` itself: the symptom is a mismatch naming `{type parameter}` in a
+    /// program whose failing expression has no generic in it. Two arms were added
+    /// that way, `Ty::Option` and `Ty::Tuple`.
+    ///
+    /// Still unsubstituted, and each one reproduces today: a `Param` *element* of
+    /// `Ty::Vec` or `Ty::Array` (`fn vec_len<T>(v: Vec<T>)` at `vec_len(vec![1i64])`
+    /// and `fn take_arr<T>(xs: [T; 2])` at `take_arr([3i64, 4])` both refuse as a
+    /// mismatch on `T`), the same element of `Ty::Slice`/`Ty::RawPtr`, and
+    /// `Ty::Closure`, `Ty::Dyn`, `Ty::GenRef` and `Ty::Assoc`/`Ty::AssocRef` past the
+    /// normalisation in front of the substitution.
     pub fn subst_shape(&mut self, store: &mut Store, ty: Ty, args: &[Ty]) -> Ty {
         // A projection is resolved before the empty-argument return: its self type
         // may already be concrete, and then there is nothing left to substitute.
@@ -2632,6 +2648,21 @@ impl Resolution {
                 Some((def, app_args)) => {
                     let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     Ty::AppRef { app: self.app_id(def, mapped), mutable }
+                }
+                None => ty,
+            },
+            // A tuple substitutes element by element and re-interns, as `subst_ty`
+            // already does for a declared type. A *parameter* whose type is a tuple
+            // is substituted here, at the call: without this arm `fn first<T>(p:
+            // (T, i64)) -> T` checked its argument against `(T, i64)` with `T` the
+            // callee's own parameter, so `first((3i64, 1))` was refused as a
+            // mismatch — a program rustc accepts — and the sentence named a type
+            // the program never wrote (`{type parameter}` beside `i64`).
+            Ty::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => {
+                    let elements = elements.to_vec();
+                    let mapped: Vec<Ty> = elements.iter().map(|element| self.subst_shape(store, *element, args)).collect();
+                    Ty::Tuple(store.intern_tuple(&mapped))
                 }
                 None => ty,
             },
