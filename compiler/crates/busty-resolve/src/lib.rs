@@ -618,6 +618,8 @@ pub struct Builtins {
     pub btreeset: Option<DefId>,
     /// `std::collections::LinkedList`.
     pub linkedlist: Option<DefId>,
+    /// `std::collections::VecDeque`.
+    pub vecdeque: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -646,7 +648,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 15] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 16] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -663,6 +665,7 @@ impl Builtins {
             (self.btreemap, BuiltinKind::BTreeMap),
             (self.btreeset, BuiltinKind::BTreeSet),
             (self.linkedlist, BuiltinKind::LinkedList),
+            (self.vecdeque, BuiltinKind::VecDeque),
         ]
     }
 }
@@ -8508,6 +8511,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
     let btreeset = lookup(res, &["std", "collections", "BTreeSet"]);
     let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
+    let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -8531,6 +8535,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.btreemap = btreemap;
     res.builtins.btreeset = btreeset;
     res.builtins.linkedlist = linkedlist;
+    res.builtins.vecdeque = vecdeque;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;

@@ -1017,6 +1017,18 @@ pub mod std {
         fn __busty_list_not_built<T>() -> T {
             loop {}
         }
+
+        // `VecDeque`: a ring a runtime owns (`std_runtime.c`), reached through
+        // the compiler's own methods — `new`, `with_capacity`, `push_back`,
+        // `push_front`, `pop_back`, `pop_front`, `clear`, `reserve`, `len`,
+        // `is_empty` — so no body here is reached. The block rides as one
+        // pointer, exactly as the two maps' do. The element is the
+        // instantiation's argument and its width is what the runtime is told;
+        // order, front to back, is the contract every one of those methods
+        // keeps, wrap or no wrap.
+        pub struct VecDeque<T> {
+            p: __ptr<u8>,
+        }
     }
 
 "#),
