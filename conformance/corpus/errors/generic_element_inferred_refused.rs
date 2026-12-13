@@ -1,17 +1,14 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "3\n"
 // exit = 0
-// code = "BUSTY002"
-// phrase = "a type parameter inferred from a vector, slice or array element"
+//
+// The same call with the argument list left to inference: rustc settles `T` on `u8` from
+// `&Vec<u8>`, and this row was written as a refusal when the element had no shape for
+// an open argument. It does now — the element is an `ElemTy::GenVar` until the vector
+// names it — so the row is the program it always described, printing `3` on both arms.
+// The row keeps its path and its name: it is a case this compiler outgrew, not a new
+// one, and a case that vanishes is a question the corpus stops asking.
 // ---
-//
-// The same call with the argument list left to inference. rustc settles `T = u8`
-// from `&Vec<u8>`, and this build cannot: an element has no shape for an
-// inference variable, so the parameter is still open at the coercion and the
-// program was `E0308` against `&[{type parameter}]`. Refused by name now, so the
-// wall says what it is instead of wearing a type error's code.
-//
-// The `stdout` and `exit` lines are what rustc does with this program.
 fn first<T>(s: &[T]) -> usize {
     s.len()
 }

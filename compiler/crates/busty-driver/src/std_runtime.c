@@ -1083,22 +1083,13 @@ const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, co
     return busty_spec_pad("", 0, text, shown, busty_utf8_len(text, shown), spec, 0, 0, out_len);
 }
 
-/* A `char` at the placeholder's flags: its UTF-8 bytes through the string leaf,
- * which is where rustc's own `Display for char` lands — `pad` measures the
- * scalar's encoded bytes in characters, so a width pads around it, a precision
- * truncates it (`{:.0}` of a `char` is the empty string) and a fill character
- * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
- * is only this call's. */
-const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
-    /* Exactly full at a four-byte scalar — the widest UTF-8 encoding a `char`
-     * has — and the four branches below write 1, 2, 3 or 4 bytes with no path
-     * that exceeds four. The string leaf copies what it is given before it
-     * answers, so this block's lifetime is this call's. What would break it is a
-     * fifth branch, or an encoder that wrote a replacement character instead of
-     * the scalar it was handed. */
-    char text[4];
+/* The scalar's own UTF-8 bytes, and how many there were. Exactly full at a
+ * four-byte scalar — the widest UTF-8 encoding a `char` has — and the four
+ * branches below write 1, 2, 3 or 4 bytes with no path that exceeds `text[4]`.
+ * What would break it is a fifth branch, or an encoder that wrote a replacement
+ * character instead of the scalar it was handed. */
+static size_t busty_scalar_utf8(uint32_t scalar, char *text) {
     size_t len = 0;
-    uint32_t scalar = (uint32_t)code;
     if (scalar < 0x80) {
         text[len++] = (char)scalar;
     } else if (scalar < 0x800) {
@@ -1114,6 +1105,74 @@ const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec 
         text[len++] = (char)(0x80 | ((scalar >> 6) & 0x3F));
         text[len++] = (char)(0x80 | (scalar & 0x3F));
     }
+    return len;
+}
+
+/* `{:?}` of a `char`: the scalar quoted, with rustc's `Debug for char` escapes.
+ * That set is the string leaf's with one character swapped — `\'` is escaped here
+ * and `"` is not, the mirror image of a string's `Debug`, and the defect a
+ * shared leaf would introduce. Neither pads: rustc writes the quotes and the
+ * escapes itself, so `{:5?}` of `'a'` is `'a'` whatever the spec says.
+ *
+ * The room is the two quotes and the ten bytes of the longest escape,
+ * `\u{10ffff}` — sized from the escape set rather than from an ASCII intuition,
+ * which is the mistake that cost a P0 in this file. */
+const char *busty_fmt_char_debug(int32_t code, size_t *out_len) {
+    char *out = (char *)busty_std_alloc(2 + 10);
+    size_t at = 0;
+    uint32_t scalar = (uint32_t)code;
+    out[at++] = '\'';
+    if (scalar == 0x09) {
+        out[at++] = '\\';
+        out[at++] = 't';
+    } else if (scalar == 0x0A) {
+        out[at++] = '\\';
+        out[at++] = 'n';
+    } else if (scalar == 0x0D) {
+        out[at++] = '\\';
+        out[at++] = 'r';
+    } else if (scalar == 0x5C) {
+        out[at++] = '\\';
+        out[at++] = '\\';
+    } else if (scalar == 0x27) {
+        out[at++] = '\\';
+        out[at++] = '\'';
+    } else if (scalar == 0x22) {
+        /* The escape table carries `"` because the string leaf escapes it; a
+         * character's `Debug` prints it, which is why the two cannot share one
+         * writer and this branch exists. */
+        out[at++] = '"';
+    } else if (scalar == 0) {
+        out[at++] = '\\';
+        out[at++] = '0';
+    } else if (busty_escaped(scalar)) {
+        out[at++] = '\\';
+        out[at++] = 'u';
+        out[at++] = '{';
+        at += busty_write_hex(out + at, scalar);
+        out[at++] = '}';
+    } else {
+        at += busty_scalar_utf8(scalar, out + at);
+    }
+    out[at++] = '\'';
+    *out_len = at;
+    return out;
+}
+
+/* A `char` at the placeholder's flags: its UTF-8 bytes through the string leaf,
+ * which is where rustc's own `Display for char` lands — `pad` measures the
+ * scalar's encoded bytes in characters, so a width pads around it, a precision
+ * truncates it (`{:.0}` of a `char` is the empty string) and a fill character
+ * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
+ * is only this call's. The record's `debug` word sends it to the quoted form
+ * instead, which is a leaf rather than an impl because this build has no
+ * `Debug for char`. */
+const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
+    if (spec->debug) {
+        return busty_fmt_char_debug(code, out_len);
+    }
+    char text[4];
+    size_t len = busty_scalar_utf8((uint32_t)code, text);
     return busty_fmt_str_spec(text, len, out_len, spec);
 }
 
@@ -1328,10 +1387,45 @@ typedef struct {
     size_t ksize;
     size_t vsize;
     size_t kind;
+    /* 1 when each key's slot begins with a buffer the table owns — a `String`
+     * key. The table then gives each key's buffer back the moment it stops
+     * holding that key: an insert that finds the key present, a remove, a
+     * clear, and its own free. A `&str` key borrows what someone else owns and
+     * a scalar key holds nothing, so both are created with this clear. */
+    int owned;
     unsigned char *keys;
     unsigned char *vals;
 } busty_btree;
 
+/* The buffer an owned key's slot points at. A text key's slot begins with that
+ * pointer — `busty_btree_cmp` reads the same first word — and only a table the
+ * compiler created as owning has one to give back. */
+static void busty_btree_release_at(busty_btree *m, size_t at) {
+    if (!m->owned) {
+        return;
+    }
+    void *buffer = NULL;
+    memcpy(&buffer, m->keys + at * m->ksize, sizeof buffer);
+    free(buffer);
+}
+
+/* The buffer a key argument points at, for the answers that do not store it: an
+ * insert that finds the key present, and a key this build refuses to insert. */
+static void busty_btree_release_key(busty_btree *m, const void *key) {
+    if (!m->owned) {
+        return;
+    }
+    void *buffer = NULL;
+    memcpy(&buffer, key, sizeof buffer);
+    free(buffer);
+}
+
+static void busty_btree_release_all(busty_btree *m) {
+    for (size_t i = 0; i < m->len; i++) {
+        busty_btree_release_at(m, i);
+    }
+    m->len = 0;
+}
 static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b, size_t width, int is_signed) {
     if (!is_signed) {
         return memcmp(a, b, width);
@@ -1396,13 +1490,14 @@ static size_t busty_btree_at(const busty_btree *m, const void *key, int *found) 
     return lo;
 }
 
-void *busty_btree_new(size_t ksize, size_t vsize, size_t kind) {
+void *busty_btree_new(size_t ksize, size_t vsize, size_t kind, long owned) {
     busty_btree *m = (busty_btree *)busty_std_alloc(sizeof(busty_btree));
     m->len = 0;
     m->cap = 0;
     m->ksize = ksize;
     m->vsize = vsize;
     m->kind = kind;
+    m->owned = owned != 0;
     m->keys = NULL;
     m->vals = NULL;
     return m;
@@ -1418,6 +1513,7 @@ void busty_btree_free(void *mp) {
     if (m == NULL) {
         return;
     }
+    busty_btree_release_all(m);
     free(m->keys);
     free(m->vals);
     free(m);
@@ -1454,6 +1550,9 @@ int busty_btree_insert(void *mp, const void *key, const void *value, void *old) 
     int found = 0;
     size_t at = busty_btree_at(m, key, &found);
     if (found) {
+        /* The key was already here, so the argument was not stored: rustc's
+         * `insert` drops it, and this table gives back what it owns. */
+        busty_btree_release_key(m, key);
         /* No value column is a set: nothing to read out and nothing to write. */
         if (m->vsize == 0) {
             return 1;
@@ -1513,9 +1612,23 @@ int busty_btree_remove(void *mp, const void *key, void *old) {
         }
         memmove(m->vals + at * m->vsize, m->vals + (at + 1) * m->vsize, (m->len - at - 1) * m->vsize);
     }
+    busty_btree_release_at(m, at);
     memmove(m->keys + at * m->ksize, m->keys + (at + 1) * m->ksize, (m->len - at - 1) * m->ksize);
     m->len--;
     return 1;
+}
+
+
+/* A range's bound key, once the walk that took it has ended: a `String` bound
+ * was moved into the range, so the key's buffer is the range's to give back and
+ * a `&str` bound is a borrow the table never owned. `busty_btree_release_key`
+ * already answers exactly that, off the table's own ownership flag. */
+void busty_btree_release_bound(void *mp, const void *key) {
+    busty_btree *m = (busty_btree *)mp;
+    if (m == NULL) {
+        return;
+    }
+    busty_btree_release_key(m, key);
 }
 
 /* `BTreeSet::clear`: the table forgets its length and keeps its buffer, which
@@ -1527,7 +1640,21 @@ void busty_btree_clear(void *mp) {
     if (m == NULL) {
         return;
     }
-    m->len = 0;
+    busty_btree_release_all(m);
+}
+
+/* `BTreeSet::range`'s ends: the index the key would occupy — the first entry
+ * that is not less than `key`, or, with `after` set, the first that is greater
+ * than it. `busty_btree_at` already answers that insertion point, so a range is
+ * two binary searches on the same table and its walk is the table's own order. */
+size_t busty_btree_bound(void *mp, const void *key, long after) {
+    const busty_btree *m = (const busty_btree *)mp;
+    int found = 0;
+    size_t at = busty_btree_at(m, key, &found);
+    if (after && found) {
+        return at + 1;
+    }
+    return at;
 }
 
 /* The key's and value's addresses at the `i`th entry in key order. The map
