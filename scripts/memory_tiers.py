@@ -710,7 +710,8 @@ def main(argv=None):
     # denominator to say so.
     payload = {"ok": not failures, "floor_kb": floor_kb, "declined": declined,
                "not_attempted": not_attempted, "tiers": tiers, "slope": slopes,
-               "failed": failures, "budget": budget, "ladder": ladder}
+               "failed": failures, "budget": budget, "ladder": ladder,
+               "budget_s": args.budget_s}
     finish(payload, 0 if payload["ok"] else 2)
 
 

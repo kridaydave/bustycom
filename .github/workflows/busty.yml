@@ -1462,8 +1462,16 @@ jobs:
               gate = json.load(open("memory/gate.json"))
           except (OSError, ValueError):
               raise SystemExit(0)
-          for note in gate.get("budget") or []:
-              print("::warning::memory tiers: %s" % note)
+          notes = gate.get("budget") or []
+          if not notes:
+              raise SystemExit(0)
+          stopped = [note.split(":", 1)[0] for note in notes]
+          skipped = ", ".join(dict.fromkeys(stopped + list(gate.get("not_attempted") or [])))
+          print("::warning::memory tiers: the ladder stopped at this runner's %g s budget "
+                "(%s). The 10x bar is judged on bin:hello, the portable rungs, tier:10k and "
+                "bin:workload, and does not depend on %s -- a row from a longer budget would "
+                "be a number about the runner."
+                % (gate.get("budget_s") or 0, "; ".join(notes), skipped))
           ANNOTATE
 
       - name: Check the flat store and the structural counter
