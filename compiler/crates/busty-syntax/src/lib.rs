@@ -1918,6 +1918,35 @@ pub struct AssignExpr {
     pub value: Box<ExprTree>,
 }
 
+/// The invocation's tokens, with every token's span brought to the call site.
+///
+/// A retained stream is read back as tokens — a `macro_rules!` matcher matches
+/// token trees and a fold reads the text a literal spells — and a token's span is
+/// `proc_macro2`'s, held in a source map that grows with every parse on the
+/// thread. Such a span therefore names an offset in whatever was parsed before
+/// this file, and it moves when the same file is parsed twice: the same literal
+/// reads `bytes(34..44)` in one reading of a file and `bytes(81..91)` in the next.
+///
+/// Nothing this build reports comes from those spans. The invocation is placed by
+/// the expression's own [`Span`], which the reader above converted, so the stream
+/// keeps its text and loses a position it cannot carry honestly — the same rule
+/// [`OffsetLines::span_of`] applies to a span it cannot map.
+#[cfg(feature = "syn-frontend")]
+fn retained(tokens: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    tokens.into_iter().map(retained_tree).collect()
+}
+
+#[cfg(feature = "syn-frontend")]
+fn retained_tree(mut tree: proc_macro2::TokenTree) -> proc_macro2::TokenTree {
+    if let proc_macro2::TokenTree::Group(group) = &tree {
+        let mut inner = proc_macro2::Group::new(group.delimiter(), retained(group.stream()));
+        inner.set_span(proc_macro2::Span::call_site());
+        tree = proc_macro2::TokenTree::Group(inner);
+    }
+    tree.set_span(proc_macro2::Span::call_site());
+    tree
+}
+
 /// [`ExprKind::Macro`]: a macro invocation as written, with its tokens parsed as
 /// far as they can be.
 #[derive(Clone, Debug)]
@@ -6950,7 +6979,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
                 first: None,
                 args: Vec::new(),
                 arguments_error: Some(err.to_string()),
-                tokens: mac.tokens.clone(),
+                tokens: retained(mac.tokens.clone()),
                 from_expansion: EXPANSION_DEPTH.with(|open| open.get()) > 0,
             }));
         }
@@ -6981,7 +7010,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
         first,
         args,
         arguments_error: None,
-        tokens: mac.tokens.clone(),
+        tokens: retained(mac.tokens.clone()),
         from_expansion,
     }))
 }
