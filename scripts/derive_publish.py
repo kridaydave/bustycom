@@ -98,6 +98,9 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
         note("nothing moved: master is what this run measured")
         return 0
 
+    code, out = run(["git", "rev-parse", "HEAD"])
+    measured = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
+
     run(["git", "config", "user.name", "github-actions[bot]"])
     run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
     code, out = run(["git", "add"] + list(FILES))
@@ -152,8 +155,26 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
                 f.write(body)
 
         code, out = run(["git", "fetch", "origin", branch])
-        exists = code == 0
-        run(["git", "checkout", "-B", branch, "origin/" + branch if exists else head])
+        lease = ""
+        if code == 0:
+            # The branch is based on the tree this run measured, not on its own previous
+            # tip, so the push replaces whatever is on it: pin that to the sha it holds
+            # right now, because a writer branch another run (or a person) has touched
+            # must not lose a commit to this one.
+            pinned, listing = run(["git", "ls-remote", "origin", "refs/heads/" + branch])
+            if pinned != 0:
+                note("::error::cannot read %s on origin to pin the push: %s"
+                     % (branch, listing.strip()[:300]))
+                return 2
+            sha = listing.split("\t")[0].strip() if listing.strip() else ""
+            if sha:
+                lease = "--force-with-lease=%s:%s" % (branch, sha)
+        # On `head`: the commit that carries the five files this run wrote. Basing the
+        # branch on its own previous tip instead left a base master had long moved past,
+        # and any landing that touched `compiler/corpus/floor.tsv` or the corpus page then
+        # made this pull request read CONFLICTING while its numbers were the run's own —
+        # a correct measurement nobody can land.
+        run(["git", "checkout", "-B", branch, head])
         for path in FILES:
             shutil.copyfile(os.path.join(keep, path), os.path.join(root, path))
         code, out = run(["git", "status", "--porcelain", "--"] + list(FILES))
@@ -163,7 +184,11 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
             if code != 0:
                 note("::error::cannot add this run's files to %s: %s" % (branch, out.strip()[:300]))
                 return 2
-        code, out = run(["git", "push", "origin", branch])
+        # `head:refs/heads/<branch>`, not the local ref: the sha this run measured is then
+        # in the argument a reviewer reads, and a local branch that drifted cannot stand
+        # in for it.
+        code, out = run(["git", "push"] + ([lease] if lease else [])
+                        + ["origin", "%s:refs/heads/%s" % (head, branch)])
         if code != 0:
             note("::error::cannot push %s: %s" % (branch, out.strip()[:400]))
             return 2
@@ -174,7 +199,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
                      "--json", "number", "--jq", ".[0].number // empty"])
     number = out.strip().splitlines()[-1] if out.strip() else ""
     if code == 0 and number:
-        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head)])
+        code, out = run(["gh", "pr", "comment", number, "--body", body_of(run_url, head, measured)])
         if code != 0:
             note("::error::cannot comment on PR #%s: %s" % (number, out.strip()[:300]))
             return 2
@@ -182,7 +207,7 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
         return 0
     code, out = run(["gh", "pr", "create", "--base", "master", "--head", branch,
                      "--title", "chore(derived): re-measure the conformance corpus and raise the floors",
-                     "--body", body_of(run_url, head)])
+                     "--body", body_of(run_url, head, measured)])
     if code != 0:
         note("::error::cannot open the derive pull request: " + out.strip()[:400])
         return 2
@@ -200,13 +225,21 @@ def publish(run, note, subject=SUBJECT, branch=BRANCH, moved=None, run_url=None,
     return 0
 
 
-def body_of(run_url, head):
+def body_of(run_url, head, measured=None):
     where = " (run %s)" % run_url if run_url else ""
+    tree = (" The tree these numbers were measured on is `%s`, and that commit is the base "
+            "of this branch." % measured[:9]) if measured else ""
     return ("The `derive` job wrote these five files from its own run's artifact%s and "
             "master refused the push: a `GITHUB_TOKEN` push cannot satisfy the required "
-            "checks. The numbers are the run's, not typed; the commit is `%s`.\n\n"
+            "checks. The numbers are the run's, not typed; the commit is `%s`.%s\n\n"
             "Merging this is the ordinary landing of a measurement: the same five files "
-            "the writer would have pushed." % (where, head[:9]))
+            "the writer would have pushed.\n\n"
+            "Two things stay a person's, by design. **This merge**: the writer lands nothing "
+            "by hand, and a `GITHUB_TOKEN` cannot satisfy master's required checks, so the "
+            "measurement waits here rather than forcing its way in. And **a floor that must "
+            "fall**: `--raise-floors` lowers a rung only by what `compiler/corpus/retirements.tsv` "
+            "records, so a corpus that genuinely shrank is a diff somebody writes, not a number "
+            "this job quietly moves." % (where, head[:9], tree))
 
 
 def main(argv=None):
