@@ -479,14 +479,26 @@ class MasterPushRuleTest(unittest.TestCase):
                                 "a branch carried %s past the branch rule" % path)
 
     def test_the_five_must_be_re_derivable_from_this_tree(self):
-        """The whole-tree check, in the one context where all five are meant to agree.
+        """The whole-tree check, on a tree that has grown nothing: the writer's own question.
 
         A branch that grows the corpus legitimately lags: it may not carry the corpus
         page or `floor.tsv` (both written on master), so on that branch the page and the
         floor are *supposed* to disagree with the corpus until the publisher reconciles
         them. Running this on such a branch punished the behaviour the gate wants
-        (TBE-367), so it skips there — loudly — and runs where the five are meant to be
-        consistent: a tree whose corpus is master's, including the publisher's landing.
+        (TBE-367), so it skips there — loudly — and runs where the corpus is master's.
+
+        And there it asks the writer's question (`writer_input_problems`), because on a
+        tree whose corpus is master's the only way the floor can be under the corpus is
+        that a landing grew it and the writer has not run yet: that lag is the writer's
+        input, and `--raise-floors` is the step that removes it. Asking for the
+        publisher's answer instead was circular — false exactly while the writer had not
+        run, and a red `selftest` is what keeps `derive` (`needs: [build, selftest]`)
+        from running, so the writer that repairs the floor was gated behind the floor
+        (measured: four `chore(derived):` landings by hand in one night, each preceded by
+        a red master, and every open pull request inheriting that red). What still fails
+        here is what no writer step rewrites: a record that is not the sum of its rows, a
+        block behind its record, a rung above its corpus, a corpus page the renderer cannot
+        produce at all.
 
         The condition is the CASE files and only them. Its first version asked whether
         anything under `compiler/corpus` differed, and that directory holds the floor and
@@ -502,8 +514,8 @@ class MasterPushRuleTest(unittest.TestCase):
                       "floor that lag behind it: the whole-tree check belongs to the publisher's landing")
             print("\nSKIP (TBE-367): %s" % reason, file=sys.stderr)
             self.skipTest(reason)
-        problems = check_derived.published_problems(check_derived.ROOT, publisher=True)
-        self.assertEqual(problems, [], "the five on this tree are not what their generators produce: %s" % problems)
+        problems = check_derived.writer_input_problems(check_derived.ROOT)
+        self.assertEqual(problems, [], "this tree is not what the writer can derive its five from: %s" % problems)
 
     def tree_with(self, programs, floor_programs):
         """A tree holding `programs` program files and a floor that states `floor_programs`."""
@@ -599,6 +611,100 @@ class MasterPushRuleTest(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, "--write ran without --as-writer")
         self.assertFalse(json.loads(done.stdout or "{}")["ok"] if done.stdout.strip().startswith("{") else False,
                          "--write reported ok without --as-writer")
+
+
+class WriterInputTest(unittest.TestCase):
+    """The tree the writer is handed, and the only thing that may differ about it.
+
+    This is the failure mode, built as the smallest tree that has it: a corpus holding
+    one more than its floor and nothing else wrong. A landing that adds a case cannot
+    carry the raised floor (it is master-only), so this is what master holds for as long
+    as the writer has not run — and the assertion that refused it sat in `selftest`,
+    which `derive` needs green, so the writer could never be the thing that made it true.
+    """
+
+    def writer_tree(self, programs, floor_programs):
+        """A tree the writer could be handed: this repository's other artifacts, its own corpus.
+
+        The record, its floor and the page that renders it are copied from this checkout
+        so that the floor is the only thing that can be a finding, and the tree is a git
+        repository so the marker rule has something to read. `compiler/corpus/README.md`
+        is deliberately absent: the writer renders it, so its absence is that context's
+        to tolerate and nobody else's.
+        """
+        root = tempfile.mkdtemp(prefix="writer-input-")
+        self.addCleanup(shutil.rmtree, root, True)
+        base = os.path.join(root, "compiler", "corpus")
+        os.makedirs(os.path.join(base, "src", "bin"))
+        os.makedirs(os.path.join(base, "refusals"))
+        for index in range(programs):
+            open(os.path.join(base, "src", "bin", "p%d.rs" % index), "w").close()
+        open(os.path.join(base, "refusals", "only.rs"), "w").close()
+        with open(os.path.join(base, "refusals.tsv"), "w", encoding="utf-8") as f:
+            f.write("case\tE0277\n")
+        with open(os.path.join(base, "floor.tsv"), "w", encoding="utf-8") as f:
+            f.write("min_programs\t%d\nmin_refusals\t1\nmin_rustc_rows\t1\n" % floor_programs)
+        for path in ("conformance/scoreboard.json", "conformance/floor.json", "README.md"):
+            target = os.path.join(root, path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, path), target)
+        for path in check_derived.DERIVED_FILES:
+            target = os.path.join(root, path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            open(target, "w").close()
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        return root
+
+    def test_a_corpus_one_over_its_floor_is_the_writer_s_to_raise(self):
+        """The night's failure mode: the writer's input is accepted, the writer repairs it,
+        and the strict publisher arm agrees with what it wrote."""
+        root = self.writer_tree(programs=3, floor_programs=2)
+        strict = check_derived.published_problems(root, publisher=True)
+        self.assertTrue([p for p in strict if "that is not what --raise-floors derives" in p],
+                        "the strict publisher arm stopped refusing a floor under its corpus: %s" % strict)
+        hand = check_derived.writer_input_problems(root)
+        self.assertEqual(hand, [], "the tree the writer is handed was refused by what it is about to write")
+        _counts, changed = check_derived.raise_corpus_floors(root)
+        self.assertTrue(changed, "the writer's raise moved nothing on a corpus one over its floor")
+        self.assertEqual(check_derived.published_problems(root, publisher=True, floor_only=True), [],
+                         "the floor the writer wrote is still not what --raise-floors derives")
+
+    def test_a_floor_above_its_corpus_is_never_the_writer_s_to_lower(self):
+        """The exclusion is one direction. `--raise-floors` derives a rung above its corpus
+        for a fall nothing records, so it is still a finding on the writer's tree too."""
+        root = self.writer_tree(programs=2, floor_programs=3)
+        problems = check_derived.writer_input_problems(root)
+        self.assertTrue([p for p in problems if "the record does not account for" in p],
+                        "a floor three over a corpus of two passed the writer's own input: %s" % problems)
+        _counts, changed = check_derived.raise_corpus_floors(root)
+        self.assertFalse(changed, "the writer's raise moved a floor down")
+
+    def test_a_fall_the_retired_record_accounts_for_is_the_writer_s_to_write(self):
+        """The one fall `--raise-floors` does make: `min_refusals` drops by exactly the
+        landed retirements, so a tree holding a retired row under its floor is the writer's
+        input, not a finding — and the record is what makes the lower rung a derivation."""
+        root = self.writer_tree(programs=2, floor_programs=2)
+        os.remove(os.path.join(root, "compiler", "corpus", "refusals", "only.rs"))
+        with open(os.path.join(root, "compiler", "corpus", "retirements.tsv"), "w", encoding="utf-8") as f:
+            f.write("# case\treplaced_by\n"
+                    "compiler/corpus/refusals/only.rs\tcompiler/corpus/src/bin/p0.rs\n")
+        problems = check_derived.writer_input_problems(root)
+        self.assertEqual(problems, [],
+                         "a retirement-accounted fall was refused on the tree the writer is handed")
+        _counts, changed = check_derived.raise_corpus_floors(root)
+        self.assertTrue(changed, "the writer did not write the rung the retired record derives")
+        self.assertEqual(check_derived.published_problems(root, publisher=True, floor_only=True), [],
+                         "the floor the writer wrote is still not what --raise-floors derives")
+
+    def test_a_branch_that_hand_edits_the_floor_is_still_refused_by_name(self):
+        """`--writer-input` is the derive job's question and no branch's: a branch that
+        moves the floor is refused by the branch rule, which is not reached that way."""
+        changes = {"compiler/corpus/floor.tsv": {"base_text": "min_programs\t2\n",
+                                                 "head_text": "min_programs\t1\n"}}
+        problems = check_derived.judged(changes)
+        self.assertTrue(problems, "a branch that lowered the floor passed the branch rule")
+        self.assertIn("compiler/corpus/floor.tsv", problems[0])
+        self.assertIn("written on master", problems[0])
 
 
 class CorpusCallerTest(unittest.TestCase):
@@ -773,6 +879,20 @@ class RetirementTest(unittest.TestCase):
         problems = self.floor_problems(root, self.changes(record_is_new=False))
         self.assertTrue(any("shrank below the floor" in problem for problem in problems),
                         "a branch spent an entry it inherited: %s" % problems)
+
+    def test_a_change_set_that_carries_no_record_spends_nothing(self):
+        """The entries master already landed are already in the floor master published.
+
+        Counting them again made every branch that deleted a refusal row — with no record
+        of its own, which is the shrink this rule exists to refuse — able to sit under
+        master's floor by however many retirements master had ever recorded.
+        """
+        root = self.tree()
+        changes = {self.RETIRED_ROW: {"base_text": None, "head_text": None}}
+        self.assertTrue(self.floor_problems(root, changes),
+                        "a change set carrying no record spent master's entry anyway")
+        spendable, _problems = check_derived.retirements(root, changes)
+        self.assertEqual(spendable, 0, "an entry this change set did not introduce was spendable")
 
     def test_the_writer_lowers_a_rung_only_by_the_landed_retirements(self):
         root = self.tree()

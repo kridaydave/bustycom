@@ -86,6 +86,20 @@ of the numbers. The hourly `derived-write.yml` this replaces is gone: a master n
 has pushed to has no new measurement to make, and a second writer was one more thing
 measuring a tree that had moved.
 
+**The tree the writer is handed is its input, not its claim.** A landing may add a corpus
+case and nothing else, so until the writer runs, master holds a corpus one over its floor
+and a page one row behind its corpus. Those are the two files the writer's own first steps
+write (`scripts/compiler_corpus.py --write`, `check_derived.py --raise-floors`), and they
+are the only two it is allowed to disagree with: `check_derived.py --writer-input` asks
+that question, and the `derive` job runs it as its first gate. `test_derived`'s whole-tree
+check used to ask such a tree for the publisher's answer instead, so `selftest` went red on
+exactly the masters whose floor needed raising, and `derive` (`needs: [build, selftest]`)
+cannot run on a red `selftest` — the writer that repairs a stale floor was gated behind the
+floor, and four `chore(derived):` cycles in one night were run by hand to break the loop.
+`--raise-floors` still only raises: a floor above its corpus is a finding in every context
+including this one, an absent rung is still a finding everywhere but here, and no branch's
+gate runs in this context, so a branch that moves a floor is still refused by name.
+
 **A branch writes none of them, and its gate does not read them either.** Three files
 are master-only — `conformance/scoreboard.json`, `conformance/floor.json`,
 `compiler/corpus/floor.tsv` — and `scripts/check_derived.py` fails a branch that moves

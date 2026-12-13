@@ -6734,7 +6734,11 @@ self.is_place(base)
             // from the left operand: `t += &y` names `y`'s type, and asking `&y`
             // to be a `t` is the mismatch this arm would invent. The forwarding
             // below settles it from the reference's own pointee.
-            (None, Ty::Int(_)) if !matches!(op, BinOp::Shl | BinOp::Shr) && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. }) => {
+            (None, Ty::Int(_))
+                if !matches!(op, BinOp::Shl | BinOp::Shr)
+                    && !matches!(right.kind, busty_syntax::ExprKind::Ref { .. })
+                    && !self.names_a_reference(right) =>
+            {
                 self.check_expr(right, Some(left_ty))?
             }
             _ => self.check_expr(right, None)?,
@@ -9176,6 +9180,9 @@ self.is_place(base)
             }
         };
         self.require_unsafe_callee(method.def, span)?;
+        if self.refused_call(method.def, callee_span) {
+            return Err(());
+        }
         if !self.res.method_visible(&method, self.module) {
             self.diags.error(Code::PRIVATE_METHOD, callee_span, format!("method `{item}` is private"));
             return Err(());
@@ -10725,8 +10732,15 @@ self.is_place(base)
                 }
             }
             // A `Path`/`PathBuf`/`OsStr`/`OsString` method this build does not have,
-            // named as such rather than as a missing method.
-            _ if UNIMPLEMENTED_TEXT_METHODS.contains(&name) && self.is_text_ty(base_ty) => {
+            // named as such rather than as a missing method — unless the crate
+            // declared that method itself. `clap_lex` writes its own `OsStrExt`
+            // with `starts_with`, `strip_prefix` and `split_once`, and a name this
+            // build lacks in a `std::ffi` surface is not the method such a crate is
+            // asking for; the lookup below answers it.
+            _ if UNIMPLEMENTED_TEXT_METHODS.contains(&name)
+                && self.is_text_ty(base_ty)
+                && !self.declared_method_named(base_ty, name) =>
+            {
                 refusal(self.diags, span, &format!("a `std::path`/`std::ffi` method this build does not implement (`{name}`)"));
                 return Err(());
             }
@@ -11906,6 +11920,9 @@ self.is_place(base)
             }
         };
         self.require_unsafe_callee(method.def, span)?;
+        if self.refused_call(method.def, span) {
+            return Err(());
+        }
         if !self.res.method_visible(&method, self.module) {
             self.diags.error(Code::PRIVATE_METHOD, name_span, format!("method `{name}` is private"));
             return Err(());
@@ -14200,6 +14217,37 @@ self.is_place(base)
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
 
+    /// Whether this expression is a name bound to a reference: its operand type is
+    /// the reference's own pointee, so the other side of an operator must not name it.
+    fn names_a_reference(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        if payload.segments.len() != 1 {
+            return false;
+        }
+        self.lookup_local(&payload.segments[0]).is_some_and(|local| {
+            matches!(
+                self.representative(self.locals[local as usize].ty),
+                Ty::PrimRef { .. } | Ty::Ref { .. }
+            )
+        })
+    }
+
+    /// Whether this expression is a single name bound to a sequence — a slice, an
+    /// array or a vector. Read from the bindings only, so nothing is reported here.
+    fn local_is_sequence(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        if payload.segments.len() != 1 {
+            return false;
+        }
+        match self.lookup_local(&payload.segments[0]) {
+            Some(local) => matches!(
+                self.representative(self.locals[local as usize].ty),
+                Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
+            ),
+            None => false,
+        }
+    }
+
     /// `for i in r` over a `Range<T>` held in a local: the walk `0..4` written in the
     /// `in` position builds, read from the range's own two fields. `None` when the
     /// value is not a range, so every other shape reaches the surface below.
@@ -14475,6 +14523,56 @@ self.is_place(base)
                     TExprKind::ForSlice { var, slice: Box::new(bytes), by_ref: false, body }
                 }
             }
+            // `for x in v.iter()`: rustc's item is `&T`, the same borrow `for x in
+            // &v` binds, so the loop reads the elements where they are instead of
+            // copying them — `*x` and a write through the binding are the shapes a
+            // caller writes. A receiver that is not a name (a chain, a call) has no
+            // such view here and falls to the surface below.
+            ExprKind::MethodCall(payload)
+                if payload.args.is_empty()
+                    && payload.name == "iter"
+                    && self.local_is_sequence(&payload.receiver) =>
+            {
+                let MethodCallExpr { receiver, .. } = &**payload;
+                let (place, ty) = self.check_place(receiver)?;
+                let (elem, slice) = match self.representative(ty) {
+                    Ty::Vec { elem } => (
+                        elem,
+                        TExpr {
+                            ty: Ty::Slice { elem, mutable: false },
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                        },
+                    ),
+                    Ty::Array { elem, len } => (
+                        elem,
+                        TExpr {
+                            ty: Ty::Slice { elem, mutable: false },
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                        },
+                    ),
+                    Ty::Slice { elem, .. } => (
+                        elem,
+                        TExpr { ty: Ty::Slice { elem, mutable: false }, span, kind: TExprKind::Read { place } },
+                    ),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over `{}.iter()`", self.shown(other)));
+                        return Err(());
+                    }
+                };
+                let (var_ty, by_ref) = match elem {
+                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
+                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
+                };
+                let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+                TExprKind::ForSlice {
+                    var,
+                    slice: Box::new(slice),
+                    by_ref,
+                    body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                }
+            }
             _ => {
                 // A value of a type with its own `impl Iterator`: the loop is the
                 // user's `next` desugared, before any builtin shape is considered.
@@ -14562,15 +14660,16 @@ self.is_place(base)
                         return Err(());
                     }
                 };
-                // rustc binds `&T`, not `T`: a struct's element is bound by
-                // reference so a write through the binding is refused exactly where
-                // rustc refuses it rather than landing in a copy of the element. A
-                // scalar element has no `&T` type in this build, and a copy of one
-                // reads the same; the binding is made immutable so an assignment to
-                // it cannot land in a copy and disappear.
+                // rustc binds `&T`, not `T`: a slice read from a borrowed sequence
+                // yields its elements by reference, so `*x` and a method on `x` are
+                // the same shapes rustc compiles and a write through the binding is
+                // refused where rustc refuses it rather than landing in a copy. A
+                // scalar element was bound by value for want of a `&T` for a number
+                // — that type exists (`Ty::PrimRef`), and the copy was a wrong type
+                // on a legal program: `for x in &v { total += *x }` was `E0614`.
                 let (var_ty, by_ref) = match elem {
                     ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (other.ty(), false),
+                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
@@ -15647,6 +15746,7 @@ self.is_place(base)
             },
             Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_argument(ty) {
                 Some(target) => Ok((true, target)),
+                None if self.refused_guard_deref(ty, span) => Err(()),
                 None => {
                     self.diags.error(
                         Code::CANNOT_DEREF,
@@ -15731,6 +15831,23 @@ self.is_place(base)
 
     /// `Some(value)`: the payload's type is the expected option's, because
     /// nothing else names it — rustc's E0282 where no expectation exists.
+    /// Whether a method carrying this name is declared on the receiver's head — the
+    /// question the builtin text surfaces ask before they refuse a name they do not
+    /// implement. A crate's own `impl OsStrExt for OsStr` is a method the general
+    /// lookup below can answer, and the builtin surface must not shadow it.
+    fn declared_method_named(&self, base_ty: Ty, name: &str) -> bool {
+        let head = match self.representative(base_ty) {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::GenRef { var, .. } => match self.generic.get(var as usize).and_then(|cell| cell.0) {
+                Some(bound) => self.representative(bound),
+                None => return false,
+            },
+            Ty::PrimRef { elem, .. } => elem.ty(),
+            other => other,
+        };
+        self.res.methods.with_head(head).any(|method| method.name == name)
+    }
+
     /// The `Option` this build holds a payload in: `Option<&T>` for a reference —
     /// the [`Ty::OptRef`] shape, where the tag sits beside the address rather than
     /// inside a payload word — and `Option<T>` for an element. A payload this build
@@ -16302,6 +16419,9 @@ self.is_place(base)
                     ty = target;
                 }
                 other => {
+                    if self.refused_guard_deref(other, place.span) {
+                        return Err(());
+                    }
                     if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
                         refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
                         return Err(());
@@ -18912,6 +19032,47 @@ self.is_place(base)
     /// a scope this check stops policing; nothing about the lowering changes.
     /// A call to an `unsafe fn` is itself unsafe: rustc asks for the block at
     /// the call, whatever the body may do without one.
+    /// Refuse `*guard` on one of `RefCell`'s guards by name. A guard's `Deref` is a
+    /// place use through a user impl, which this build does not lower, so the answer
+    /// is a refusal that names the guard rather than "type `Ref<i32>` cannot be
+    /// dereferenced" — a sentence that is false about rustc's `Ref` and says nothing
+    /// about what this build is missing.
+    fn refused_guard_deref(&mut self, ty: Ty, span: Span) -> bool {
+        let Some(prelude) = self.store.prelude else { return false };
+        let def = match self.representative(ty) {
+            Ty::Adt(def) => def,
+            Ty::App(id) => match self.res.apps.get(id as usize) {
+                Some((def, _)) => *def,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
+        let shared = def == prelude.ref_cell_ref || template == prelude.ref_cell_ref;
+        let mutable = def == prelude.ref_cell_ref_mut || template == prelude.ref_cell_ref_mut;
+        if !shared && !mutable {
+            return false;
+        }
+        refusal(
+            self.diags,
+            span,
+            "a dereference of a `RefCell` guard (`*guard`, whose `Deref` is a place use through a user impl this build does not lower)",
+        );
+        true
+    }
+
+    /// Refuse a call to a prelude method this build declares and does not build,
+    /// at the call site and **with the method's own name**: the program wrote
+    /// `c.borrow_mut()`, so that is what the diagnostic has to say rather than the
+    /// intrinsic the declaration's body calls. The registrar fills the table.
+    fn refused_call(&mut self, def: DefId, span: Span) -> bool {
+        let Some((_, name, why)) = self.store.not_built.iter().find(|(row, ..)| *row == def).copied() else {
+            return false;
+        };
+        refusal(self.diags, span, &format!("a call to `RefCell::{name}` ({why})"));
+        true
+    }
+
     fn require_unsafe_callee(&mut self, def: DefId, span: Span) -> Result<(), ()> {
         let unsafe_fn = self.store.defs.get(def as usize).is_some_and(|row| row.sig & def_sig::UNSAFE != 0);
         if unsafe_fn {
@@ -18971,6 +19132,42 @@ self.is_place(base)
             return self.coerce(expr.span, want, value);
         }
         self.check_expr_inner(expr, expected)
+    }
+
+    /// The operand of `&expr`, settled by the reference's expected type when it
+    /// is a literal with no other evidence: `f(&v)` at `fn f(x: &i32)` and
+    /// `r.contains(&2)` at `contains(&self, item: &T)` both reach the borrow with
+    /// the element's type already written down, and only an unresolved element is
+    /// touched. Where the element itself is still open — `(1..=3).contains(&2)`,
+    /// with neither the range's element nor the literal settled — rustc's own
+    /// fallback decides, which is the answer it would give at the end of the body
+    /// anyway.
+    fn settle_referent(&mut self, inner: &ExprTree, expected: Option<Ty>) {
+        let Some(want) = expected else { return };
+        let pointee = match self.representative(want) {
+            Ty::PrimRef { elem, .. } => elem.ty(),
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            _ => return,
+        };
+        match self.representative(pointee) {
+            Ty::IntVar(_) => {
+                let _ = self.unify(pointee, Ty::Int(IntTy::I32));
+            }
+            Ty::FloatVar(_) => {
+                let _ = self.unify(pointee, Ty::Float(FloatTy::F64));
+            }
+            _ => {}
+        }
+        let ExprKind::Path(payload) = &inner.kind else { return };
+        if payload.segments.len() != 1 {
+            return;
+        }
+        let Some(local) = self.lookup_local(&payload.segments[0]) else { return };
+        let ty = self.locals[local as usize].ty;
+        if matches!(self.representative(ty), Ty::IntVar(_) | Ty::FloatVar(_)) {
+            let _ = self.unify(ty, pointee);
+        }
     }
 
     fn check_expr_inner(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
@@ -20026,6 +20223,12 @@ self.function_item_of(segments)
             }
             }
             ExprKind::Ref { mutable, inner } => {
+                // `&v` where `v`'s own type is a literal still waiting for its
+                // fallback (`let v = 7; f(&v)`, and `(1..=3).contains(&2)`): the
+                // reference's expected type settles it here, which is the same
+                // information `let v: i32` would have given. Without it the
+                // borrow has an open element to name and refuses.
+                self.settle_referent(inner, expected);
                 // `&a[i..j]` is a subslice, not a borrow of a place: the range is
                 // what makes it one, and it is checked against the base's length
                 // when the program runs.

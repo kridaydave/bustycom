@@ -662,7 +662,13 @@ pub struct Prelude {
     /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
     pub ok: u32,
     pub err: u32,
-    pub some: u32,}
+    pub some: u32,
+    /// `core::cell::Ref` and `RefMut`: the two guard types. A `*guard` is a place
+    /// use through a `Deref` this build does not lower, so the checker refuses it
+    /// by name instead of reporting a type with no target at all.
+    pub ref_cell_ref: DefId,
+    pub ref_cell_ref_mut: DefId,
+}
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
 /// against the budget's 87.3 B per body, which is the prototype's measured row
@@ -1817,6 +1823,11 @@ pub struct Store {
     pub bytes_view: Vec<(DefId, u32)>,
     /// The prelude's own types, once registration has resolved them.
     pub prelude: Option<Prelude>,
+    /// The methods the prelude declares and this build does not build, as
+    /// `(def, surface, why)`: a call to one refuses **at the call site**, naming
+    /// the method the program wrote rather than the intrinsic the declaration's
+    /// body calls. Filled by the prelude's own registrar.
+    pub not_built: Vec<(DefId, &'static str, &'static str)>,
     strings: StringInterner,
     // Hash indexes over the interned tables above. The Vec is the canonical
     // storage (ids are Vec indices); these maps only turn the old linear
