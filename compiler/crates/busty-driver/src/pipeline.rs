@@ -1913,11 +1913,14 @@ const ALLOC_CRATE_COLLECTIONS: &str = r#"
         /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
         /// serde_json imports the path itself — `use alloc::collections::{btree_map,
         /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
-        /// the module reachable. `btree_map::Entry` and the iterators are still not
-        /// built, so a program naming one is refused by name rather than answered
-        /// with a type that is not the one it asked for.
+        /// the module reachable. `Entry` and its two payloads are the std module's
+        /// declarations, re-exported rather than declared again: one enum is the
+        /// tag `busty-codegen` writes for `.entry()` however the program spells the
+        /// path, and serde_json spells it here (`Entry as EntryImpl`, `src/map.rs:289`).
+        /// The iterators are still not built, so a program naming one is refused by
+        /// name rather than answered with a type that is not the one it asked for.
         pub mod btree_map {
-            pub use crate::std::collections::btree_map::BTreeEntry;
+            pub use crate::std::collections::btree_map::{BTreeEntry, Entry, OccupiedEntry, VacantEntry};
         }
     }
 
