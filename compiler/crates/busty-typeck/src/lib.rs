@@ -12941,6 +12941,13 @@ self.is_place(base)
                     Some(other)
                 }
             },
+            // Two tuple elements are one type when their members are: a
+            // signature's `&(T, u8)` meets a call's `&(i64, u8)` and `T` settles
+            // on the member it meets, the same way two struct elements settle
+            // their arguments. The joined row is re-interned by `unify`, so the
+            // reference the call has and the reference the shape names are one
+            // type rather than two rows that print alike.
+            (ElemTy::Tuple(_), ElemTy::Tuple(_)) => ElemTy::of(self.unify(a.ty(), b.ty())?),
             // Two struct elements are one type when the types are: a call's
             // `Wrap<?0>` and a signature's `Wrap<T>` both stand for `Wrap`, and
             // unifying the arguments is what says so — an instantiation built from

@@ -2505,6 +2505,17 @@ impl Resolution {
                 Some(elem) => Ty::RawPtr { elem, mutable },
                 None => ty,
             },
+            // A reference whose pointee is an *element* carries the parameter the
+            // same way: `&(T, u8)` is `PrimRef` over `ElemTy::Tuple`, and a tuple
+            // element is a row of `Ty` that can name a parameter even though the
+            // element itself is not an open one — `is_open` asks whether the
+            // element *is* a variable, not whether one sits inside it. `&Wrap<T>`
+            // is the same shape over an Adt instance, so this arm is the reference
+            // side of the element walk rather than a tuple special case.
+            Ty::PrimRef { elem, mutable } => match self.subst_element(store, elem, args) {
+                Some(elem) => Ty::PrimRef { elem, mutable },
+                None => ty,
+            },
             // The address a standard library smart pointer holds: the pointee is
             // the type argument, so `OnceLock<Config>`'s `get` returns an address of
             // `Config` once it is checked at that instantiation. A `Box`'s pointee is
@@ -2561,7 +2572,6 @@ impl Resolution {
             | Ty::Never
             | Ty::IntVar(_)
             | Ty::FloatVar(_)
-            | Ty::PrimRef { .. }
             | Ty::Str
             | Ty::String
             | Ty::Const(_)
@@ -2576,9 +2586,10 @@ impl Resolution {
     /// The element a container holds under an instantiation: `Vec<T>` at
     /// `T = i64` is `ElemTy::Int(I64)` and `Vec<Wrap<T>>` at the same is the Adt
     /// instance `Wrap<i64>`. This is the one place an `ElemTy` is rebuilt, and it
-    /// is what makes an element slot total — every container in [`Ty`] that holds
-    /// an element goes through it, so a parameter inside one is reached by the
-    /// same substitution wherever it sits.
+    /// is what makes an element slot total — every [`Ty`] that holds an element
+    /// goes through it (`Vec`, `Array`, `ArrayParam`, `Slice`, `RawPtr`, `OptRef`,
+    /// `Option` and `PrimRef`), so a parameter inside one is reached by the same
+    /// substitution wherever it sits.
     ///
     /// The element substitutes through `subst_ty` rather than `subst_shape`
     /// because a `Wrap<i64>` a shape builds is a `Ty::App` (an open application),
@@ -4089,6 +4100,12 @@ impl Resolution {
             // instantiating the item substitutes the argument into the pointee
             // the same way, so a settled option-of-address names a settled type.
             Ty::OptRef { elem, mutable } => Some(Ty::OptRef { elem: self.subst_element(store, elem, args)?, mutable }),
+            // A reference to an element that is a tuple or an instance carries the
+            // parameter its element names, exactly as the shape walk does it:
+            // `&(T, u8)` at `T = i64` is `&(i64, u8)`, and without this an
+            // *instantiation's* parameter type kept the template's `T`, so the
+            // clone's field read through it answered the wrong tuple.
+            Ty::PrimRef { elem, mutable } => Some(Ty::PrimRef { elem: self.subst_element(store, elem, args)?, mutable }),
             // A container's element is substituted here for the same reason the
             // shape walk substitutes it: `Vec<T>` at `T = i64` is `Vec<i64>`. This
             // is also what lets that walk recurse — a `Vec<Wrap<Vec<T>>>` element
@@ -11150,12 +11167,20 @@ fn ty_of(
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() => Some(Ty::RawPtr { elem, mutable: *mutable }),
+                // A parameter is the one element an instantiation supplies:
+                // `fn read<T: Copy>(p: *const T) -> T` is a pointer whose pointee
+                // is `T`, one word whatever `T` turns out to be, and every read
+                // through it is checked where the call names the type. Refusing
+                // the declaration left the shape unwritable, so the walk in
+                // `subst_shape` could never be reached from a source program.
+                Some(elem) if !elem.is_open() || matches!(elem, ElemTy::Param(_)) => {
+                    Some(Ty::RawPtr { elem, mutable: *mutable })
+                }
                 _ => {
                     refusal(
                         diags,
                         span,
-                        &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", res.ty_name(other)),
+                        &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum, or a type parameter)", res.ty_name(other)),
                     );
                     None
                 }
