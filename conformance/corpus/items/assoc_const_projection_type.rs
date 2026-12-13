@@ -6,7 +6,7 @@
 // is whatever the impl binds `T` to, so the impl's written type is compared
 // against that binding rather than against the projection. The block's bindings
 // are declared after its constants, which is why the comparison reads the block's
-// own `type W = …` instead of a table that does not have it yet.
+// own binding of `W` rather than a table that does not have it yet.
 // ---
 trait Spec {
     type W;
