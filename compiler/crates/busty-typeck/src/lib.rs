@@ -24858,6 +24858,20 @@ impl Finalize<'_> {
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
             Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.resolve_elem(elem), mutable },
             Ty::Option { elem } => Ty::Option { elem: self.resolve_elem(elem) },
+            // An instance built while one of its arguments was still an inference
+            // variable is not the instance the same application names once that
+            // variable settles: `Wrap<Vec<?0>>` and `Wrap<Vec<i64>>` are two defs
+            // of one type. They lay out the same and unify, which is why nothing
+            // caught it, but a call site written against the first is a signature
+            // the callee's own instance does not match, and the second backend
+            // rejects the module with the two struct types side by side. A body
+            // closes before anything downstream reads it, so this is where the two
+            // become one. The representative is what answers when they do not,
+            // because this match is on it: `?0` bound to `Adt(868)` is `Adt(868)`.
+            Ty::Adt(def) => match self.settle_instance(def) {
+                Some(settled) => Ty::Adt(settled),
+                None => self.representative(ty),
+            },
             Ty::IntVar(_) => Ty::Int(IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
             Ty::GenVar(index) => {
@@ -25066,6 +25080,15 @@ impl Finalize<'_> {
                 _ => elem,
             };
         }
+        // An element that is an instance whose own argument was still open is
+        // settled the same way a type is: `Vec<Wrap<Vec<?0>>>`'s element is
+        // `Wrap<Vec<i64>>` once `?0` is, and the two are one def.
+        if let ElemTy::Adt(def) = elem {
+            return match self.settle_instance(def) {
+                Some(settled) => ElemTy::Adt(settled),
+                None => elem,
+            };
+        }
         let fallback = match elem {
             ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
             ElemTy::IntVar(_) => ElemTy::Int(IntTy::I32),
@@ -25074,6 +25097,76 @@ impl Finalize<'_> {
         match ElemTy::of(self.representative(elem.ty())) {
             Some(settled) if !settled.is_open() => settled,
             _ => fallback,
+        }
+    }
+
+    /// The def an instance of `def` names once this body's variables have settled,
+    /// when `def` was built while one of its arguments was still open; `None` when
+    /// nothing about it changed.
+    ///
+    /// Instances are memoised on their arguments, so `Wrap<Vec<?0>>` built by a
+    /// call whose argument was not settled yet and `Wrap<Vec<i64>>` built by the
+    /// same call once it was are two rows, and therefore two defs of one type.
+    /// They lay out identically and unify, which is why nothing caught it, but a
+    /// call site written against one is a signature the other does not match: the
+    /// second backend rejects the module with the two struct types side by side.
+    /// A body is settled before anything downstream reads it, so this is where the
+    /// two are made one.
+    fn settle_instance(&mut self, def: DefId) -> Option<DefId> {
+        let (template, args) = match self.res.instance(def) {
+            Some(row) => (row.template, row.args.to_vec()),
+            None => return None,
+        };
+        if !args.iter().any(|arg| self.mentions_var(*arg, 0)) {
+            return None;
+        }
+        let args: Vec<Ty> = args.iter().map(|arg| self.resolve(*arg)).collect();
+        match self.res.instantiate(self.store, template, &args) {
+            Some(clone) if clone != def => Some(clone),
+            _ => None,
+        }
+    }
+
+    /// Whether this type still names one of the body's unsettled variables: a
+    /// `?0` no argument has bound, or an integer variable no literal has fixed.
+    /// A parameter is not a variable — `Wrap<Vec<T>>` in a template's own
+    /// signature is that template's instance and stays it — and a projection is
+    /// settled where its self type is, not here.
+    fn mentions_var(&self, ty: Ty, depth: usize) -> bool {
+        // A type nested deeper than this build instantiates has already been
+        // refused by the instantiation limit, so the walk stops there rather than
+        // recursing on a shape no program in reach builds.
+        if depth > 16 {
+            return false;
+        }
+        match ty {
+            Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) => true,
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elements| elements.iter().any(|element| self.mentions_var(*element, depth + 1))),
+            Ty::Array { elem, .. }
+            | Ty::Vec { elem }
+            | Ty::Slice { elem, .. }
+            | Ty::PrimRef { elem, .. }
+            | Ty::RawPtr { elem, .. }
+            | Ty::OptRef { elem, .. }
+            | Ty::Option { elem } => self.mentions_var(elem.ty(), depth + 1),
+            Ty::Adt(def) => self
+                .res
+                .instance(def)
+                .is_some_and(|row| row.args.iter().any(|arg| self.mentions_var(*arg, depth + 1))),
+            Ty::App(id) => self
+                .res
+                .apps
+                .get(id as usize)
+                .is_some_and(|(_, args)| args.iter().any(|arg| self.mentions_var(*arg, depth + 1))),
+            Ty::Ref { def, .. } => self.mentions_var(Ty::Adt(def), depth + 1),
+            Ty::AppRef { app, .. } => self.mentions_var(Ty::App(app), depth + 1),
+            Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) | Ty::Box(pointee) => {
+                self.store.pointee_of(pointee).is_some_and(|row| self.mentions_var(row, depth + 1))
+            }
+            _ => false,
         }
     }
 
