@@ -6192,6 +6192,15 @@ self.is_place(base)
             refusal(self.diags, span, "a width or precision on a tuple's `{:?}`");
             return Err(());
         }
+        // A 128-bit integer has no leaf at these flags: the runtime's leaves read
+        // an `i64`/`u64`, and rustc prints a 128-bit value's own digits. Widening
+        // one to a leaf's width printed the low 64 bits — `{:x}` of `1i128 << 100`
+        // was `0` — so it is refused rather than truncated, and `{}` (which this
+        // build prints with its own 128-bit routine) is unaffected.
+        if matches!(self.representative(ty), Ty::Int(int) if int.bits() == 128) {
+            refusal(self.diags, span, "a width or precision on a 128-bit integer");
+            return Err(());
+        }
         let mut made = made;
         let part = made.remove(0);
         let wrapped = match &part {
