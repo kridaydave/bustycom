@@ -3508,18 +3508,61 @@ fn skip_item_macro(bytes: &[u8], at: usize) -> Option<usize> {
     match_delim(bytes, i, b'{', b'}').map(|close| close + 1)
 }
 
+/// The struct literal a `for`/`if`/`while` head put where its block belongs, as
+/// `(start, end)` in `slice`: the path the brace follows and the brace's own
+/// close. `at` is the failing byte inside the braces the head mistook for the
+/// block — the `:` of its first field. `None` when the text before the brace is
+/// not a path, which is the case for every head whose block really is a block.
+#[cfg(feature = "syn-frontend")]
+fn struct_literal_head(slice: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = slice.as_bytes();
+    let mut depth = 0i32;
+    let mut open = None;
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => {
+                open = Some(i);
+                break;
+            }
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    let open = open?;
+    let close = match_delim(bytes, open, b'{', b'}')?;
+    // The brace closes a path: `Foo {`, `a::Foo {`, and nothing else. Whitespace
+    // between the two is the only thing allowed, so an expression head
+    // (`if f(x) {`) and a parenthesised literal both fall out here.
+    let mut j = open;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    let end = j;
+    while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_' || bytes[j - 1] == b':') {
+        j -= 1;
+    }
+    if j == end {
+        return None;
+    }
+    Some((j, close + 1))
+}
+
 /// Parse and expand nothing: read one stripped body back into its tree.
 ///
 /// The slice is the body's own bytes — `{ ... }` at `file` in the driver's
 /// source map, or a synthetic file's text — and `base` is the byte offset the
 /// slice starts at in that file, so every span in the tree is the file's own
 /// and a diagnostic points where it pointed when the body was parsed whole.
-/// `None` when the slice does not parse: the caller, which knows the item,
-/// reports it at the item's span, because a body that parsed whole a moment
-/// ago and does not slice-parse is this compiler's own mismatch to name.
+/// `None` when the slice does not parse: the refusal is reported here, at
+/// `base` plus the failing byte, because the item pass never reads body text —
+/// this parse is the first one these bytes get, so the program's own syntax is
+/// what the diagnostic names.
 #[cfg(feature = "syn-frontend")]
-pub fn parse_body(file: FileId, slice: &str, diags: &mut Diags) -> Option<BodyTree> {
-    parse_body_in(file, slice, &CfgSet::host(), diags)
+pub fn parse_body(file: FileId, slice: &str, base: u32, diags: &mut Diags) -> Option<BodyTree> {
+    parse_body_in(file, slice, base, &CfgSet::host(), diags)
 }
 
 /// [`parse_body`] against the crate's own cfg set: a `#[cfg]` on a call
@@ -3529,7 +3572,7 @@ pub fn parse_body(file: FileId, slice: &str, diags: &mut Diags) -> Option<BodyTr
 /// `#[cfg(feature = "small")]` table beside its `#[cfg(not(...))]` twin —
 /// exists in exactly one arm, as rustc writes it.
 #[cfg(feature = "syn-frontend")]
-pub fn parse_body_in(file: FileId, slice: &str, cfg: &CfgSet, diags: &mut Diags) -> Option<BodyTree> {
+pub fn parse_body_in(file: FileId, slice: &str, base: u32, cfg: &CfgSet, diags: &mut Diags) -> Option<BodyTree> {
     // A body is a block: `syn::parse_str::<syn::Block>` reads `{ ... }` and
     // nothing else, which is the slice's shape by construction. The tree's
     // spans are relative to the slice (`LineIndex` over the slice, eager: a
@@ -3542,11 +3585,19 @@ pub fn parse_body_in(file: FileId, slice: &str, cfg: &CfgSet, diags: &mut Diags)
         Err(err) => {
             let start = err.span().start();
             let lo = lines.offset(start.line, start.column);
-            diags.error(
-                busty_diag::Code::UNSUPPORTED,
-                Span::new(file, lo as u32, 1),
-                format!("a function body does not parse on re-read: {err}"),
-            );
+            let at = base as usize + lo;
+            // A `for`/`if`/`while` head ends at its brace, so a struct literal
+            // in one is read as the head's own block and the failing token is
+            // the first `field:` inside it. rustc refuses that program at the
+            // literal, by name; the message this build gives for it is rustc's.
+            let (at, width, message) = match (err.to_string().as_str(), slice.as_bytes().get(lo)) {
+                ("unexpected token, expected `;`", Some(b':')) => match struct_literal_head(slice, lo) {
+                    Some((start_at, end_at)) => (base as usize + start_at, end_at - start_at, "struct literals are not allowed here".to_owned()),
+                    None => (at, 1, err.to_string()),
+                },
+                _ => (at, 1, err.to_string()),
+            };
+            diags.error(busty_diag::Code::UNSUPPORTED, Span::new(file, at as u32, width.min(u16::MAX as usize) as u16), message);
             None
         }
     }
@@ -10417,7 +10468,7 @@ mod tests {
                         if let Some(span) = f.body_span.take() {
                             let slice = &src[span.lo as usize..span.hi as usize];
                             let mut diags = Diags::new();
-                            let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                            let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                             rebase_body(&mut body, span.lo);
                             f.body = body;
                         }
@@ -10427,7 +10478,7 @@ mod tests {
                             if let Some(span) = method.body_span.take() {
                                 let slice = &src[span.lo as usize..span.hi as usize];
                                 let mut diags = Diags::new();
-                                let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                                let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                                 rebase_body(&mut body, span.lo);
                                 method.body = body;
                             }
@@ -10485,7 +10536,7 @@ mod tests {
                     let source_body = match f.body_span {
                         Some(span) => {
                             let slice = &src_for_expand[span.lo as usize..span.hi as usize];
-                            let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                            let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                             rebase_body(&mut body, span.lo);
                             body
                         }
@@ -10548,7 +10599,7 @@ mod tests {
                     let span = f.body_span.expect("a stripped body");
                     let slice = &src[span.lo as usize..span.hi as usize];
                     let mut diags = Diags::new();
-                    let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                    let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                     rebase_body(&mut body, span.lo);
                     return body;
                 }

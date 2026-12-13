@@ -24,12 +24,13 @@ import check_bar  # noqa: E402
 
 def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
          own_claimable=True, tree_claimable=True, rustc_own=79_776, bustc_own=6_024,
-         rustc_tree=120_048, bustc_tree=17_032):
+         rustc_tree=120_048, bustc_tree=17_032, own_range=None):
     row = {"input": name, "status": status, "children": True,
            "arms": {"rustc": {"median_kb": rustc_tree, "process_peak_kb": [rustc_own] * 2},
                     "bustc": {"median_kb": bustc_tree, "process_peak_kb": [bustc_own] * 2}}}
     if status == "measured":
-        row["own_ratio"] = {"value": own, "range": [own - 0.1, own + 0.1],
+        row["own_ratio"] = {"value": own,
+                            "range": list(own_range or [own - 0.1, own + 0.1]),
                             "paired_reps": own_reps, "claimable": own_claimable,
                             "refused": None if own_claimable else "inside the run-to-run floor"}
         row["ratio"] = {"value": tree, "range": [tree - 0.1, tree + 0.1],
@@ -43,6 +44,16 @@ def _payload(rows):
     return {"ok": True, "reps": 5, "warmup": 1, "rows": rows,
             "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52"},
             "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}}
+
+
+def _change(ratio=1.000, claimable=False, increases=False, reps=5, delta=0.0, floor=180.0,
+            refused=None, absolute=None, rustc_kb=79_700, branch_kb=8_000):
+    change = {"value": ratio, "claimable": claimable, "increases": increases,
+              "paired_reps": reps, "delta_kb": delta, "noise_floor_kb": floor,
+              "range": [ratio, ratio], "refused": refused}
+    if absolute is not None:
+        change.update({"absolute": absolute, "rustc_kb": rustc_kb, "branch_kb": branch_kb})
+    return change
 
 
 class TheBar(unittest.TestCase):
@@ -186,7 +197,11 @@ class TheWiring(unittest.TestCase):
         # exit 2 (bar violated) is red; 3 and 4 are a measurement that did not happen
         self.assertIn("2) ", step)
         self.assertIn("exit 2", step)
-        self.assertIn("3|4)", step)
+        # 5 joins 3 and 4: a reading that straddles the bar with no base pair is a
+        # measurement that did not happen, not a violation -- the same reading of the
+        # codes the lane already uses.
+        self.assertIn("3|4|5)", step)
+        self.assertIn("5 (a reading straddles the bar", step)
         self.assertIn("::warning::", step)
 
     def test_the_artifact_is_kept(self):
@@ -196,6 +211,153 @@ class TheWiring(unittest.TestCase):
             text = f.read()
         self.assertIn("path: |\n            memory/", text,
                       "memory/bar has to be inside the job's upload or a red bar is unreadable")
+
+
+
+
+class TheSpreadDecides(unittest.TestCase):
+    """A ratio that straddles the bar is a coin, and the two false merge blocks of
+    12-13 Dec were both coins: 9.96x and 9.92x, on hosts whose own interleaved A/B said
+    the tree had not moved. The bar is absolute and it stays absolute -- a rung under it
+    on every rep still fails -- but a range that crosses it is answered by the paired
+    branch-vs-base reading, with the spread printed beside the ratio either way."""
+
+    def test_a_rung_under_the_bar_on_every_rep_still_fails(self):
+        verdict = check_bar.judge(_payload([_row(own=9.48, own_range=(9.38, 9.58))]))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("under the 10x bar on every rep", " ".join(verdict["problems"]))
+
+    def test_a_shortfall_survives_an_unchanged_paired_ab(self):
+        # The rule is absolute: a tree that did not move and is still short is short.
+        verdict = check_bar.judge(_payload([_row(own=9.48, own_range=(9.38, 9.58))]),
+                                  against={"bin:hello": _change()})
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(len(verdict["problems"]), 1)
+
+    def test_a_rung_above_the_bar_on_every_rep_passes_without_an_ab(self):
+        verdict = check_bar.judge(_payload([_row(own=13.26, own_range=(13.1, 13.4))]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+
+    def test_a_straddling_reading_without_an_ab_is_not_decision_grade(self):
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["undecided"], ["bin:hello"])
+        message = " ".join(verdict["problems"])
+        self.assertIn("straddles the 10x bar", message)
+        self.assertIn("not decision-grade", message)
+        self.assertIn("9.96x", message)
+        self.assertIn("--against", message)
+
+    def test_a_straddling_reading_whose_tree_did_not_move_passes(self):
+        # #337's own measurement: 15 paired reps, 9,692 kB on both arms, delta 0.
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                                  against={"bin:hello": _change(ratio=1.000, claimable=False,
+                                                                reps=15, delta=0.0)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "pass")
+        self.assertEqual(verdict["rows"][0]["against"]["value"], 1.0)
+
+    def test_a_straddling_reading_whose_tree_costs_more_fails(self):
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                                  against={"bin:hello": _change(ratio=1.021, claimable=True,
+                                                                increases=True, delta=126.0)})
+        self.assertFalse(verdict["ok"])
+        message = " ".join(verdict["problems"])
+        self.assertIn("costs +2.1% more", message)
+        self.assertIn("1.021", message)
+
+    def test_a_straddling_reading_whose_tree_is_cheaper_passes(self):
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                                  against={"bin:hello": _change(ratio=0.883, claimable=True,
+                                                                increases=False, delta=-702.0)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+
+
+
+    def test_a_paired_reading_still_short_of_the_bar_blocks(self):
+        # The pair explains the shortfall only when the branch is not short in the
+        # window the pair measured. Here it is short in both: 9.96x absolute, 9.72x
+        # paired, so an unchanged A/B buys nothing.
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                                  against={"bin:hello": _change(ratio=1.000, claimable=False,
+                                                                absolute=9.72, rustc_kb=77_760,
+                                                                branch_kb=8_000)})
+        self.assertFalse(verdict["ok"])
+        message = " ".join(verdict["problems"])
+        self.assertIn("9.72x", message)
+        self.assertIn("still under the 10x bar", message)
+
+    def test_a_paired_reading_over_the_bar_passes_on_an_unchanged_ab(self):
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                                  against={"bin:hello": _change(ratio=1.000, claimable=False,
+                                                                absolute=10.42, rustc_kb=77_760,
+                                                                branch_kb=7_460)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+
+    def test_the_verdict_names_which_rule_fired(self):
+        cases = {
+            "under the bar on every rep": (
+                _payload([_row(own=9.48, own_range=(9.38, 9.58))]), None),
+            "clears the bar on every rep": (
+                _payload([_row(own=13.26, own_range=(13.1, 13.4))]), None),
+            "straddles the bar and was not paired": (
+                _payload([_row(own=9.96, own_range=(9.81, 10.14))]), None),
+            "straddles the bar, paired, and this tree costs more than its base": (
+                _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                {"bin:hello": _change(ratio=1.02, claimable=True, increases=True, delta=160.0)}),
+            "straddles the bar, paired, and the difference is inside the floor": (
+                _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                {"bin:hello": _change(ratio=1.000, claimable=False)}),
+            "straddles the bar, paired, and still short of it in the paired window": (
+                _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                {"bin:hello": _change(ratio=1.0, claimable=False, absolute=9.72)}),
+        }
+        for expected, (payload, against) in cases.items():
+            verdict = check_bar.judge(payload, against=against)
+            self.assertEqual(verdict["rows"][0]["rule"], expected,
+                             "%r fired, not %r" % (verdict["rows"][0]["rule"], expected))
+
+
+    def test_the_row_line_names_the_reference_compiler_beside_the_ratio(self):
+        # rustc 1.96.1 at ~84 MB and rustc 1.99.0 at ~116 MB give the same tree two
+        # different ratios; a row has to say which one it was taken against.
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
+        message = " ".join(verdict["problems"])
+        self.assertIn("against rustc 1.96.1", message)
+        self.assertEqual(verdict["rows"][0]["rustc"], "rustc 1.96.1 (31fca3adb 2026-06-26)")
+
+    def test_the_row_line_prints_the_spread_beside_the_ratio(self):
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
+        message = " ".join(verdict["problems"])
+        self.assertIn("spread 9.81--10.14x", message)
+
+
+class ThePairedChange(unittest.TestCase):
+    """`paired_change` is what makes the A/B a measurement rather than a comparison of
+    two medians: rep i of the branch against rep i of its base, and a floor that refuses
+    a difference the instrument cannot resolve."""
+
+    def test_identical_arms_are_not_claimable(self):
+        change = check_bar.paired_change([9_692] * 5, [9_692] * 5)
+        self.assertFalse(change["claimable"])
+        self.assertEqual(change["delta_kb"], 0.0)
+        self.assertFalse(change["increases"])
+
+    def test_a_real_regression_is_claimable_and_increases(self):
+        change = check_bar.paired_change([9_692] * 5, [11_000] * 5)
+        self.assertTrue(change["claimable"])
+        self.assertTrue(change["increases"])
+        self.assertGreater(change["value"], 1.0)
+
+    def test_a_real_saving_is_claimable_and_does_not_increase(self):
+        change = check_bar.paired_change([9_692] * 5, [8_000] * 5)
+        self.assertTrue(change["claimable"])
+        self.assertFalse(change["increases"])
+
+    def test_one_paired_rep_claims_nothing(self):
+        change = check_bar.paired_change([9_692], [8_000])
+        self.assertFalse(change["claimable"])
+        self.assertIsNone(change["value"])
 
 
 if __name__ == "__main__":
