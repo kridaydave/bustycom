@@ -616,6 +616,8 @@ pub struct Builtins {
     /// without a value column.
     pub btreemap: Option<DefId>,
     pub btreeset: Option<DefId>,
+    /// `std::collections::LinkedList`.
+    pub linkedlist: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -644,7 +646,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 14] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 15] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -660,6 +662,7 @@ impl Builtins {
             (self.map_entry, BuiltinKind::MapEntry),
             (self.btreemap, BuiltinKind::BTreeMap),
             (self.btreeset, BuiltinKind::BTreeSet),
+            (self.linkedlist, BuiltinKind::LinkedList),
         ]
     }
 }
@@ -3956,11 +3959,15 @@ impl Resolution {
             // load and a store of that scalar, so dropping this case made every
             // `&mut T` generic item unusable for the type a program is most likely
             // to pass it.
-            Ty::ParamRef { index, mutable } => match args.get(index as usize).copied()? {
-                Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
-                Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
-                Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable }),
+            // `&U` at `U = String` or `U = Vec<u8>`: the reference is the `RefTo`
+            // row a written `&String` resolves to, which is what `register_impl`
+            // already builds for a `&self` receiver on a builtin. It used to answer
+            // `None` — the instantiation failed and the caller reported a definition
+            // that "is not a function or a type this build instantiates" about a
+            // call the program wrote correctly.
+            Ty::ParamRef { index, mutable } => {
+                let arg = args.get(index as usize).copied()?;
+                referenced(store, arg, mutable)
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a
@@ -7559,7 +7566,11 @@ pub fn register(
                     continue;
                 }
             };
-            let found = match res.trait_path(store, *module, name) {
+            // The same entry point a parameter's bound uses: a supertrait list is a
+            // bound written after a colon, and `trait W: core::ops::Add<Output = Self>`
+            // has to reach the row an impl header materialises exactly as
+            // `T: core::ops::Add` does.
+            let found = match bound_trait(store, &mut res, *module, name) {
                 Some(def) => def,
                 None if marker_bound(name) => continue,
                 // A prelude trait that no `impl` or import has materialised yet gets
@@ -8503,6 +8514,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let map_entry = lookup(res, &["std", "collections", "Entry"]);
     let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
     let btreeset = lookup(res, &["std", "collections", "BTreeSet"]);
+    let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -8525,6 +8537,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.map_entry = map_entry;
     res.builtins.btreemap = btreemap;
     res.builtins.btreeset = btreeset;
+    res.builtins.linkedlist = linkedlist;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
@@ -8550,6 +8563,15 @@ enum PendingItem<'a> {
 /// an `Adt`, `Ty::PrimRef`, `Ty::ParamRef`, `Ty::AssocRef`, `Ty::Slice`,
 /// `Ty::Str`, `Ty::Dyn`) and except a type still holding an inference variable,
 /// whose size nothing has settled.
+/// Whether this build can form a reference to `ty` at all. A `&U` parameter of a
+/// generic item is instantiated at `U = arg` only when this answers `true`: a
+/// `String`, a `Vec<T>` or a tuple is the `RefTo` row a written `&String` already
+/// resolves to, a number is its own `PrimRef`, and a `str` is the value this build
+/// already spells for it.
+fn referenced_shape(ty: Ty) -> bool {
+    matches!(ty, Ty::Adt(_) | Ty::App(_) | Ty::Param(_) | Ty::Str) || ElemTy::of(ty).is_some() || reference_pointee(ty)
+}
+
 fn reference_pointee(ty: Ty) -> bool {
     !matches!(
         ty,
@@ -8568,6 +8590,19 @@ fn reference_pointee(ty: Ty) -> bool {
             | Ty::Str
             | Ty::Dyn { .. }
     )
+}
+
+/// Whether this type is a container whose element is one of the enclosing item's
+/// parameters: `Vec<A>`, `Option<A>` or `[A; N]` written in an `impl<A>` header. The
+/// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
+/// such a self type cannot be keyed against a concrete receiver (see the refusal in
+/// [`register_impl`]).
+fn open_container_element(ty: Ty) -> bool {
+    match ty {
+        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        _ => false,
+    }
 }
 
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
@@ -8973,6 +9008,21 @@ fn generic_params(
 /// Fold one written bound into the parameter it constrains. A parameter list and a
 /// `where` clause write the same bound set — `fn f<T: Clone>` and
 /// `fn f<T>() where T: Clone` are the same function — so both come through here.
+/// The trait a bound names: the ordinary path lookup first, then the traits this
+/// build materialises on first use. `core::ops::Add` has no row in the floor — an
+/// operator trait is synthesised at its first use — and until now the only use that
+/// materialised it was an impl head, so `impl<T: core::ops::Add> Add for W<T>`
+/// refused its own bound with `E0405` while the identical path resolved in the `for`
+/// that follows it. rustc lets a generic wrapper promise `T: Add<Output = T>` (every
+/// arithmetic wrapper in the ecosystem does), so both positions have to reach the
+/// same row.
+fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
+    match res.trait_path(store, module, name) {
+        Some(def) => Some(def),
+        None => prelude_trait(store, res, name),
+    }
+}
+
 fn apply_bound(
     store: &mut Store,
     res: &mut Resolution,
@@ -8993,7 +9043,7 @@ fn apply_bound(
     diags: &mut Diags,
 ) -> Option<()> {
     match bound {
-        BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+        BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
             Some(def) => {
                 bounds.push(def);
                 // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
@@ -9066,7 +9116,7 @@ fn apply_bound(
         // `I: IntoIterator<Item = Comparator>`: the trait bound is the ordinary one,
         // and each written argument is a fact about the instantiation's associated
         // type, resolved here in the scope that holds every parameter of the item.
-        BoundTree::Assoc { name, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Assoc { name, bindings } => match bound_trait(store, res, module, name) {
             // As in the bare-trait arm: a prelude trait named with a binding
             // (`T: Iterator<Item = u8>` shape) materialises its row first.
             None if materialisable_builtin_bound(name) => {
@@ -9107,7 +9157,7 @@ fn apply_bound(
         // arguments are half of what the bound asks — `Carrier<u8>` and
         // `Carrier<i64>` are different promises — so they are resolved here in the
         // scope of the whole parameter list and carried beside the trait.
-        BoundTree::Applied { name, args, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Applied { name, args, bindings } => match bound_trait(store, res, module, name) {
             // A prelude trait applied to its argument (`T: Into<U>`,
             // `T: AsRef<str>`) is read exactly as a declared trait's applied
             // bound is: the materialised row carries the parameters, the
@@ -11161,6 +11211,24 @@ fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span)
     res.item_path(store, module, &path, false, Namespace::Type, span).ok()
 }
 
+/// The type a `&U` parameter becomes at `U = arg`: the row a written reference to
+/// `arg` resolves to, or `None` for an argument this build has no reference to at
+/// all — a `&U` at such an argument cannot be instantiated rather than silently
+/// wrong.
+fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
+    Some(match arg {
+        Ty::Adt(def) => Ty::Ref { def, mutable },
+        Ty::App(id) => Ty::AppRef { app: id, mutable },
+        Ty::Param(index) => Ty::ParamRef { index, mutable },
+        Ty::Str => Ty::Str,
+        other => match ElemTy::of(other) {
+            Some(elem) => Ty::PrimRef { elem, mutable },
+            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            None => return None,
+        },
+    })
+}
+
 pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
     // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would
@@ -12399,7 +12467,7 @@ fn register_trait(
                     refusal(diags, assoc.span, "a bound on an associated type that names type arguments (`Carrier<K>`)");
                     return;
                 }
-                BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+                BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
                     Some(def) => bounds.push(def),
                     None if marker_bound(name) => {}
                     None => {
@@ -12787,6 +12855,18 @@ fn register_impl(
         }
         None => return,
     };
+    // `impl<A> Mk for Vec<A>`: a trait impl whose self type is a container naming
+    // the impl's own parameter as its element. A method is reached through the head
+    // of its self type, and a container has no template row to key an open shape
+    // against — the element is an `ElemTy`, which holds a parameter but no
+    // instantiation slot — so no call settles this block and every caller of it is
+    // told the method does not exist (`E0599`). Refused at the header, naming the
+    // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
+    // this build cannot answer.
+    if trait_def.is_some() && open_container_element(self_ty) {
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
+        return;
+    }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
     // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
@@ -12829,7 +12909,18 @@ fn register_impl(
                 }
             }
             if complete {
-                trait_args = resolved;
+                // An operator trait declares its own parameters — `Self`, and
+                // `Rhs = Self` — so an impl that writes none of them still names
+                // one instantiation: `impl Add for M` is `impl Add<M> for M`. Left
+                // argument-less, the header could not answer `M: Add<M>`, which is
+                // why a supertrait naming `Add` refused the very impl that
+                // implements it. A materialised trait that declares no parameters
+                // (`From`, `Display`, the comparison traits) keeps the row it had:
+                // its arity is the prelude's business.
+                trait_args = match fill_trait_args(res, store, def, resolved, self_ty) {
+                    Some(filled) => filled,
+                    None => trait_args,
+                };
             }
         }
         if !materialised {
