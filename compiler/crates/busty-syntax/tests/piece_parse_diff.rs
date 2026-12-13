@@ -114,6 +114,7 @@ fn reading(frontend: &SynFrontend, path: &Path, text: &str, whole: bool) -> (Str
     (tree, format!("{diags:?}"))
 }
 
+
 #[test]
 fn every_shipped_source_parses_the_same_in_pieces_as_whole() {
     let Some(root) = repo_root() else {

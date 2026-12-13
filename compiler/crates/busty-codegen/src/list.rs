@@ -13,16 +13,20 @@
 //! at the size rounded up to eight and eight bytes past that, which is the same
 //! layout on both sides and the one `busty_list_next` walks.
 //!
-//! Nothing here decides whether an element is storable: an element that owns a
-//! buffer is refused by the checker before a body reaches this layer, because a
-//! node copies the value's bytes and the buffer behind them would leak when the
-//! node is freed.
+//! A node owns its element, so emptying a list **runs the element's destructor**
+//! — `clear` and the end of a binding both drain through `emit_drain`, which pops
+//! one node at a time and releases the value out of it through the same `emit_drop`
+//! a struct's field is released through. That is the question this module does not
+//! answer by enumerating types: whether a value needs releasing is
+//! `needs_glue`, the emitter's own predicate, so a `String`, a `Box`, a struct
+//! holding either and a struct with an `impl Drop` are all one path and none of
+//! them leaks. A refusal here is only for a shape the emitter cannot lay out.
 
 use busty_mir::{Local, Operand};
 use busty_store::{BuiltinKind, Ty};
 
 use crate::hashmap::store_option_value;
-use crate::{size_of, sized_llvm, value_of, CodegenItem, TempCounter};
+use crate::{size_of, sized_llvm, value_of, CodegenItem, Glues, TempCounter};
 
 /// The runtime functions a module that names a `LinkedList` declares. Every one is
 /// defined in `std_runtime.c` and linked into every binary.
@@ -43,19 +47,6 @@ pub fn is_list_name(name: &str) -> bool {
 /// Whether a type is the prelude's `LinkedList`.
 pub fn is_list_adt(item: &CodegenItem<'_>, def: busty_store::DefId) -> bool {
     item.builtin_kind(def) == Some(BuiltinKind::LinkedList)
-}
-
-/// The element type behind a `&LinkedList<T>`: the instantiation's one argument.
-fn element_ty(item: &CodegenItem<'_>, list: Ty) -> Result<Ty, String> {
-    let def = match list {
-        Ty::Ref { def, .. } => def,
-        Ty::Adt(def) => def,
-        other => return Err(format!("a list operation over `{}`, which is not a `LinkedList`", other.name())),
-    };
-    item.builtin_row(def)
-        .filter(|row| row.kind == BuiltinKind::LinkedList)
-        .and_then(|row| row.args.first().copied())
-        .ok_or_else(|| "a `LinkedList` instantiation with no element type".to_owned())
 }
 
 /// The element a `for` loop's binding refers to: `&T` is the loop's item, so the
@@ -108,8 +99,19 @@ pub fn emit(
             ));
             Ok(())
         }
-        "__busty_list_not_built" => Err(format!(
-            "{}a `LinkedList` method this build does not implement: the model's surface is `new`, `push_front`, `push_back`, `pop_front`, `pop_back`, `len`, `is_empty`, `clear` and `for item in &list`",
+        // Each method that is declared and not lowered names itself, so a program
+        // that meets one reads which call it was and not only that some call was
+        // missing.
+        "__busty_list_insert_not_built" => Err(format!(
+            "{}`LinkedList::insert` is not implemented in this build: an insert at an index is a walk to the node and a splice into the chain, and the model here has no index",
+            crate::CODEGEN_REFUSAL
+        )),
+        "__busty_list_append_not_built" => Err(format!(
+            "{}`LinkedList::append` is not implemented in this build: it would splice another list's nodes onto this one, which needs the two lists to agree on a node layout the model does not carry",
+            crate::CODEGEN_REFUSAL
+        )),
+        "__busty_list_split_off_not_built" => Err(format!(
+            "{}`LinkedList::split_off` is not implemented in this build: it is a walk to the split point and a second list of the tail, which the model does not lower",
             crate::CODEGEN_REFUSAL
         )),
         "__busty_list_len" => {
@@ -123,19 +125,95 @@ pub fn emit(
             ir.push_str(&format!("  store i64 %{len}, ptr %l{}\n", dest.0));
             Ok(())
         }
-        "__busty_list_clear" => {
-            let (this, this_ty) = argument(0, temps, ir)?;
-            let elem = element_ty(item, this_ty)?;
-            ir.push_str(&format!(
-                "  call void @busty_list_clear(ptr noundef {this}, i64 noundef {})\n",
-                size_of(item, elem)
-            ));
-            Ok(())
-        }
         other => Err(format!(
             "{}the list operation `{other}` has no emission in this backend",
             crate::CODEGEN_REFUSAL
         )),
+    }
+}
+
+/// Empty a list, running each element's destructor: a pop per node, the value
+/// released out of the slot it landed in by the same `emit_drop` a field of a
+/// struct is released by, and the node already given back by the pop.
+///
+/// The pop happens before the release, so a destructor that reaches back into the
+/// list sees it one shorter — which is what rustc's `clear` does, and what makes a
+/// `Drop` that observes the list it was in read the same length under both
+/// compilers. A destructor that panics inside this loop ends the process through
+/// this build's panic path; there is no partial drain a walker could resume,
+/// because the list has no record of one.
+///
+/// An element that owns nothing takes the runtime's own walk (`busty_list_clear`),
+/// which is one call rather than a loop and is what every integer list pays.
+pub fn emit_drain(
+    item: &CodegenItem<'_>,
+    list: &str,
+    elem: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    let size = size_of(item, elem);
+    // The fast path is for a value with no destructor at all — a number, a `bool`,
+    // a `char` — and nothing else. Asking `needs_glue` alone would take it for a
+    // `String`, whose buffer `emit_drop` does not free (the vec release does), and
+    // that is the leak this drain exists to prevent.
+    if matches!(elem, Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_)) {
+        ir.push_str(&format!("  call void @busty_list_clear(ptr noundef {list}, i64 noundef {size})\n"));
+        return Ok(());
+    }
+    let slot = temps.slot(&item.llvm(elem));
+    let again = temps.label();
+    let take = temps.label();
+    let done = temps.label();
+    ir.push_str(&format!("  br label %{again}\n"));
+    ir.push_str(&format!("{again}:\n"));
+    let had = temps.next();
+    ir.push_str(&format!(
+        "  %{had} = call i32 @busty_list_pop_front(ptr noundef {list}, ptr noundef %{slot}, i64 noundef {size})\n"
+    ));
+    let more = temps.next();
+    ir.push_str(&format!("  %{more} = icmp ne i32 %{had}, 0\n"));
+    ir.push_str(&format!("  br i1 %{more}, label %{take}, label %{done}\n"));
+    ir.push_str(&format!("{take}:\n"));
+    emit_release_value(item, elem, &format!("%{slot}"), temps, ir, glues)?;
+    ir.push_str(&format!("  br label %{again}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
+}
+
+/// Release the value at `address`, whatever owns it: a struct's or an enum's glue,
+/// a `Vec`'s live elements and buffer, or a `String`'s buffer. The three shapes are
+/// the vocabulary the emitter has for "a value at an address gave up what it
+/// owns", which is why this is a match on the same arms `emit_drop` and the vec
+/// free already use and not a predicate of its own.
+fn emit_release_value(
+    item: &CodegenItem<'_>,
+    ty: Ty,
+    address: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    match ty {
+        // A `String` is its header and its buffer: the first word is the buffer,
+        // and the allocator takes it back. `needs_glue` says a `String` needs
+        // nothing, which is true of its glue and not of its buffer.
+        Ty::String => {
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr {address}\n"));
+            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            Ok(())
+        }
+        Ty::Vec { elem } => crate::emit_vec_release(item, elem, address, None, temps, ir, glues),
+        // An aggregate is released by its own glue, and only when the emitter says
+        // it has glue to run: a type whose release would be no bytes has no glue
+        // function, and a call to one that was never emitted is a link error rather
+        // than a quiet no-op. The checker refuses an element whose layout holds
+        // something this question cannot see, so an inert aggregate here really is
+        // inert.
+        other if crate::needs_glue(item, other) => crate::emit_drop(item, other, address.to_owned(), temps, ir, glues),
+        _ => Ok(()),
     }
 }
 
@@ -204,12 +282,16 @@ pub fn emit_step(
 /// The nodes a `LinkedList` binding owns go back to the allocator where the
 /// binding dies, through the same `clear` a program calls: the runtime walks the
 /// chain, and the value's three words are the program's own.
-pub fn emit_glue(item: &CodegenItem<'_>, def: busty_store::DefId, pointer: &str, ir: &mut String) {
+pub fn emit_glue(
+    item: &CodegenItem<'_>,
+    def: busty_store::DefId,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
     let Some(elem) = item.builtin_row(def).and_then(|row| row.args.first().copied()) else {
-        return;
+        return Ok(());
     };
-    ir.push_str(&format!(
-        "  call void @busty_list_clear(ptr noundef {pointer}, i64 noundef {})\n",
-        size_of(item, elem)
-    ));
+    emit_drain(item, pointer, elem, temps, ir, glues)
 }
