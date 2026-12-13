@@ -28,6 +28,12 @@ use busty_store::{FieldName, FloatTy, IntTy};
 
 /// The deepest expression this build parses before refusing it — mirrors
 /// `MAX_EXPR_DEPTH` in the `syn` front end so the two refuse at the same depth.
+/// What a `let` beside a `||` in a condition is refused with. rustc's own
+/// sentence is "`||` operators are not supported in let chain conditions"; the
+/// program is illegal, not unimplemented, and the wording here says which operator
+/// the reader wrote rather than naming a chain that is not there.
+pub(crate) const LET_CHAIN_OR_REFUSAL: &str = "a `||` operator beside a `let` in a condition";
+
 const MAX_EXPR_DEPTH: usize = 256;
 /// The deepest block this build parses before refusing it (mirrors `MAX_BLOCK_DEPTH`).
 const MAX_BLOCK_DEPTH: usize = 12;
@@ -103,7 +109,10 @@ impl Cond {
     fn has_let(&self) -> bool {
         match self {
             Cond::Let { .. } => true,
-            Cond::Bin(BinOp::And, l, r) => l.has_let() || r.has_let(),
+            // An `||` with a `let` under it is not a chain, but it still has to
+            // reach `condition_tree` to be refused with rustc's sentence rather
+            // than the plain `let` wording of `cond_leaf`.
+            Cond::Bin(BinOp::And | BinOp::Or, l, r) => l.has_let() || r.has_let(),
             Cond::Bin(_, _, _) => false,
             Cond::Plain(_) => false,
         }
@@ -813,22 +822,28 @@ impl<'a> Parser<'a> {
         Some(match self.cur_text() {
             "||" => (BinOp::Or, 1),
             "&&" => (BinOp::And, 2),
+            // One level for every comparison, and none of them associates:
+            // rustc's grammar is `<` `>` `<=` `>=` `==` `!=` at one precedence,
+            // so `a == b < c` is a chain and a syntax error. Splitting `==`/`!=`
+            // below the ordering operators let the tighter one be swallowed by
+            // `binary(prec + 1)` on the right, where the chain check — which
+            // reads the left operand — never saw it.
             "==" => (BinOp::Eq, 3),
             "!=" => (BinOp::Ne, 3),
-            "<" => (BinOp::Lt, 4),
-            ">" => (BinOp::Gt, 4),
-            "<=" => (BinOp::Le, 4),
-            ">=" => (BinOp::Ge, 4),
-            "|" => (BinOp::BitOr, 5),
-            "^" => (BinOp::BitXor, 6),
-            "&" => (BinOp::BitAnd, 7),
-            "<<" => (BinOp::Shl, 8),
-            ">>" => (BinOp::Shr, 8),
-            "+" => (BinOp::Add, 9),
-            "-" => (BinOp::Sub, 9),
-            "*" => (BinOp::Mul, 10),
-            "/" => (BinOp::Div, 10),
-            "%" => (BinOp::Rem, 10),
+            "<" => (BinOp::Lt, 3),
+            ">" => (BinOp::Gt, 3),
+            "<=" => (BinOp::Le, 3),
+            ">=" => (BinOp::Ge, 3),
+            "|" => (BinOp::BitOr, 4),
+            "^" => (BinOp::BitXor, 5),
+            "&" => (BinOp::BitAnd, 6),
+            "<<" => (BinOp::Shl, 7),
+            ">>" => (BinOp::Shr, 7),
+            "+" => (BinOp::Add, 8),
+            "-" => (BinOp::Sub, 8),
+            "*" => (BinOp::Mul, 9),
+            "/" => (BinOp::Div, 9),
+            "%" => (BinOp::Rem, 9),
             _ => return None,
         })
     }
@@ -1545,8 +1560,14 @@ impl<'a> Parser<'a> {
                 let then2 = BodyTree { stmts: Vec::new(), tail: Some(Box::new(taken)) };
                 self.condition_tree(*l, then2, otherwise, span)
             }
-            // An `||` chain with a `let` is not a let-chain rustc reads; the plain
-            // lowering refuses the `let` by name when it meets it.
+            // `t || let Some(x) = o`: rustc forbids `||` beside a `let` in a
+            // condition, which is the sentence it reports. The plain `let` wording
+            // below would name a let-chain the program does not have — nothing here
+            // is a chain, the `||` is what rustc refuses.
+            Cond::Bin(op @ BinOp::Or, l, r) if l.has_let() || r.has_let() => ExprTree {
+                span,
+                kind: ExprKind::Unsupported(LET_CHAIN_OR_REFUSAL.to_owned()),
+            },
             Cond::Bin(op, l, r) => {
                 let cond = self.cond_leaf(Cond::Bin(op, l, r));
                 ExprTree { span, kind: ExprKind::If(Box::new(IfExpr { cond: Box::new(cond), then, otherwise })) }
@@ -2637,5 +2658,48 @@ fn ends_statement_bare(kind: &ExprKind) -> bool {
         ExprKind::Block(_) => true,
         ExprKind::Unsafe(inner) => matches!(inner.kind, ExprKind::Block(_)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_body, Refusal};
+    use busty_span::FileId;
+
+    fn refusal(src: &str) -> Option<Refusal> {
+        parse_body(src, FileId(0), 0).err()
+    }
+
+    /// rustc's grammar puts `==` `!=` and `<` `>` `<=` `>=` at one precedence, so
+    /// every order of two comparisons is a chain and a syntax error. Splitting the
+    /// two groups made `a == b < c` parse as `a == (b < c)` — a program rustc
+    /// refuses, compiled into one it would run if the operand types happened to
+    /// fit.
+    #[test]
+    fn a_comparison_chain_is_refused_in_every_order() {
+        for body in [
+            "{ a == b < c }",
+            "{ a < b == c }",
+            "{ a == b == c }",
+            "{ a < b < c }",
+            "{ a != b >= c }",
+        ] {
+            let refused = refusal(body).unwrap_or_else(|| panic!("{body} must be refused"));
+            assert_eq!(refused.message, "comparison operators cannot be chained", "{body}");
+        }
+    }
+
+    /// The same operators parenthesised are one comparison each, which is how rustc
+    /// reads them, so the refusal must not reach a written pair of groups.
+    #[test]
+    fn a_parenthesised_comparison_is_not_a_chain() {
+        for body in [
+            "{ (a == b) < c }",
+            "{ a == (b < c) }",
+            "{ x + 1 < 5 }",
+            "{ 2 * 3 == 6 }",
+        ] {
+            assert!(refusal(body).is_none(), "{body} must parse");
+        }
     }
 }
