@@ -77,7 +77,27 @@ fn reading(frontend: &SynFrontend, path: &Path, text: &str, whole: bool) -> (Str
         Some(file) => {
             let tokens: Vec<String> = file.items.iter().map(|item| item.tokens.to_string()).collect();
             busty_syntax::drop_tokens(&mut file.items);
-            format!("items {:#?}\nattrs {:?}\ntokens {tokens:?}", file.items, file.attrs)
+            // Every shipped source is a case for the one contract `drop_tokens`
+            // and `token_bytes` share: a field that holds a token stream is
+            // counted by the instrument and released after expansion, and a field
+            // taught to neither would keep the parse's copy of the source resident
+            // and invisible. Two readings, because each misses what the other sees:
+            // the instrument, and the printed tree, where a released stream is
+            // `TokenStream []` and anything longer is a field still holding text.
+            assert_eq!(
+                busty_syntax::token_bytes(&file.items),
+                0,
+                "{}: `drop_tokens` left a token stream that `token_bytes` counts",
+                path.display()
+            );
+            let tree = format!("items {:#?}\nattrs {:?}\ntokens {tokens:?}", file.items, file.attrs);
+            assert!(
+                !tree.contains("TokenStream [\n"),
+                "{}: `drop_tokens` left a token stream behind that `token_bytes` counts too — a field \
+                 that holds one has to be taught to both",
+                path.display()
+            );
+            tree
         }
         None => "<refused>".to_owned(),
     };

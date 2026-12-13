@@ -12153,6 +12153,28 @@ mod tests {
         assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
     }
 
+    /// `token_bytes` and `drop_tokens` are two halves of one contract: every field
+    /// of the tree that holds a token stream is counted by one and released by the
+    /// other. A field taught to only one of them leaks the crate's source for the
+    /// rest of the compile, which is what `ImplTree::macro_items` did until the
+    /// piece-parse differential caught it — so the pair is held together here, one
+    /// holder per row, rather than by the comment above.
+    #[test]
+    fn every_field_that_holds_tokens_is_counted_and_then_released() {
+        for (what, src) in [
+            ("an item-level invocation", "macro_rules! m { () => { fn f() {} } }\nm!(1, 2, 3);\n"),
+            ("a `macro_rules!` definition", "macro_rules! m { () => { 1 } }\n"),
+            ("an `impl` block's invocation", "macro_rules! m { () => { fn f(&self) {} } }\nstruct S;\nimpl S { m!(1, 2, 3); }\n"),
+            ("a module's invocation", "mod a { macro_rules! m { () => { fn f() {} } } m!(1, 2, 3); }\n"),
+        ] {
+            let mut parsed = parsed(src);
+            let held = token_bytes(&parsed.items);
+            assert!(held > 0, "{what}: the parse holds tokens and `token_bytes` counted none of them");
+            drop_tokens(&mut parsed.items);
+            assert_eq!(token_bytes(&parsed.items), 0, "{what}: `drop_tokens` left a token stream behind, so `token_bytes` and it disagree about a field");
+        }
+    }
+
     /// An `impl` block's macro item writes items of that block, not a list of its
     /// own: the invocation is gone from the tree afterwards and what it wrote is
     /// where a written method or associated type sits, which is what gives it the
