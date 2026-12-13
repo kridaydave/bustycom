@@ -76,6 +76,90 @@ permissions:
   actions: read
 
 jobs:
+  settle:
+    # A landing verifies the tip, not the push it happens to be: a merge queues a full
+    # run, and the landing behind it cancels that run mid-`selftest`. Measured over 30
+    # landings (14:43:12Z to 17:24:49Z, before the lanes were narrowed): 141.2
+    # runner-minutes and 93.8 queue-minutes, four jobs each, and 24 of the 30 cancelled
+    # after spending 4,907 runner-seconds — 58% of the window — on runs nothing would
+    # ever read.
+    #
+    # So this job stands in front of `build` and `selftest` and does one thing: it waits
+    # until master's tip has stopped moving, and if the tip is no longer this run's sha
+    # it stands down, because the landing that moved it has a run of its own. A
+    # superseded landing therefore costs a runner for one poll interval instead of a
+    # 90 s build and a partial corpus gate, and `derive` is unaffected: it asks the
+    # `selftest` job for a verdict by name and a skipped one is a tree with no verdict,
+    # which it already measures and labels.
+    #
+    # The cap is short on purpose. If a burst lasts longer than the cap, this run
+    # verifies its own tree anyway and says so in the summary: verifying a tree that is
+    # no longer the tip is a late verdict, and a run that never verifies anything is a
+    # missing one. What it must never be is ambiguous — the summary names the tip it
+    # checked, when the burst settled and how long it waited.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      verify: ${{ steps.wait.outputs.verify }}
+    steps:
+      - name: Wait for master's tip to settle, or stand down for a newer one
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SETTLE_S: '90'
+          CAP_S: '300'
+        shell: bash
+        run: |
+          set -uo pipefail
+          mine="$GITHUB_SHA"
+          started=$(date +%s)
+          stable=0
+          previous=""
+          verify=yes
+          while :; do
+            now=$(date +%s)
+            elapsed=$((now - started))
+            tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha 2>/dev/null || true)
+            if [ -z "$tip" ]; then
+              echo "poll at ${elapsed}s: the tip could not be read; asking again"
+              sleep 10
+              continue
+            fi
+            if [ "$tip" != "$mine" ]; then
+              verify=no
+              echo "superseded at ${elapsed}s: master is now ${tip:0:8} and this run was ${mine:0:8}"
+              break
+            fi
+            if [ "$tip" = "$previous" ]; then
+              stable=$((stable + 10))
+            else
+              stable=0
+            fi
+            previous="$tip"
+            echo "poll at ${elapsed}s: tip is ${tip:0:8} (this run), stable for ${stable}s of ${SETTLE_S}s"
+            if [ "$stable" -ge "$SETTLE_S" ]; then
+              echo "settled at ${elapsed}s"
+              break
+            fi
+            if [ "$elapsed" -ge "$CAP_S" ]; then
+              echo "the cap of ${CAP_S}s was reached with the tip still moving: verifying ${mine:0:8} anyway, and this run is a late verdict rather than a missing one"
+              break
+            fi
+            sleep 10
+          done
+          echo "verify=$verify" >> "$GITHUB_OUTPUT"
+          {
+            echo "### landing verification"
+            echo ""
+            if [ "$verify" = "yes" ]; then
+              echo "- verified tip: \`${mine:0:12}\` (this run)"
+              echo "- burst settled after $(( $(date +%s) - started ))s of polling, window ${SETTLE_S}s, cap ${CAP_S}s"
+            else
+              echo "- stood down: master's tip moved to a newer landing while this run waited, so this run verifies nothing and that landing's run verifies the tip"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   preflight:
     # The worker going offline must read as a named failure, not as a queue that never
     # moves. It cannot be asked of the runners API — `/actions/runners` is 403 for this
@@ -175,6 +259,11 @@ jobs:
     # `timeout-minutes` is deliberately short: a hung build must fail the check in
     # minutes, not hold a merge open. (It does not cover a worker that is offline — a
     # queued job has no timeout — which is what `preflight` exists to name.)
+    needs: [settle]
+    # `always()` because `settle` is skipped on every event that is not a push, and a
+    # job that needs a skipped job is skipped whatever its own `if` says. On a push the
+    # condition is the settle job's answer: `no` means a newer landing owns the tip.
+    if: always() && (github.event_name != 'push' || needs.settle.outputs.verify == 'yes')
     runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
