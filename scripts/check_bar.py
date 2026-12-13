@@ -319,6 +319,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     reference = (((payload or {}).get("rustc") or {}).get("vV") or "").splitlines()
     reference = reference[0].strip() if reference else "an unrecorded rustc"
     out_rows = []
+    pairable = []
     for row in priced:
         own = row["own_ratio"]
         name = row.get("input")
@@ -340,12 +341,51 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                                _row_line(row)))
             verdict = "failed"
         elif high is not None and high < bar:
-            # Under on every rep: the shortfall is the rung's, not the host's.
-            problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar on "
-                            "every rep. %s"
-                            % (name, own["value"], bar, _row_line(row)))
-            verdict = "failed"
-            rule = "under the bar on every rep"
+            # Under on every rep. Without a base pair that is the rung's shortfall and the
+            # row blocks. With one, the pair answers the same question a straddle asks,
+            # and it is the row that needs it most: a host that inflates every process
+            # pushes a correct tree under the bar outright, and a row under on every rep
+            # never took the straddle path that would have asked. The absolute rule still
+            # holds -- a pair inside the floor, or one that resolves against the tree, or
+            # a branch whose own paired-window ratio is short, all still block.
+            if change is None:
+                problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar on "
+                                "every rep. %s"
+                                % (name, own["value"], bar, _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar on every rep"
+                pairable.append(name)
+            elif change.get("absolute") is not None and change["absolute"] < bar:
+                problems.append("%s: **%.2fx** on the compiler's own peak and **%.2fx** in the "
+                                "paired window against this tree's base (%s kB / %s kB), both "
+                                "under the %gx bar. %s"
+                                % (name, own["value"], change["absolute"], _mb(change["rustc_kb"]),
+                                   _mb(change["branch_kb"]), bar, _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar, paired, and still short of it in the paired window"
+            elif change.get("claimable") and change.get("increases"):
+                problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar, and "
+                                "against its own base this tree costs %+.1f%% more (ratio %s over "
+                                "%s paired reps, %s kB above base, floor %s kB). %s"
+                                % (name, own["value"], bar,
+                                   (change["value"] - 1.0) * 100.0, change.get("value"),
+                                   change.get("paired_reps"), change.get("delta_kb"),
+                                   change.get("noise_floor_kb"), _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar, paired, and this tree costs more than its base"
+            elif change.get("claimable"):
+                verdict = "pass"
+                rule = "under the bar, paired, and this tree is cheaper than its base"
+            else:
+                problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar on "
+                                "every rep, and the pair is inside the floor (%s kB against a %s kB "
+                                "floor over %s paired reps), so the shortfall is not explained by "
+                                "the base. %s"
+                                % (name, own["value"], bar, change.get("delta_kb"),
+                                   change.get("noise_floor_kb"), change.get("paired_reps"),
+                                   _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar, paired, and the pair is inside the floor"
         elif low is not None and low >= bar:
             verdict = "pass"
             rule = "clears the bar on every rep"
@@ -417,7 +457,11 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
 
     return {"ok": not problems, "bar": bar, "basis": BASIS, "priced": len(priced),
             "skipped": skipped, "problems": problems, "rows": out_rows,
-            "not_covered": not_covered, "undecided": undecided}
+            "not_covered": not_covered, "undecided": undecided,
+            # Rows that block outright and would be answered by a base pair: main()
+            # measures those too when `--against` is given, so a hostile host is asked
+            # the same question a straddling row is.
+            "pairable": pairable + undecided}
 
 
 def _record_problems(priced, recorded, bar=None):
@@ -578,9 +622,10 @@ def main(argv=None):
     # A straddling reading is not decision-grade on its own: answer it with the paired
     # question, which needs the base compiler on this host. Only the straddling rungs
     # are measured, and only the bustc arm of each, so this is the cheap half of a sweep.
-    if verdict.get("undecided") and args.against:
+    to_pair = verdict.get("pairable") or verdict.get("undecided") or []
+    if to_pair and args.against:
         against = {}
-        for name in verdict["undecided"]:
+        for name in to_pair:
             entry = entry_for(name)
             if entry is None:
                 continue

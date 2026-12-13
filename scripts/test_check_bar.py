@@ -362,6 +362,56 @@ class ThePairedChange(unittest.TestCase):
         self.assertIsNone(change["value"])
 
 
+class TheRowUnderOnEveryRep(unittest.TestCase):
+    """A row that blocks outright is asked the pair's question too.
+
+    A hostile host inflates every process, so a correct tree can read under the bar on
+    every rep -- #386's range `[9.60-9.78]` never straddled, so nothing paired it and the
+    only evidence its diff was innocent came from a second measurement outside the job.
+    The pair answers it, and the absolute rule still holds when the pair explains nothing.
+    """
+
+    def _payload(self):
+        return _payload([_row(own=9.3, own_range=(9.2, 9.4))])
+
+    def test_the_row_names_itself_pairable_when_no_base_was_measured(self):
+        verdict = check_bar.judge(self._payload())
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["rows"][0]["rule"], "under the bar on every rep")
+        self.assertEqual(verdict["pairable"], ["bin:hello"])
+
+    def test_a_cheaper_base_explains_the_shortfall_and_the_row_passes(self):
+        verdict = check_bar.judge(self._payload(),
+                                  against={"bin:hello": _change(ratio=0.92, claimable=True)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["rule"],
+                         "under the bar, paired, and this tree is cheaper than its base")
+
+    def test_a_pair_inside_the_floor_does_not_explain_it(self):
+        verdict = check_bar.judge(self._payload(),
+                                  against={"bin:hello": _change(ratio=1.0, delta=0.0)})
+        self.assertFalse(verdict["ok"], "an unchanged A/B does not license a shortfall")
+        self.assertEqual(verdict["rows"][0]["rule"],
+                         "under the bar, paired, and the pair is inside the floor")
+
+    def test_a_pair_that_resolves_more_expensive_still_blocks(self):
+        verdict = check_bar.judge(self._payload(),
+                                  against={"bin:hello": _change(ratio=1.12, claimable=True,
+                                                                increases=True, delta=900.0)})
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["rows"][0]["rule"],
+                         "under the bar, paired, and this tree costs more than its base")
+
+    def test_a_branch_short_in_the_paired_window_still_blocks(self):
+        """The absolute rule survives the pairing: cheaper than base is not enough."""
+        verdict = check_bar.judge(self._payload(),
+                                  against={"bin:hello": _change(ratio=0.92, claimable=True,
+                                                                absolute=9.4)})
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["rows"][0]["rule"],
+                         "under the bar, paired, and still short of it in the paired window")
+
+
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
     """A gate whose margin is smaller than its own spread is measuring the allocator.
 
