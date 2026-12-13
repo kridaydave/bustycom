@@ -235,3 +235,4 @@ guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
 int128_spec.rs	BUSTY002	a width or precision on a 128-bit integer
+atomic_store_refused.rs	BUSTY002	a call to `AtomicU32::store`

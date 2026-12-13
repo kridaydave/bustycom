@@ -407,7 +407,302 @@ pub mod std {
                 }
             }
 
+
+            /// `AtomicU8`: one u8, which is what rustc's is. `new` and `load` are
+            /// built, and the operations that would write or swap it are **refused by
+            /// name** (`check` fills the table): a `store` that went through the
+            /// backend as an ordinary write would be the one thing an atomic is not.
+            pub struct AtomicU8 {
+                v: u8,
+            }
+
+            impl AtomicU8 {
+                pub fn new(value: u8) -> AtomicU8 {
+                    AtomicU8 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u8 {
+                    __busty_atomic_load_u8(self, order)
+                }
+
+                pub fn store(&self, value: u8, order: Ordering) {
+                    atomic_not_built()
+                }
+
+                pub fn swap(&self, value: u8, order: Ordering) -> u8 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_add(&self, value: u8, order: Ordering) -> u8 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_sub(&self, value: u8, order: Ordering) -> u8 {
+                    atomic_not_built()
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u8,
+                    new: u8,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u8, u8> {
+                    atomic_not_built()
+                }
+            }
+
+            /// `AtomicU16`: one u16, which is what rustc's is. `new` and `load` are
+            /// built, and the operations that would write or swap it are **refused by
+            /// name** (`check` fills the table): a `store` that went through the
+            /// backend as an ordinary write would be the one thing an atomic is not.
+            pub struct AtomicU16 {
+                v: u16,
+            }
+
+            impl AtomicU16 {
+                pub fn new(value: u16) -> AtomicU16 {
+                    AtomicU16 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u16 {
+                    __busty_atomic_load_u16(self, order)
+                }
+
+                pub fn store(&self, value: u16, order: Ordering) {
+                    atomic_not_built()
+                }
+
+                pub fn swap(&self, value: u16, order: Ordering) -> u16 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_add(&self, value: u16, order: Ordering) -> u16 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_sub(&self, value: u16, order: Ordering) -> u16 {
+                    atomic_not_built()
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u16,
+                    new: u16,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u16, u16> {
+                    atomic_not_built()
+                }
+            }
+
+            /// `AtomicU32`: one u32, which is what rustc's is. `new` and `load` are
+            /// built, and the operations that would write or swap it are **refused by
+            /// name** (`check` fills the table): a `store` that went through the
+            /// backend as an ordinary write would be the one thing an atomic is not.
+            pub struct AtomicU32 {
+                v: u32,
+            }
+
+            impl AtomicU32 {
+                pub fn new(value: u32) -> AtomicU32 {
+                    AtomicU32 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> u32 {
+                    __busty_atomic_load_u32(self, order)
+                }
+
+                pub fn store(&self, value: u32, order: Ordering) {
+                    atomic_not_built()
+                }
+
+                pub fn swap(&self, value: u32, order: Ordering) -> u32 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
+                    atomic_not_built()
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: u32,
+                    new: u32,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<u32, u32> {
+                    atomic_not_built()
+                }
+            }
+
+            /// `AtomicI8`: one i8, which is what rustc's is. `new` and `load` are
+            /// built, and the operations that would write or swap it are **refused by
+            /// name** (`check` fills the table): a `store` that went through the
+            /// backend as an ordinary write would be the one thing an atomic is not.
+            pub struct AtomicI8 {
+                v: i8,
+            }
+
+            impl AtomicI8 {
+                pub fn new(value: i8) -> AtomicI8 {
+                    AtomicI8 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i8 {
+                    __busty_atomic_load_i8(self, order)
+                }
+
+                pub fn store(&self, value: i8, order: Ordering) {
+                    atomic_not_built()
+                }
+
+                pub fn swap(&self, value: i8, order: Ordering) -> i8 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_add(&self, value: i8, order: Ordering) -> i8 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_sub(&self, value: i8, order: Ordering) -> i8 {
+                    atomic_not_built()
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i8,
+                    new: i8,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i8, i8> {
+                    atomic_not_built()
+                }
+            }
+
+            /// `AtomicI16`: one i16, which is what rustc's is. `new` and `load` are
+            /// built, and the operations that would write or swap it are **refused by
+            /// name** (`check` fills the table): a `store` that went through the
+            /// backend as an ordinary write would be the one thing an atomic is not.
+            pub struct AtomicI16 {
+                v: i16,
+            }
+
+            impl AtomicI16 {
+                pub fn new(value: i16) -> AtomicI16 {
+                    AtomicI16 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i16 {
+                    __busty_atomic_load_i16(self, order)
+                }
+
+                pub fn store(&self, value: i16, order: Ordering) {
+                    atomic_not_built()
+                }
+
+                pub fn swap(&self, value: i16, order: Ordering) -> i16 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_add(&self, value: i16, order: Ordering) -> i16 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_sub(&self, value: i16, order: Ordering) -> i16 {
+                    atomic_not_built()
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i16,
+                    new: i16,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i16, i16> {
+                    atomic_not_built()
+                }
+            }
+
+            /// `AtomicI32`: one i32, which is what rustc's is. `new` and `load` are
+            /// built, and the operations that would write or swap it are **refused by
+            /// name** (`check` fills the table): a `store` that went through the
+            /// backend as an ordinary write would be the one thing an atomic is not.
+            pub struct AtomicI32 {
+                v: i32,
+            }
+
+            impl AtomicI32 {
+                pub fn new(value: i32) -> AtomicI32 {
+                    AtomicI32 { v: value }
+                }
+
+                pub fn load(&self, order: Ordering) -> i32 {
+                    __busty_atomic_load_i32(self, order)
+                }
+
+                pub fn store(&self, value: i32, order: Ordering) {
+                    atomic_not_built()
+                }
+
+                pub fn swap(&self, value: i32, order: Ordering) -> i32 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_add(&self, value: i32, order: Ordering) -> i32 {
+                    atomic_not_built()
+                }
+
+                pub fn fetch_sub(&self, value: i32, order: Ordering) -> i32 {
+                    atomic_not_built()
+                }
+
+                pub fn compare_exchange(
+                    &self,
+                    current: i32,
+                    new: i32,
+                    success: Ordering,
+                    failure: Ordering,
+                ) -> Result<i32, i32> {
+                    atomic_not_built()
+                }
+            }
+
+            /// What a declared-but-unbuilt atomic operation answers if the checker
+            /// ever lets one through: a call that cannot return a value, so it cannot
+            /// be lowered into anything the machine would have to guess at.
+            fn atomic_not_built<T>() -> T {
+                loop {}
+            }
             fn __busty_atomic_load_isize(a: &AtomicIsize, order: Ordering) -> isize {
+                loop {}
+            }
+
+            fn __busty_atomic_load_u8(a: &AtomicU8, order: Ordering) -> u8 {
+                loop {}
+            }
+
+            fn __busty_atomic_load_u16(a: &AtomicU16, order: Ordering) -> u16 {
+                loop {}
+            }
+
+            fn __busty_atomic_load_u32(a: &AtomicU32, order: Ordering) -> u32 {
+                loop {}
+            }
+
+            fn __busty_atomic_load_i8(a: &AtomicI8, order: Ordering) -> i8 {
+                loop {}
+            }
+
+            fn __busty_atomic_load_i16(a: &AtomicI16, order: Ordering) -> i16 {
+                loop {}
+            }
+
+            fn __busty_atomic_load_i32(a: &AtomicI32, order: Ordering) -> i32 {
                 loop {}
             }
 
@@ -2830,6 +3125,31 @@ pub fn classify(
         ] {
             if let Some(def) = res.method(duration, name).map(|method| method.def) {
                 not_built.push((def, "Duration", name, why));
+            }
+        }
+    }
+    // The six atomic widths this build declares and does not take writes to. A
+    // crate's `AtomicU8` loads and answers `new`, and the operations that would
+    // write it refuse at the call with the width's own name, because an atomic
+    // store lowered as an ordinary write would be exactly the promise it makes and
+    // this backend does not keep.
+    if let Some(atomic) = spliced("sync").ok().flatten().and_then(|sync| module(sync, "atomic")) {
+        for (ty, why) in [
+            ("AtomicU8", "a write to an atomic `u8`, which this build does not lower"),
+            ("AtomicU16", "a write to an atomic `u16`, which this build does not lower"),
+            ("AtomicU32", "a write to an atomic `u32`, which this build does not lower"),
+            ("AtomicI8", "a write to an atomic `i8`, which this build does not lower"),
+            ("AtomicI16", "a write to an atomic `i16`, which this build does not lower"),
+            ("AtomicI32", "a write to an atomic `i32`, which this build does not lower"),
+        ] {
+            let def = item(Some(atomic), ty, true);
+            if def == 0 {
+                continue;
+            }
+            for name in ["store", "swap", "fetch_add", "fetch_sub", "compare_exchange"] {
+                if let Some(method) = res.method(def, name).map(|method| method.def) {
+                    not_built.push((method, ty, name, why));
+                }
             }
         }
     }

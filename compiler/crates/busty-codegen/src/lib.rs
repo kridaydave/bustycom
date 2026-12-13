@@ -4717,6 +4717,28 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{third} = insertvalue {adt_ty} %{second}, {{ ptr, i64, i64 }} {value}, {owned_at}\n"));
             store_result(ir, &adt_ty, &format!("%{third}"));
         }
+        // The widths below eight bytes. An atomic instruction has to name the width
+        // and the alignment it is allowed to assume, and LLVM refuses an `i32`
+        // atomic at `align 8`: the alignment here is the width's own, which is also
+        // what rustc lays the type out at.
+        "__busty_atomic_load_u8" | "__busty_atomic_load_i8" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic i8, ptr {pointer} seq_cst, align 1\n"));
+            store_result(ir, "i8", &format!("%{value}"));
+        }
+        "__busty_atomic_load_u16" | "__busty_atomic_load_i16" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic i16, ptr {pointer} seq_cst, align 2\n"));
+            store_result(ir, "i16", &format!("%{value}"));
+        }
+        "__busty_atomic_load_u32" | "__busty_atomic_load_i32" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic i32, ptr {pointer} seq_cst, align 4\n"));
+            store_result(ir, "i32", &format!("%{value}"));
+        }
         "__busty_atomic_load_usize" | "__busty_atomic_load_u64" | "__busty_atomic_load_isize" | "__busty_atomic_load_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
             let value = temps.next();
