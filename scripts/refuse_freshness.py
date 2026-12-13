@@ -112,10 +112,13 @@ def leaked_bytes(executable, cwd, timeout=120):
         return None, None
     # Not `--quiet`: it suppresses the `definitely lost:` summary these lines are
     # read from, which made every leak look like an invalid access instead.
-    proc = subprocess.run([tool, "--error-exitcode=99", "--leak-check=full",
-                           "--errors-for-leak-kinds=definite,indirect", "--error-limit=no",
-                           executable],
-                          cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    try:
+        proc = subprocess.run([tool, "--error-exitcode=99", "--leak-check=full",
+                               "--errors-for-leak-kinds=definite,indirect", "--error-limit=no",
+                               executable],
+                              cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None, None
     lost = None
     for line in (proc.stderr or "").splitlines():
         # valgrind prefixes every line with `==<pid>==`, so the marker is found
@@ -128,6 +131,16 @@ def leaked_bytes(executable, cwd, timeout=120):
             except (IndexError, ValueError):
                 lost = None
     return proc.returncode, lost
+
+
+def oracle_ran(exit_code):
+    """Whether valgrind's exit code is a reading: 0 = no error, 99 = an error found.
+
+    Anything else -- 1 from a `failed to start tool 'memcheck'` VEX or ptrace refusal,
+    a signal, a `None` from a missing binary -- is the oracle failing, not the program
+    being clean, and the two must never share a value.
+    """
+    return exit_code in (0, 99)
 
 
 def probe(path, master_bustc, oracle, work, head_bustc=None):
@@ -162,7 +175,12 @@ def probe(path, master_bustc, oracle, work, head_bustc=None):
         code, lost = leaked_bytes(built["executable"], crate_dir)
         out["oracle_exit"] = code
         out["leaks"] = lost
-        out["oracle_ran"] = code is not None
+        # `code is not None` was the bug: a valgrind that cannot start exits 1 and
+        # prints no `definitely lost:` line, so "could not read" and "clean" were the
+        # same value and a 4,096-byte leak read as STALE -- which tells a worker to
+        # promote the leaking program to a `pass` row. Only 0 (no error) and 99 (a
+        # reported error) mean the oracle actually ran.
+        out["oracle_ran"] = oracle_ran(code)
         if code is not None and code == 99 and lost is None:
             # An invalid access with no leak line: still not a program to promote.
             out["leaks"] = 0
@@ -224,10 +242,18 @@ def payload(args):
     work = tempfile.mkdtemp(prefix="refuse-freshness-")
     try:
         for row in refuse:
-            case = conformance.parse_case(os.path.join(args.repo, row))
-            case["path"] = row
-            probed = probe(os.path.join(args.repo, row), args.master_bustc, args.leak_oracle, work,
-                           head_bustc=getattr(args, "head_bustc", None))
+            try:
+                case = conformance.parse_case(os.path.join(args.repo, row))
+                case["path"] = row
+                probed = probe(os.path.join(args.repo, row), args.master_bustc, args.leak_oracle,
+                               work, head_bustc=getattr(args, "head_bustc", None))
+            except (conformance.CaseError, subprocess.TimeoutExpired, OSError) as problem:
+                # A case the rig cannot read, or a build that never finishes, is this
+                # script's bad input, not a traceback: the contract is one JSON object.
+                out["ok"] = False
+                out["rows"].append({"case": row, "verdict": "undecided",
+                                    "why": "the rig could not answer for this row: %s" % problem})
+                continue
             out["rows"].append(judge(case, probed, args.leak_oracle))
     finally:
         shutil.rmtree(work, ignore_errors=True)

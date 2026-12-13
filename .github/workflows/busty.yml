@@ -2362,11 +2362,22 @@ jobs:
                    done | paste -sd, -)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "rows=$rows" >> "$GITHUB_OUTPUT"
-          if [ -z "$rows" ]; then
-            echo "::notice::refuse freshness: this head adds or changes no \`refuse\` row, so there is no claim about master's build to check."
-          else
-            echo "::notice::refuse freshness: checking $rows against master's own compiler (base ${base:0:8})."
+          if [ -n "$rows" ]; then
+            echo "::notice::refuse freshness: checking $rows with master's own compiler (base ${base:0:8}) and this head's."
+            exit 0
           fi
+          # A head that changes the check itself must not pass it vacuously: PR #551's
+          # lane went green in 8 s having selected no rows, so none of its new code ran
+          # and the tick proved nothing. When the diff touches the check and there is no
+          # row to exercise it, the lane runs the check's own tests instead and says so,
+          # so the tick always means something was executed.
+          if git diff --name-only --diff-filter=d "$base"...HEAD \
+               | grep -qE '^scripts/(refuse_freshness|test_refuse_freshness)\.py$'; then
+            echo "::warning::refuse freshness: this head changes the check but adds no \`refuse\` row, so the row path is not exercised here. Running the check's own tests instead -- that is what this tick means."
+            python3 scripts/test_refuse_freshness.py -v
+            exit 0
+          fi
+          echo "::notice::refuse freshness: this head adds or changes no \`refuse\` row, so there is no claim about master's build to check."
 
       - name: Build master's own compiler
         if: steps.rows.outputs.rows != ''
@@ -2400,10 +2411,17 @@ jobs:
         # A program that compiles and leaks is why the refusal was written. Without
         # an oracle this check cannot tell it from a correct implementation, so the
         # oracle is not optional here: `--leak-oracle require` fails rather than pass.
+        # Scoped, never an unscoped `apt-get update`: that fetch is what took the
+        # `in-process` job down twice today, because the shared list directory is
+        # rewritten under every other job on the box. A private lists and cache
+        # directory touches nothing another job reads.
         run: |
           if ! command -v valgrind >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq valgrind
+            sudo install -d -m 755 "$RUNNER_TEMP/apt/lists/partial" "$RUNNER_TEMP/apt/cache/archives/partial"
+            sudo apt-get -o Dir::State::Lists="$RUNNER_TEMP/apt/lists" \
+                         -o Dir::Cache="$RUNNER_TEMP/apt/cache" update -qq
+            sudo apt-get -o Dir::State::Lists="$RUNNER_TEMP/apt/lists" \
+                         -o Dir::Cache="$RUNNER_TEMP/apt/cache" install -y -qq valgrind
           fi
           valgrind --version
 

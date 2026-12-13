@@ -168,6 +168,19 @@ class Verdict(unittest.TestCase):
         self.assertEqual(out["verdict"], "stale")
         self.assertIn("this head's own compiler (def) builds it too", out["why"])
 
+    def test_a_valgrind_that_cannot_start_is_undecided_not_stale(self):
+        """The bug BUST-289 found: exit 1 reads as `leaks is None`, which meant "clean".
+
+        `failed to start tool 'memcheck'` -- a denied ptrace or a VEX failure -- exits 1
+        and prints no loss line, so `code is not None` called it a reading. A 4,096-byte
+        leak then read STALE, which tells a worker to promote the leaking program to a
+        `pass` row: the gate would block the refusal it exists to protect *and* put the
+        leak in the corpus. Only 0 and 99 are readings.
+        """
+        self.assertEqual([freshness.oracle_ran(code) for code in (None, 1, 137)],
+                         [False, False, False])
+        self.assertEqual([freshness.oracle_ran(code) for code in (0, 99)], [True, True])
+
     def test_no_oracle_is_undecided_not_stale(self):
         """Without valgrind a program that looks right and leaks cannot be told apart."""
         out = self.judge(oracle_ran=False, leaks=None)
