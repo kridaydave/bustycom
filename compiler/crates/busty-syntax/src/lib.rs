@@ -8502,12 +8502,22 @@ impl BuiltinExpansion {
                     .macro_use
                     .as_ref()
                     .is_some_and(|(path, _)| self.module == *path);
-                let scope = match (&self.macro_use, imported) {
-                    (Some((_, scope)), true) => scope.clone(),
-                    _ => match self.context.clone() {
-                        Some(context) => context,
-                        None => MacroScope { modules: self.module_path(), seq: self.position },
-                    },
+                // `#[macro_export]` puts the macro in the crate root's macro
+                // namespace: `crate::name!` reaches it and a bare `name!()` reaches
+                // it from any module written after the definition — the textual
+                // bound `visible_in` already carries in `seq`. A crate-root scope
+                // (`modules` empty) is visible to every caller under `starts_with`.
+                let exported = item.attrs.has("macro_export");
+                let scope = if exported {
+                    MacroScope { modules: std::sync::Arc::new(Vec::new()), seq: self.position }
+                } else {
+                    match (&self.macro_use, imported) {
+                        (Some((_, scope)), true) => scope.clone(),
+                        _ => match self.context.clone() {
+                            Some(context) => context,
+                            None => MacroScope { modules: self.module_path(), seq: self.position },
+                        },
+                    }
                 };
                 self.definition_scopes.push(scope);
                 self.definition_imported.push(imported);
