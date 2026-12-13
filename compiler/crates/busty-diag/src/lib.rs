@@ -303,6 +303,9 @@ impl Code {
     pub const IMPL_NOT_UNSAFE: Code = Code("E0199");
     /// An `impl` that writes a method its trait does not declare.
     pub const METHOD_NOT_MEMBER: Code = Code("E0407");
+    /// A method whose parameter list is not the trait's, by count: rustc's
+    /// "method `a` has 2 parameters but the declaration in trait `T::a` has 1".
+    pub const METHOD_PARAM_COUNT: Code = Code("E0050");
     /// An `impl` that binds a `type` item its trait does not declare.
     pub const ASSOC_TYPE_NOT_MEMBER: Code = Code("E0437");
     /// An `impl` that defines a `const` item its trait does not declare.
@@ -313,6 +316,10 @@ impl Code {
     pub const IMPLEMENTED_METHOD_TYPE: Code = Code("E0053");
     /// One associated constant declared twice in one `impl` block.
     pub const DUPLICATE_ASSOC_CONST: Code = Code("E0201");
+    /// Two members of one `impl` block sharing a name across item kinds — `type A`
+    /// beside `fn A`, or a `const` beside a `type`. rustc's E0201, the code its
+    /// duplicate-definitions family carries.
+    pub const DUPLICATE_MEMBER: Code = Code("E0201");
     /// A `Self::A` or `T::A` naming an associated type that no trait in the self
     /// type's bounds declares.
     pub const ASSOC_TYPE_NOT_FOUND: Code = Code("E0220");
