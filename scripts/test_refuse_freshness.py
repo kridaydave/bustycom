@@ -176,5 +176,34 @@ class Verdict(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+class TheLabelMeansOneThing(unittest.TestCase):
+    """`heavy` buys the whole ladder *and* the deeper bar sweep, or it means nothing.
+
+    It reached both until the ladder was narrowed for pull requests and only the
+    four bar variables kept it (found in #465's review, BUST-271): a label that
+    starts a run and changes one of the two things it names is a label whose
+    meaning has to be re-derived from the YAML by whoever reads it next.
+    """
+
+    WORKFLOW = os.path.join(freshness.ROOT, ".github", "workflows", "busty.yml")
+
+    def setUp(self):
+        with open(self.WORKFLOW) as handle:
+            self.text = handle.read()
+
+    def test_the_tier_sweep_asks_for_the_whole_ladder_under_heavy(self):
+        # `HEAD_TIERS` is the bar sweep's variable, not the ladder's: anchored so the
+        # test cannot pass on the bar sweep's `heavy` while the ladder lost it.
+        self.assertRegex(self.text, r"(?<![_A-Z])TIERS: \$\{\{[^}\n]*labels\.\*\.name, 'heavy'[^}\n]*'10k'")
+
+    def test_the_bar_sweep_keeps_its_four_variables(self):
+        for name in ("HEAD_TIERS", "PORTABLE_RUNGS", "REPS", "WARMUP"):
+            self.assertRegex(self.text, r"%s: \$\{\{[^}]*'heavy'" % name)
+
+    def test_the_label_starts_a_run(self):
+        self.assertIn("labeled", self.text)
+        self.assertIn("unlabeled", self.text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,9 +4,12 @@ on:
   push:
     branches: [master]
   pull_request:
-    # `labeled` and `unlabeled` are the point: the memory job reads the `heavy`
-    # label, and without these types a label added to an already-pushed head
-    # started no run at all — the full ladder was reachable by dispatch only.
+    # `labeled` and `unlabeled` are the point: `heavy` is the one label that buys a
+    # runner's worth of measurement, and without these types a label added to an
+    # already-pushed head started no run at all. It means one thing, in both places
+    # that read it: the whole memory ladder (`TIERS`, below) and a deeper bar sweep
+    # (`HEAD_TIERS`, `PORTABLE_RUNGS`, `REPS`, `WARMUP`). A label that reached only
+    # one of them would buy a full ladder the sweep did not measure, or the reverse.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
     # The merge queue's event: a queued entry is checked on a synthesized
@@ -1272,10 +1275,11 @@ jobs:
       # permissions replaces the whole set rather than adding to it.
       actions: read
     env:
-      # A pull request measures `tier:10k` and nothing above it; the nightly
-      # schedule and a dispatch climb every rung. The bar is judged on
-      # `bin:hello`, the portable rungs, `tier:10k` and `bin:workload`, so no
-      # merge is blocked by a rung a branch did not climb.
+      # A pull request measures `tier:10k` and nothing above it unless it carries
+      # `heavy`, which asks for the whole ladder; the nightly schedule and a
+      # dispatch climb every rung. The bar is judged on `bin:hello`, the portable
+      # rungs, `tier:10k` and `bin:workload`, so no merge is blocked by a rung a
+      # branch did not climb.
       #
       # A push measures nothing here: this job does not run on one (see `if`), so
       # master's row comes from the nightly schedule, which holds a concurrency
@@ -1290,8 +1294,10 @@ jobs:
       # A merge-queue entry is the third case, and it takes the pull request's
       # ladder: `memory` is a required check, so the queue cannot be served without
       # it, and an empty `TIERS` here would put the 11-30 minute nightly climb in
-      # front of every batch instead of the two rungs a merge is judged on.
-      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '10k' || '') }}
+      # front of every batch instead of the two rungs a merge is judged on. A queue
+      # entry carries no labels either, so `heavy` cannot apply to it -- the label
+      # names a person's decision about one pull request, not a batch's.
+      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy'))) && '10k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
