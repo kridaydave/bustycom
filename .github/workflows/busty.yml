@@ -1426,30 +1426,55 @@ jobs:
         # why the bar can be enforced on every pull request rather than read by hand.
         #
         # The exit codes are read apart, deliberately. 2 is the bar violated, and red.
-        # 3 (nothing priced) and 4 (no compiler) are a *measurement that did not
-        # happen* -- a refusal, a rung this check cannot enumerate, a missing build --
-        # and they are reported as skipped-not-passed with a warning, because a flake
-        # in this lane must not read as a 10x violation. Any other code is this job's
-        # own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
+        # 3 (nothing priced), 4 (no compiler) and 5 (a reading straddles the bar and the
+        # base pair did not run) are a *measurement that did not happen* -- a refusal, a
+        # rung this check cannot enumerate, a missing build -- and they are reported as
+        # skipped-not-passed with a warning, because a flake in this lane must not read
+        # as a 10x violation. Any other code is this job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
         # peaks'), so a red bar can be read without re-running anything.
         #
         # What a violation prints is the whole enforcement: the rung, the own ratio
-        # with both arms' medians, the whole-tree ratio with both, the rep count, and
-        # the sentence saying which basis it judged. It also names the rungs this
-        # check cannot price (`bench/app`, `bench/mid` -- entry points that need their
-        # libraries built, covered by `cargo_plumbing`), so the coverage gap is in the
-        # log instead of being inferred from an absent row.
+        # with both arms' medians and the spread it was read over, the whole-tree
+        # ratio with both, the rep count, and the sentence saying which basis it
+        # judged. It also names the rungs this check cannot price (`bench/app`,
+        # `bench/mid` -- entry points that need their libraries built, covered by
+        # `cargo_plumbing`), so the coverage gap is in the log instead of being
+        # inferred from an absent row.
+        #
+        # `--against` is the base tree's compiler. The bar is absolute and stays
+        # absolute -- a rung under it on **every** rep still fails -- but an absolute
+        # ratio carries the host: on 12-13 Dec the same tree read 9.96x and 9.92x on
+        # two runners whose own interleaved A/Bs said its memory had not moved, and a
+        # 3-rep median at a 10.00 threshold cannot tell that from a shortfall. So a
+        # reading whose observed range crosses the bar is answered with the question a
+        # change controls: paired, interleaved, this tree against its base on this
+        # host. The base build is a minute of the same cargo cache this job already
+        # warms, and the A/B itself is the cheap arm (about a second per rung here;
+        # only straddling rungs are measured).
         run: |
           set +e
           mkdir -p memory/bar
-          ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" \
+          base="$RUNNER_TEMP/base-compiler"
+          # The checkout a pull request gets is depth 1 and may carry no `origin/master`
+          # at all; the pair is worth a single shallow fetch of the base branch.
+          git fetch --depth=1 -q origin master 2>>memory/bar/base.txt
+          if git worktree add --detach -q "$base/tree" origin/master 2>>memory/bar/base.txt; then
+            (cd "$base/tree/compiler" && cargo build --release -p busty-driver --bin bustc \
+              && cp target/release/bustc "$base/bustc") >>memory/bar/base.txt 2>&1 \
+              || echo "::warning::no base compiler was built, so a straddling reading cannot be paired; see memory/bar/base.txt"
+          else
+            echo "::warning::no base worktree was made, so a straddling reading cannot be paired; see memory/bar/base.txt"
+          fi
+          against=""
+          [ -x "$base/bustc" ] && against="--against $base/bustc"
+          ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" $against \
             --out memory/bar --text 2>&1 | tee memory/bar/report.txt
           code=${PIPESTATUS[0]}
           echo "check_bar exit: $code"
           case "$code" in
             0) echo "::notice::the 10x bar holds on every priced rung; see memory/bar/report.txt" ;;
             2) echo "::error::the 10x bar is violated; see memory/bar/report.txt" ; exit 2 ;;
-            3|4) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
+            3|4|5) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 
