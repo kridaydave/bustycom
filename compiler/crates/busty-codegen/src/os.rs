@@ -104,7 +104,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         // words, the way it builds the checked sibling's payload.
         Intrinsic::StrFromUtf8Unchecked => &[],
         Intrinsic::EnvVar => &["getenv", "strlen"],
-        Intrinsic::EnvVarOs => &["getenv", "strlen"],
+        Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
         Intrinsic::ArgsOs => &["malloc", "strlen"],
         Intrinsic::SplitNext | Intrinsic::SplitPredNext => &[],
         Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp"],
@@ -764,8 +764,13 @@ pub fn emit(
         Intrinsic::EnvVarOs => {
             // `env::var_os` answers rustc's `Option<OsString>`: the variable's
             // bytes as an `OsString` — a `String` of them — or the empty option
-            // when it is not set. Nothing is copied, so the answer points into the
-            // environment, which outlives every program that asks.
+            // when it is not set.
+            //
+            // The bytes are copied. rustc's `var_os` hands back an `OsString` it
+            // owns, and this build's `OsString` is a `String`: a header pointing
+            // into the environment would have the value's own release call `free`
+            // on the process's storage, which is an invalid free the first time a
+            // drop reached it.
             let Ty::Option { .. } = dest_ty else {
                 return Err(format!("`env::var_os` into a `{}`", dest_ty.name()));
             };
@@ -785,13 +790,18 @@ pub fn emit(
             let (set_bb, join) = (temps.label(), temps.label());
             ir.push_str(&format!("  br i1 %{missing}, label %{join}, label %{set_bb}\n"));
             ir.push_str(&format!("{set_bb}:\n"));
+            // The copy is made here and not before the branch: a variable that is
+            // not set answers `None`, and a buffer allocated for it would be the
+            // one byte per miss that a program polling an optional variable leaks
+            // forever.
+            let owned = copy_cstr(ir, temps, &format!("%{start}"), &format!("%{length}"));
             // The tag, then the payload at the offset its alignment puts it at: one
             // byte for the tag, then the eight-byte boundary a `String`'s first
             // word needs. `size_of` and LLVM's own layout agree on that offset.
             ir.push_str(&format!("  store i1 1, ptr %l{}\n", dest.0));
             let payload = temps.next();
             ir.push_str(&format!("  %{payload} = getelementptr i8, ptr %l{}, i64 8\n", dest.0));
-            ir.push_str(&format!("  store ptr %{start}, ptr %{payload}\n"));
+            ir.push_str(&format!("  store ptr {owned}, ptr %{payload}\n"));
             let len_at = temps.next();
             ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr %{payload}, i64 8\n"));
             ir.push_str(&format!("  store i64 %{length}, ptr %{len_at}\n"));
