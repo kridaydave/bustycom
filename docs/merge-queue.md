@@ -6,7 +6,7 @@ makes most of them `mergeable_state: dirty`, and each rebase pays a full re-gate
 2 succeeded**, one push run every 6.9 minutes, each landing killing the previous landing's
 run before it measured anything. One pull-request-shaped gate is about **1,900
 runner-seconds (~32 runner-minutes)** — `build` 50 s, `selftest` 385 s, `memory` 400 s in
-parallel, `distance` 70 s, `in-process` ~400 s, `memory-comment` 72 s — so the 16 rebase
+parallel, `distance` 70 s, `in-process` ~400 s (two arms, one job) — so the 16 rebase
 events the `derived-artifacts` census found across 9 landings in 8.5 hours were roughly
 **8.5 runner-hours of pure re-gating** on a four-lane pool that is the throughput ceiling.
 
@@ -27,7 +27,7 @@ merge is gated on:
 | `memory` | yes — **required check**, at the pull request's `10k` rung |
 | `compat`, `codegen`, `benchmark`, `coverage` | no — push-only measurement lanes |
 | `distance` | no — advisory; the push run re-measures the landed tree |
-| `in-process`, `memory-comment` | no — `pull_request`-only, as before |
+| `in-process` | no — `pull_request`-only, as before |
 | `memory-ladder-row` | no — `push`-only, as before |
 
 `memory` cannot be dropped from an entry: branch protection requires it by name, so a queue

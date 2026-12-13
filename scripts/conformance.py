@@ -2521,6 +2521,7 @@ def main(argv=None):
                                       "corpus in one process, because the record it commits is the record of one "
                                       "run"], text=args.text)
             artifact = (union_of(union, args.corpus) if union
+                        else measure(args.corpus, args.bustc) if shard is None
                         else measure(args.corpus, args.bustc, shard=shard))
             # The floor a branch is held to is master's: a branch that re-states a
             # rung has invented a bound it did not measure, and one that falls behind

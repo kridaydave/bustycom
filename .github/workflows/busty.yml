@@ -353,9 +353,13 @@ jobs:
     # this process, once through one persistent `busty-asm` helper. The default
     # (subprocess) build is unchanged and its own bar stays `selftest`.
     #
-    # Two arms, one matrix: they are independent runs of the same corpus, so as two
-    # jobs the wall is one run rather than two, and this is the longest check a pull
-    # request has.
+    # Two arms in ONE job, as two processes: they are independent runs of the same
+    # corpus, so two processes cost one runner slot and one wall — and a runner slot
+    # is the scarce thing here. As a two-arm matrix this was two jobs of a run that
+    # already asks for six, against an account whose quota is what the queue is made
+    # of (`memory-comment` is folded into `memory` for the same reason). The arms still
+    # write one record each, because the verdict step refuses to read one arm's
+    # numbers as the other's.
     #
     # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder,
     # and `memory` is the only job that reads a label. With `cancel-in-progress` a
@@ -368,13 +372,10 @@ jobs:
     runs-on: ubuntu-24.04
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # `direct` is the in-process assembler, no helper involved; `helper` is the
-        # same backend with LLVM in one long-lived child process.
-        arm: [direct, helper]
-    name: in-process (${{ matrix.arm }})
+    # `direct` is the in-process assembler, no helper involved; `helper` is the same
+    # backend with LLVM in one long-lived child process. Both run below, at once.
+    env:
+      ARMS: direct helper
     steps:
       # Full history, for the same reason `selftest` asks for it: the verdict step
       # reads master's floor and scoreboard out of git (`git show origin/master:…`)
@@ -531,7 +532,7 @@ jobs:
             exit 1
           fi
 
-      - name: Assemble the conformance corpus with the LLVM backend
+      - name: Assemble the conformance corpus with the LLVM backend, both arms at once
         # The `llvm` feature belongs to `LlvmBackend`, which the default build does
         # not select, so `BUSTY_BACKEND=llvm` is what makes this record a verdict on
         # the second backend instead of a second copy of the native backend's.
@@ -546,34 +547,64 @@ jobs:
         # again and produce the same numbers, and nothing in the two files would say
         # so. One spawn per compiled crate is the shape — the helper is per build,
         # not per module — so the count must be positive.
+        #
+        # Both arms in this one job, as two processes: they are independent runs of
+        # the same corpus and neither reads the other's record, so the wall is one
+        # arm and the slot is one slot. Each arm's stderr goes to its own log, so a
+        # failure names the arm it happened in.
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
           BUSTY_BACKEND: llvm
-          ARM: ${{ matrix.arm }}
           BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
         run: |
-          set -euo pipefail
-          record="llvm-$ARM-run.json"
-          if [ "$ARM" = "helper" ]; then
-            spawns="$RUNNER_TEMP/busty-asm-spawns"
-            : > "$spawns"
-            wrapper="$RUNNER_TEMP/busty-asm-recording"
-            printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
-            chmod +x "$wrapper"
-            BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
-              ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
-            n=$(wc -l < "$spawns")
+          set -uo pipefail
+          running=""
+          for arm in $ARMS; do
+            record="llvm-$arm-run.json"
+            if [ "$arm" = "helper" ]; then
+              spawns="$RUNNER_TEMP/busty-asm-spawns"
+              : > "$spawns"
+              wrapper="$RUNNER_TEMP/busty-asm-recording"
+              printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
+              chmod +x "$wrapper"
+              ( BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
+                  ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record" ) \
+                2> "llvm-$arm.log" &
+            else
+              ( ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record" ) \
+                2> "llvm-$arm.log" &
+            fi
+            echo "arm $arm: started, pid $!"
+            running="$running $!:${arm}"
+          done
+          code=0
+          for pair in $running; do
+            pid="${pair%%:*}"; arm="${pair##*:}"
+            if wait "$pid"; then
+              echo "arm $arm: the record is llvm-$arm-run.json"
+            else
+              echo "::error::the $arm arm failed; see llvm-$arm.log"
+              code=1
+            fi
+          done
+          for arm in $ARMS; do
+            if [ -s "llvm-$arm.log" ]; then
+              echo "===== llvm-$arm.log"
+              tail -n 20 "llvm-$arm.log"
+            fi
+          done
+          if [ "$code" -eq 0 ]; then
+            n=$(wc -l < "$RUNNER_TEMP/busty-asm-spawns")
             echo "the helper was started $n time(s); one per compiled crate"
             if [ "$n" -lt 1 ]; then
-              echo "::error::the helper was never started: this record is the in-process path, not the helper's"
-              exit 1
+              echo "::error::the helper was never started: that record is the in-process path, not the helper's"
+              code=1
             fi
-          else
-            ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
           fi
+          exit "$code"
 
-      - name: Hold the record to the LLVM arm's two bars
+      - name: Hold each arm's record to the LLVM arm's two bars
         # `--run` is a recording and not a verdict: it exits 0 on a failing case, so
         # a step that only ran the corpus would go green on a broken one. The bars
         # are `scripts/llvm_arm_verdicts.py`'s, and they are two clauses, both keyed
@@ -587,7 +618,10 @@ jobs:
         shell: bash
         run: |
           python3 scripts/llvm_arm_verdicts.py --mutate
-          python3 scripts/llvm_arm_verdicts.py "llvm-${{ matrix.arm }}-run.json"
+          for arm in $ARMS; do
+            echo "===== $arm"
+            python3 scripts/llvm_arm_verdicts.py "llvm-$arm-run.json"
+          done
 
       - name: Record the verdicts case by case beside master's native record
         # A verdict that exists only as a line in a log that is gone in an hour is
@@ -598,8 +632,9 @@ jobs:
         # head, so a case this branch adds has no native row to sit beside yet.
         shell: bash
         run: |
-          python3 - "llvm-${{ matrix.arm }}-run.json" conformance/scoreboard.json \
-            "verdicts-${{ matrix.arm }}.md" "${{ matrix.arm }}" <<'PY'
+          for arm in $ARMS; do
+            python3 - "llvm-$arm-run.json" conformance/scoreboard.json \
+              "verdicts-$arm.md" "$arm" <<'PY'
           import json, sys
 
           record, reference_path, out_path, arm = sys.argv[1:5]
@@ -656,6 +691,7 @@ jobs:
           open(out_path, "w", encoding="utf-8").write(text)
           print(text)
           PY
+          done
 
       - name: Keep both records and the report
         # The rows, not only the totals: a reviewer checks a verdict against the
@@ -665,10 +701,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: busty-llvm-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-llvm-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            llvm-${{ matrix.arm }}-run.json
-            verdicts-${{ matrix.arm }}.md
+            llvm-*-run.json
+            verdicts-*.md
           if-no-files-found: warn
 
   selftest:
@@ -1155,9 +1191,9 @@ jobs:
     # shape split takes four fixtures at 5k and 10k, which are not ladder rungs;
     # `phase_peak` takes three shapes at 5k; `ast_arena` takes 2k and 10k;
     # `ast_census` takes four shapes at 5k; the tier sweep takes `tiers`;
-    # `real-source` takes the pinned crates; and the store is measured at three rungs
-    # of its own. `memory-comment` measures `bin:hello` and `bin:workload`, which
-    # nothing here measures.
+    # `real-source` takes the pinned crates; the store is measured at three rungs of
+    # its own; and on a pull request `bin:hello` and `bin:workload` are measured once
+    # for the link-path row, which nothing else measures.
     #
     # Not on a push. A landing used to queue this job and lose it: landings arrive
     # every 2-3 minutes, the job needs about 5.5, and `cancel-in-progress`
@@ -1192,6 +1228,10 @@ jobs:
     # ladder on master needs a memory ceiling the box does not have either.
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # The link-path row is posted on the pull request from this job now.
+      pull-requests: write
     env:
       # A pull request measures `tier:10k` and nothing above it; the nightly
       # schedule and a dispatch climb every rung. The bar is judged on
@@ -1451,6 +1491,98 @@ jobs:
             3|4|5) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
+
+      # The link-path row, under the pull request it measured. Kriday asked for
+      # `bustc` against `rustc` at every PR with the numbers in a comment, and the
+      # constraints that shape it are that it must not slow the pipeline and must
+      # never hold a merge. It is a step of THIS job now, not a job of its own: a
+      # comment poster that needs a runner per pull request is a job for no reason
+      # when the measurement job already holds the binaries and the slot, and the
+      # account's concurrent-runner quota is what the queue is made of.
+      #
+      # ONE rung: `hello`, compiled as `--crate-type bin`. It is the measurement
+      # nothing else makes -- and the only rung here whose peak carries a child, the
+      # system linker `cc` both arms spawn -- so it is the one that shows the link
+      # path. The lib rung is NOT repeated here: the ladder above runs `head_to_head`
+      # on the tier and portable rungs every pull request, and a second sweep of the
+      # same rung would be the same number measured twice, in a different process.
+      #
+      # Both this step and the posting step carry `continue-on-error`: a busy host, a
+      # refusal from `bustc` or a harness that died posts "could not measure" with
+      # the reason rather than a zero, and a 403 on a fork PR's read-only token costs
+      # an annotation, not a red check. The comment is one comment --
+      # `scripts/pr_memory_comment.py` finds the body it wrote by a hidden marker and
+      # PATCHes it, so ten pushes leave one comment.
+      #
+      # The binary is the release build, because the row is a claim about the
+      # compiler a reader will run: a debug `bustc` keeps 9 MB more of its own text
+      # resident (15.2 MB against 6.2 MB on `hello`), so the row said 4.78x where the
+      # compiler ships at 7.49x. The manifest this job verified above names the one
+      # it measured.
+      - name: Measure the link path, bustc against rustc
+        if: github.event_name == 'pull_request'
+        # Five reps of each entry point in `bench/`: a three-line program and the
+        # workload crate. Both sweeps are seconds, and a bin peak moves between
+        # reps, so the extra pair buys a tighter floor than the three a tier rung
+        # would take. The workload row is why the loop exists: `hello` alone prices
+        # the link path on a body whose codegen is three lines, and a round trip or
+        # a builder can be invisible there.
+        #
+        # The exit code is kept, not felt: the comment renders from the artifact
+        # when there is one and from this code when there is not, so a harness that
+        # fell over arrives at the PR as "could not measure" with its reason.
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p memory/pr-head-to-head
+          set +e
+          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' \
+            --bustc "$PWD/compiler/target/release/bustc" \
+            --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
+            --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
+          code=$?
+          echo "$code" > memory/pr-head-to-head/exit-code
+          exit "$code"
+
+      - name: Post the row on this pull request, updating the one already there
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
+        run: |
+          reason=""
+          if [ ! -s memory/pr-head-to-head/head-to-head.json ]; then
+            code="$(cat memory/pr-head-to-head/exit-code 2>/dev/null || echo '?')"
+            reason="the harness exited $code and wrote no artifact; last lines: $(tail -n 3 memory/pr-head-to-head/measure.txt 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+          fi
+          set +e
+          ./scripts/pr_memory_comment.py \
+            --artifact memory/pr-head-to-head/head-to-head.json \
+            --reason "$reason" \
+            --sha "$HEAD_SHA" \
+            --run-url "$RUN_URL" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "::error::the measurement row could not be posted on the pull request (exit $code); the run above is still green because this check is informational"
+          fi
+          exit 0
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # On a `pull_request` event `GITHUB_SHA` is the merge commit of the head
+          # into base, so a comment that named it sent a reader to a checkout they
+          # cannot fetch while the row was measured on the head. Same expression the
+          # `macro_host_cost` step uses.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Keep the measurement
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-pr-memory-${{ github.run_id }}
+          overwrite: true
+          path: memory/pr-head-to-head/
+          retention-days: 30
 
       - name: Read the arenas at each boundary the pipeline has
         # The shape study above says which input dimension carries the slope; this
@@ -2002,145 +2134,6 @@ jobs:
             distance-run.json
             distance.txt
           retention-days: 90
-
-  memory-comment:
-    # The link-path row, under the pull request it measured. Kriday asked for
-    # `bustc` against `rustc` at every PR with the numbers in a comment, and the
-    # constraints that shape this job are that it must not slow the pipeline and
-    # must never hold a merge.
-    #
-    # ONE rung: `hello`, compiled as `--crate-type bin`. It is the measurement
-    # nothing else makes -- and the only rung here whose peak carries a child, the
-    # system linker `cc` both arms spawn -- so it is the one that shows the link
-    # path. The lib rung is NOT repeated here: `memory` already runs
-    # `scripts/head_to_head.py --tiers 10k` on every pull request (one rep), and a
-    # second sweep of the same tier would be the same number measured twice, on a
-    # different host, in a different job. The comment says so in words instead of
-    # quietly omitting it.
-    #
-    # It takes the run's build now, and it is not a job anything waits on: the row
-    # is a comment, and the handoff's `release/bustc` is the same shipped profile
-    # this job used to compile itself (41 s of wall on run 49096163498, which is a
-    # handoff download plus a manifest check). The sweep is five compiles of a
-    # three-line program, a couple of seconds.
-    #
-    # Not holding a merge cannot be said in YAML on this repository: a private repo
-    # on the free plan has no required-check list (see `memory`'s tier step), so no
-    # job here can block one. What it can guarantee is that this job is never the
-    # reason a run reads red for its own subject matter -- a busy host, a refusal
-    # from `bustc`, a harness that died. Both the measuring step and the posting
-    # step carry `continue-on-error`, and the comment says "could not measure" with
-    # the reason rather than showing a zero; a 403 on a fork PR's read-only token
-    # therefore costs an annotation, not a red check.
-    #
-    # The comment is one comment. `scripts/pr_memory_comment.py` finds the body it
-    # wrote by a hidden marker and PATCHes it, so ten pushes leave one comment.
-    #
-    # The build is deliberately NOT `continue-on-error`: a branch that does not
-    # compile gets a red check and no comment, because a broken build is a red check
-    # rather than a missing measurement. Only the measuring and the posting steps
-    # below are allowed to fail without a verdict.
-    #
-    # **The binary is a release build, because the row is a claim about the compiler
-    # a reader will run.** It measured a debug `bustc` until #311, and a debug build
-    # keeps 9 MB more of its own text resident than a release one (15.2 MB against
-    # 6.2 MB on `hello`), so the row said 4.78x where the compiler ships at 7.49x.
-    # The label `profile debug` beside it did not fix a number answering a different
-    # question. `memory` still publishes both profiles for the tier rungs, and every
-    # comment written before this change stays as it was written; this job starts
-    # fresh rows on the release binary from here on.
-    if: github.event_name == 'pull_request'
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/rust-env
-        with:
-          # No compiler workspace: this job compiles no part of the compiler, so it
-          # has no `target/` to cache and no cache entry another job could restore a
-          # test-binary-shaped tree from.
-          shared-key: pr-memory
-          cache-targets: "false"
-          ir-assembler: false
-
-      - name: Take the compiler this row measures
-        # `--release` because the row is about the compiler someone runs: `fat` LTO
-        # and one codegen unit are the profile that ships. The step prints the
-        # binary's sha256 from the manifest and the composite refuses a binary whose
-        # sources are not this checkout's, so the row a reader sees on the pull
-        # request names a binary this run built from this head.
-        uses: ./.github/actions/take-build
-        with:
-          binaries: release/bustc
-
-      - name: Measure the link path, bustc against rustc
-        # Five reps of each entry point in `bench/`: a three-line program and the
-        # workload crate. Both sweeps are seconds, and a bin peak moves between
-        # reps, so the extra pair buys a tighter floor than the three a tier rung
-        # would take. The workload row is why the loop exists: `hello` alone prices
-        # the link path on a body whose codegen is three lines, and a round trip or
-        # a builder can be invisible there.
-        #
-        # The exit code is kept, not felt: the comment renders from the artifact
-        # when there is one and from this code when there is not, so a harness that
-        # fell over arrives at the PR as "could not measure" with its reason.
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          mkdir -p memory/pr-head-to-head
-          set +e
-          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' \
-            --bustc "$PWD/compiler/target/release/bustc" \
-            --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
-            --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
-          code=$?
-          echo "$code" > memory/pr-head-to-head/exit-code
-          exit "$code"
-
-      - name: Post the row on this pull request, updating the one already there
-        continue-on-error: true
-        shell: bash
-        run: |
-          reason=""
-          if [ ! -s memory/pr-head-to-head/head-to-head.json ]; then
-            code="$(cat memory/pr-head-to-head/exit-code 2>/dev/null || echo '?')"
-            reason="the harness exited $code and wrote no artifact; last lines: $(tail -n 3 memory/pr-head-to-head/measure.txt 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
-          fi
-          set +e
-          ./scripts/pr_memory_comment.py \
-            --artifact memory/pr-head-to-head/head-to-head.json \
-            --reason "$reason" \
-            --sha "$HEAD_SHA" \
-            --run-url "$RUN_URL" \
-            --summary "$GITHUB_STEP_SUMMARY"
-          code=$?
-          if [ "$code" -ne 0 ]; then
-            echo "::error::the measurement row could not be posted on the pull request (exit $code); the run above is still green because this check is informational"
-          fi
-          exit 0
-        env:
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          # On a `pull_request` event `GITHUB_SHA` is the merge commit of the head
-          # into base, so a comment that named it sent a reader to a checkout they
-          # cannot fetch while the row was measured on the head. Same expression the
-          # `macro_host_cost` step uses.
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: Keep the measurement
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: busty-pr-memory-${{ github.run_id }}
-          overwrite: true
-          path: memory/pr-head-to-head/
-          retention-days: 30
 
   memory-ladder-row:
     # A landing publishes no ratio, and says so where a reader of the run looks

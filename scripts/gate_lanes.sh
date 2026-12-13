@@ -16,7 +16,7 @@ set -u
 # How many shards the corpus is measured in. The corpus is the lane's long pole
 # (306 s of a 328 s lane step at 882 cases), the runner has four cores, and this
 # job is a queue slot that is already paid for: N processes here cost one slot,
-# where N jobs cost N. Measured both ways — see reports/ci-wall.md.
+# where N jobs cost N. The per-shard walls this was chosen from are in the PR body.
 shards=${BUSTY_CONFORMANCE_SHARDS:-3}
 
 harness() {

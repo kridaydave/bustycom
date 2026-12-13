@@ -983,8 +983,11 @@ class BuildFreshnessTest(unittest.TestCase):
     `build` restores `compiler/target` from a cache keyed on the lockfile and not on the
     source, so it can hand every downstream lane a `bustc` cargo restored rather than
     produced. The check is the shape of that: a source newer than the binary means the
-    compile did not make it. The other half — a lane's conclusion is about the merge ref
-    it started on — is in `docs/derived-artifacts.md`, and no check can close it.
+    compile did not make it — and now that the binary travels to lanes that did not
+    compile it, the same step writes the manifest those lanes verify, so the tree the
+    check refuses is the tree the manifest would have described. The other half — a
+    lane's conclusion is about the merge ref it started on — is in
+    `docs/derived-artifacts.md`, and no check can close it.
     """
 
     def run_check(self, tree):
@@ -998,12 +1001,24 @@ class BuildFreshnessTest(unittest.TestCase):
         return subprocess.run(["bash", "-e", "-c", body], cwd=tree, capture_output=True, text=True)
 
     def tree(self, source_age, binary_age, generated_age=None):
+        """A checkout the step can run in: sources, both binaries, and a HEAD.
+
+        `scripts/build_manifest.py` records the commit the build was made from, so the
+        tree has to be one — a manifest naming no HEAD is refused rather than written
+        with an empty field.
+        """
         root = tempfile.mkdtemp(prefix="build-freshness-")
         os.makedirs(os.path.join(root, "compiler", "crates", "busty-driver", "src"))
         os.makedirs(os.path.join(root, "compiler", "target", "debug"))
+        os.makedirs(os.path.join(root, "compiler", "target", "release"))
+        os.makedirs(os.path.join(root, "scripts"))
+        shutil.copy(os.path.join(ROOT, "scripts", "build_manifest.py"),
+                    os.path.join(root, "scripts", "build_manifest.py"))
         source = os.path.join(root, "compiler", "crates", "busty-driver", "src", "lib.rs")
-        binary = os.path.join(root, "compiler", "target", "debug", "bustc")
-        for path, age in ((source, source_age), (binary, binary_age)):
+        pairs = [(source, source_age),
+                 (os.path.join(root, "compiler", "target", "debug", "bustc"), binary_age),
+                 (os.path.join(root, "compiler", "target", "release", "bustc"), binary_age)]
+        for path, age in pairs:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("")
             os.utime(path, (age, age))
@@ -1014,6 +1029,11 @@ class BuildFreshnessTest(unittest.TestCase):
             with open(generated, "w", encoding="utf-8") as f:
                 f.write("")
             os.utime(generated, (generated_age, generated_age))
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "the tree this build was made from"],
+                       cwd=root, check=True)
         return root
 
     def test_a_binary_the_checkout_is_newer_than_fails_the_job_by_name(self):
@@ -1021,8 +1041,12 @@ class BuildFreshnessTest(unittest.TestCase):
         try:
             result = self.run_check(tree)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("src/lib.rs is newer than compiler/target/debug/bustc", result.stdout,
+            self.assertIn("is older than", result.stdout,
+                          "the job failed without saying the binary is older than a source")
+            self.assertIn("src/lib.rs", result.stdout,
                           "the job failed without naming the source that is newer than the binary")
+            self.assertIn("restore and not this checkout", result.stdout,
+                          "the refusal does not say what it means: a restored binary, not a build")
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
