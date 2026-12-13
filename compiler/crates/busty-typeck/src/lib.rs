@@ -17099,9 +17099,14 @@ self.is_place(base)
             Ty::Dyn { owned: true, .. } => true,
             Ty::Adt(def) => self.adt_owns_a_droppable(def),
             // A tuple owns whatever its elements own, released in declaration
-            // order — the same rule a struct's glue follows.
+            // order — the same rule a struct's glue follows. An element that owns
+            // a buffer is asked with `owns_a_read_value`: a `Vec` or a `String` is
+            // released by the runtime rather than by a glue this function knows,
+            // and asking the narrower question made `(Vec<u8>, i64)` look inert
+            // while `(Inner, i64)` — an element whose own field holds a buffer —
+            // did not.
             Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
-                Some(elements) => elements.iter().any(|element| self.owns_a_droppable(*element)),
+                Some(elements) => elements.iter().any(|element| self.owns_a_read_value(*element)),
                 None => false,
             },
             _ => false,
@@ -17156,6 +17161,12 @@ self.is_place(base)
     /// owned trait object's table, a counted handle's block, a map's — or when the
     /// glue would run a user `Drop::drop` that reads fields this cut took with it.
     fn cut_from_place(&self, ty: Ty) -> bool {
+        // Nothing to release is nothing to get wrong: a primitive element of a
+        // tuple or a plain field of a struct owns no allocation, so emptying it
+        // is harmless and must not veto the cut of the value that holds it.
+        if !self.owns_a_read_value(ty) {
+            return true;
+        }
         match self.representative(ty) {
             Ty::Vec { .. } | Ty::String | Ty::Option { .. } => true,
             Ty::Array { elem, len } => len == 0 || self.cut_from_place(elem.ty()),
