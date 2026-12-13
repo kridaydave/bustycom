@@ -79,10 +79,16 @@ jobs:
   preflight:
     # The worker going offline must read as a named failure, not as a queue that never
     # moves. It cannot be asked of the runners API — `/actions/runners` is 403 for this
-    # App — so it is asked of this run: a pull-request lane that is still `queued` after
-    # `WATCH_S` is a label nobody answered. The window is short on purpose; when the box
-    # is healthy this job exits in the tens of seconds, as soon as every lane has left
-    # the queue.
+    # App — so it is asked of this run's own lanes.
+    #
+    # What it can see: whether any lane the box owns has started. What it cannot see: the
+    # box's health directly. The box has one runner, so a lane waits behind the lane ahead
+    # of it for minutes at a time, and "still queued" on its own is not evidence of an
+    # offline worker. The first version asked the queue question instead of the start
+    # question and failed at 18:40Z while `memory` was 600 s into a step on the box — an
+    # alarm about a worker that was working. A watched lane that is running or finished
+    # is proof the label answered; only a run in which no watched lane has started is
+    # evidence of an absent box.
     #
     # It is a diagnostic and not a gate: it runs on hosted so it can speak while the
     # worker is mute, it names the label and the lanes in its failure, and it is not a
@@ -95,32 +101,56 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WATCH_S: '240'
+          WATCHED: build in-process memory refuse-freshness
         shell: bash
         run: |
           set -uo pipefail
+          # One query, split into what the box has answered and what waits behind it.
+          # `skipped` is not an answer, and neither is a lane that is still queued; a
+          # hosted lane is not this job's business at all.
+          classify() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" 2>/dev/null \
+              | jq -r --arg w "$WATCHED" '
+                  ($w|split(" ")) as $names
+                  | [.jobs[] | select(.name as $n | $names | index($n))] as $mine
+                  | ([$mine[]|select(.status=="queued")|.name]|join(","))
+                    + "|"
+                    + ([$mine[]|select(.status=="in_progress"
+                                      or (.status=="completed" and (.conclusion//"")!="skipped"))|.name]|join(","))' \
+                2>/dev/null || echo "unreadable|"
+          }
           started=$(date +%s)
           while :; do
-            still=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-              --jq '[.jobs[] | select(.status == "queued") | .name] | join(", ")' 2>/dev/null || echo "unreadable")
-            if [ -z "$still" ]; then
-              echo "every lane has left the queue after $(( $(date +%s) - started ))s: the worker answered"
+            report=$(classify)
+            queued=${report%%|*}
+            answered=${report##*|}
+            waited=$(( $(date +%s) - started ))
+            if [ "$queued" = "unreadable" ]; then
+              if [ "$waited" -ge "$WATCH_S" ]; then
+                echo "::error::the jobs API could not be read for run $GITHUB_RUN_ID after ${WATCH_S}s, so this job cannot say whether the worker answered. That is a token or API problem, not a verdict on the tree."
+                exit 1
+              fi
+              echo "${waited}s: the jobs API could not be read; asking again"
+            elif [ -z "$queued" ]; then
+              echo "every watched lane has left the queue after ${waited}s: the worker answered ($answered)"
               exit 0
-            fi
-            elapsed=$(( $(date +%s) - started ))
-            echo "${elapsed}s: still queued: $still"
-            if [ "$elapsed" -ge "$WATCH_S" ] && [ "$still" = "unreadable" ]; then
-              echo "::error::the jobs API could not be read for run $GITHUB_RUN_ID after ${WATCH_S}s, so this job cannot say whether the worker answered. That is a token or API problem, not a verdict on the tree."
-              exit 1
-            fi
-            if [ "$elapsed" -ge "$WATCH_S" ]; then
-              echo "::error::runner label 'poopmachine' answered nothing in ${WATCH_S}s, so these lanes have no runner: $still. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. Merges are blocked until it returns; nothing about this tree is at fault."
+            elif [ -n "$answered" ]; then
+              echo "${waited}s: the worker answered ($answered); still queued behind it: $queued"
+              if [ "$waited" -ge "$WATCH_S" ]; then
+                echo "the box is busy, not absent: $queued waits behind $answered on a one-runner machine. Not a failure of this job."
+                exit 0
+              fi
+            elif [ "$waited" -ge "$WATCH_S" ]; then
+              echo "::error::runner label 'poopmachine' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. Merges are blocked until it returns; nothing about this tree is at fault."
               {
                 echo "### runner label 'poopmachine' is not answering"
                 echo ""
-                echo "After ${WATCH_S}s these lanes were still queued with no runner assigned: **$still**."
+                echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
                 echo "That is the worker, not the change: check the box's runner service and that its labels are still self-hosted and poopmachine."
               } >> "$GITHUB_STEP_SUMMARY"
               exit 1
+            else
+              echo "${waited}s: no watched lane has started yet; queued: $queued"
             fi
             sleep 20
           done
@@ -873,7 +903,7 @@ jobs:
     # cancels this run and starts it again, so a pull request labelled mid-review
     # loses the verdict it had and pays for a second one.
     if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
     env:

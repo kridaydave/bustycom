@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(ROOT, "scripts", "check_derived.py")
@@ -1538,7 +1539,15 @@ class SelfHostedLaneTest(unittest.TestCase):
     absent, and does nothing when the box already answers.
     """
 
-    LANES = ("build", "in-process", "selftest", "memory", "refuse-freshness")
+    LANES = ("build", "in-process", "memory", "refuse-freshness")
+
+    # `selftest` came back to hosted after the first worker run, and the reason belongs in
+    # the workflow rather than in that run's history: it reads the allocator through
+    # valgrind, and the box has neither valgrind nor passwordless sudo to install one. It
+    # failed there with `::error::valgrind is not on this runner and it has no passwordless
+    # sudo to install it` — a named failure, and a lane that needs a root package is not a
+    # lane a laptop can host. It moves when the box has the tool.
+    HOSTED = ("selftest",)
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1568,6 +1577,26 @@ class SelfHostedLaneTest(unittest.TestCase):
                           "job the box's warm disk was meant for" % name)
             self.assertIn("github.event_name == 'pull_request'", selector,
                           "`%s` runs on the worker for events that are not pull requests" % name)
+
+    def test_the_lane_the_box_cannot_carry_stays_hosted(self):
+        """`selftest` reads the allocator through valgrind, and the box cannot install one.
+
+        It was on the worker for the first run and failed at that step, by name: `valgrind is
+        not on this runner and it has no passwordless sudo to install it`. The other four
+        lanes ran there — `memory` finished its row in 614 s — so the split is one lane, and
+        it is the lane whose gate cannot run on the box rather than a retreat from the box.
+        """
+        jobs = self.jobs()
+        for name in self.HOSTED:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            selector = self.value(jobs[name], "runs-on") or ""
+            self.assertEqual(selector, "ubuntu-24.04",
+                             "`%s` runs on the worker, where valgrind cannot be installed and "
+                             "its allocator check cannot run" % name)
+        self.assertNotIn("selftest", self.LANES)
+        self.assertIn("memory", self.LANES,
+                      "`memory` finished its row on the worker in 614 s; a lane that runs there "
+                      "is a hosted minute nobody has to queue for")
 
     def test_a_landing_and_the_nightly_stay_on_hosted(self):
         """A landing is two jobs and the worker is not in them: it is a pull-request lane."""
@@ -1616,6 +1645,90 @@ class SelfHostedLaneTest(unittest.TestCase):
                       "`preflight` decides in silence: the failure has to be readable beside the run")
         self.assertNotIn("preflight", ("selftest", "memory"),
                          "making `preflight` required would block every merge on a diagnostic")
+
+    def test_the_watchdog_is_silent_while_the_box_is_busy(self):
+        """A one-runner box answers one lane at a time; the rest queue behind it.
+
+        The first version asked "is every lane off the queue" and failed at 18:40Z, while
+        `memory` was 600 s into a step on the box: an offline-worker alarm about a worker
+        that was working. The question a watchdog can actually answer is "did anything
+        start", so this runs the step itself against three snapshots — busy, idle, offline —
+        with a stubbed clock, and reads its exit code.
+        """
+        jobs = self.jobs()
+        preflight = jobs["preflight"]
+        at = preflight.index("gh api")
+        self.assertIn("answered", preflight[at:],
+                      "`preflight` judges the box by whether every lane left the queue, which a "
+                      "one-runner box makes false whenever a lane waits behind another")
+        block = preflight[preflight.index("run: |") + len("run: |"):]
+        stop = re.search(r"(?m)^  [A-Za-z][\w-]*:$", block)
+        if stop:
+            block = block[:stop.start()]
+        script = textwrap.dedent("\n".join(
+            line for line in block.split("\n") if line.strip()))
+        snapshots = {
+            "busy": """{"jobs": [
+                {"name": "build", "status": "completed", "conclusion": "success"},
+                {"name": "in-process", "status": "in_progress", "conclusion": null},
+                {"name": "refuse-freshness", "status": "queued", "conclusion": null},
+                {"name": "memory", "status": "in_progress", "conclusion": null},
+                {"name": "selftest", "status": "queued", "conclusion": null}]}""",
+            "idle": """{"jobs": [
+                {"name": "build", "status": "completed", "conclusion": "success"},
+                {"name": "in-process", "status": "completed", "conclusion": "success"},
+                {"name": "memory", "status": "completed", "conclusion": "success"},
+                {"name": "refuse-freshness", "status": "completed", "conclusion": "success"},
+                {"name": "preflight", "status": "queued", "conclusion": null}]}""",
+            "offline": """{"jobs": [
+                {"name": "build", "status": "queued", "conclusion": null},
+                {"name": "in-process", "status": "queued", "conclusion": null},
+                {"name": "memory", "status": "queued", "conclusion": null},
+                {"name": "refuse-freshness", "status": "queued", "conclusion": null}]}""",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.mkdir(bindir)
+            jobs_json = os.path.join(tmp, "jobs.json")
+            clock = os.path.join(tmp, "clock")
+            with open(clock, "w", encoding="utf-8") as f:
+                f.write("0\n")
+            gh = os.path.join(bindir, "gh")
+            open(gh, "w").write(
+                "#!/bin/sh\n"
+                "cat \"$FAKE_JOBS\"\n")
+            for name, body in (("sleep", "#!/bin/sh\nexit 0\n"),
+                               ("date", "#!/bin/sh\nn=$(cat \"$FAKE_CLOCK\")\n"
+                                        "n=$((n + 60))\necho $n > \"$FAKE_CLOCK\"\necho $n\n")):
+                path = os.path.join(bindir, name)
+                open(path, "w").write(body)
+            for name in ("gh", "sleep", "date"):
+                os.chmod(os.path.join(bindir, name), 0o755)
+            env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": tmp,
+                   "FAKE_JOBS": jobs_json, "FAKE_CLOCK": clock, "WATCH_S": "240",
+                   "WATCHED": "build in-process memory refuse-freshness",
+                   "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1",
+                   "GITHUB_STEP_SUMMARY": os.devnull}
+            outcomes = {}
+            def write(path, body):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(body)
+            for name, body in snapshots.items():
+                write(jobs_json, body)
+                write(clock, "0\n")
+                done = subprocess.run(["bash", "-c", script], env=env,
+                                      capture_output=True, text=True, timeout=120)
+                outcomes[name] = (done.returncode, done.stdout + done.stderr)
+            self.assertEqual(outcomes["idle"][0], 0,
+                             "`preflight` fails a run whose lanes all finished: %s" % outcomes["idle"][1])
+            self.assertEqual(outcomes["busy"][0], 0,
+                             "`preflight` fails while the box is working through another lane: %s"
+                             % outcomes["busy"][1])
+            self.assertEqual(outcomes["offline"][0], 1,
+                             "`preflight` passes a run whose lanes were never picked up: %s"
+                             % outcomes["offline"][1])
+            self.assertIn("poopmachine", outcomes["offline"][1],
+                          "the offline failure does not name the label")
 
     def test_a_tool_the_box_may_lack_is_named_rather_than_apt_failing(self):
         """`selftest` installs valgrind for one test, and on a box without sudo that fails.
