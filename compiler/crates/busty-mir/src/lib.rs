@@ -123,6 +123,17 @@ pub enum Statement {
     /// Release a box's allocation without running the pointee's glue: the value
     /// was moved out of it (`let p = *b;`) and a new binding owns it.
     FreeBox(Place),
+    /// Empty the place's storage without running any glue. A field moved out of a
+    /// value leaves a slot that no longer owns what the parent's glue would free,
+    /// and zeroes are how a slot says so: a null buffer, a false tag, a null box.
+    /// The value itself is the copy that took it.
+    ///
+    /// What this buys is the **normal** path: the parent's glue runs at the end of
+    /// the scope over zeroes and releases nothing. The unwind path is not claimed
+    /// here — this build aborts on a panic (`panic=abort`) and `catch_unwind` is a
+    /// longjmp rather than a landing pad, so a frame-mate that unwinds through a cut
+    /// cannot be built in this compiler and cannot be observed either way.
+    Inert(Place),
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
     /// `v.extend(o)`: every element of `o` pushed onto `v` in order.
@@ -514,6 +525,7 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 // A drop or a box free names a place, and the glue it runs is a
                 // symbol codegen derives, not a callee this list carries.
                 | Statement::Drop(_)
+                | Statement::Inert(_)
                 | Statement::FreeBox(_) => Vec::new(),
             };
             for operand in operands {
@@ -1044,16 +1056,28 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
                     self.switch_to(some_bb);
                     self.append_lit(formatter, "Some(");
-                    let payload = self.temp(elem.ty());
+                    // An `OptRef` is `{ i1, ptr }`: its payload is the address of
+                    // the element, so the slot that receives it is a reference's
+                    // and the value printed is read through it. Storing the
+                    // address into an element-sized slot sized the *read* by the
+                    // element, so `{:?}` of an `Option<&u8>` was an eight-byte
+                    // store into one byte (a hard `BUSTY001`) and `{:?}` of an
+                    // `Option<&i64>` passed only because the element happened to be
+                    // pointer-wide.
+                    let (payload_ty, read_through) = match value.ty {
+                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
+                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        _ => (elem.ty(), false),
+                    };
+                    let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
-                    // An `OptRef` payload is the address itself: read through it.
-                    let payload = match value.ty {
-                        Ty::OptRef { .. } => {
+                    let payload = match read_through {
+                        true => {
                             let read = self.temp(elem.ty());
                             self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
                             read
                         }
-                        _ => payload,
+                        false => payload,
                     };
                     self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
                     self.append_lit(formatter, ")");
@@ -1885,6 +1909,10 @@ impl Builder<'_> {
         match &expr.kind {
             TExprKind::Local(local) => Some(Place { local: Local(*local), projections: Vec::new() }),
             TExprKind::Read { place } => Some(self.place(place)),
+            // A move out of a field is its own statement pair — the read, then the
+            // cut that empties the slot it came from — so it is not a place a
+            // `MoveVec` could take; the `let` that lowered it writes the binding
+            // from the copy the pair left.
             _ => None,
         }
     }
@@ -2447,6 +2475,20 @@ impl Builder<'_> {
             TExprKind::Read { place } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(self.place(place)));
+                Ok(Operand::Copy(temp))
+            }
+            // A value moved out of a place: the read takes it, and the cut leaves
+            // the slot it came from naming nothing, so the glue that releases the
+            // place at the end of the scope frees nothing this frame no longer
+            // owns. The two statements are writes to storage and neither calls
+            // out, so no panic can land between them and the value is never owned
+            // by both. A panic that unwinds through a cut is not covered: this
+            // build aborts on panic and `catch_unwind` does not restore a stack.
+            TExprKind::Move { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Read(place.clone()));
+                self.emit(Statement::Inert(place));
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Deref(inner) => {
@@ -5503,7 +5545,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(place.local);
                     read.extend(operand_local(value));
                 }
-                Statement::Drop(place) | Statement::FreeBox(place) => read.push(place.local),
+                Statement::Drop(place) | Statement::FreeBox(place) | Statement::Inert(place) => read.push(place.local),
                 Statement::StoreIndex { base, index, value } => {
                     read.push(base.local);
                     read.extend(operand_local(index));
@@ -5591,6 +5633,7 @@ mod tests {
             span: Span::DUMMY,
             scope: 0,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,

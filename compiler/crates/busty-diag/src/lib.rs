@@ -387,6 +387,16 @@ impl Code {
     pub const TYPE_ANNOTATIONS_NEEDED: Code = Code("E0282");
     /// A by-value use of something reached through a reference.
     pub const MOVE_OUT_OF_REF: Code = Code("E0507");
+    /// A field moved out of a type that implements `Drop`: rustc refuses it
+    /// because the destructor would run on a value with a hole in it.
+    pub const MOVE_OUT_OF_DROP: Code = Code("E0509");
+    /// A value moved while a borrow of the place that holds it is live: the
+    /// borrow promises the storage stays where it is, and a move empties it.
+    pub const MOVE_WHILE_BORROWED: Code = Code("E0505");
+    /// An element moved out of an array: rustc's `E0508`, "cannot move out of
+    /// type `[T; N]`, a non-copy array" — an array is not indexed into by value,
+    /// so the element is copied by an index read and the array still owns it.
+    pub const MOVE_OUT_OF_ARRAY: Code = Code("E0508");
     /// The left side of an `=` that is not an assignable place.
     pub const NOT_ASSIGNABLE: Code = Code("E0070");
     /// A struct field of reference type with no lifetime parameter.
