@@ -19,5 +19,5 @@ conformance/corpus/fmt/int_exp_refused.rs	now_passes
 conformance/corpus/arrays/len_if_self_cond.rs	now_passes
 conformance/corpus/fmt/char_width_refused.rs	now_passes
 conformance/corpus/fmt/debug_hex_refused.rs	now_passes
-conformance/corpus/items/include_bytes_const_array_refused.rs	now_passes
-conformance/corpus/items/include_bytes_static_slice_refused.rs	now_passes
+conformance/corpus/items/include_bytes_const_array_refused/src/main.rs	now_passes
+conformance/corpus/items/include_bytes_static_slice_refused/src/main.rs	now_passes
