@@ -236,6 +236,32 @@ class PublishTest(unittest.TestCase):
         pushed = shell.pushed("capy/derive", force=True) or shell.ran("git", "push")
         self.assertTrue(pushed, "a promotion with a moved scoreboard did not land")
 
+    def test_the_promotion_record_travels_with_the_case(self):
+        """The row that explains a promoted header is written on master, with the case."""
+        shell = Shell(status=" M conformance/scoreboard.json\n"
+                             " M compiler/corpus/promotions.tsv\n"
+                             " M conformance/corpus/crate/x.rs\n")
+        notes = []
+        code = derive_publish.publish(shell, notes.append, run_url="https://example/run/1",
+                                      root=self.tree.name,
+                                      moved=[(["conformance/scoreboard.json"], True)],
+                                      promoted=["conformance/corpus/crate/x.rs"])
+        self.assertEqual(code, 0, notes)
+        added = [call for call in shell.calls if call[:2] == ["git", "add"]]
+        self.assertTrue(added, "nothing was staged")
+        for path in ("compiler/corpus/promotions.tsv", "conformance/corpus/crate/x.rs"):
+            self.assertIn(path, added[-1], "a promotion did not stage %s: %s" % (path, added[-1]))
+
+    def test_no_record_without_a_promotion(self):
+        shell = Shell()
+        derive_publish.publish(shell, lambda line: None, run_url="https://example/run/1",
+                               root=self.tree.name,
+                               moved=[(["conformance/scoreboard.json"], True)])
+        added = [call for call in shell.calls if call[:2] == ["git", "add"]]
+        self.assertTrue(added, "nothing was staged")
+        self.assertNotIn("compiler/corpus/promotions.tsv", added[-1],
+                         "an ordinary refresh touched the promotion record")
+
     def test_the_body_names_what_was_promoted(self):
         body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
                                       promoted=["conformance/corpus/crate/x.rs"])

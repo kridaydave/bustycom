@@ -458,6 +458,32 @@ class MasterPushRuleTest(unittest.TestCase):
         problems = check_derived.judged(self.moved("compiler/driver/src/main.rs"), master_push=True)
         self.assertEqual(problems, [], problems)
 
+    def test_the_writers_record_may_land_beside_the_five(self):
+        """A promotion is the writer's: it flips nothing on master, it appends the row that
+        explains a header a branch flipped, and it carries that row beside its five."""
+        changes = self.landing(**{check_derived.PROMOTED: {"base_text": "a\n", "head_text": "a\nb\n"}})
+        self.assertEqual(check_derived.judged(changes, master_push=True), [])
+
+    def test_a_branch_may_not_edit_the_promotion_record(self):
+        """The queue's bottleneck: `promotions.tsv` has no `merge=union`, so a branch that
+        appends a row strands every other branch that did. GitHub computes mergeability
+        without running custom merge drivers, so the attribute would not save it either --
+        #394 appends to `refusals.tsv`, which is attributed, merges cleanly in git and reads
+        CONFLICTING. A branch flips the header; the writer records it."""
+        problems = check_derived.judged(
+            {check_derived.PROMOTED: {"base_text": "a\n", "head_text": "a\nb\n"},
+             "conformance/corpus/crate/c.rs": {"base_text": None, "head_text": "x"}})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("is the writer's record", problems[0])
+        self.assertIn("flipping its header", problems[0])
+
+    def test_the_writer_may_carry_its_own_record(self):
+        problems = check_derived.judged(
+            {check_derived.PROMOTED: {"base_text": "a\n", "head_text": "a\nb\n"},
+             "conformance/scoreboard.json": {"base_text": "a\n", "head_text": "b\n"}},
+            publisher=True)
+        self.assertEqual(problems, [], problems)
+
     def test_a_push_touching_one_of_the_five_is_refused(self):
         problems = check_derived.judged(self.moved("conformance/floor.json"), master_push=True)
         self.assertTrue(problems, "a landing that edits the floor by hand passed")

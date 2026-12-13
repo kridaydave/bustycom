@@ -2552,6 +2552,23 @@ class PromotionTest(unittest.TestCase):
         self.assertEqual(self.artifact["totals"]["passed_promoted"], 0)
         self.assertEqual(self.artifact["totals"]["passed_behaviour"], 1)
 
+    def test_the_record_is_the_writers_and_it_gets_the_row(self):
+        """A branch flips the header; the record row is written here, on master, because a
+        branch that appends to it conflicts with every other branch that does."""
+        conformance.promote_outgrown(self.artifact, root=self.tree)
+        record = os.path.join(self.tree, conformance.PROMOTIONS)
+        with open(record, encoding="utf-8") as f:
+            rows = [line for line in f.read().splitlines() if line.strip()]
+        self.assertEqual(rows, ["conformance/corpus/crate/c.rs\tnow_passes"], rows)
+
+    def test_a_second_run_does_not_write_the_row_twice(self):
+        conformance.promote_outgrown(self.artifact, root=self.tree)
+        again = {"cases": [dict(self.row, promote=True, kind="refuse")], "totals": {}, "categories": []}
+        conformance.promote_outgrown(again, root=self.tree)
+        with open(os.path.join(self.tree, conformance.PROMOTIONS), encoding="utf-8") as f:
+            rows = [line for line in f.read().splitlines() if line.strip()]
+        self.assertEqual(len(rows), 1, rows)
+
     def test_a_row_that_stopped_matching_rustc_is_left_to_a_person(self):
         self.artifact["cases"][0] = {"case": "conformance/corpus/crate/c.rs", "category": "crate",
                                      "kind": "refuse", "verdict": "failed", "reason": "mismatch",
