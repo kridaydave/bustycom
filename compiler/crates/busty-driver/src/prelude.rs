@@ -1666,6 +1666,182 @@ pub mod std {
                 self.s.as_str().hash(state);
             }
         }
+
+        /// An owned C string — `std::ffi::CString`.
+        ///
+        /// **The representation, and where it diverges.** rustc's is a heap
+        /// buffer whose last owned byte is a NUL; this one is a `Vec<u8>` whose
+        /// live bytes are the payload and whose spare capacity holds that NUL,
+        /// written once at construction and never moved, which is what `as_ptr`
+        /// hands a C ABI caller. The payload is what `as_bytes`/`to_bytes` view,
+        /// so no program reads the NUL, and the destructor is the vector's own:
+        /// a `CString` that goes out of scope returns its buffer, which is what
+        /// a loop constructing them proves rather than asserts.
+        ///
+        /// Two surfaces are the checker's rather than this text's: `as_bytes`
+        /// and `to_bytes` answer `&[u8]`, and a slice return is refused at
+        /// registration (`busty_typeck`'s `check_method_call` reads the two off
+        /// the field place, as it already does `OsStr::as_encoded_bytes`). The
+        /// methods below that need a type this build cannot hand out — a `&CStr`,
+        /// a `CString` rebuilt from a raw pointer — are declared and refused by
+        /// name at the call site. `into_boxed_c_str` cannot be declared at all:
+        /// its answer is a `Box<CStr>`, and a `Box` of a type with no size is
+        /// refused where the declaration is written. `as_ptr` answers `*const i8`,
+        /// this target's `c_char`: the alias itself is a `pub type` and this
+        /// build refuses aliases, so a program that spells `c_char` is refused
+        /// before it reaches this type.
+        pub struct CString {
+            bytes: Vec<u8>,
+        }
+
+        /// The bytes `CString::new` refused: the position of the first interior
+        /// NUL and a copy of the bytes it was found in, as rustc's `NulError`
+        /// carries them, because its `Debug` prints both.
+        pub struct NulError {
+            position: usize,
+            bytes: Vec<u8>,
+        }
+
+        impl NulError {
+            /// Where the first interior NUL was: the position `Display` prints.
+            pub fn nul_position(&self) -> usize {
+                self.position
+            }
+        }
+
+        fn __busty_cstring_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn cstring_copy(value: &[u8]) -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::with_capacity(value.len());
+            let mut i = 0;
+            while i < value.len() {
+                out.push(value[i]);
+                i += 1;
+            }
+            out
+        }
+
+        /// The payload as the value it is: the bytes, then the NUL in the spare
+        /// slot `pop` leaves behind. Every constructor goes through here, so the
+        /// terminator cannot be missing from a value a clone or a `new` built.
+        fn cstring_payload(value: &[u8]) -> CString {
+            let mut bytes: Vec<u8> = Vec::with_capacity(value.len() + 1);
+            let mut i = 0;
+            while i < value.len() {
+                bytes.push(value[i]);
+                i += 1;
+            }
+            bytes.push(0);
+            let _ = bytes.pop();
+            CString { bytes }
+        }
+
+        impl CString {
+            /// The bytes a C string holds, refusing a NUL inside them. rustc's
+            /// takes `Into<Vec<u8>>` and keeps the vector; this takes the bytes
+            /// and copies them, and the checker reads a `String`, `&str`, `&[u8]`
+            /// or `Vec<u8>` argument into it at the call site.
+            pub fn new(value: &[u8]) -> Result<CString, NulError> {
+                let mut index = 0;
+                while index < value.len() {
+                    if value[index] == 0 {
+                        return Err(NulError { position: index, bytes: cstring_copy(value) });
+                    }
+                    index += 1;
+                }
+                Ok(cstring_payload(value))
+            }
+
+            /// The address the payload starts at, with the NUL one past its end.
+            /// A caller may keep it as long as the value lives, as in rustc.
+            pub fn as_ptr(&self) -> *const i8 {
+                (&self.bytes[..]).as_ptr() as *const i8
+            }
+
+            /// The payload as an owned vector — a copy, where rustc's hands the
+            /// buffer over: moving the field out of `self` is a shape this build
+            /// miscompiles (a double free at the end of the body).
+            pub fn into_bytes(self) -> Vec<u8> {
+                cstring_copy(&self.bytes[..])
+            }
+
+            /// The buffer handed to the caller, which must give it back — except
+            /// that `from_raw` is the wall this build names instead, so the
+            /// pointer a program takes here is one it has to free itself.
+            pub fn into_raw(self) -> *mut i8 {
+                let pointer = (&self.bytes[..]).as_ptr() as *mut i8;
+                crate::core::mem::forget(self);
+                pointer
+            }
+
+            pub fn as_c_str(&self) -> &CStr {
+                __busty_cstring_not_built()
+            }
+
+            pub unsafe fn from_raw(raw: *mut i8) -> CString {
+                __busty_cstring_not_built()
+            }
+
+            pub unsafe fn from_vec_unchecked(value: Vec<u8>) -> CString {
+                __busty_cstring_not_built()
+            }
+        }
+
+        impl Clone for CString {
+            fn clone(&self) -> CString {
+                cstring_payload(&self.bytes[..])
+            }
+        }
+
+        impl PartialEq for CString {
+            fn eq(&self, other: &CString) -> bool {
+                let left = &self.bytes[..];
+                let right = &other.bytes[..];
+                if left.len() != right.len() {
+                    return false;
+                }
+                let mut i = 0;
+                while i < left.len() {
+                    if left[i] != right[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+        }
+
+        impl Eq for CString {}
+
+        impl crate::core::fmt::Display for NulError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
+                write!(f, "nul byte found in provided data at position: {}", self.position);
+                crate::core::fmt::Result::Ok(())
+            }
+        }
+
+        /// rustc's `NulError` prints as `NulError(1, [104, 0, 105])`: the
+        /// position, then the bytes as a list. Both halves are written out
+        /// because this build's `{:?}` has no `Vec` or tuple leaf to borrow.
+        impl crate::core::fmt::Debug for NulError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
+                f.write_str("NulError(");
+                write!(f, "{}", self.position);
+                f.write_str(", [");
+                let mut i = 0;
+                while i < self.bytes.len() {
+                    if i > 0 {
+                        f.write_str(", ");
+                    }
+                    write!(f, "{}", self.bytes[i]);
+                    i += 1;
+                }
+                f.write_str("])");
+                crate::core::fmt::Result::Ok(())
+            }
+        }
     }
 
 "#),
@@ -2796,6 +2972,7 @@ pub fn classify(
     let stdio = item(process_mod, "Stdio", true);
     let os_string = item(ffi_mod, "OsString", true);
     let os_str = item(ffi_mod, "OsStr", true);
+    let cstring = item(ffi_mod, "CString", true);
     // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
     // it as a slice of `c_char` behind a reference, and a slice field is `E0106` in
     // this build, so the declaration cannot say it and the driver says it instead:
@@ -2859,6 +3036,21 @@ pub fn classify(
         ] {
             if let Some(def) = res.method(duration, name).map(|method| method.def) {
                 not_built.push((def, "Duration", name, why));
+            }
+        }
+    }
+    // `CString`'s surface that needs a type this build cannot hand out. The
+    // bodies name `__busty_cstring_not_built`, but what a program meets is this
+    // table: the call is refused with the method's own name, because a `&CStr`
+    // invented here would be a value rustc's is not.
+    if cstring != 0 {
+        for (name, why) in [
+            ("as_c_str", "a `&CStr` view, which needs a value of a type this build declares as having no size"),
+            ("from_raw", "a `CString` rebuilt from a raw pointer, which needs `Vec::from_raw_parts` and a length the pointer no longer carries"),
+            ("from_vec_unchecked", "a `CString` built from an unchecked buffer, whose length the caller's promise is about"),
+        ] {
+            if let Some(def) = res.method(cstring, name).map(|method| method.def) {
+                not_built.push((def, "CString", name, why));
             }
         }
     }
@@ -3006,6 +3198,7 @@ pub fn classify(
         os_str,
         path,
         path_buf,
+        cstring,
         maybe_uninit,
         ok: ok_variant as u32,
         err: err_variant as u32,
@@ -3015,7 +3208,14 @@ pub fn classify(
     });
     store.intrinsics = intrinsics;
     store.not_built = not_built;
-    store.bytes_view = vec![(fs_write, 1)];
+    // `CString::new`'s parameter is rustc's `Into<Vec<u8>>`: the same argument
+    // rule `fs::write`'s `AsRef<[u8]>` gets, and the checker reads a `Vec<u8>`
+    // there too, which `fs_write` never sees.
+    let bytes_view = match res.method(cstring, "new").map(|method| method.def) {
+        Some(cstring_new) if cstring_new != 0 => vec![(fs_write, 1), (cstring_new, 0)],
+        _ => vec![(fs_write, 1)],
+    };
+    store.bytes_view = bytes_view;
     // `core::ffi::CStr` is the one type in this build whose body has no size.
     // rustc spells it as a slice of `c_char` behind a reference and a slice field
     // is `E0106` here, so the declaration cannot say it and the driver says it:

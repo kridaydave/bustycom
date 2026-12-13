@@ -3807,7 +3807,9 @@ impl<'a> Checker<'a> {
                 // type it started as. `String: AsRef<[u8]>` too, and only that
                 // bound puts the view in reach.
                 if self.bytes_view_param
-                    && (self.representative(ty) == Ty::String || self.is_text_ty(ty))
+                    && (self.representative(ty) == Ty::String
+                        || self.is_text_ty(ty)
+                        || matches!(self.representative(ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)))
                     && matches!(
                         self.representative(expected),
                         Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
@@ -8347,6 +8349,35 @@ self.is_place(base)
                     return Ok(TExpr { ty: expected, ..view });
                 }
             }
+            // A `Vec<u8>` where rustc writes `Into<Vec<u8>>` — `CString::new`'s
+            // one parameter: the vector's own bytes for the length of the call,
+            // which is a view of the receiver's place, never a copy. `fs::write`'s
+            // `AsRef<[u8]>` never meets one, so the mark is per call and this arm
+            // is reached only where a caller may pass a buffer.
+            if matches!(self.representative(found.ty), Ty::Vec { elem } if elem == ElemTy::Int(IntTy::U8)) {
+                let place = match &found.kind {
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                    TExprKind::Read { place } => Some(place.clone()),
+                    _ => None,
+                };
+                match place {
+                    Some(base) => {
+                        return Ok(TExpr {
+                            ty: expected,
+                            span,
+                            kind: TExprKind::SliceRange { base, start: None, end: None, inclusive: false, elem: ElemTy::Int(IntTy::U8) },
+                        });
+                    }
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `Vec<u8>` passed where a byte view is wanted that is not a place (the view would outlive it)",
+                        );
+                        return Err(());
+                    }
+                }
+            }
         }
         if self.representative(expected) == Ty::Str {
             if let Some(view) = self.text_view(span, found.clone()) {
@@ -9307,7 +9338,10 @@ self.is_place(base)
         }
         let inst = self.instance_of(&method, self_ty, span);
         let sig = self.shape_of_sig(&method.sig, &inst);
-        let checked = self.check_args(&sig, args, span, &[], None)?;
+        // The def is known here, so a parameter marked as a byte view (`CString::new`'s
+        // `Into<Vec<u8>>`) is reachable: `None` would drop the mark for every
+        // associated function written through its type path.
+        let checked = self.check_args(&sig, args, span, &[], Some(method.def))?;
         self.check_own_bounds(&method, &inst, span)?;
         if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
             return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
@@ -10601,6 +10635,62 @@ self.is_place(base)
                         let borrowed = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base, bytes: true } });
+                    }
+                }
+            }
+        }
+        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`, which no
+        // signature in the prelude can spell — a slice return is refused at
+        // registration beside a bare reference return — so the checker reads them
+        // off the value's own buffer, as it reads `OsStr::as_encoded_bytes`. The
+        // vector's live bytes are the payload (the payload's NUL sits in its spare
+        // capacity), so the view is the whole vector, taken of the receiver's
+        // place because a view of a temporary would outlive it.
+        if matches!(name, "as_bytes" | "to_bytes") && args.is_empty() {
+            if let Some(prelude) = self.store.prelude {
+                if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
+                    let view_place = match &receiver_expr.kind {
+                        TExprKind::Local(local) => {
+                            let mut place = TPlace { local: *local, projections: Vec::new() };
+                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
+                                place.projections.push(TProjection::Deref);
+                            }
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
+                                place.projections.push(TProjection::Deref);
+                            }
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        TExprKind::Borrow { place, .. } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        _ => None,
+                    };
+                    match view_place {
+                        Some(base) => {
+                            let elem = ElemTy::Int(IntTy::U8);
+                            let ty = self.expect(span, Ty::Slice { elem, mutable: false }, expected)?;
+                            return Ok(TExpr {
+                                ty,
+                                span,
+                                kind: TExprKind::SliceRange { base, start: None, end: None, inclusive: false, elem },
+                            });
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `CString` that is not a place (the view would outlive it)"),
+                            );
+                            return Err(());
+                        }
                     }
                 }
             }
