@@ -71,6 +71,15 @@ pub fn fixture() -> &'static Path {
     })
 }
 
+/// The derive that refuses an API and then completes, as its own crate root: the
+/// hosting artifact pins `src/lib.rs`'s bytes, so this one cannot be a derive in it.
+pub fn completes_fixture() -> &'static Path {
+    static COMPLETES: OnceLock<PathBuf> = OnceLock::new();
+    COMPLETES.get_or_init(|| {
+        build_dylib("completes_derive", "proc-macro", "completes_derive", &repo_root().join("compiler/slice/derive/completes.rs"))
+    })
+}
+
 /// A cdylib that is not a proc-macro crate, for the not-a-proc-macro refusal.
 pub fn not_a_proc_macro_crate() -> &'static Path {
     static OTHER: OnceLock<PathBuf> = OnceLock::new();

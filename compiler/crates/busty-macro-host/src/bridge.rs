@@ -37,9 +37,11 @@ thread_local! {
     /// client sees. One table for the host's lifetime, not one per expansion:
     /// ident equality is by id, so an id is never reused and nothing is freed.
     static SYMBOLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// Set by [`refuse`] so a panic that came from *this* host can be told apart
-    /// from one that came from the macro, which is the difference between a coded
-    /// "not implemented" and a "the proc macro panicked".
+    /// Set by [`refuse`] so a refusal that came from *this* host can be told
+    /// apart from one that came from the macro, which is the difference between
+    /// a coded "not implemented" and a "the proc macro panicked". The marker,
+    /// not an unwind, is what carries the refusal: it outlives the call that
+    /// set it and survives an expansion that ran to completion on defaults.
     static REFUSAL: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Diagnostics the macro emitted: `(level, message)`.
     static DIAGNOSTICS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
@@ -53,8 +55,14 @@ const MIXED_SITE: u32 = 2;
 ///
 /// The panic hook is silenced for the duration: a panic in the *macro* is caught
 /// by the bridge's dispatcher and returned as a `PanicMessage`, so nothing is lost
-/// by not printing it, and a panic in *this* server (a refused API) must not print
-/// a raw backtrace on a compiler's stderr. The message is carried either way.
+/// by not printing it, and a panic in *this* server must not print a raw backtrace
+/// on a compiler's stderr. The message is carried either way.
+///
+/// The refusal marker is read *before* the outcome is looked at: a macro that
+/// asked for an API this host does not implement is refused even when it went on
+/// to answer with a complete expansion, because that expansion was assembled from
+/// values [`refuse`] fabricated. Only the outcome of an expansion with no refusal
+/// in it is ever emitted.
 pub(crate) fn expand_derive(
     client: Client<proc_macro::TokenStream, proc_macro::TokenStream>,
     input: PmStream,
@@ -161,7 +169,10 @@ impl Server for Host {
     }
 
     fn ts_expand_expr(&mut self, _stream: &PmStream) -> Result<PmStream, ()> {
-        refuse("TokenStream::expand_expr")
+        record_refusal("TokenStream::expand_expr");
+        // An empty expansion: the macro's own expression expansion is discarded
+        // with the rest of the result the marker invalidated.
+        Ok(PmStream::new())
     }
 
     fn ts_from_str(&mut self, src: &str) -> Result<PmStream, String> {
@@ -262,16 +273,62 @@ impl Server for Host {
     }
 
     fn symbol_normalize_and_validate_ident(&mut self, _text: &str) -> Result<u32, ()> {
-        refuse("a non-ASCII identifier")
+        record_refusal("a non-ASCII identifier");
+        // The id has to be one this host's own table holds: `Ok(0)` would name
+        // whatever symbol was interned first, and an id never handed out is not
+        // in the table at all. The empty string is interned here, resolves to
+        // "", and is what an identifier this host cannot spell reads back as.
+        Ok(Self::intern_symbol(""))
     }
 }
 
-/// A refusal: record why, then panic so the bridge's dispatcher turns it into a
-/// `PanicMessage` the client hands back to [`expand_derive`].
-fn refuse(api: &str) -> ! {
+/// A refusal: record why, then answer with a value the caller's signature
+/// already permits.
+///
+/// It used to panic, and the unwind was the message carrier: the panic crossed
+/// the bridge's callbacks and `expand_derive` read it back as a `PanicMessage`.
+/// That made a coded refusal depend on the compiler's panic strategy — under
+/// `panic = "abort"` a panic here could not cross the callbacks, and a `BUSTY002`
+/// degrades into a `BUSTY004 host-exited`. Recording the marker and returning is
+/// what lets this host be built without unwind tables: the expansion runs to
+/// completion on defaults, and `expand_derive` discards that result because the
+/// marker is set.
+fn refuse<T: Default>(api: &str) -> T {
+    record_refusal(api);
+    T::default()
+}
+
+/// Record the *first* refusal of this expansion, which is the API the macro
+/// asked for first and the one the diagnostic should name; later ones are a
+/// consequence of running on the defaults the first one produced.
+fn record_refusal(api: &str) {
     let message = format!("asked for the proc_macro API `{api}`, which busty-macro-host does not implement");
-    REFUSAL.with(|slot| *slot.borrow_mut() = Some(message.clone()));
-    panic!("{message}")
+    REFUSAL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+    });
+}
+
+/// A refused token tree, in this host's representation: an empty `None`-delimited
+/// group, the one token tree whose construction cannot fail. A tree cannot use
+/// [`refuse`]'s default, and a value that panicked here would be a second panic —
+/// which is the failure this redesign exists to remove.
+fn refuse_tree(api: &str) -> PmTree {
+    record_refusal(api);
+    PmTree::Group(proc_macro2::Group::new(PmDelimiter::None, PmStream::new()))
+}
+
+/// A refused token tree, in the bridge's representation: the same neutral group
+/// with the call-site span every tree this host builds carries.
+fn refuse_bridge_tree(api: &str) -> TokenTree<PmStream, u32, u32> {
+    record_refusal(api);
+    TokenTree::Group(Group {
+        delimiter: Delimiter::None,
+        stream: Some(PmStream::new()),
+        span: DelimSpan::from_single(CALL_SITE),
+    })
 }
 
 fn pm_delimiter(delimiter: Delimiter) -> PmDelimiter {
@@ -317,7 +374,7 @@ fn tree_to_pm(tree: TokenTree<PmStream, u32, u32>) -> PmTree {
             let source = assemble_literal(literal.kind, &symbol_text(literal.symbol), suffix.as_deref());
             match proc_macro2::Literal::from_str(&source) {
                 Ok(literal) => PmTree::Literal(literal),
-                Err(_) => refuse("a literal the host could not reassemble from the bridge"),
+                Err(_) => refuse_tree("a literal the host could not reassemble from the bridge"),
             }
         }
     }
@@ -331,7 +388,7 @@ fn ident_tree(text: &str) -> PmTree {
             return tree;
         }
     }
-    refuse("an identifier the host could not represent")
+    refuse_tree("an identifier the host could not represent")
 }
 
 /// A token tree from this host, as the bridge's representation.
@@ -362,7 +419,7 @@ fn pm_to_tree(tree: PmTree) -> TokenTree<PmStream, u32, u32> {
                 suffix: parts.suffix.map(|s| Host::intern_symbol(&s)),
                 span: CALL_SITE,
             }),
-            None => refuse("a literal the host could not splice into the bridge"),
+            None => refuse_bridge_tree("a literal the host could not splice into the bridge"),
         },
     }
 }

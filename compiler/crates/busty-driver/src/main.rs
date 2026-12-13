@@ -23,6 +23,9 @@ static ALLOCATOR: busty_driver::accounting::Counting<std::alloc::System> =
 
 
 fn main() -> ExitCode {
+    // Before anything can panic: an aborting binary has no other place to
+    // answer rustc's 101 with the buffers flushed.
+    busty_driver::install_ice_hook();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // The worker exits the process itself once `run` answers, flush first:
     // `process::exit` runs no Rust destructors, so the stdio buffers `run`
@@ -33,12 +36,14 @@ fn main() -> ExitCode {
     // cold std/libc text a one-shot compiler never touches again, which is
     // most of the empty crate's peak over the compile's own high-water mark
     // (measured at the stamps: 2.6 MB at the last phase boundary, 4.6 MB at
-    // exit; ~4.5 MB with the exit taken here). A panic in the worker still
-    // unwinds out of the closure — the exit below is never reached — so the
-    // join in `main` keeps turning it into rustc's exit 101. The `Ok(())`
-    // arm is therefore unreachable in practice (the worker exits the process
-    // or panics out of it); 101 is kept as its answer so the fallback reads
-    // the same as the ICE it sits beside.
+    // exit; ~4.5 MB with the exit taken here). A panic in the worker is answered
+    // by `install_ice_hook` above, before the abort that `panic = "abort"` ends
+    // it with: the hook flushes and exits 101, so the exit status is rustc's ICE
+    // one either way and the join below never sees an `Err` (an aborting panic
+    // cannot unwind out of the closure). The `Ok(())` arm is therefore
+    // unreachable in practice (the worker exits the process or panics out of
+    // it); 101 is kept as its answer so the fallback reads the same as the ICE
+    // it sits beside.
     let worker: Result<std::thread::JoinHandle<()>, std::io::Error> = std::thread::Builder::new().name("bustc".to_owned()).stack_size(COMPILE_STACK).spawn(move || {
         let status = busty_driver::run(args);
         use std::io::Write;

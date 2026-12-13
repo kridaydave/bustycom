@@ -29,10 +29,13 @@
 //!   are recognised and refused by kind, because the compiler has no surface for
 //!   them yet.
 //! - The `proc_macro` API surface is implemented only where the derive path needs
-//!   it. Every other method panics with a message naming itself, the dispatcher
-//!   turns that into a `PanicMessage`, and [`expand_derive`] returns it as
+//!   it. Every other method records a refusal naming itself, answers with a value
+//!   its own signature permits, and lets the expansion finish; [`expand_derive`]
+//!   discards that expansion and returns the marker as
 //!   [`ErrorCode::ApiNotImplemented`] — a coded refusal carrying the macro's name,
-//!   not a crash and not a silent default.
+//!   not a crash and not a silent default. Refusal is carried by the marker rather
+//!   than by a panic so that this host needs no unwind tables: `panic = "abort"`
+//!   cannot carry a message across the bridge's callbacks.
 
 #![feature(proc_macro_internals)]
 #![allow(internal_features)]

@@ -150,6 +150,24 @@ Attribute macros and function-like proc macros are recognised and refused by kin
 the compiler has no surface for them yet, and a derive request for one says so. Build
 scripts and a full `proc_macro` API are out of scope, as the brief says.
 
+A refusal is carried by a marker, not by a panic. `refuse` records the API's name in a
+thread-local and answers the caller with a value its own signature already permits — an
+empty range, a zero, `None`, the input stream, an identifier interned as `""` — so the
+expansion runs to completion on those defaults, and `expand_derive` reads the marker
+*before* it reads the result and discards the expansion: the program a macro assembled
+from fabricated values is never emitted. It used to panic and let the unwind carry the
+message back through the bridge's callbacks, which made a coded `BUSTY002` depend on
+the compiler's panic strategy — an aborting binary cannot carry an unwind across those
+callbacks, and the refusal degraded into a `BUSTY004 host-exited`. That is why the
+compiler's release profile builds with `panic = "abort"`, and why the ICE hook in
+`busty-driver` answers rustc's exit 101 rather than a signal. Every default is valid
+in this host's own tables — the refused identifier's id is an interned `""`, not an
+index the table never handed out — because a second panic at the next lookup would be
+a crash where the point is a coded refusal. `cargo test --release` is the lane that
+sees the failure this is about: it runs the aborting compiler against the fixture's
+`Unicode` derive (an API refused mid-expansion) and its `Completes` derive (a refusal
+followed by a complete expansion).
+
 ## The failure modes, each a coded refusal
 
 | what happened | code | the diagnostic names |

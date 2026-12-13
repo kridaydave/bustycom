@@ -78,6 +78,29 @@ impl Status {
     }
 }
 
+/// The hook that turns a panic into rustc's ICE exit, whatever the panic
+/// strategy is.
+///
+/// The release profile builds this binary with `panic = "abort"` — the unwind
+/// tables are a seventh of the file and the peak this compiler reports is its own
+/// pages — and an aborting panic exits 134 with no chance to flush. Under
+/// `panic = "unwind"` the worker thread's join in `main` was the one place that
+/// read a panic and answered 101; under abort nothing can read it, so the hook
+/// does, before either strategy acts. It prints through the previous hook (the
+/// line a reader sees is unchanged), flushes both streams (`process::exit` runs
+/// no destructors, and a piped `--print` block is still in `print!`'s buffer),
+/// and exits 101, the status rustc gives its own ICEs.
+pub fn install_ice_hook() {
+    use std::io::Write;
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(Status::Ice.code());
+    }));
+}
+
 /// Run one invocation. This is the whole of `bustc`'s behaviour: parse, print or
 /// compile, emit diagnostics in the requested format, return rustc's status.
 pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
