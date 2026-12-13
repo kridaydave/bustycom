@@ -441,6 +441,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BTreeClear(_)
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
+                    | Rvalue::ListClear { .. }
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -1471,7 +1472,12 @@ impl LlvmBackend {
             block
                 .statements
                 .iter()
-                .any(|s| matches!(s, Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. })))
+                .any(|s| {
+                    matches!(
+                        s,
+                        Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. })
+                    )
+                })
         });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
@@ -1824,6 +1830,25 @@ impl LlvmBackend {
             for def in adts.iter().copied() {
                 if !defs.contains(&def) && needs_glue(item, Ty::Adt(def)) {
                     defs.push(def);
+                }
+            }
+            // A list drains its nodes by releasing each element out of the slot it
+            // was popped into, so the element's own glue is this module's even when
+            // the body never names the element: `LinkedList<H>` names `H` only
+            // through the list's argument. The walk is a worklist because the
+            // element can be a list itself.
+            let mut at = 0;
+            while at < defs.len() {
+                let def = defs[at];
+                at += 1;
+                if item.builtin_kind(def) != Some(busty_store::BuiltinKind::LinkedList) {
+                    continue;
+                }
+                let Some(elem) = item.builtin_row(def).and_then(|row| row.args.first().copied()) else { continue };
+                if let Ty::Adt(inner) = elem {
+                    if !defs.contains(&inner) && needs_glue(item, elem) {
+                        defs.push(inner);
+                    }
                 }
             }
             // A vtable's dropper runs the concrete type's glue, so the type a table
@@ -2673,6 +2698,12 @@ impl LlvmBackend {
                     }
                     Rvalue::ListPop { list: list_place, elem, from_front } => {
                         list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
+                    }
+                    // `list.clear()`: the caller's own module empties the list, so
+                    // the element's destructor is a call this body can make.
+                    Rvalue::ListClear { list: list_place, elem } => {
+                        let (address, _) = place_address(item, list_place, &mut temps, &mut ir)?;
+                        list::emit_drain(item, &address, *elem, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeSetInsert { set, elem } => {
                         btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
@@ -5480,7 +5511,7 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 
 /// Whether a value of this type owns anything a drop has to release: a box, or a
 /// struct or enum with a `Drop` impl or a field that has one.
-fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
         // An object that owns its value is released through the vtable's own drop
@@ -5613,7 +5644,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
 
 /// Run a value's drop glue, given a pointer to it. A type with no glue emits
 /// nothing, so a `Drop` statement is always safe to lower.
-fn emit_drop(
+pub(crate) fn emit_drop(
     item: &CodegenItem<'_>,
     ty: Ty,
     pointer: String,
@@ -6202,7 +6233,7 @@ fn emit_adt_glue(
     // A list's glue frees its nodes, and only its nodes: the three words are the
     // program's own value, and `clear` empties them.
     if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-        list::emit_glue(item, def, pointer, ir);
+        list::emit_glue(item, def, pointer, temps, ir, glues)?;
     }
     // A deque's glue gives the ring back. The elements are bytes the ring owns,
     // and the checker admits only elements that own nothing, so the block is the

@@ -678,6 +678,9 @@ pub enum TExprKind {
     /// rather than a declared body, because an `Option` of a type parameter is not
     /// a type a declaration can spell.
     ListPop { list: TPlace, elem: Ty, from_front: bool },
+    /// `list.clear()`: an empty list and every node's element released. The checker
+    /// builds it because the element's destructor is the caller's code.
+    ListClear { list: TPlace, elem: Ty },
     /// `m.iter()`: a borrow of the map, which is what a `for` loop walks and the
     /// only shape a `HashMap`'s iterator takes here (there is no `Iter` type).
     MapIter { map: TPlace, map_ty: Ty },
@@ -1776,7 +1779,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(key);
         }
         TExprKind::BTreeLen(inner) => shift_expr(inner),
-        TExprKind::ListPop { list, .. } => shift_place(list),
+        TExprKind::ListPop { list, .. } | TExprKind::ListClear { list, .. } => shift_place(list),
         TExprKind::BTreeEntryNew { map, key, .. } => {
             shift_place(map);
             shift_expr(key);
@@ -12425,35 +12428,39 @@ self.is_place(base)
         }
 
         // What a `LinkedList<T>` can hold, refused at the first method the value
-        // meets: a node copies the element's own bytes, so anything the checker
-        // cannot bind as `&T` — or that owns a buffer behind those bytes — is a
-        // list the model cannot answer for. Element-glue is the same wall, named
-        // the same way, as a `BTreeMap`'s value.
+        // meets. Two questions, both about the element's own shape rather than a
+        // list of types that own something:
+        //
+        // - the walk binds `&T` and a pop answers `Option<T>`, so an element that is
+        //   neither (`Option`, `Vec`, an array, a slice) is a list nobody can read;
+        // - a node's value is released where the list empties, through the emitter's
+        //   own release, so an element whose layout holds a `String` is refused —
+        //   this build's struct release does not free a `String` field anywhere yet,
+        //   and a list would be the one place that leak was quietly reachable.
+        //
+        // An element that owns a `Box`, a `Vec`, an `Rc` or a `Drop` of its own is
+        // **not** refused: the drain pops a node and releases the value out of the
+        // slot, which is that glue, so the destructor runs and nothing leaks.
         if let Some(elem) = self.list_element_of(receiver_expr.ty) {
             if let Some(held) = self.settled_element(elem) {
-                let owns = match held {
-                    Ty::Adt(def) => self.adt_owns_a_buffer(def),
-                    Ty::String | Ty::Vec { .. } | Ty::Box(_) => true,
-                    _ => false,
-                };
-                if owns {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "a `LinkedList` of `{}` elements (a node copies the element's bytes, and a value that owns a buffer needs element glue this build does not have)",
-                            self.shown(elem)
-                        ),
-                    );
-                    return Err(());
-                }
                 if ElemTy::of(held).is_none() {
                     refusal(
                         self.diags,
                         span,
                         &format!(
-                            "a `LinkedList` of `{}` elements (an element the walk binds is a number, a bool, a char, a struct or an enum here)",
+                            "a `LinkedList` of `{}` elements (an element here is a number, a bool, a char, a struct or an enum: the walk binds `&T` and a pop answers `Option<T>`)",
                             self.shown(elem)
+                        ),
+                    );
+                    return Err(());
+                }
+                if self.layout_holds_a_string(held, 0) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `LinkedList` of `{}` elements (a node's value is released when the list empties, and this build's struct release does not free a `String` field yet — the element would leak it)"
+                            , self.shown(elem)
                         ),
                     );
                     return Err(());
@@ -15233,6 +15240,35 @@ self.is_place(base)
             Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) => None,
             Ty::App(app) => Some(self.res.decompose(Ty::App(app)).map(|(template, _)| Ty::Adt(template)).unwrap_or(Ty::App(app))),
             settled => Some(settled),
+        }
+    }
+
+    /// Whether a value of this type holds a `String` anywhere in its layout. Asked
+    /// of an element because this build's struct release has no `String` arm: the
+    /// question is about the layout, so a struct inside a struct inside a `String`
+    /// is the same answer as the `String` itself, and nothing here enumerates the
+    /// types that own buffers. A chain too deep to walk answers `true`: an element
+    /// this checker cannot see the bottom of is refused rather than trusted.
+    fn layout_holds_a_string(&self, ty: Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match self.representative(ty) {
+            Ty::String => true,
+            Ty::Adt(def) => self.res.layout(def).is_none_or(|layout| {
+                layout
+                    .variants
+                    .iter()
+                    .any(|variant| variant.fields.iter().any(|field| self.layout_holds_a_string(*field, depth + 1)))
+            }),
+            Ty::Option { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Array { elem, .. } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Vec { elem } => self.layout_holds_a_string(elem.ty(), depth + 1),
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_none_or(|elements| elements.iter().any(|element| self.layout_holds_a_string(*element, depth + 1))),
+            _ => false,
         }
     }
 
@@ -20213,11 +20249,13 @@ self.is_place(base)
         }))
     }
 
-    /// A `LinkedList`'s two pops, beside `check_btree_method`: the answer is the
-    /// element and an `Option` over it, and an `Option<T>` for a *type parameter*
-    /// is not a type this build can name in a declaration — so the checker builds
-    /// the instantiation at the call site where the element is concrete, exactly
-    /// as `BTreeMap::remove`'s answer is built.
+    /// A `LinkedList`'s two pops and its `clear`, beside `check_btree_method`: a
+    /// pop's answer is the element inside an `Option`, and an `Option<T>` for a
+    /// *type parameter* is not a type this build can name in a declaration — so the
+    /// checker builds the instantiation at the call site where the element is
+    /// concrete, exactly as `BTreeMap::remove`'s answer is built. `clear` joins them
+    /// because emptying a list runs the element's destructor, and that is code the
+    /// calling body emits.
     ///
     /// Every other list method is a body in the prelude's `impl` (or a name it
     /// does not carry), so nothing else is answered here.
@@ -20228,7 +20266,7 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        if !matches!(name, "pop_front" | "pop_back") {
+        if !matches!(name, "pop_front" | "pop_back" | "clear") {
             return None;
         }
         // The receiver as a place a write can land in: `pop_front` takes
@@ -20251,6 +20289,11 @@ self.is_place(base)
         }
         if self.check_place_can_write(&place, span, false).is_err() {
             return Some(Err(()));
+        }
+        // `clear` answers nothing and drops every element, so it is a statement
+        // whose release is the caller's own glue.
+        if name == "clear" {
+            return Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::ListClear { list: place, elem } }));
         }
         let Some(elem_ty) = ElemTy::of(self.representative(elem)) else {
             refusal(self.diags, span, &format!("a `LinkedList` of `{}` elements (an `Option`'s payload is a number, a bool, a struct or an enum)", self.shown(elem)));
@@ -24959,7 +25002,7 @@ impl Finalize<'_> {
                 self.expr(key, false);
             }
             TExprKind::BTreeLen(inner) => self.expr(inner, false),
-            TExprKind::ListPop { .. } => {}
+            TExprKind::ListPop { .. } | TExprKind::ListClear { .. } => {}
             TExprKind::BTreeEntryNew { map, key, .. } => {
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
