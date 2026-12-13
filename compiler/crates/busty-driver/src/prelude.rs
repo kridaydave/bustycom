@@ -3519,7 +3519,13 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
     let any = |names: &[&str]| names.iter().any(|name| words.contains(name));
     AllocModules {
         sync: any(&["Arc"]),
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque"]),
+        // The four tables, and the two names that reach them as modules: a crate
+        // that writes `use alloc::collections::btree_map;` and no table name is
+        // still asking for the module, and serde_json's `map.rs:29` imports both
+        // the module and the table. A miss here refuses the import with "`alloc`
+        // ships as a module and its items are not built yet", which names the
+        // wrong module and hides that the mirror was simply not spliced.
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }

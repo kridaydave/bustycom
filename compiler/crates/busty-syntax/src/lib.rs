@@ -2937,13 +2937,23 @@ pub struct BlockAttr {
 /// `src` with the inner attributes that open its block blanked to spaces, and one
 /// [`BlockAttr`] per attribute removed.
 ///
-/// The block a body slice is — `{ … }` at `file`, starting at `base` — is the one
-/// place this build takes them, because it is the one place rustc takes them
-/// unconditionally: a `fn`'s body, a method's body. A block used as an *expression*
-/// (`if c { … }`, a match arm, a closure's body, a const initialiser) is rustc's
-/// E0658 "attributes on expressions are experimental" and stays a refusal here, and
-/// a nested block *statement* (`{ #![allow(..)] }`) is one this build does not take
-/// either — the `syn` parse still refuses it, and that refusal is named.
+/// The block a body slice is — `{ … }` at `file`, starting at `base` — is where this
+/// build takes them, because it is the one place rustc takes them unconditionally: a
+/// `fn`'s body, a method's body.
+///
+/// Everywhere else the answer is `syn`'s parse, and measured on rustc 1.99 it is not
+/// rustc's answer. A closure body, a match arm, an `unsafe` block and a nested block
+/// statement are all **taken** here — the attribute is blanked by `syn`'s own block
+/// parse and the built program runs (`let f = || { #![allow(unused)] 1i64 };` prints
+/// `1`) — where rustc refuses each of them with E0658 "attributes on expressions are
+/// experimental". An `if` arm is refused the other way round: `syn` says "expected
+/// square brackets" where rustc says "an inner attribute is not permitted in this
+/// context", which is also what a late attribute inside a body gets here.
+///
+/// A body-level `#![cfg(..)]` is refused by name rather than removing the body the way
+/// rustc does (the crate would then have no `main`: E0601), and a crate-level
+/// `#![cfg(..)]` reaches that same E0601 here, because this build does evaluate a
+/// crate attribute.
 ///
 /// The bytes blanked become spaces and newlines stay, so every span in the tree the
 /// parser builds is still the source's own; only the body's opening does this, so a
@@ -8067,9 +8077,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
 fn condition_has_let(cond: &syn::Expr) -> bool {
     match cond {
         syn::Expr::Let(_) => true,
-        syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
-            condition_has_let(&binary.left) || condition_has_let(&binary.right)
-        }
+        syn::Expr::Binary(binary) => condition_has_let(&binary.left) || condition_has_let(&binary.right),
         syn::Expr::Paren(paren) => condition_has_let(&paren.expr),
         _ => false,
     }
@@ -8122,9 +8130,19 @@ fn condition_tree<S: SpanSource>(
             };
             condition_tree(&binary.left, then, otherwise, span, lines, file)
         }
-        // A `let` anywhere else in a condition (`!let …`, `let … || …`, the left
-        // side of `==`) is not a chain rustc reads either, and the plain lowering
-        // refuses it by name when it meets the `let` expression itself.
+        // `t || let Some(x) = o`: rustc forbids `||` beside a `let` in a condition,
+        // and that is the sentence it reports. Naming the `let` instead would
+        // describe a let-chain the program does not have: the operator is what
+        // rustc refuses.
+        syn::Expr::Binary(binary)
+            if matches!(binary.op, syn::BinOp::Or(_))
+                && (condition_has_let(&binary.left) || condition_has_let(&binary.right)) =>
+        {
+            ExprKind::Unsupported(crate::fast::body::LET_CHAIN_OR_REFUSAL.to_owned())
+        }
+        // A `let` anywhere else in a condition (`!let …`, the left side of `==`) is
+        // not a chain rustc reads either, and the plain lowering refuses it by name
+        // when it meets the `let` expression itself.
         other => ExprKind::If(Box::new(IfExpr {
             cond: Box::new(expr_tree(other, lines, file)),
             then,
