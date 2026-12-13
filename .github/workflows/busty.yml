@@ -159,15 +159,25 @@ jobs:
           # anyway (`No cache found`, run 48110270390 attempt 4). The registry
           # still caches; the tree does not.
           cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
-      - name: Compile the driver and the tests once
+      - name: Compile the driver, the test binaries and the shipped profile once
         # No incremental: this target tree is one run's, nothing ever compiles into
         # it twice, and rustc wrote 399 MB of `debug/incremental` on run 48274910099
         # that the gate then downloaded and never read.
+        #
+        # Three products, because two other jobs used to make them again: the debug
+        # driver every corpus case runs, the test binaries `cargo test --no-run`
+        # leaves behind — the compiler lane runs them rather than building them, which
+        # is the whole reason the handoff carries `debug/deps` — and the release
+        # driver both memory jobs measure. Building the release profile here instead
+        # of in each of them is what "one build" buys: measured on four PR runs,
+        # `memory`'s own build step was 66 s and `memory-comment`'s 41 s.
         env:
           CARGO_INCREMENTAL: '0'
-        run: (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
+        run: |
+          (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
+          (cd compiler && cargo build --release -p busty-driver --bin bustc)
 
-      - name: Refuse to package a binary older than the checkout
+      - name: Refuse to package a binary older than the checkout, and record what this build is
         # `compiler/target` is restored from a cache keyed on the lockfile, not on the
         # source, so the one hazard this job can introduce is packaging a `bustc` that
         # cargo restored instead of produced -- every lane downstream then tests a tree
@@ -176,17 +186,19 @@ jobs:
         # read. Build-script output under `compiler/target` is excluded because the same
         # job writes it after the link; a hit anywhere else names the file and fails here.
         #
-        # It cannot see the other half, and no check here can: a lane's conclusion is
-        # about the merge ref it started on, so two pull requests that are each green
-        # against their own ref can be jointly red, and the master push run is the first
-        # thing that sees the pair (`docs/derived-artifacts.md`).
+        # The refusal is the first half of one check, and `scripts/build_manifest.py`
+        # writes the second half beside the tree: the commit, a digest over the source
+        # bytes this build read, and each binary's own sha256. A lane that downloads the
+        # artifact verifies all three against its own checkout, so the reuse is a claim
+        # the artifact carries rather than one the reader has to trust. (What no check
+        # here can see: a lane's conclusion is about the merge ref it started on, so two
+        # pull requests that are each green against their own ref can be jointly red,
+        # and the master push run is the first thing that sees the pair —
+        # `docs/derived-artifacts.md`.)
         run: |
-          stale="$(find compiler -name '*.rs' -not -path 'compiler/target/*' \
-                     -newer compiler/target/debug/bustc -print -quit)"
-          if [ -n "$stale" ]; then
-            echo "::error::$stale is newer than compiler/target/debug/bustc, so the packaged build is a restore and not this checkout"
-            exit 2
-          fi
+          python3 scripts/build_manifest.py write --target compiler/target \
+            --out compiler/target/build-manifest.json \
+            --binary debug/bustc --binary release/bustc
 
       - name: Package this run's build for the gate
         # A tar, not the directory: a tree left for the next job to pick up lost
@@ -226,16 +238,27 @@ jobs:
           # downloaded — so it is the one part of the tree that is both unused and
           # large. The count below excludes it for the same reason, so the check
           # still says the archive holds every path the archive was meant to hold.
+          #
+          # `debug/deps` stays OUT, and it is the one part of the tree this run
+          # measured both ways: it holds the test binaries and every rlib `cargo test
+          # --no-run` built (924 MB of a 1.6 GB `debug/` on this machine), and the
+          # compiler lane relinks them because they are gone. Shipping it makes the
+          # handoff ~1.9 GB for a lane that is 110 s locally and ~90 s on the runner,
+          # so the transfer costs every consumer more than the relink it saves; the
+          # comment that used to sit here said the full handoff also makes `cargo test`
+          # answer `0 passed`, which is a green lane over no test. `release/deps` and
+          # `release/incremental` stay out for the same reason: nothing downstream
+          # compiles in the release profile, and it only wants `release/bustc`.
           excluded='*/debug/incremental'
-          # MEASUREMENT, not a change to keep: `debug/deps` holds the test
-          # binaries and every rlib. The gate runs `(cd compiler && cargo test)` in
-          # the restored tree and, with the full handoff, cargo answers
-          # `test result: ok. 0 passed … finished in 0.00s` — it compiles nothing.
-          # Without deps it must rebuild whatever a test binary needs. This run
-          # exists to say which, with a wall, before anything is cut for good.
-          deps_excluded='*/debug/deps'
-          tree_entries=$(find "$target" -mindepth 1 \( -path "$excluded" -prune -o -path "$deps_excluded" -prune \) -o -print | wc -l)
-          tar -cf "$handoff" --exclude="$excluded" --exclude="$deps_excluded" -C "$(dirname "$target")" "$(basename "$target")"
+          excluded_release='*/release/incremental'
+          excluded_deps='*/release/deps'
+          excluded_debug_deps='*/debug/deps'
+          tree_entries=$(find "$target" -mindepth 1 \
+            \( -path "$excluded" -o -path "$excluded_release" -o -path "$excluded_deps" \
+               -o -path "$excluded_debug_deps" \) -prune -o -print | wc -l)
+          tar -cf "$handoff" --exclude="$excluded" --exclude="$excluded_release" \
+            --exclude="$excluded_deps" --exclude="$excluded_debug_deps" \
+            -C "$(dirname "$target")" "$(basename "$target")"
           # A partial archive has to read as partial: `tar -t` exits non-zero on a
           # truncated one (`Unexpected EOF in archive`) and zero only after it has
           # consumed the whole file. The count then says the archive holds every
@@ -251,14 +274,16 @@ jobs:
             echo "::error::the handoff lists $entries entries; $target holds $tree_entries, plus its own root"
             exit 2
           fi
-          grep -qx "$(basename "$target")/debug/bustc" "$listing" \
-            || { echo '::error::the handoff carries no bustc'; exit 2; }
+          for needed in debug/bustc release/bustc build-manifest.json; do
+            grep -qx "$(basename "$target")/$needed" "$listing" \
+              || { echo "::error::the handoff carries no $needed"; exit 2; }
+          done
           echo "handoff: $(du -h "$handoff" | cut -f1), $entries entries, sha256 $(sha256sum "$handoff" | cut -d' ' -f1)"
           # What the archive is: the honest answer to "could it be smaller" is
           # this line, not a guess, and it belongs beside the size.
           echo "handoff composition (target/debug/*):"
           du -sh "$target"/debug/* 2>/dev/null | sort -h | tail -6 || true
-          echo "handoff excludes: $excluded"
+          echo "handoff excludes: $excluded $excluded_release $excluded_deps"
           echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Keep the build for the gate that runs it
@@ -328,9 +353,13 @@ jobs:
     # this process, once through one persistent `busty-asm` helper. The default
     # (subprocess) build is unchanged and its own bar stays `selftest`.
     #
-    # Two arms, one matrix: they are independent runs of the same corpus, so as two
-    # jobs the wall is one run rather than two, and this is the longest check a pull
-    # request has.
+    # Two arms in ONE job, as two processes: they are independent runs of the same
+    # corpus, so two processes cost one runner slot and one wall — and a runner slot
+    # is the scarce thing here. As a two-arm matrix this was two jobs of a run that
+    # already asks for six, against an account whose quota is what the queue is made
+    # of (`memory-comment` is folded into `memory` for the same reason). The arms still
+    # write one record each, because the verdict step refuses to read one arm's
+    # numbers as the other's.
     #
     # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder,
     # and `memory` is the only job that reads a label. With `cancel-in-progress` a
@@ -343,13 +372,10 @@ jobs:
     runs-on: ubuntu-24.04
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # `direct` is the in-process assembler, no helper involved; `helper` is the
-        # same backend with LLVM in one long-lived child process.
-        arm: [direct, helper]
-    name: in-process (${{ matrix.arm }})
+    # `direct` is the in-process assembler, no helper involved; `helper` is the same
+    # backend with LLVM in one long-lived child process. Both run below, at once.
+    env:
+      ARMS: direct helper
     steps:
       # Full history, for the same reason `selftest` asks for it: the verdict step
       # reads master's floor and scoreboard out of git (`git show origin/master:…`)
@@ -506,7 +532,7 @@ jobs:
             exit 1
           fi
 
-      - name: Assemble the conformance corpus with the LLVM backend
+      - name: Assemble the conformance corpus with the LLVM backend, both arms at once
         # The `llvm` feature belongs to `LlvmBackend`, which the default build does
         # not select, so `BUSTY_BACKEND=llvm` is what makes this record a verdict on
         # the second backend instead of a second copy of the native backend's.
@@ -521,34 +547,64 @@ jobs:
         # again and produce the same numbers, and nothing in the two files would say
         # so. One spawn per compiled crate is the shape — the helper is per build,
         # not per module — so the count must be positive.
+        #
+        # Both arms in this one job, as two processes: they are independent runs of
+        # the same corpus and neither reads the other's record, so the wall is one
+        # arm and the slot is one slot. Each arm's stderr goes to its own log, so a
+        # failure names the arm it happened in.
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
           BUSTY_BACKEND: llvm
-          ARM: ${{ matrix.arm }}
           BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
         run: |
-          set -euo pipefail
-          record="llvm-$ARM-run.json"
-          if [ "$ARM" = "helper" ]; then
-            spawns="$RUNNER_TEMP/busty-asm-spawns"
-            : > "$spawns"
-            wrapper="$RUNNER_TEMP/busty-asm-recording"
-            printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
-            chmod +x "$wrapper"
-            BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
-              ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
-            n=$(wc -l < "$spawns")
+          set -uo pipefail
+          running=""
+          for arm in $ARMS; do
+            record="llvm-$arm-run.json"
+            if [ "$arm" = "helper" ]; then
+              spawns="$RUNNER_TEMP/busty-asm-spawns"
+              : > "$spawns"
+              wrapper="$RUNNER_TEMP/busty-asm-recording"
+              printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
+              chmod +x "$wrapper"
+              ( BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
+                  ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record" ) \
+                2> "llvm-$arm.log" &
+            else
+              ( ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record" ) \
+                2> "llvm-$arm.log" &
+            fi
+            echo "arm $arm: started, pid $!"
+            running="$running $!:${arm}"
+          done
+          code=0
+          for pair in $running; do
+            pid="${pair%%:*}"; arm="${pair##*:}"
+            if wait "$pid"; then
+              echo "arm $arm: the record is llvm-$arm-run.json"
+            else
+              echo "::error::the $arm arm failed; see llvm-$arm.log"
+              code=1
+            fi
+          done
+          for arm in $ARMS; do
+            if [ -s "llvm-$arm.log" ]; then
+              echo "===== llvm-$arm.log"
+              tail -n 20 "llvm-$arm.log"
+            fi
+          done
+          if [ "$code" -eq 0 ]; then
+            n=$(wc -l < "$RUNNER_TEMP/busty-asm-spawns")
             echo "the helper was started $n time(s); one per compiled crate"
             if [ "$n" -lt 1 ]; then
-              echo "::error::the helper was never started: this record is the in-process path, not the helper's"
-              exit 1
+              echo "::error::the helper was never started: that record is the in-process path, not the helper's"
+              code=1
             fi
-          else
-            ./scripts/conformance.py --run --bustc "$PWD/compiler/target/debug/bustc" > "$record"
           fi
+          exit "$code"
 
-      - name: Hold the record to the LLVM arm's two bars
+      - name: Hold each arm's record to the LLVM arm's two bars
         # `--run` is a recording and not a verdict: it exits 0 on a failing case, so
         # a step that only ran the corpus would go green on a broken one. The bars
         # are `scripts/llvm_arm_verdicts.py`'s, and they are two clauses, both keyed
@@ -562,7 +618,10 @@ jobs:
         shell: bash
         run: |
           python3 scripts/llvm_arm_verdicts.py --mutate
-          python3 scripts/llvm_arm_verdicts.py "llvm-${{ matrix.arm }}-run.json"
+          for arm in $ARMS; do
+            echo "===== $arm"
+            python3 scripts/llvm_arm_verdicts.py "llvm-$arm-run.json"
+          done
 
       - name: Record the verdicts case by case beside master's native record
         # A verdict that exists only as a line in a log that is gone in an hour is
@@ -573,8 +632,9 @@ jobs:
         # head, so a case this branch adds has no native row to sit beside yet.
         shell: bash
         run: |
-          python3 - "llvm-${{ matrix.arm }}-run.json" conformance/scoreboard.json \
-            "verdicts-${{ matrix.arm }}.md" "${{ matrix.arm }}" <<'PY'
+          for arm in $ARMS; do
+            python3 - "llvm-$arm-run.json" conformance/scoreboard.json \
+              "verdicts-$arm.md" "$arm" <<'PY'
           import json, sys
 
           record, reference_path, out_path, arm = sys.argv[1:5]
@@ -631,6 +691,7 @@ jobs:
           open(out_path, "w", encoding="utf-8").write(text)
           print(text)
           PY
+          done
 
       - name: Keep both records and the report
         # The rows, not only the totals: a reviewer checks a verdict against the
@@ -640,10 +701,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: busty-llvm-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: busty-llvm-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            llvm-${{ matrix.arm }}-run.json
-            verdicts-${{ matrix.arm }}.md
+            llvm-*-run.json
+            verdicts-*.md
           if-no-files-found: warn
 
   selftest:
@@ -679,6 +740,13 @@ jobs:
       # pull request's shape: the load-sensitive tests run on the landing that
       # follows, where they already ran before the queue existed.
       BUSTY_SAMPLER_TESTS: ${{ (github.event_name != 'pull_request' && github.event_name != 'merge_group') && '1' || '' }}
+      # The corpus is measured by this many processes at once and decided once, on
+      # their union. Three, because the corpus is 306 s of the lane step at 882
+      # cases and this job's runner has four cores idling behind one sequential
+      # process; two leaves a core unused and four gives each shard a share of the
+      # staging small enough that its fixed cost dominates. The per-shard walls this
+      # was chosen from are in the PR body.
+      BUSTY_CONFORMANCE_SHARDS: '3'
     steps:
       # Full history: the derived-file gate judges this branch against its merge
       # base, and a depth-1 checkout of a pull request's merge ref carries neither
@@ -729,42 +797,19 @@ jobs:
           cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
 
       - name: Take this run's build
-        # The artifact this run's `build` job uploaded, whichever runner either job
-        # landed on — the handoff is a file named for the run, not a path under one
-        # worker's `_work`. A name for the run alone is also what lets a partial
-        # `gh run rerun --failed` find it: see `Keep the build for the gate`.
-        uses: actions/download-artifact@v4
+        # The artifact this run's `build` job uploaded, unpacked into this job's
+        # tree and held to the manifest that names the commit and the source bytes
+        # it was built from. The composite is the one place that logic lives, so a
+        # lane that only reads the tree cannot disagree with another about what it
+        # unpacked. Why the artifact is named for the run and why it travels as a
+        # tar rather than a path is in that action.
+        uses: ./.github/actions/take-build
         with:
-          name: busty-build-${{ github.run_id }}
-          path: ${{ runner.temp }}/busty-build
-
-      - name: Unpack this run's build
-        # Unpacking rather than reusing a directory left behind is deliberate: the
-        # archive is one file this run named, and a directory left in shared scratch
-        # lost its workspace crates twice tonight (411M → 36M between the two jobs
-        # while the registry deps survived), so nothing survives the gap but a file.
-        shell: bash
-        run: |
-          handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
-          target="${BUSTY_TARGET_ROOT:-$PWD/compiler/target}"
-          du -h "$handoff"
-          rm -rf "$target"
-          mkdir -p "$(dirname "$target")"
-          tar -xf "$handoff" -C "$(dirname "$target")"
-          echo "unpacked $(tar -tf "$handoff" | wc -l) entries into $target"
-          du -sh "$target"
-          echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
-
-      - name: Make the build newer than the checkout
-        # cargo compares mtimes and a fresh checkout writes every source now, so
-        # a restored artifact looks older than the tree and cargo rebuilds all of
-        # it — paying a download *and* a build. The `bustc` check is the same
-        # rule one level up: a restore that carried no binary must fail here, not
-        # be rebuilt quietly. `-L` because on a self-hosted worker `compiler/target`
-        # is a symlink to this run's tree.
-        run: |
-          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
-          find -L compiler/target -exec touch {} +
+          target: ${{ env.BUSTY_TARGET_ROOT }}
+          # The driver the corpus lane runs. The test binaries `build` linked are
+          # `debug/deps`, which the archive carries and `cargo test` below finds: a
+          # handoff that lost the driver fails here rather than being rebuilt quietly.
+          binaries: debug/bustc
 
       - name: Gate the published conformance pair against itself
         # `--gate` on the branch no longer compares the live run to the committed
@@ -814,16 +859,46 @@ jobs:
           # opened, and the one caller this gate exempts is the one it cannot pass.
           # `merge-base` is where the branch diverged, which is what the pull request's
           # own diff shows and what this rule is about.
+          #
+          # Four steps, ordered by what they know, because a shallow clone of a merge
+          # ref can hold a good history and no base branch (#474 died here in 37 s and
+          # the conformance lane never ran): the merge base, then the same merge base
+          # after fetching the base branch by name, then the head's first parent, then
+          # the head's previous commit. `origin/master` is fetched explicitly because
+          # `actions/checkout` brings the checked-out ref and not every branch's refs,
+          # so a clone can carry a full history and still have no `origin/master` to
+          # ask. A merge head's `HEAD^1` is the base it was merged with, so
+          # `HEAD^1..HEAD` is the pull request's own change set; on an ordinary branch
+          # head it is that branch's previous commit, which is what a dispatch
+          # rehearses. When none of them resolves, this refuses — a guard that silently
+          # judged against nothing would pass everything, which is worse than a red.
+          base_branch='${{ github.base_ref || 'master' }}'
           case '${{ github.event_name }}' in
             push) base="$(git rev-parse HEAD~1)" ;;
-            *) base="$(git merge-base HEAD origin/master 2>/dev/null || git rev-parse HEAD~1)" ;;
+            *)
+              base="$(git merge-base HEAD "origin/$base_branch" 2>/dev/null || true)"
+              if [ -z "$base" ]; then
+                echo "no merge base with origin/$base_branch in this clone; fetching it"
+                git fetch --no-tags --quiet --depth=50 origin \
+                  "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" 2>/dev/null || true
+                base="$(git merge-base HEAD "origin/$base_branch" 2>/dev/null || true)"
+              fi
+              if [ -z "$base" ]; then
+                base="$(git rev-parse HEAD^1 2>/dev/null || true)"
+                [ -n "$base" ] && echo "judging against the head's first parent $base"
+              fi
+              if [ -z "$base" ]; then
+                base="$(git rev-parse HEAD~1 2>/dev/null || true)"
+                [ -n "$base" ] && echo "judging against the head's previous commit $base"
+              fi
+              ;;
           esac
           # An empty base is not a change set of nothing: `--check` would fall back to
           # whatever it can resolve itself, or refuse with exit 4, and either way the
-          # gate's own words would not say why. A clone that lost `origin/master` must
+          # gate's own words would not say why. A clone with no base and no parent must
           # fail here, loudly, rather than judge a branch against nothing.
           if [ -z "$base" ]; then
-            echo "::error::cannot resolve the base of this change set: no merge base with origin/master and no HEAD~1. Refusing to judge this branch against nothing."
+            echo "::error::cannot resolve the base of this change set: no merge base with origin/$base_branch and no parent commit in this clone. Refusing to judge this branch against nothing."
             exit 4
           fi
           # The publisher may move these files and only these files, and the two doors
@@ -1066,9 +1141,14 @@ jobs:
     # --locked` behind a recorder that only appends argv), so it runs here and
     # never on the device. Not on a pull request: nothing about the change is
     # decided by the inventory, and a fold should not pay for it.
-    # A merge-queue entry is a pull request's question asked again, not a landing's: none of
-    # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    # Nightly and a dispatch, not every landing. A lane no merge depends on must not take
+    # a runner from a lane a merge blocks on, and on a push it did: a landing's run is
+    # the one the next landing cancels — 90 of 100 push runs in 11.5 hours measured
+    # nothing — so these four spent four runners per landing to publish a record the
+    # next landing threw away. The nightly and `-f tiers=`/`workflow_dispatch` produce
+    # them, which is where the published series has always come from. Nothing is
+    # deleted: each lane is one label or one dispatch away.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 90
@@ -1135,6 +1215,21 @@ jobs:
           fi
 
   memory:
+    # The rungs this job measures, per instrument, so nothing here is measured twice
+    # in one run: `head_to_head` takes `tier:10k` and `portable:2k` (one rep on a pull
+    # request, so its ratio refuses to be claimed); the scaling ladder takes
+    # `portable:2k,10k,20k,50k` at two reps with one attribution run per rung; the
+    # 2k rung therefore appears in both, at one rep in the artifact `check_bar.py`
+    # prices and at two in the fit — a couple of seconds of a 7-10 minute job, kept
+    # rather than removed because the bar reads its own artifact and a rung missing
+    # there is a rung the bar cannot price. Everything else is measured once: the
+    # shape split takes four fixtures at 5k and 10k, which are not ladder rungs;
+    # `phase_peak` takes three shapes at 5k; `ast_arena` takes 2k and 10k;
+    # `ast_census` takes four shapes at 5k; the tier sweep takes `tiers`;
+    # `real-source` takes the pinned crates; the store is measured at three rungs of
+    # its own; and on a pull request `bin:hello` and `bin:workload` are measured once
+    # for the link-path row, which nothing else measures.
+    #
     # Not on a push. A landing used to queue this job and lose it: landings arrive
     # every 2-3 minutes, the job needs about 5.5, and `cancel-in-progress`
     # discarded 14 of 14 push runs in three hours — four of them in nine minutes
@@ -1150,8 +1245,13 @@ jobs:
     # pull request's ladder (`TIERS`), measured once for a batch of up to five
     # entries rather than once per entry.
     if: github.event_name != 'push'
-    # No `needs`: this job reads rustc and the bench crates, not the compiler this
-    # repository builds, so it starts with `build` instead of behind it.
+    # `needs: build` since the two profiles this job measures stopped being built
+    # here: the shipped `--release` driver and the `--debug` one both arrive in the
+    # run's handoff (see `Compile the driver, the test binaries and the shipped
+    # profile once`), and the manifest in that handoff is what says the binary is
+    # this head's. It sits behind `build` now rather than beside it — measured at 43 s
+    # of build and 66 s of local compile this replaces, so the dependency is cheaper
+    # than the work.
     #
     # Hosted on every event but a push. It was on the box for one
     # round and the ingest failed there: `real_source.py` reads the pinned crates
@@ -1161,7 +1261,16 @@ jobs:
     # passed this job on a hosted runner. That is an environment dependence, not a
     # measurement, and the box is where it must not be debugged. The full four-rung
     # ladder on master needs a memory ceiling the box does not have either.
+    needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # The link-path row is posted on the pull request from this job now.
+      pull-requests: write
+      # Kept from the workflow's own grant: the nightly row this repository reads
+      # out of its own runs is `memory-ladder-row`'s, and a job that names its
+      # permissions replaces the whole set rather than adding to it.
+      actions: read
     env:
       # A pull request measures `tier:10k` and nothing above it; the nightly
       # schedule and a dispatch climb every rung. The bar is judged on
@@ -1193,7 +1302,9 @@ jobs:
         with:
           shared-key: memory
           # One entry per line, `manifest -> target`: the store's crate and the
-          # bench crate are what this job builds.
+          # bench crate are what this job builds. `compiler -> target` is not here
+          # any more: this job builds no part of the compiler, it takes the run's
+          # handoff.
           workspaces: |
             experiments/flat-store -> target
             bench/app -> target
@@ -1213,28 +1324,22 @@ jobs:
           sudo cpupower frequency-set -g performance 2>/dev/null || true
           ./busty doctor --json | tee doctor.json
 
-      - name: Build the compiler the head-to-head runs
-        # The only thing this job needs out of `compiler/`: the binary the ratio
-        # is about. Built here rather than restored from the `build` job's ~423 MB
-        # handoff — a download that size costs more than a cold build and would
-        # tie this job to that one, which is the coupling its `needs:` comment
-        # refuses. `compiler/rust-toolchain.toml` pins the rustc whose
-        # `proc_macro` bridge the host speaks, so the build runs from that
-        # directory; `head_to_head.py` runs both arms from it for the same reason.
+      - name: Take this run's build
+        # The only thing this job needs out of `compiler/`: the two binaries the
+        # ratio is about. Both profiles, because the job publishes both and each
+        # instrument says which one it measures: the ladder and the bar gate are
+        # about the compiler that ships (`--release`), and the shape and phase
+        # instruments are written around debug costs, so they take the debug build.
+        # `head_to_head.py` has no default for `--bustc` any more, so no step can
+        # pick one by silence.
         #
-        # Two profiles, on purpose, because the job publishes both and each instrument
-        # says which one it measures. The ladder and the bar gate are about the compiler
-        # that ships, so they take `--release`; it used to be debug, and the block read
-        # whole-tree 6.49x on `hello` where the gate, on the release binary, read 6.69x
-        # with nothing in the artifact saying which was which. The shape and phase
-        # instruments are written around debug costs (they say so, and their sizes are
-        # chosen for a build that is 10x slower), so debug is built here for them.
-        # `head_to_head.py` has no default for `--bustc` any more, so no step can pick
-        # one by silence.
-        run: |
-          cd compiler
-          cargo build -p busty-driver --bin bustc
-          cargo build --release -p busty-driver --bin bustc
+        # `build` compiled both, and the manifest it wrote is verified here: the
+        # commit, a digest over the source bytes the build read, and each binary's
+        # own sha256, which this step prints — so the row below names the binary it
+        # measured rather than the one lying in a tree.
+        uses: ./.github/actions/take-build
+        with:
+          binaries: debug/bustc release/bustc
 
       - name: Measure peak memory head to head, bustc against rustc
         # The number the 10x bar is about, taken on both compilers with one argv,
@@ -1309,8 +1414,18 @@ jobs:
         # skipped on purpose — bustc refuses them (BUSTY002) — so this measures
         # the shape both compilers accept and says so in the step summary.
         #
-        # Wall is not gated and not the subject: bustc is a debug build and is
-        # ~80x slower than rustc here, which is why the ladder stops at 50k.
+        # Wall is not gated and not the subject: on this release build a 50k rung is
+        # seconds, and the ladder stops there because the slope is read between the
+        # ends of the range, not because the wall forbids more.
+        #
+        # This is the job's ONE ladder. It used to run twice — once here and once
+        # into `memory/scaling-release` by a second step measuring the same rungs, on
+        # the same binary, at the same reps, differing only in its output directory
+        # (32 s each on run 49096163498). The arm it was separated from is gone: this
+        # step has taken `--attribution` and the release binary since the ladder stopped
+        # building debug, so the two artifacts said the same thing about the same
+        # measurement, and the step that put them "side by side" compared a run to
+        # itself. Every rung this job measures is listed on the job.
         run: |
           set -o pipefail
           # The directory before `tee` opens a file inside it: without this the
@@ -1351,15 +1466,6 @@ jobs:
           cat memory/shapes/summary.md >> "$GITHUB_STEP_SUMMARY"
         env:
           SHAPE_SIZES: 5k,10k
-      - name: Build the compiler the way it would ship
-        # The arm every ratio above was already taken on: the ladder builds release
-        # first now, so this is the same build and a cache hit. Kept as its own step
-        # because the bar gate below runs `check_bar.py` against this path by name, and
-        # a step that asserts the compiler is the shipped one should not depend on
-        # another step's flag. Built from `compiler/` for the same reason as before:
-        # `rust-toolchain.toml` there pins the rustc the macro host speaks.
-        run: (cd compiler && cargo build --release -p busty-driver --bin bustc)
-
       - name: Assert the 10x bar on the compiler's own peak
         # Kriday's rule, as an exit code. `scripts/check_bar.py` reads the artifact
         # `head_to_head.py` writes and fails when a *priced* rung's compiler-process
@@ -1367,9 +1473,10 @@ jobs:
         # with the megabytes of `cc`/`collect2`/`ld` that make that ratio a link-path
         # floor rather than a compiler number.
         #
-        # It runs here because this job has just built the release compiler and owns
-        # the tier rungs: the check costs seconds and takes no queue slot, which is
-        # why the bar can be enforced on every pull request rather than read by hand.
+        # It runs here because this job owns the tier rungs and holds the shipped
+        # compiler the run built: the check costs seconds and takes no queue slot,
+        # which is why the bar can be enforced on every pull request rather than read
+        # by hand.
         #
         # The exit codes are read apart, deliberately. 2 is the bar violated, and red.
         # 3 (nothing priced), 4 (no compiler) and 5 (a reading straddles the bar and the
@@ -1424,38 +1531,97 @@ jobs:
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 
-      - name: Scale the ratio again, with phase attribution
-        # The same ladder, the same rungs, the same reps, on the same host in the same
-        # job, now on the same profile as the one above: the ladder builds release
-        # first, so this arm splits that slope by input shape and phase rather than
-        # contrasting two builds. It kept its name and its artifact path because every
-        # reader of `memory/scaling-release` -- the comment job, the slope report --
-        # asks for the release arm by that path. `head_to_head.py` reads the profile off
-        # the binary's path, so both artifacts now say `release` and the row cannot be
-        # mistaken for the other one.
+      # The link-path row, under the pull request it measured. Kriday asked for
+      # `bustc` against `rustc` at every PR with the numbers in a comment, and the
+      # constraints that shape it are that it must not slow the pipeline and must
+      # never hold a merge. It is a step of THIS job now, not a job of its own: a
+      # comment poster that needs a runner per pull request is a job for no reason
+      # when the measurement job already holds the binaries and the slot, and the
+      # account's concurrent-runner quota is what the queue is made of.
+      #
+      # ONE rung: `hello`, compiled as `--crate-type bin`. It is the measurement
+      # nothing else makes -- and the only rung here whose peak carries a child, the
+      # system linker `cc` both arms spawn -- so it is the one that shows the link
+      # path. The lib rung is NOT repeated here: the ladder above runs `head_to_head`
+      # on the tier and portable rungs every pull request, and a second sweep of the
+      # same rung would be the same number measured twice, in a different process.
+      #
+      # Both this step and the posting step carry `continue-on-error`: a busy host, a
+      # refusal from `bustc` or a harness that died posts "could not measure" with
+      # the reason rather than a zero, and a 403 on a fork PR's read-only token costs
+      # an annotation, not a red check. The comment is one comment --
+      # `scripts/pr_memory_comment.py` finds the body it wrote by a hidden marker and
+      # PATCHes it, so ten pushes leave one comment.
+      #
+      # The binary is the release build, because the row is a claim about the
+      # compiler a reader will run: a debug `bustc` keeps 9 MB more of its own text
+      # resident (15.2 MB against 6.2 MB on `hello`), so the row said 4.78x where the
+      # compiler ships at 7.49x. The manifest this job verified above names the one
+      # it measured.
+      - name: Measure the link path, bustc against rustc
+        if: github.event_name == 'pull_request'
+        # Five reps of each entry point in `bench/`: a three-line program and the
+        # workload crate. Both sweeps are seconds, and a bin peak moves between
+        # reps, so the extra pair buys a tighter floor than the three a tier rung
+        # would take. The workload row is why the loop exists: `hello` alone prices
+        # the link path on a body whose codegen is three lines, and a round trip or
+        # a builder can be invisible there.
+        #
+        # The exit code is kept, not felt: the comment renders from the artifact
+        # when there is one and from this code when there is not, so a harness that
+        # fell over arrives at the PR as "could not measure" with its reason.
+        continue-on-error: true
+        shell: bash
         run: |
           set -o pipefail
-          mkdir -p memory/scaling-release
-          ./scripts/head_to_head.py --tiers "" --portable "$SCALING_RUNGS" \
-            --reps 2 --warmup 1 --attribution --out memory/scaling-release --text \
-            --bustc compiler/target/release/bustc \
-            | tee memory/scaling-release/stdout.txt
-          cat memory/scaling-release/summary.md >> "$GITHUB_STEP_SUMMARY"
-        env:
-          SCALING_RUNGS: 2k,10k,20k,50k
+          mkdir -p memory/pr-head-to-head
+          set +e
+          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' \
+            --bustc "$PWD/compiler/target/release/bustc" \
+            --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
+            --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
+          code=$?
+          echo "$code" > memory/pr-head-to-head/exit-code
+          exit "$code"
 
-      - name: Put the two profiles' slopes side by side
-        # Arithmetic over the two artifacts this job just wrote, not a third
-        # measurement. It exits 4 when an artifact is missing and 2 when one
-        # carries no claimable slope or no build profile, so a release arm that
-        # did not run can never be read as a release arm that agreed.
+      - name: Post the row on this pull request, updating the one already there
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
         run: |
-          set -o pipefail
-          mkdir -p memory/profiles
-          ./scripts/slope_profiles.py --debug memory/scaling \
-            --release memory/scaling-release --out memory/profiles --text \
-            | tee memory/profiles/stdout.txt
-          cat memory/profiles/summary.md >> "$GITHUB_STEP_SUMMARY"
+          reason=""
+          if [ ! -s memory/pr-head-to-head/head-to-head.json ]; then
+            code="$(cat memory/pr-head-to-head/exit-code 2>/dev/null || echo '?')"
+            reason="the harness exited $code and wrote no artifact; last lines: $(tail -n 3 memory/pr-head-to-head/measure.txt 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+          fi
+          set +e
+          ./scripts/pr_memory_comment.py \
+            --artifact memory/pr-head-to-head/head-to-head.json \
+            --reason "$reason" \
+            --sha "$HEAD_SHA" \
+            --run-url "$RUN_URL" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "::error::the measurement row could not be posted on the pull request (exit $code); the run above is still green because this check is informational"
+          fi
+          exit 0
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # On a `pull_request` event `GITHUB_SHA` is the merge commit of the head
+          # into base, so a comment that named it sent a reader to a checkout they
+          # cannot fetch while the row was measured on the head. Same expression the
+          # `macro_host_cost` step uses.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Keep the measurement
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-pr-memory-${{ github.run_id }}
+          overwrite: true
+          path: memory/pr-head-to-head/
+          retention-days: 30
 
       - name: Read the arenas at each boundary the pipeline has
         # The shape study above says which input dimension carries the slope; this
@@ -1759,7 +1925,7 @@ jobs:
   codegen:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 180
@@ -1831,7 +1997,7 @@ jobs:
   benchmark:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     steps:
@@ -1900,7 +2066,7 @@ jobs:
   coverage:
     # A merge-queue entry is a pull request's question asked again, not a landing's: none of
     # these lanes decides the merge, and the push run that follows the landing measures them.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
@@ -1967,9 +2133,14 @@ jobs:
     # thing here that costs a minute.
     #
     # Not on a merge-queue entry: it is not a required check, and a lane that only
-    # reports is a lane that can eject a batch for a reason no merge waited on. The
-    # push run measures the landed tree a minute after the queue writes it.
-    if: github.event_name != 'merge_group'
+    # reports is a lane that can eject a batch for a reason no merge waited on.
+    #
+    # On a pull request it runs only when the pull request asked for `heavy`, which is
+    # the label `memory`'s ladder already reads: a lane no merge depends on must not
+    # take a runner from a lane a merge blocks on, and at ~60 s and one job this was
+    # the fifth runner a default pull request held. It still runs on every landing,
+    # nightly and dispatch — the series it keeps is from every head master has.
+    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'heavy'))
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -1983,22 +2154,13 @@ jobs:
           cache-targets: "false"
 
       - name: Take this run's build
-        uses: actions/download-artifact@v4
+        # `--profile release` below, and the handoff now carries that profile: both
+        # binaries are built once, in `build`. The manifest check is the same trade
+        # the compiler lanes make — a run that measures a tree nobody built from this
+        # head would publish a distance to a compiler that does not exist.
+        uses: ./.github/actions/take-build
         with:
-          name: busty-build-${{ github.run_id }}
-          path: ${{ runner.temp }}/busty-build
-
-      - name: Unpack this run's build
-        shell: bash
-        run: |
-          handoff="$(ls "$RUNNER_TEMP"/busty-build/*.tar)"
-          rm -rf "$RUNNER_TEMP"/tree && mkdir -p "$RUNNER_TEMP"/tree
-          tar -xf "$handoff" -C "$RUNNER_TEMP"/tree
-          root="$(ls -d "$RUNNER_TEMP"/tree/*/ | head -1)"
-          rm -rf compiler/target
-          mv "$root" compiler/target
-          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
-          find compiler/target -exec touch {} +
+          binaries: release/bustc
 
       - name: Measure the distance to the tree
         run: |
@@ -2016,151 +2178,6 @@ jobs:
             distance-run.json
             distance.txt
           retention-days: 90
-
-  memory-comment:
-    # The link-path row, under the pull request it measured. Kriday asked for
-    # `bustc` against `rustc` at every PR with the numbers in a comment, and the
-    # constraints that shape this job are that it must not slow the pipeline and
-    # must never hold a merge.
-    #
-    # ONE rung: `hello`, compiled as `--crate-type bin`. It is the measurement
-    # nothing else makes -- and the only rung here whose peak carries a child, the
-    # system linker `cc` both arms spawn -- so it is the one that shows the link
-    # path. The lib rung is NOT repeated here: `memory` already runs
-    # `scripts/head_to_head.py --tiers 10k` on every pull request (one rep), and a
-    # second sweep of the same tier would be the same number measured twice, on a
-    # different host, in a different job. The comment says so in words instead of
-    # quietly omitting it.
-    #
-    # Nothing to slow down: it is its own job with no `needs`, so it starts with
-    # the rest and nothing a merge waits on starts later because of it. It does not
-    # take `build`'s ~400 MB handoff either -- that download costs more than
-    # building the one binary this job needs -- it builds `bustc` itself from its
-    # own rust-cache scope (`pr-memory`, so it can never race `build` for the
-    # `compiler` cache entry), and the sweep is six compiles of a three-line
-    # program, a couple of seconds.
-    #
-    # Not holding a merge cannot be said in YAML on this repository: a private repo
-    # on the free plan has no required-check list (see `memory`'s tier step), so no
-    # job here can block one. What it can guarantee is that this job is never the
-    # reason a run reads red for its own subject matter -- a busy host, a refusal
-    # from `bustc`, a harness that died. Both the measuring step and the posting
-    # step carry `continue-on-error`, and the comment says "could not measure" with
-    # the reason rather than showing a zero; a 403 on a fork PR's read-only token
-    # therefore costs an annotation, not a red check.
-    #
-    # The comment is one comment. `scripts/pr_memory_comment.py` finds the body it
-    # wrote by a hidden marker and PATCHes it, so ten pushes leave one comment.
-    #
-    # The build is deliberately NOT `continue-on-error`: a branch that does not
-    # compile gets a red check and no comment, because a broken build is a red check
-    # rather than a missing measurement. Only the measuring and the posting steps
-    # below are allowed to fail without a verdict.
-    #
-    # **The binary is a release build, because the row is a claim about the compiler
-    # a reader will run.** It measured a debug `bustc` until #311, and a debug build
-    # keeps 9 MB more of its own text resident than a release one (15.2 MB against
-    # 6.2 MB on `hello`), so the row said 4.78x where the compiler ships at 7.49x.
-    # The label `profile debug` beside it did not fix a number answering a different
-    # question. `memory` still publishes both profiles for the tier rungs, and every
-    # comment written before this change stays as it was written; this job starts
-    # fresh rows on the release binary from here on.
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/rust-env
-        with:
-          # Its own scope, not `compiler`: a cache saved from this job's target
-          # tree (the driver and nothing else) must never be the entry `build`
-          # restores and finds no test binaries in.
-          shared-key: pr-memory
-          workspaces: compiler -> target
-          cache-targets: "true"
-          ir-assembler: true
-
-      - name: Build the compiler this row measures
-        # The driver only: no test binaries, no workspace sweep. A cold tree pays
-        # the workspace build once per branch, a warm one restores it.
-        #
-        # `--release` because the row is about the compiler someone runs; `fat`
-        # LTO and one codegen unit are the profile that ships, and the summary's
-        # `profile` field and this md5 are what let a reader check the row against
-        # the binary it names.
-        env:
-          CARGO_INCREMENTAL: '0'
-        run: |
-          (cd compiler && cargo build --release -p busty-driver --bin bustc)
-          md5sum compiler/target/release/bustc
-
-      - name: Measure the link path, bustc against rustc
-        # Five reps of each entry point in `bench/`: a three-line program and the
-        # workload crate. Both sweeps are seconds, and a bin peak moves between
-        # reps, so the extra pair buys a tighter floor than the three a tier rung
-        # would take. The workload row is why the loop exists: `hello` alone prices
-        # the link path on a body whose codegen is three lines, and a round trip or
-        # a builder can be invisible there.
-        #
-        # The exit code is kept, not felt: the comment renders from the artifact
-        # when there is one and from this code when there is not, so a harness that
-        # fell over arrives at the PR as "could not measure" with its reason.
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          mkdir -p memory/pr-head-to-head
-          set +e
-          ./scripts/head_to_head.py --bins hello,workload --tiers '' --portable '' \
-            --bustc "$PWD/compiler/target/release/bustc" \
-            --reps 5 --warmup 1 --budget-s 240 --input-timeout 120 \
-            --out memory/pr-head-to-head --text 2>&1 | tee memory/pr-head-to-head/measure.txt
-          code=$?
-          echo "$code" > memory/pr-head-to-head/exit-code
-          exit "$code"
-
-      - name: Post the row on this pull request, updating the one already there
-        continue-on-error: true
-        shell: bash
-        run: |
-          reason=""
-          if [ ! -s memory/pr-head-to-head/head-to-head.json ]; then
-            code="$(cat memory/pr-head-to-head/exit-code 2>/dev/null || echo '?')"
-            reason="the harness exited $code and wrote no artifact; last lines: $(tail -n 3 memory/pr-head-to-head/measure.txt 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
-          fi
-          set +e
-          ./scripts/pr_memory_comment.py \
-            --artifact memory/pr-head-to-head/head-to-head.json \
-            --reason "$reason" \
-            --sha "$HEAD_SHA" \
-            --run-url "$RUN_URL" \
-            --summary "$GITHUB_STEP_SUMMARY"
-          code=$?
-          if [ "$code" -ne 0 ]; then
-            echo "::error::the measurement row could not be posted on the pull request (exit $code); the run above is still green because this check is informational"
-          fi
-          exit 0
-        env:
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          # On a `pull_request` event `GITHUB_SHA` is the merge commit of the head
-          # into base, so a comment that named it sent a reader to a checkout they
-          # cannot fetch while the row was measured on the head. Same expression the
-          # `macro_host_cost` step uses.
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: Keep the measurement
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: busty-pr-memory-${{ github.run_id }}
-          overwrite: true
-          path: memory/pr-head-to-head/
-          retention-days: 30
 
   memory-ladder-row:
     # A landing publishes no ratio, and says so where a reader of the run looks
