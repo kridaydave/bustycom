@@ -1480,3 +1480,54 @@ fn a_main_return_type_rustc_refuses_is_refused_with_its_sentence() {
     assert!(stderr.contains("the trait bound `NoDebug: Debug` is not satisfied"), "and the bound is named:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A fence that divides by zero is a *failed* fence, and both stages say so:
+/// rustdoc compiles doctests under the deny-by-default `unconditional_panic` lint
+/// and does **not** cap it — `cargo test --doc` prints `error: this operation will
+/// panic at runtime` and `Couldn't compile the test` on rustc 1.99 — and this stage
+/// refuses the fence with the same sentence under `BUSTY003`, its name for that
+/// lint (`conformance/corpus/README.md`). Answering `ok` here would be a verdict
+/// about a program rustc never built.
+///
+/// Two neighbouring facts, so the next reader does not take this pin for more than
+/// it holds. **The lint is not reachable from a fence's attribute at all**: an inner
+/// attribute written in a snippet is a parse refusal here — `#![allow(..)]` alone,
+/// with no division in the fence, is `BUSTY002: expected square brackets` — and the
+/// stage refuses `-A` on its line outright (`-A` is "not a flag this doc-test stage
+/// understands", exit 2), because a flag that can change what a snippet means has
+/// to take effect or be named. So the two stages cannot be compared
+/// through that path: allowing the lint is a *compiler-level* observation, where
+/// rustc downgrades the error to a panic (exit 101, with a message) and this build
+/// traps with an illegal instruction (status 132, no message). Both fail, which is
+/// what this test holds. A crate-level `#![allow]` is accepted and emits nothing
+/// (measured on a file, where `1 / 0` is still `BUSTY003`), so a stage that hoists a
+/// fence's attributes — #473 — reaches the same refusal rather than a downgrade.
+#[test]
+fn a_fence_that_divides_by_zero_fails_in_both_stages() {
+    let dir = scratch("doctest-divide-by-zero");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("z.rs"),
+        "/// ```\n\
+         /// let never: i64 = 1 / 0;\n\
+         /// let _ = never;\n\
+         /// ```\n\
+         pub fn zero() {}\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("z.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "the stage fails a fence it could not build:\n{stdout}{stderr}");
+    assert!(stdout.contains(" - zero (line 1) ... FAILED"), "a zero divisor is a failure, not a pass:\n{stdout}");
+    assert!(
+        stdout.contains("this operation will panic at runtime"),
+        "the refusal carries rustc's sentence for the lint:\n{stdout}"
+    );
+    assert!(stdout.contains("test result: FAILED. 0 passed; 1 failed"), "the summary counts it:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
