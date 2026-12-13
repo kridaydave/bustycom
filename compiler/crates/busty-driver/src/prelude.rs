@@ -2441,7 +2441,7 @@ pub mod std {
 
 /// Every module a crate may reach without needing: the nine `std` modules this
 /// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 9] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process"];
+pub const DEMANDED: [&str; 10] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -2785,7 +2785,7 @@ pub fn classify(
     // what a program meets is this table: the call is refused with the method's own
     // name, because a `checked_add` that answered with an invented saturation point
     // is worse than one that refuses.
-    let duration = module(std_mod, "time").map(|time| item(time, "Duration", true)).unwrap_or(0);
+    let duration = spliced("time").ok().flatten().map(|time| item(Some(time), "Duration", true)).unwrap_or(0);
     if duration != 0 {
         for (name, why) in [
             ("checked_add", "duration arithmetic, whose overflow this build does not model"),
