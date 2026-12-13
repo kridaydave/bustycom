@@ -711,9 +711,9 @@ pub mod core {
             /// The minimum field width the format string asked for, as a `fmt`
             /// body reads it. A placeholder's width reaches the leaf that prints
             /// the value — the runtime pads at it — but it does not reach the sink,
-            /// so an impl that asks here gets `None` and writes its bytes
-            /// unpadded where rustc would have padded a body that asked. The
-            /// divergence is named in `compiler/corpus/README.md`.
+            /// which is why a spec on a value whose own `fmt` writes the bytes is
+            /// refused rather than printed unpadded: an impl that asks here would
+            /// get `None` where rustc hands it the width.
             pub fn width(&self) -> Option<usize> {
                 None
             }

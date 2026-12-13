@@ -6172,21 +6172,25 @@ self.is_place(base)
 
     /// Carry a placeholder's spec on the part that prints its value.
     ///
-    /// The parts this build's runtime has a leaf for — an integer, a `bool`, a
-    /// float, a `&str`, a `String` — take the spec; the backend then lays the
-    /// record beside the value. A spec on anything else is **dropped**, not
-    /// refused, because rustc hands those values to their own `fmt` and that body
-    /// pads only if it asks to: a derived `Debug` over a struct ignores a width,
-    /// and a `Vec`'s `Debug` does too, so refusing here would be stricter than
-    /// rustc on a program that prints the same bytes either way.
+    /// The kinds this build's runtime has a leaf for — an integer, a `bool`, a
+    /// float, a `&str`, a `String` — take the spec, and the backend lays the
+    /// record beside the value. Everything else is refused by name, because rustc
+    /// pads *through* the value's own `fmt`: a width on an `Option` reaches the
+    /// payload's `Debug` (`{:>3?}` of `Some(1)` is `Some(  1)`), a width on a
+    /// derived `Debug` reaches its fields (`S { a:        1 }`), and a width on a
+    /// tuple reaches every element. This build cannot carry a spec into an impl,
+    /// so accepting one there would print unpadded bytes where rustc pads — a
+    /// wrong value, which is worse than the refusal these shapes already had.
     ///
-    /// A `char` is the exception, and it is refused by name: rustc's
-    /// `impl Display for char` pads through the formatter, so dropping a width
-    /// there would print `a` where rustc prints `    a` — a wrong value rather
-    /// than a stricter refusal.
+    /// A `char` is in the same family for a narrower reason: rustc's
+    /// `impl Display for char` pads the scalar through the formatter.
     fn spec_parts(&mut self, spec: &FmtSpec, made: Vec<TFmtPart>, ty: Ty, span: Span) -> Result<Vec<TFmtPart>, ()> {
-        if spec.is_plain() || made.len() != 1 {
+        if spec.is_plain() {
             return Ok(made);
+        }
+        if made.len() != 1 {
+            refusal(self.diags, span, "a width or precision on a tuple's `{:?}`");
+            return Err(());
         }
         let mut made = made;
         let part = made.remove(0);
@@ -6197,15 +6201,19 @@ self.is_place(base)
             | TFmtPart::Str(_)
             | TFmtPart::StrDebug(_)
             | TFmtPart::OwnedStr { .. } => TFmtPart::Spec { spec: *spec, inner: Box::new(part) },
-            TFmtPart::Call { .. } | TFmtPart::Dyn { .. } if matches!(self.representative(ty), Ty::Char) => {
+            TFmtPart::Call { .. } | TFmtPart::Dyn { .. } => {
                 let asked = match (spec.width, spec.precision) {
-                    (-1, -1) => "a fill, alignment or sign on a `char`".to_owned(),
-                    _ => "a width or precision on a `char`".to_owned(),
+                    (-1, -1) => "a fill, alignment or sign on a `char` or on a type's own `fmt`",
+                    _ if matches!(self.representative(ty), Ty::Char) => "a width or precision on a `char`",
+                    _ => "a width or precision on a type's own `Display`/`Debug` impl",
                 };
-                refusal(self.diags, span, &asked);
+                refusal(self.diags, span, asked);
                 return Err(());
             }
-            _ => part,
+            _ => {
+                refusal(self.diags, span, "a width or precision on a `{:?}` of a composite value");
+                return Err(());
+            }
         };
         made.push(wrapped);
         Ok(made)

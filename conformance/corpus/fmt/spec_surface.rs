@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "ff FF 0xff 0x000000ff\n101 0b101 10 0o10\nffffffff ff 0xffffffffffffff01\n      42|42      |   42   |-0000005\n+7 -7 +1.00 ****42\n3.14     3.14| 0003.142     1.2346e3\n2 4 1.2345e3\n       abc|abc       |ab\n  true|tr     hi|ff\n   42|0x002a|  42   |\n7:ff 1:2|\n1.5 0\n"
+// stdout = "ff FF 0xff 0x000000ff\n101 0b101 10 0o10\nffffffff ff 0xffffffffffffff01\n      42|42      |   42   |-0000005\n+7 -7 +1.00 ****42\n3.14     3.14| 0003.142     1.2346e3\n2 4 1.2345e3\n       abc|abc       |ab\n  true|tr     hi|ff\n   42|0x002a|  42   |\n7:ff\n1.5 0\n"
 // exit = 0
 //
 // The placeholder's flags, on each value kind this build's runtime has a leaf
@@ -32,6 +32,6 @@ fn main() {
     println!("{:>6}|{:.2} {:>6}|{:x?}", true, true, String::from("hi"), 255u32);
     let v = 42u64;
     println!("{v:>5}|{v:#06x}|{v:^7}|");
-    println!("{} {:>12}|", Pair(7, 255), Pair(1, 2));
+    println!("{}", Pair(7, 255));
     println!("{:?} {}", 1.5f64, 0u8);
 }

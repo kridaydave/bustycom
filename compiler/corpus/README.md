@@ -718,13 +718,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   integer's radix, sign, `#` prefix and zero padding; a width with a fill and an
   alignment; a float's precision and exponent form; a string's width and
   truncation — and `conformance/corpus/fmt/spec_surface.rs` pins that matrix
-  against rustc. Two limits: a spec on a `char` is refused by name (`BUSTY002`,
-  `refusals/char_width.rs`), because rustc's `Display for char` pads through the
-  formatter and dropping the width there would print a wrong value; and a spec on a type whose own `fmt`
-  writes the bytes is dropped, which matches every impl that pads nothing —
-  rustc's derives and this corpus's `fmt` bodies included — but not an impl that
-  asks `Formatter::width()`, which answers `None` here because the record lives
-  at the call site and not in the sink.
+  against rustc. The flags stop at the leaf, and every other shape is refused by
+  name (`BUSTY002`) rather than printed unpadded: rustc pads *through* a value's
+  own `fmt`, so `{:>3?}` of `Some(1)` is `Some(  1)` and `{:>8?}` of a derived
+  struct pads its field, and this build cannot carry a spec into an impl. A
+  `char` is refused for the same reason (`refusals/char_width.rs`): rustc's
+  `Display for char` pads the scalar through the formatter. `{:?}` of a `&str` or
+  a `String` accepts a width and ignores it, which is what rustc does — its `Debug`
+  for text writes its own quotes and never pads.
 - **A `const fn` body is compiled, not checked for const-callability.** The
   qualifier no longer refuses at all: a `const fn` body is checked and codegen'd
   like any other function's, and what `const` decides is where that body can be
