@@ -840,26 +840,41 @@ class WriterWorkflowTest(unittest.TestCase):
         self.assertIn("workflows: [busty]", trigger, "the writer is not watching the main workflow")
         self.assertIn("types: [completed]", trigger, "the writer is not waiting for the run to finish")
 
-    def test_only_a_master_push_whose_gate_passed_reaches_it(self):
+    def test_only_a_master_push_reaches_it(self):
         guard = self.section(self.read("derive.yml"), "    if: |", "    runs-on:")
         for condition in ("workflow_run.event == 'push'",
-                          "workflow_run.head_branch == 'master'",
-                          "workflow_run.conclusion != 'cancelled'"):
+                          "workflow_run.head_branch == 'master'"):
             self.assertIn(condition, guard, "the writer no longer requires %s" % condition)
-        self.assertNotIn("workflow_run.conclusion == 'success'", guard,
-                         "the writer is gated on the whole run again, so a sub-bar memory row stalls it")
+        self.assertNotIn("workflow_run.conclusion", guard,
+                         "the writer is gated on the run's overall verdict, which is not its "
+                         "precondition: a sub-bar memory row reddens it and stalls the writer")
         self.assertIn("github.event_name == 'workflow_dispatch'", guard,
                       "the rehearsal door is not the one other way in")
 
-    def test_its_precondition_is_the_two_jobs_and_not_the_whole_run(self):
-        # `needs: [build, selftest]` was the old coupling: the writer measures with the
-        # binary `selftest` ran, and nothing else in the run judges it. Asked of the
-        # triggering run by name, the same two jobs are the whole precondition.
+    def test_a_tree_whose_selftest_ran_and_failed_is_never_measured(self):
+        # `needs: [build, selftest]` was the old coupling, and `memory` was never in it.
+        # Asked of the triggering run by name, a red `selftest` is the one conclusion that
+        # refuses: nothing this writer publishes may describe a tree known to be broken.
         text = self.read("derive.yml")
-        self.assertIn("for job in build selftest; do", text,
-                      "the writer does not ask the triggering run for build and selftest")
-        self.assertIn('if [ "$conclusion" != "success" ]; then', text,
-                      "the writer does not refuse a triggering run whose gate did not pass")
+        self.assertIn('gate="$(asked selftest)"', text,
+                      "the writer does not ask the triggering run for its `selftest`")
+        self.assertIn('if [ "$gate" = "failure" ]; then', text,
+                      "the writer does not refuse a tree whose `selftest` failed")
+
+    def test_the_build_is_optional_and_the_tree_is_built_when_it_is_absent(self):
+        # A landing cancels the push run before it, and on a night of twenty-six landings
+        # almost no push run survives to upload its artifact. The writer owns the sha and
+        # a group that cannot cancel it, so it compiles the tree rather than waiting for a
+        # run that will never finish -- and the pull request body then carries no verdict.
+        text = self.read("derive.yml")
+        self.assertIn("continue-on-error: true", text,
+                      "a missing artifact is still a failed job")
+        self.assertIn("if: steps.artifact.outcome != 'success'", text,
+                      "nothing builds the tree when the artifact is absent")
+        self.assertIn("cargo build -p busty-driver --bin bustc && cargo test --no-run", text,
+                      "the fallback does not build the binary the gate runs")
+        self.assertIn("--built \"$BUILT\" --verdict \"$VERDICT\"", text,
+                      "the landing step is not told where its binary came from")
 
     def test_the_tree_it_measures_is_the_run_whose_gate_passed(self):
         text = self.read("derive.yml")

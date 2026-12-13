@@ -182,6 +182,42 @@ class PublishTest(unittest.TestCase):
                       "the body does not say a floor that must fall needs a record")
         self.assertIn("a floor that must fall".replace("a floor", "**a floor"), body)
 
+    def test_a_self_built_tree_claims_no_verdict(self):
+        """When the run that would have handed a build over was cancelled, the writer
+        compiles the tree and measures it — and says that no gate verdict came with the
+        numbers. A refresh is a measurement, not a certificate."""
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                     built="self")
+        self.assertIn("built `bustc` for this tree itself", body)
+        self.assertIn("**No `selftest` verdict came with this measurement**", body)
+        self.assertNotIn("whose `selftest` passed", body,
+                         "a self-built tree claims a gate it never ran")
+
+    def test_an_artifact_without_a_concluded_gate_says_so(self):
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa",
+                                     verdict="cancelled")
+        self.assertIn("its `selftest` never concluded", body)
+        self.assertIn("**no gate verdict came with these numbers**", body)
+        self.assertNotIn("whose `selftest` passed", body)
+
+    def test_the_row_names_the_path_the_binary_came_by(self):
+        """The job summary is where a reader looks first, so the exceptional path is named
+        there and not only in the body nobody opens on a green run."""
+        shell = Shell(push_master=(0, ""))
+        notes = []
+        derive_publish.publish(shell, notes.append, run_url="https://example/run/1",
+                               root=self.tree.name, built="self",
+                               moved=[(["conformance/scoreboard.json"], True)])
+        self.assertIn("measured with a build made here", notes[0], notes)
+        self.assertIn("pushed to master", notes[-1], notes)
+
+        notes = []
+        derive_publish.publish(Shell(push_master=(0, "")), notes.append,
+                               run_url="https://example/run/1", root=self.tree.name,
+                               verdict="cancelled",
+                               moved=[(["conformance/scoreboard.json"], True)])
+        self.assertIn("no verdict inherited", notes[0], notes)
+
     def test_nothing_moved_commits_nothing_and_opens_nothing(self):
         shell = Shell(status="")
         code, notes = self.run_publish(shell, moved=[(["conformance/scoreboard.json"], False)])
