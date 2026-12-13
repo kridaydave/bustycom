@@ -729,8 +729,18 @@ pub enum BoundTree {
     /// `T: 'a`: a bound on how long a borrow lives. This build erases lifetimes, so
     /// the bound constrains nothing here and is accepted without a diagnosis.
     Lifetime(String),
-    /// A bound this compiler does not implement — a `?Sized` relaxation, a
-    /// higher-ranked bound — carried so the refusal names it.
+    /// `T: for<'de> Deserialize<'de>`: a bound whose binder quantifies over
+    /// lifetimes. Its lifetime arguments are erased like every other, so the bound
+    /// is the trait at the arguments that are left — the same obligation a plain
+    /// `T: Deserialize` writes here — and it is carried as its own shape because
+    /// the *binder* is a promise an impl can break: an impl that names one
+    /// concrete lifetime holds for that lifetime and not for every one. Resolution
+    /// records the traits a parameter is bound this way, and a call asks the
+    /// answering impl whether it holds for every lifetime (or for one).
+    HigherRanked { name: String, args: Vec<TySrc>, bindings: Vec<(String, TySrc)> },
+    /// A bound this compiler does not implement — a `?Sized` relaxation, an
+    /// argument list mixing lifetimes with types it cannot read — carried so the
+    /// refusal names it.
     Unsupported(String),
 }
 
@@ -964,6 +974,13 @@ pub struct ImplTree {
     /// (`impl Iterator<Item = u8> for X`) — carried so registration refuses the
     /// impl by name instead of reading it as the bare trait.
     pub trait_args_unsupported: Option<String>,
+    /// The one lifetime argument the header wrote as a lifetime of its own
+    /// rather than a parameter of the block: `impl Tr<'static> for X` names
+    /// `'static`, `impl<'a> Tr<'a> for X` names none. Lifetimes are erased here,
+    /// so the two impls are the same row — and the first holds for one lifetime
+    /// where the second holds for all of them, which is the difference a
+    /// `for<'a>` bound asks about.
+    pub trait_lifetime_specific: Option<String>,
     /// Whether the block was written `unsafe impl`. Only an auto trait (`Send`,
     /// `Sync`) is implemented this way, and rustc refuses the safe spelling of it.
     pub unsafety: bool,
@@ -5598,6 +5615,11 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
     match bound {
         syn::TypeParamBound::Trait(trait_bound) => {
             let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
+            // `for<'de> Deserialize<'de>`: a binder over lifetimes this build
+            // erases. The bound is the trait it names, and the binder is kept as
+            // the shape that carries it, because "for every lifetime" is a promise
+            // an impl that names one concrete lifetime does not make.
+            let binder = trait_bound.lifetimes.is_some();
             match trait_bound.path.segments.last().map(|segment| &segment.arguments) {
                 Some(syn::PathArguments::Parenthesized(arguments)) => {
                     let params = arguments.inputs.iter().map(ty_src).collect();
@@ -5637,11 +5659,22 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         }
                     }
                     match (read, types.is_empty(), bindings.is_empty()) {
+                        // A list that held only lifetimes names no argument at all
+                        // once they are erased: `V: Visitor<'de>` is `V: Visitor`,
+                        // and `Tr<'de>` is `Tr`. Reading it as an argument-less
+                        // trait is the erasure this build applies everywhere else
+                        // to a type path, and it is what keeps every bound serde
+                        // writes out of the unsupported set.
+                        (true, false, _) if binder => BoundTree::HigherRanked { name, args: types, bindings },
                         (true, false, _) => BoundTree::Applied { name, args: types, bindings },
+                        (true, true, false) if binder => BoundTree::HigherRanked { name, args: Vec::new(), bindings },
                         (true, true, false) => BoundTree::Assoc { name, bindings },
+                        (true, true, true) if binder => BoundTree::HigherRanked { name, args: Vec::new(), bindings: Vec::new() },
+                        (true, true, true) => BoundTree::Trait(name),
                         _ => BoundTree::Unsupported(format!("the bound `{}`", quote::quote!(#trait_bound))),
                     }
                 }
+                _ if binder => BoundTree::HigherRanked { name, args: Vec::new(), bindings: Vec::new() },
                 _ => BoundTree::Trait(name),
             }
         }
@@ -6157,6 +6190,20 @@ fn impl_tree<S: SpanSource>(
         },
         None => (Vec::new(), None),
     };
+    // The lifetime arguments the header named outright: `impl Tr<'static> for X`
+    // is an impl for one lifetime, and erasure would otherwise read it as one for
+    // every lifetime.
+    let trait_lifetime_specific = block.trait_.as_ref().and_then(|(_, path, _)| path.segments.last()).and_then(|segment| {
+        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else { return None };
+        arguments.args.iter().find_map(|argument| match argument {
+            syn::GenericArgument::Lifetime(lifetime)
+                if !block.generics.lifetimes().any(|param| param.lifetime.ident == lifetime.ident) =>
+            {
+                Some(quote::quote!(#lifetime).to_string())
+            }
+            _ => None,
+        })
+    });
     ImplTree {
         self_ty: ty_src(&block.self_ty),
         self_ty_span: lines.span_of(block.self_ty.span(), file),
@@ -6168,6 +6215,7 @@ fn impl_tree<S: SpanSource>(
         trait_args_unsupported: trait_args_unsupported.map(|text| {
             format!("an `impl` whose trait names an argument this build does not read (`{text}`)")
         }),
+        trait_lifetime_specific,
         unsafety: block.unsafety.is_some(),
         methods,
         consts,
