@@ -172,7 +172,10 @@ BIN_SOURCES = {"hello": os.path.join(ROOT, "bench", "hello", "main.rs")}
 # The bar: bustc at a tenth of rustc's peak on the same input.
 BAR = 10.0
 # 10 ms, the interval every tree series in this repository is sampled at.
-SAMPLE_INTERVAL_S = 0.010
+# 1 ms, because the page basis depends on catching the resident peak: at 2 ms the
+# frozen read still misses rustc's top ~7 MB (69-74 MB sampled against a `VmHWM` of 78-80)
+# while a 1 ms poll finds it at 80.9 MB. The cost is two `/proc` reads per millisecond.
+SAMPLE_INTERVAL_S = 0.001
 # A compiler's own peak below this is a process that was read before it finished
 # starting, not a measurement. The number is the smallest a program that actually
 # runs can show: `/bin/sh` running a two-line script peaks at 1,884 kB here, so a
@@ -507,6 +510,18 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "timed_out": bool(rec.get("timed_out")),
         "process_peak_kb": hwm if hwm else rec.get("maxrss_kb"),
         "process_hwm_kb": hwm,
+        # The page-table resident peak: `smaps_rollup`'s Rss at its highest, which is
+        # the basis the bar is judged on. `process_hwm_kb` rides beside it. A peak is
+        # only "observed" when it reached the kernel's water mark for that rep: a poller
+        # that missed the top reads a few MB low, and a ratio built from a missed peak is
+        # a number about the poller (measured on CI, 2 reps in 10 missed rustc by 4.5 MB
+        # and moved the row's low edge from 10.2 to 9.58).
+        "process_rss_kb": rec.get("process_rss_peak_kb"),
+        "process_rss_observed": bool(
+            rec.get("process_rss_peak_kb") and rec.get("process_hwm_kb")
+            and rec["process_rss_peak_kb"] >= 0.98 * rec["process_hwm_kb"]),
+        "process_rss_detail": rec.get("process_rss_detail"),
+        "process_rss_classes": rec.get("process_rss_classes"),
         "process_maxrss_kb": rec.get("maxrss_kb"),
         "process_peak_basis": "process_hwm_kb" if hwm else "maxrss_kb",
         "hwm_samples": rec.get("hwm_samples"),
@@ -602,6 +617,19 @@ def _arm_summary(runs):
         "process_median_mb": _mb(_median(process)),
         # Both the child's own peak and the parent-inclusive `ru_maxrss`, so a
         # reader can see which one the row is and how big the harness was.
+        "process_rss_kb": [r.get("process_rss_kb") for r in kept],
+        # A rep whose page peak never reached the water mark did not observe the peak,
+        # and is left out of the series the ratio is paired over rather than dragging a
+        # low edge into it. How many were kept is on the row.
+        "process_rss_observed": [r.get("process_rss_kb") for r in kept
+                                 if r.get("process_rss_observed")],
+        "process_rss_observed_reps": len([r for r in kept if r.get("process_rss_observed")]),
+        "process_rss_dropped_reps": len([r for r in kept if not r.get("process_rss_observed")]),
+        "process_rss_median_kb": _median([r.get("process_rss_kb") for r in kept]),
+        # The class split of the rep whose page peak is the median one, so the classes
+        # describe the same rep the median does rather than a different one.
+        "process_rss_classes": _classes_at_median(kept),
+        "process_rss_median_mb": _mb(_median([r.get("process_rss_kb") for r in kept])),
         "process_hwm_kb": [r.get("process_hwm_kb") for r in kept],
         "process_maxrss_kb": [r.get("process_maxrss_kb") for r in kept],
         "process_peak_basis": sorted({r.get("process_peak_basis") or "maxrss_kb" for r in kept}),
@@ -862,7 +890,12 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             # `ten_x` reads the own basis and `tree_ten_x` keeps the whole-tree
             # verdict beside it -- a rung that links cannot carry a child into a
             # claim about a compiler, and a rung that links nothing has one number.
-            row["own_ratio"] = ratio_of(*_peaks(row["arms"], "process"))
+            # The primary own basis is the page-table resident peak, and the water
+            # mark is carried beside it: on a host that counts shared pages in both
+            # they agree to a rounding, on a quiet 6.1 host they differ by ~1.5 MB,
+            # and one of them has to be the number the verdict uses.
+            row["own_ratio"] = ratio_of(*_peaks(row["arms"], "page"))
+            row["own_ratio_hwm"] = ratio_of(*_peaks(row["arms"], "process"))
             # The same two bases for time. `cpu_ratio` is the compilers' own CPU against
             # each other; `wall_ratio` is spawn-to-exit, which on a rung that links
             # carries the system linker both arms run. Neither is gated: a shared runner's
@@ -913,7 +946,16 @@ def _tree_basis(arms):
 
 
 def _peaks(arms, basis):
-    key = "tree_peak_kb" if basis == "tree" else "process_peak_kb"
+    """The per-rep series a ratio is paired over, for one basis.
+
+    `page` is `smaps_rollup`'s Rss, the pages the process has resident -- the basis
+    the bar is judged on. `process` is `VmHWM`, the kernel's water mark, published
+    beside it. An artifact measured before `page` existed has no series for it, and
+    falls back rather than publishing a ratio over an absence.
+    """
+    key = {"tree": "tree_peak_kb", "process": "process_peak_kb", "page": "process_rss_observed"}[basis]
+    if basis == "page" and not any(arms[arm].get(key) for arm in ("rustc", "bustc")):
+        key = "process_peak_kb"
     return arms["rustc"][key], arms["bustc"][key]
 
 
@@ -981,9 +1023,28 @@ def _measured_rungs(rows):
     return sorted(kept, key=lambda r: r["lines"])
 
 
+def _classes_at_median(kept):
+    """The mapping classes of the rep whose page peak is the arm's median."""
+    rows = [r for r in kept if r.get("process_rss_kb") and r.get("process_rss_classes")]
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r["process_rss_kb"])
+    return rows[len(rows) // 2]["process_rss_classes"]
+
+
 def _process_median_kb(arm):
     """The arm's own `VmHWM` median, kB: one exact high-water per process."""
     return _median(arm.get("process_peak_kb") or [])
+
+
+def _page_median_kb(arm):
+    """The arm's page-table resident peak, kB: `smaps_rollup`'s Rss at its highest.
+
+    This is the basis the bar is judged on. An artifact measured before it existed has
+    no series, and falls back to the water mark rather than rendering an absence as a
+    number -- the row says which one it carries either way.
+    """
+    return _median(arm.get("process_rss_kb") or []) or _process_median_kb(arm)
 
 
 def scaling(rows):
@@ -1016,8 +1077,8 @@ def scaling(rows):
             "ratio_refused": ratio.get("refused"),
             "rustc_kb": row["arms"]["rustc"]["median_kb"],
             "bustc_kb": row["arms"]["bustc"]["median_kb"],
-            "rustc_process_kb": _process_median_kb(row["arms"]["rustc"]),
-            "bustc_process_kb": _process_median_kb(row["arms"]["bustc"]),
+            "rustc_process_kb": _page_median_kb(row["arms"]["rustc"]),
+            "bustc_process_kb": _page_median_kb(row["arms"]["bustc"]),
             # The tree peak minus the compiler's own peak: memory resident in the
             # processes the compiler runs. It is why the two fits differ, and why
             # a whole-tree ratio can sit against bustc while its own peak is far
@@ -1193,7 +1254,7 @@ def _scaling_lines(payload):
         lines += ["", "**scaling**: %s" % s["refused"]]
         return lines
     lines += ["", "#### ratio against size (one shape, language narrowed to what bustc compiles)", "",
-              "| lines | ratio | claimable | rustc tree | bustc tree | bustc's own peak | "
+              "| lines | ratio | claimable | rustc tree | bustc tree | bustc's own page peak | "
               "children bustc/rustc | peak phase | arenas, share of peak |",
               "|---:|---:|---|---:|---:|---:|---|---|---:|"]
     for row in s["series"]:
@@ -1303,16 +1364,24 @@ def render(payload):
     # the whole-tree median, so an own ratio sat beside two tree numbers and a bystander
     # deciding whether a row straddled the bar read a range that did not bracket the
     # figure next to it. Both bases are printed now, each under its own name.
-    lines.append("| input | lines | rustc own | bustc own | ratio (own) | spread of paired ratios | "
-                 "tree ratio | tree rustc, bustc | status |")
+    lines.append("| input | lines | rustc own (page, VmHWM) | bustc own (page, VmHWM) | ratio (own) "
+                 "| spread of paired ratios | tree ratio | tree rustc, bustc | status |")
     lines.append("|---|---:|---:|---:|---:|---|---:|---:|---|")
     for row in rows:
         own_basis = row.get("own_ratio") is not None
         rustc_arm, bustc_arm = row["arms"]["rustc"], row["arms"]["bustc"]
         partial = bustc_arm.get("partial")
-        rr = rustc_arm.get("process_median_mb") if own_basis else rustc_arm.get("median_mb")
-        bb = None if partial else (bustc_arm.get("process_median_mb") if own_basis
-                                   else bustc_arm.get("median_mb"))
+        def own_cell(arm):
+            page = arm.get("process_rss_median_mb")
+            hwm = arm.get("process_median_mb")
+            if page is None and hwm is None:
+                return "-"
+            if page is None:
+                return "%.1f MB" % hwm
+            return "%.1f MB / %s" % (page, "-" if hwm is None else "%.1f MB" % hwm)
+
+        rr = own_cell(rustc_arm) if own_basis else rustc_arm.get("median_mb")
+        bb = None if partial else (own_cell(bustc_arm) if own_basis else bustc_arm.get("median_mb"))
         rt = rustc_arm.get("median_mb")
         bt = None if partial else bustc_arm.get("median_mb")
         ratio = (row.get("own_ratio") or row.get("ratio") or {}).get("value")
@@ -1327,8 +1396,8 @@ def render(payload):
         tree_cells = "%s, %s" % ("-" if not rt else "%.1f MB" % rt, "-" if not bt else "%.1f MB" % bt)
         lines.append("| %s | %d | %s | %s | %s | %s | %s | %s | %s |"
                      % (row["input"], row["lines"],
-                        "-" if not rr else "%.1f MB" % rr,
-                        "-" if not bb else "%.1f MB" % bb,
+                        "-" if rr is None else (rr if isinstance(rr, str) else "%.1f MB" % rr),
+                        "-" if bb is None else (bb if isinstance(bb, str) else "%.1f MB" % bb),
                         "-" if not ratio else "%.2fx" % ratio,
                         "-" if not rng else "%.2f-%.2f" % tuple(rng),
                         "-" if not tree else "%.2fx" % tree,

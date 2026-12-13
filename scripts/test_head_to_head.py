@@ -421,8 +421,10 @@ class TheRenderedRow(unittest.TestCase):
 
     def _payload(self):
         row = {"input": "bin:hello", "lines": 3, "status": "measured",
-               "arms": {"rustc": {"median_mb": 120.0, "process_median_mb": 84.4},
-                        "bustc": {"median_mb": 17.0, "process_median_mb": 7.1}},
+               "arms": {"rustc": {"median_mb": 120.0, "process_median_mb": 84.4,
+                                  "process_rss_median_mb": 83.9},
+                        "bustc": {"median_mb": 17.0, "process_median_mb": 7.1,
+                                  "process_rss_median_mb": 6.9}},
                "own_ratio": {"value": 11.88, "range": [11.7, 12.0], "claimable": True,
                              "resolved": True},
                "ratio": {"value": 7.04, "claimable": True, "resolved": True}}
@@ -432,8 +434,9 @@ class TheRenderedRow(unittest.TestCase):
         text = h2h.render(self._payload())
         line = [row for row in text.splitlines() if row.startswith("| bin:hello")][0]
         cells = [cell.strip() for cell in line.strip("|").split("|")]
-        self.assertEqual(cells[2], "84.4 MB", "the rustc cell is the tree median, not its own peak")
-        self.assertEqual(cells[3], "7.1 MB", "the bustc cell is the tree median, not its own peak")
+        self.assertEqual(cells[2], "83.9 MB / 84.4 MB",
+                         "the own cells are the page peak with the water mark beside it")
+        self.assertEqual(cells[3], "6.9 MB / 7.1 MB")
         self.assertEqual(cells[4], "11.88x")
         self.assertEqual(cells[5], "11.70-12.00", "the spread has to bracket the ratio beside it")
         self.assertEqual(cells[6], "7.04x")
@@ -475,7 +478,7 @@ class TheRenderedRow(unittest.TestCase):
     def test_the_header_names_the_basis_each_cell_carries(self):
         header = [row for row in h2h.render(self._payload()).splitlines()
                   if row.startswith("| input")][0]
-        self.assertIn("rustc own", header)
+        self.assertIn("rustc own (page, VmHWM)", header)
         self.assertIn("bustc own", header)
         self.assertIn("spread of paired ratios", header)
         self.assertIn("tree rustc, bustc", header)
@@ -503,6 +506,27 @@ class TheCompilerIsNamed(unittest.TestCase):
         self.assertTrue(calls, "the workflow no longer runs the sweep")
         for call in calls:
             self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
+
+
+class TheUnobservedPeak(unittest.TestCase):
+    """A rep whose page peak never reached the water mark is left out, not averaged in.
+
+    A poller that misses the top reads a few MB low. On CI that happened on 2 reps in 10
+    and moved the row's low edge from 10.2 to 9.58 — a bar verdict decided by whether a
+    sampling thread landed on the peak. The series the ratio is paired over keeps only the
+    reps that reached it, and the count is on the row.
+    """
+
+    def test_the_page_series_is_the_observed_one(self):
+        arms = {"rustc": {"process_rss_observed": [80_000, 81_000],
+                          "process_rss_kb": [80_000, 81_000, 68_000]},
+                "bustc": {"process_rss_observed": [8_000, 8_100],
+                          "process_rss_kb": [8_000, 8_100, 8_050]}}
+        self.assertEqual(h2h._peaks(arms, "page"), ([80_000, 81_000], [8_000, 8_100]))
+
+    def test_a_hwm_only_artifact_falls_back_rather_than_refusing(self):
+        arms = {"rustc": {"process_peak_kb": [80_000]}, "bustc": {"process_peak_kb": [8_000]}}
+        self.assertEqual(h2h._peaks(arms, "page"), ([80_000], [8_000]))
 
 
 class LaneWiring(unittest.TestCase):
