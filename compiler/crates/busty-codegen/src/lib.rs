@@ -695,25 +695,25 @@ fn check_store_widths(ir: &str) -> Result<(), String> {
 
     let mut rows: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     for line in ir.lines() {
-        let Some(rest) = line.trim().strip_prefix('%') else { continue };
+        let Some(rest) = line.trim_ascii().strip_prefix('%') else { continue };
         let Some((name, after)) = rest.split_once(" = type ") else { continue };
-        rows.insert(name.to_string(), after.trim());
+        rows.insert(name.to_string(), after.trim_ascii());
     }
     let mut pointee: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
     let mut unknown: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for line in ir.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         let Some(rest) = line.strip_prefix('%') else { continue };
         let Some((dest, after)) = rest.split_once(" = ") else { continue };
-        let after = after.trim();
+        let after = after.trim_ascii();
         if let Some(ty) = after.strip_prefix("alloca ") {
             // An alloca's own size is the whole object, so a store wider than it
             // writes past the object however narrow its element type looks.
-            record(&mut pointee, &mut unknown, dest, ir_type_size(ty.trim(), &rows));
+            record(&mut pointee, &mut unknown, dest, ir_type_size(ty.trim_ascii(), &rows));
             continue;
         }
         let Some(gep) = after.strip_prefix("getelementptr ") else { continue };
-        let gep = gep.strip_prefix("inbounds ").unwrap_or(gep).trim();
+        let gep = gep.strip_prefix("inbounds ").unwrap_or(gep).trim_ascii();
         let Some((ty, rest)) = split_ir_type(gep) else { continue };
         let Some((_, indices)) = rest.split_once(", ptr ") else { continue };
         if !is_aggregate_type(&ty) {
@@ -732,8 +732,8 @@ fn check_store_widths(ir: &str) -> Result<(), String> {
             if position <= 1 {
                 continue;
             }
-            let Some(value) = index.rsplit(' ').next().and_then(|v| v.trim().parse::<u64>().ok()) else { break };
-            let Some((head, _)) = split_ir_type(walked.trim()) else { break };
+            let Some(value) = index.rsplit(' ').next().and_then(|v| v.trim_ascii().parse::<u64>().ok()) else { break };
+            let Some((head, _)) = split_ir_type(walked.trim_ascii()) else { break };
             if let Some(inner) = head.strip_prefix('[').and_then(|rest| rest.split_once(" x ")) {
                 walked = inner.1.trim_end_matches(']').to_string();
                 // An array of bytes is storage the emitter addresses by offset;
@@ -744,7 +744,7 @@ fn check_store_widths(ir: &str) -> Result<(), String> {
                 let Some(member) = split_ir_list(inner).get(value as usize).and_then(|m| split_ir_type(m)) else { break };
                 walked = member.0;
                 judged = ir_type_size(&walked, &rows);
-            } else if let Some(name) = walked.trim().strip_prefix('%') {
+            } else if let Some(name) = walked.trim_ascii().strip_prefix('%') {
                 let Some(row) = rows.get(name) else { break };
                 let Some(member) = split_ir_list(row).get(value as usize).and_then(|m| split_ir_type(m)) else { break };
                 walked = member.0;
@@ -756,19 +756,19 @@ fn check_store_widths(ir: &str) -> Result<(), String> {
         record(&mut pointee, &mut unknown, dest, judged);
     }
     for line in ir.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         let Some(rest) = line.strip_prefix("store ") else { continue };
-        let rest = rest.strip_prefix("atomic ").unwrap_or(rest).trim();
+        let rest = rest.strip_prefix("atomic ").unwrap_or(rest).trim_ascii();
         let Some((ty, rest)) = split_ir_type(rest) else { continue };
         // `… , ptr %name` — a global's size is not in this text, so it is skipped.
         let Some((_, dest)) = rest.rsplit_once(", ptr %") else { continue };
-        let dest = dest.trim();
+        let dest = dest.trim_ascii();
         let Some(Some(dest_size)) = pointee.get(dest) else { continue };
         let Some(value_size) = ir_type_size(&ty, &rows) else { continue };
         if value_size > *dest_size {
             return Err(format!(
                 "a store of {value_size} bytes into a {dest_size}-byte destination (%{dest}): `{}` is wider than the `%{dest}` it is stored through",
-                ty.trim()
+                ty.trim_ascii()
             ));
         }
     }
@@ -778,7 +778,7 @@ fn check_store_widths(ir: &str) -> Result<(), String> {
 /// Whether a type is one whose element or member sizes the text states: an array,
 /// a struct literal, or a named row. Scalars are not, and neither is `ptr`.
 fn is_aggregate_type(ty: &str) -> bool {
-    let ty = ty.trim();
+    let ty = ty.trim_ascii();
     ty.starts_with('[') || ty.starts_with('{') || ty.starts_with('%')
 }
 
@@ -786,14 +786,14 @@ fn is_aggregate_type(ty: &str) -> bool {
 /// text does not state it. `None` is "unknown", never zero, so an unknown
 /// destination is skipped instead of compared.
 fn ir_type_size(ty: &str, rows: &std::collections::HashMap<String, &str>) -> Option<u64> {
-    let ty = ty.trim();
+    let ty = ty.trim_ascii();
     if let Some(rest) = ty.strip_prefix('[') {
         let (count, rest) = rest.split_once(" x ")?;
-        return Some(count.trim().parse::<u64>().ok()? * ir_type_size(rest.strip_suffix(']')?, rows)?);
+        return Some(count.trim_ascii().parse::<u64>().ok()? * ir_type_size(rest.strip_suffix(']')?, rows)?);
     }
     if let Some(rest) = ty.strip_prefix('{') {
         let inner = rest.strip_suffix('}')?;
-        if inner.trim().is_empty() {
+        if inner.trim_ascii().is_empty() {
             return Some(0);
         }
         let mut total = 0;
@@ -818,7 +818,7 @@ fn ir_type_size(ty: &str, rows: &std::collections::HashMap<String, &str>) -> Opt
 /// type runs to its matching close, a named one to the next space or comma, and
 /// anything else is one word.
 fn split_ir_type(text: &str) -> Option<(String, &str)> {
-    let text = text.trim_start();
+    let text = text.trim_ascii_start();
     let close = match text.chars().next()? {
         '[' => ']',
         '{' => '}',
@@ -855,13 +855,13 @@ fn split_ir_list(text: &str) -> Vec<&str> {
             '[' | '{' | '<' => depth += 1,
             ']' | '}' | '>' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
-                out.push(text[start..at].trim());
+                out.push(text[start..at].trim_ascii());
                 start = at + 1;
             }
             _ => {}
         }
     }
-    let last = text[start..].trim();
+    let last = text[start..].trim_ascii();
     if !last.is_empty() {
         out.push(last);
     }
@@ -4262,10 +4262,13 @@ fn emit_refcount_release(
     ir.push_str(&format!("  br i1 %{last}, label %{dropped}, label %{done}\n"));
     ir.push_str(&format!("{dropped}:\n"));
     // The value's own glue, at the block's address, once: the last strong
-    // handle is the owner, and rustc runs it here too. A buffer is freed by the
-    // statement that owns it rather than by glue, so an `Rc<String>` frees its
-    // text here for the same reason a `let` binding does.
-    if matches!(value_ty, Ty::Vec { .. } | Ty::String) {
+    // handle is the owner, and rustc runs it here too. A `String`'s text is the one
+    // buffer with no glue of its own — `needs_glue` answers false for a `String`, so
+    // the statement that owns it frees it — and an `Rc<String>` frees its text here
+    // for the same reason a `let` binding does. A `Vec` is not that shape: it owns
+    // its buffer *and*, one element at a time, the glue of the elements still in it,
+    // so its own glue releases it and this load-and-free would drop the elements.
+    if matches!(value_ty, Ty::String) {
         let data = temps.next();
         ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
@@ -4319,8 +4322,11 @@ fn emit_arc_release(
     ir.push_str(&format!("  br i1 %{last}, label %{dropped}, label %{done}\n"));
     ir.push_str(&format!("{dropped}:\n"));
     // The value's own glue runs before the block goes back: rustc drops the value
-    // at the last strong handle, and an `Arc<String>` frees its text here.
-    if matches!(value_ty, Ty::Vec { .. } | Ty::String) {
+    // at the last strong handle. `String` is the one payload with no glue of its
+    // own (`needs_glue` answers false for it), so an `Arc<String>` frees its text
+    // here; a `Vec` payload goes through its glue, which frees the buffer *and* the
+    // elements still in it.
+    if matches!(value_ty, Ty::String) {
         let data = temps.next();
         ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
         ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));

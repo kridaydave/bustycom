@@ -2988,6 +2988,21 @@ impl Resolution {
         {
             return true;
         }
+        // The comparison traits for the primitives, in rustc's own shape: every
+        // scalar is `PartialEq`/`PartialOrd`, and the two that promise a *total*
+        // order are the integers, `bool`, `char` and `&str` — a float is not `Ord`
+        // and not `Eq`, which is why the two groups are asked separately. No impl
+        // row spells either, the way none spells `u8: Copy`.
+        if args.is_empty() && self.scalar(ty) {
+            if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin) {
+                let total = !matches!(self.head(ty), Ty::Float(_));
+                if matches!(decl.name.as_str(), "PartialEq" | "PartialOrd")
+                    || (total && matches!(decl.name.as_str(), "Eq" | "Ord" | "Hash"))
+                {
+                    return true;
+                }
+            }
+        }
         // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
         // `for` lowering walks are the ones the trait is implemented for, and this
         // is the same list `builtin_iter_item` yields items for.
@@ -3086,6 +3101,16 @@ impl Resolution {
                     }
                 }
                 "From" if args.len() == 1 && settled(args[0]) == ty => return true,
+                // `u8: From<u8>` is reflexive above; the rest of rustc's `From`
+                // matrix for the primitives is the *lossless* conversions, which no
+                // crate writes and the floor does not spell either: `zmij`'s
+                // `trait UInt: Copy + From<u8> + From<bool> + …` asks for two of
+                // them before its impl can be checked. The rule is rustc's own —
+                // an integer converts when every value of the source fits in the
+                // destination — rather than a table of pairs, because a hand-written
+                // matrix that answers four types and not the fifth is a bound that
+                // type-checks in a test and not in a crate.
+                "From" if args.len() == 1 && numeric_from(settled(args[0]), ty) => return true,
                 "AsRef" if args.len() == 1 => {
                     if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
                         return true;
@@ -7294,12 +7319,22 @@ pub fn register(
                     continue;
                 }
             };
-            let Some(found) = res.trait_path(store, *module, name) else {
-                if marker_bound(name) {
+            let found = match res.trait_path(store, *module, name) {
+                Some(def) => def,
+                None if marker_bound(name) => continue,
+                // A prelude trait that no `impl` or import has materialised yet gets
+                // its row here, exactly as it does in a parameter's bound: the
+                // supertraits are resolved before any body is, and `zmij`'s
+                // `trait UInt: Copy + From<u8> + … + PartialOrd + Into<u64>` names
+                // four the crate never imports because rustc's prelude does.
+                None if materialisable_builtin_bound(name) => {
+                    let bare = name.rsplit("::").next().unwrap_or(name.as_str());
+                    ensure_builtin_trait(store, &mut res, bare)
+                }
+                None => {
+                    diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
                     continue;
                 }
-                diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
-                continue;
             };
             let mut concrete: Vec<Ty> = Vec::with_capacity(written.len());
             let mut read = true;
@@ -8349,10 +8384,19 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
 
 /// Whether a trait declaration promises `Sized` of its own `Self`: the one
 /// promise that makes a supertrait applied to `Self` by value well formed.
+///
+/// `Sized` is not the only name that keeps that promise: `Copy` has `Sized` as
+/// its own supertrait, so `trait UInt: Copy + Add<Output = Self>` is rustc-valid —
+/// `Add`'s implicit `Sized` is discharged by the `Copy` bound beside it. Reading
+/// the promise from the name alone refused that declaration while `Sized` written
+/// out was accepted, which is a difference rustc does not have.
 fn declared_sized(tree: &TraitTree) -> bool {
+    let promises = |name: &str| {
+        marker_bound(name) && matches!(marker_name(name), "Sized" | "Copy")
+    };
     tree.supertraits.iter().any(|bound| match bound {
-        BoundTree::Trait(name) => marker_bound(name) && marker_name(name) == "Sized",
-        BoundTree::Applied { name, .. } => marker_bound(name) && marker_name(name) == "Sized",
+        BoundTree::Trait(name) => promises(name),
+        BoundTree::Applied { name, .. } => promises(name),
         _ => false,
     })
 }
@@ -11650,6 +11694,37 @@ const UNARY_TRAITS: &[(&str, &str)] = &[("Neg", "neg"), ("Not", "not")];
 /// has no impl row of its own.
 fn builtin_format(ty: Ty) -> bool {
     matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String)
+}
+
+/// Whether rustc implements `From<from> for to` for two primitive types: the
+/// conversion is one of the library's `impl From` pairs exactly when every value
+/// of `from` is a value of `to`. Integers convert upward through their own
+/// signedness and into any wider type of the other; `bool` converts only to `u8`;
+/// `f32` widens to `f64`; nothing converts the other way, because a narrowing is
+/// `TryFrom` and rustc refuses it here.
+fn numeric_from(from: Ty, to: Ty) -> bool {
+    match (from, to) {
+        (Ty::Int(a), Ty::Int(b)) => {
+            let fits = if a.signed() == b.signed() {
+                a.bits() <= b.bits()
+            } else if a.signed() {
+                // A signed source needs one fewer value bit than the unsigned
+                // destination has, or its negative half does not fit.
+                false
+            } else {
+                a.bits() < b.bits()
+            };
+            fits
+        }
+        // rustc implements `From<bool>` for every primitive number, and the value
+        // is `0` or `1`: `u32::from(true)` is `1`. The conversion is answered here
+        // because no crate writes the impl; a *call* to it is still refused by name
+        // (`E0599`), which is the whole difference between a bound holding and a
+        // lowering existing.
+        (Ty::Bool, Ty::Int(_)) | (Ty::Bool, Ty::Float(_)) => true,
+        (Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)) => true,
+        _ => false,
+    }
 }
 
 fn primitive_operator(stem: &str, ty: Ty) -> bool {

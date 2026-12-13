@@ -38,7 +38,10 @@ class Shell:
         if argv[:2] == ["git", "push"] and argv[-1] in ("master", "HEAD:master"):
             return self.push_master
         if argv[:2] == ["git", "ls-remote"]:
-            return 0, "%s\trefs/heads/master\n" % self.ls_remote
+            if self.ls_remote is None:
+                return 2, "fatal: unable to access 'https://github.com/o/r.git'\n"
+            ref = argv[-1] if len(argv) > 2 else "refs/heads/master"
+            return 0, "%s\t%s\n" % (self.ls_remote, ref)
         if argv[:2] == ["git", "rev-parse"]:
             return 0, "0123456789abcdef\n"
         if argv[:2] == ["git", "show"]:
@@ -53,9 +56,17 @@ class Shell:
         return [call for call in self.calls if call[:len(argv)] == list(argv)]
 
     def pushed(self, branch, force=False):
-        return [call for call in self.calls
-                if call[:3] == ["git", "push", "origin"] and call[-1] == branch
-                and (any("--force" in part for part in call) == force)]
+        """Every push that names `branch`, by bare ref or by `sha:refs/heads/<branch>`."""
+        out = []
+        for call in self.calls:
+            if call[:2] != ["git", "push"] or not call:
+                continue
+            target = call[-1]
+            if target != branch and not target.endswith(":refs/heads/" + branch):
+                continue
+            if any("--force" in part for part in call) == force:
+                out.append(call)
+        return out
 
 
 class PublishTest(unittest.TestCase):
@@ -103,8 +114,13 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(code, 0, notes)
         creates = shell.ran("gh", "pr", "create")
         self.assertEqual(len(creates), 1, creates)
-        self.assertEqual(len(shell.pushed("capy/derive")), 1)
-        self.assertFalse(shell.pushed("capy/derive", force=True), "the fallback never force-pushes")
+        pushes = shell.pushed("capy/derive", force=True)
+        self.assertEqual(len(pushes), 1, shell.calls)
+        # It replaces the branch by design (the base is the tree this run measured), and
+        # the only licence it takes for that is a lease on the sha it just read: an
+        # unleased force is how one run loses another's commit.
+        self.assertTrue(any("--force-with-lease=capy/derive:" in part for part in pushes[0]),
+                        "the branch was replaced without a lease on the sha read from origin")
         self.assertTrue(any(note.startswith("opened PR #41") for note in notes), notes)
         self.assertFalse(any(note.startswith("pushed to master") for note in notes),
                          "a refused push must never read as landed")
@@ -120,6 +136,51 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(shell.ran("gh", "pr", "create"), [], "a second PR is the bug this guards")
         self.assertEqual(len(shell.ran("gh", "pr", "comment")), 1)
         self.assertTrue(any(note.startswith("updated PR #41") for note in notes), notes)
+
+    def test_the_branch_is_based_on_the_tree_that_was_measured(self):
+        """The base of the writer's branch is the commit it measured, not its own last tip.
+
+        Basing it on `origin/capy/derive` kept a base master had long moved past, so any
+        landing that touched `compiler/corpus/floor.tsv` or the corpus page made the pull
+        request read CONFLICTING while its numbers were this run's own. The push replaces
+        the branch, so it is leased to the sha read from origin in this run.
+        """
+        shell = Shell(push_master=(1, "GH006"), ls_remote="feedfacecafe")
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 0, notes)
+        self.assertEqual(shell.ran("git", "checkout", "-B", "capy/derive", "0123456789abcdef"),
+                         [["git", "checkout", "-B", "capy/derive", "0123456789abcdef"]],
+                         "the branch is not checked out at the sha this run committed")
+        pushes = shell.pushed("capy/derive", force=True)
+        self.assertEqual(len(pushes), 1, shell.calls)
+        self.assertIn("0123456789abcdef:refs/heads/capy/derive", pushes[0],
+                      "the push does not name the commit it wants on the branch")
+        self.assertIn("--force-with-lease=capy/derive:feedfacecafe", pushes[0],
+                      "the replacement is not leased to the sha this run read from origin")
+        self.assertFalse(shell.pushed("capy/derive", force=False),
+                         "an unleased push can lose a commit another run made")
+
+    def test_a_branch_that_cannot_be_pinned_is_refused(self):
+        """A lease that cannot be read is not a licence to force: refuse and say why."""
+        shell = Shell(push_master=(1, "GH006"), ls_remote=None)
+        code, notes = self.run_publish(shell)
+        self.assertEqual(code, 2, notes)
+        self.assertTrue(any("cannot read capy/derive on origin" in line for line in notes), notes)
+        self.assertEqual(shell.pushed("capy/derive", force=True), [],
+                         "a branch whose sha could not be read was replaced anyway")
+
+    def test_the_body_says_what_stays_a_person_s(self):
+        """A reader who expects the writer to merge itself, or to lower a rung nobody
+        recorded, reads the design as unfinished — so the pull request it opens says both
+        in as many words."""
+        body = derive_publish.body_of("https://example/run/1", "2a14b1eb5aaaaaaaaaaaaaaaaaaa")
+        self.assertIn("https://example/run/1", body)
+        self.assertIn("`2a14b1eb5`", body)
+        self.assertIn("ordinary landing of a measurement", body)
+        self.assertIn("**This merge**", body, "the body does not say the merge is a person's")
+        self.assertIn("compiler/corpus/retirements.tsv", body,
+                      "the body does not say a floor that must fall needs a record")
+        self.assertIn("a floor that must fall".replace("a floor", "**a floor"), body)
 
     def test_nothing_moved_commits_nothing_and_opens_nothing(self):
         shell = Shell(status="")

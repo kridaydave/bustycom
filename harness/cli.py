@@ -100,6 +100,11 @@ def _doctor_text(d):
              f"noise     {d['noise']['level']} (load {d['noise']['load']['load1']})"
              f" → can_claim_differences={d['can_claim_differences']}"]
     lines += [f"  flag    {f}" for f in d["noise"]["flags"]]
+    pages = d["host"].get("hugepages") or {}
+    alloc = d["host"].get("alloc") or {}
+    steps = " ".join("%dMB→%dkB" % (s["mb"], s["hwm_added_kb"]) for s in alloc.get("steps") or [])
+    lines += [f"pages     thp {pages.get('enabled', '?')} (defrag {pages.get('defrag', '?')})"
+              f"{f' · alloc {steps}' if steps else ''}"]
     lines += [f"tool      {k:<8} {'ok' if v['ok'] else 'missing'}  {v['version']}"
               for k, v in d["tools"].items()]
     lines += [f"profiler  {k:<10} {'yes' if v else 'no'}" for k, v in d["profilers"].items()]
