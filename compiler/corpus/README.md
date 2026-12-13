@@ -1092,7 +1092,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   under `BUSTY002` rather than resolved wrongly: importing an enum variant by name
   (`use E::V`), `pub(in path)`, `#[path]` on a `mod`
   (which moves the file the module is read from), an item of `core`/`std` the floor
-  has not built yet (`use core::mem::MaybeUninit;`, refused with the full path), an
+  has not built yet (`use core::mem::MaybeUninit;`, refused with the full path — and
+  when the floor refuses a name whose *cause* this build can state, the sentence
+  carries that clause, as `core::borrow::Borrow` does at its import and at an `impl`
+  header: `NOT_BUILT_REASONS` in `busty-resolve` is a `(path, why)` table that can
+  only add to a refusal the floor already makes, and each row is pinned by a case
+  whose `phrase` is the clause), an
   attribute this build cannot honour (`#[no_mangle]`, `#[repr(packed)]`,
   `#[global_allocator]`, and every name nobody classified), and a macro path that
   starts with `::` (`::println!("x")`, which rustc answers with `E0433` because it
