@@ -67,7 +67,11 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::BTreeRemove
         | Intrinsic::BTreeLen
         | Intrinsic::BTreeKeyAt
-        | Intrinsic::BTreeValAt => &["busty_str_replace", "busty_catch_set", "busty_btree_new", "busty_btree_insert", "busty_btree_get", "busty_btree_contains", "busty_btree_remove", "busty_btree_len", "busty_btree_key_at", "busty_btree_val_at"],
+        | Intrinsic::BTreeValAt
+        | Intrinsic::BTreeSetInsert
+        | Intrinsic::BTreeSetContains
+        | Intrinsic::BTreeSetRemove
+        | Intrinsic::BTreeClear => &["busty_str_replace", "busty_catch_set", "busty_btree_new", "busty_btree_insert", "busty_btree_get", "busty_btree_contains", "busty_btree_remove", "busty_btree_len", "busty_btree_key_at", "busty_btree_val_at", "busty_btree_clear"],
         // Atomic leaves with no libc spelling of their own here.
         Intrinsic::CowOwned => &[],
         Intrinsic::AtomicSubUsize | Intrinsic::AtomicSubU64 | Intrinsic::AtomicSubIsize | Intrinsic::AtomicSubI64 => &[],
@@ -221,6 +225,10 @@ pub fn emit(
         | Intrinsic::BTreeLen
         | Intrinsic::BTreeKeyAt
         | Intrinsic::BTreeValAt
+        | Intrinsic::BTreeSetInsert
+        | Intrinsic::BTreeSetContains
+        | Intrinsic::BTreeSetRemove
+        | Intrinsic::BTreeClear
         | Intrinsic::AtomicSubUsize
         | Intrinsic::AtomicSubU64
         | Intrinsic::AtomicSubIsize

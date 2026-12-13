@@ -37,6 +37,9 @@ pub enum BuiltinKind {
     /// `std::collections::BTreeMap`: a sorted table a runtime owns, reached
     /// through the compiler's own methods as `HashMap` is.
     BTreeMap,
+    /// `std::collections::BTreeSet`: the same sorted table with no value
+    /// column, so its iteration order is its key order by construction.
+    BTreeSet,
 }
 
 /// One standard library type, template or instantiation. An instance carries the
@@ -452,6 +455,16 @@ pub enum Intrinsic {
     /// char` lands, so a width pads around the scalar and a precision truncates
     /// it. Appended last for the same reason as the two above.
     WriteCharSpec,
+    /// `BTreeSet::insert(v)`: 1 when the value was already in the table, which
+    /// the backend reads as rustc's `false`. Appended last so no existing id
+    /// moves.
+    BTreeSetInsert,
+    /// `BTreeSet::contains(&v)`: the table's own probe, with no value column.
+    BTreeSetContains,
+    /// `BTreeSet::remove(&v)`: 1 when the value was there.
+    BTreeSetRemove,
+    /// `BTreeSet::clear()`: the table keeps its buffer and forgets its length.
+    BTreeClear,
 }
 
 impl Intrinsic {
@@ -468,6 +481,10 @@ impl Intrinsic {
                 | Intrinsic::BTreeLen
                 | Intrinsic::BTreeKeyAt
                 | Intrinsic::BTreeValAt
+                | Intrinsic::BTreeSetInsert
+                | Intrinsic::BTreeSetContains
+                | Intrinsic::BTreeSetRemove
+                | Intrinsic::BTreeClear
         )
     }
 

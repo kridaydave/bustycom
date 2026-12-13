@@ -566,6 +566,18 @@ pub enum TExprKind {
     /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
     /// `next` is the running index local the loop owns.
     BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
+    /// `s.insert(v)`: `true` when the value was not there.
+    BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.contains(&v)`.
+    BTreeSetContains { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.remove(&v)`: `true` when the value was there.
+    BTreeSetRemove { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
+    /// `s.clear()`.
+    BTreeClear(TPlace),
+    /// `s.iter()`: a borrow of the set, which a `for` loop walks in key order.
+    BTreeSetIter { set: TPlace, set_ty: Ty },
+    /// `for v in &set` / `set.iter()`: one turn per value, in key order.
+    ForBTreeSet { var: LocalId, set: Box<TExpr>, body: TBlock },
     /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
     CowView { value: Box<TExpr> },
     /// `o.into_iter()`: the payload as a one-item `Vec`, or an empty one.
@@ -1606,6 +1618,17 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::BTreeIter { map, .. } => shift_place(map),
+        TExprKind::BTreeSetInsert { set, elem, .. } | TExprKind::BTreeSetContains { set, elem, .. } | TExprKind::BTreeSetRemove { set, elem, .. } => {
+            shift_place(set);
+            shift_expr(elem);
+        }
+        TExprKind::BTreeClear(set) => shift_place(set),
+        TExprKind::BTreeSetIter { set, .. } => shift_place(set),
+        TExprKind::ForBTreeSet { var, set, body } => {
+            shift_local(var);
+            shift_expr(set);
+            shift_block(body);
+        }
         TExprKind::CowView { value } => shift_expr(value),
         TExprKind::OptionIntoIter { option } => shift_expr(option),
         TExprKind::VecChain { first, second } => {
@@ -11817,6 +11840,9 @@ self.is_place(base)
         if let Some(checked) = self.check_btree_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
+        if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
         if let Some(checked) = self.check_cow_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
@@ -14933,12 +14959,67 @@ self.is_place(base)
                     return Ok(loop_expr);
                 }
                 let slice = self.check_expr(iter, None)?;
+                // `for v in &set` / `for v in set.iter()`: the set's own
+                // borrow, walked in key order — which is what makes a set's
+                // iteration order its definition rather than a scan of a list.
+                let set_walk = match &slice.kind {
+                    TExprKind::Borrow { place, .. } => match self.representative(slice.ty) {
+                        Ty::Ref { def, .. } => Some((place.clone(), def)),
+                        _ => None,
+                    },
+                    // `for v in b` where `b: &BTreeSet`: a reference already, so
+                    // the walk's place is the binding read through it.
+                    TExprKind::Local(local) => match self.representative(slice.ty) {
+                        Ty::Ref { def, .. } => Some((TPlace { local: *local, projections: vec![TProjection::Deref] }, def)),
+                        _ => None,
+                    },
+                    TExprKind::Read { place } => match self.representative(slice.ty) {
+                        Ty::Ref { def, .. } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Deref);
+                            Some((place, def))
+                        }
+                        _ => None,
+                    },
+                    TExprKind::BTreeSetIter { set, .. } => match self.representative(slice.ty) {
+                        Ty::Adt(def) | Ty::Ref { def, .. } => Some((set.clone(), def)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .filter(|(_, def)| matches!(self.res.builtin_kind(*def), Some((busty_store::BuiltinKind::BTreeSet, _))));
                 // `for i in r` where `r` holds a range value: rustc's `Range<i32>` is
                 // an `Iterator`, so the loop walks the counter the range names — the
                 // same walk `0..4` in the `in` position builds, read out of the
                 // range's own two fields.
                 let value_walk = self.for_over_range_value(binding, &slice, span)?;
-                if let Some(walk) = value_walk {
+                if let Some((place, def)) = set_walk {
+                    let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation that did not close");
+                        return Err(());
+                    };
+                    let Some(&elem) = params.first() else {
+                        refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
+                        return Err(());
+                    };
+                    let var_ty = match self.representative(elem) {
+                        Ty::Str => Ty::Str,
+                        Ty::String => Ty::String,
+                        other => match ElemTy::of(other) {
+                            Some(elem) => Ty::PrimRef { elem, mutable: false },
+                            None => {
+                                refusal(self.diags, span, &format!("a `for` loop over a set of `{}`", self.shown(other)));
+                                return Err(());
+                            }
+                        },
+                    };
+                    let var = self.open_loop_binding(binding, var_ty, span, true);
+                    TExprKind::ForBTreeSet {
+                        var,
+                        set: Box::new(TExpr { ty: Ty::Adt(def), span: slice.span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } }),
+                        body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+                    }
+                } else if let Some(walk) = value_walk {
                     walk.kind
                 } else if let Some(walk) = self.for_over_option_value(binding, &slice, span)? {
                     walk.kind
@@ -15050,6 +15131,10 @@ self.is_place(base)
                 TExprKind::BTreeIter { map, .. } => Some(map.clone()),
                 _ => None,
             },
+            TExprKind::ForBTreeSet { set, .. } => match &set.kind {
+                TExprKind::BTreeSetIter { set, .. } => Some(set.clone()),
+                _ => None,
+            },
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
                 TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
                     let mut ty = self.locals[place.local as usize].ty;
@@ -15108,6 +15193,10 @@ self.is_place(base)
             TExprKind::ForMap { body, key_var, value_var, .. } | TExprKind::ForBTree { body, key_var, value_var, .. } => {
                 *body = checked;
                 rebound.extend([*key_var, *value_var]);
+            }
+            TExprKind::ForBTreeSet { body, var, .. } => {
+                *body = checked;
+                rebound.push(*var);
             }
             _ => unreachable!("check_for builds a for loop"),
         }
@@ -19078,6 +19167,59 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key, value } }))
     }
 
+    /// `BTreeSet::new()`, beside `check_btree_ctor`: the element
+    /// comes from the annotation, and an element this build does not order is
+    /// refused here rather than compiled into a table that compares its bytes.
+    fn check_btreeset_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "BTreeSet" {
+            return None;
+        }
+        let def = self.try_type_path(&callee[..1], span)?;
+        if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) {
+            return None;
+        }
+        match item.as_str() {
+            "new" => {}
+            other => {
+                refusal(self.diags, span, &format!("a `BTreeSet` constructor this build does not implement (`{other}`)"));
+                return Some(Err(()));
+            }
+        }
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
+            return Some(Err(()));
+        }
+        let Some(ty) = expected.map(|expected| self.representative(expected)) else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(match ty {
+            Ty::Adt(def) => def,
+            _ => 0,
+        }) else {
+            self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeSet<_>`", self.shown(ty)));
+            return Some(Err(()));
+        };
+        let Some(&elem) = params.first() else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        if self.btree_key_width(elem).is_none() {
+            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            return Some(Err(()));
+        }
+        // The map's block at value width 0: the table is the same one, and a
+        // set's iteration order is its key order by construction.
+        Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeNew { key: elem, value: Ty::Unit } }))
+    }
+
     /// `Cow<str>::as_ref`: the borrowed text, or the owned text's view.
     /// Beside `check_btree_method`, for the same reason: the view is the
     /// checker's own `CowView`, which no declared method body can write
@@ -19278,11 +19420,19 @@ self.is_place(base)
                 };
                 Some(Ok(made))
             }
+            // `len` reads through a borrow of the table, as `HashMap::len`
+            // does: the receiver may be the map or a `&BTreeMap`, and the
+            // borrow is what says which struct the block is read out of.
             "len" => {
                 if !arity(0, self) {
                     return Some(Err(()));
                 }
-                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(receiver_expr)) }))
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 },
+                };
+                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) }))
             }
             "iter" => {
                 if !arity(0, self) {
@@ -19293,6 +19443,157 @@ self.is_place(base)
             }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` method this build does not implement (`{other}`)"));
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// A `BTreeSet`'s methods, beside `check_btree_method`. `insert` answers
+    /// whether the value was new, which is rustc's `bool` and the runtime's
+    /// "already present" flipped — the property that separates a set from a
+    /// list with a membership scan.
+    fn check_btreeset_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let base_ty = match &receiver_expr.kind {
+            TExprKind::Local(local) => match receiver_expr.ty {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                Ty::Box(_) => match self.representative(receiver_expr.ty) {
+                    Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            TExprKind::Read { place } => match receiver_expr.ty {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (place, def) = base_ty;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::BTreeSet) {
+            return None;
+        }
+        let Some(&elem) = params.first() else {
+            refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
+            return Some(Err(()));
+        };
+        if self.btree_key_width(elem).is_none() {
+            refusal(self.diags, span, &format!("a `BTreeSet` of `{}` (this build orders an integer, a `bool`, a `char`, a `&str` or a `String`; an `Ord` implementation is not a bound it can check)", self.shown(elem)));
+            return Some(Err(()));
+        }
+        let arity = |expected: usize, checker: &mut Self| -> bool {
+            if args.len() == expected {
+                return true;
+            }
+            checker.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()));
+            false
+        };
+        match name {
+            "insert" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let checked = match self.check_expr(&args[0], Some(elem)) {
+                    Ok(checked) => checked,
+                    Err(()) => return Some(Err(())),
+                };
+                let elem_expr = match self.coerce(span, elem, checked) {
+                    Ok(elem_expr) => elem_expr,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::BTreeSetInsert { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                }))
+            }
+            "contains" | "remove" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if name == "remove" {
+                    if let Err(()) = self.check_place_can_write(&place, span, false) {
+                        return Some(Err(()));
+                    }
+                }
+                // A lookup takes `&T`, as `BTreeMap::get` does: a scalar
+                // arrives as its borrow, a `String` element as the `&str` the
+                // table compares.
+                let Some(arg_ty) = self.map_key_arg(elem) else {
+                    refusal(self.diags, span, &format!("a set lookup by `{}`", self.shown(elem)));
+                    return Some(Err(()));
+                };
+                let checked = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
+                    Ok(checked) => checked,
+                    Err(()) => return Some(Err(())),
+                };
+                let elem_expr = match self.coerce(span, arg_ty, checked) {
+                    Ok(elem_expr) => elem_expr,
+                    Err(()) => return Some(Err(())),
+                };
+                let kind = match name {
+                    "contains" => TExprKind::BTreeSetContains { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                    _ => TExprKind::BTreeSetRemove { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
+                };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind }))
+            }
+            "len" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) },
+                };
+                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) }))
+            }
+            "is_empty" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) },
+                };
+                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) }))
+            }
+            "clear" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::BTreeClear(place) }))
+            }
+            "iter" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let ty = Ty::Ref { def, mutable: false };
+                Some(Ok(TExpr { ty, span, kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) } }))
+            }
+            other => {
+                refusal(self.diags, span, &format!("a `BTreeSet` method this build does not implement (`{other}`)"));
                 Some(Err(()))
             }
         }
@@ -19781,8 +20082,12 @@ self.is_place(base)
                 let ty = self.expect(span, expr.ty, expected)?;
                 return Ok(TExpr { ty, ..expr });
             }
-            // `BTreeMap::new()`, beside `HashMap::new()`.
+            // `BTreeMap::new()`, beside `HashMap::new()`; `BTreeSet::new()`
+            // beside it.
             if let Some(made) = self.check_btree_ctor(callee, args, expected, span) {
+                return made;
+            }
+            if let Some(made) = self.check_btreeset_ctor(callee, args, expected, span) {
                 return made;
             }
             // `Box::new(x)` is the language's allocation, not a call to a declared
@@ -23317,6 +23622,14 @@ impl Finalize<'_> {
                 self.expr(value, false);
             }
             TExprKind::BTreeIter { .. } => {}
+            TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
+                self.expr(elem, false);
+            }
+            TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } => {}
+            TExprKind::ForBTreeSet { set, body, .. } => {
+                self.expr(set, false);
+                self.block(body);
+            }
             TExprKind::CowView { value } => self.expr(value, false),
             TExprKind::OptionIntoIter { option } => self.expr(option, false),
             TExprKind::VecChain { first, second } => {
