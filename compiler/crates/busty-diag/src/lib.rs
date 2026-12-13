@@ -281,6 +281,9 @@ impl Code {
     /// One name bound twice in a single pattern, so the second binding would
     /// quietly win: rustc's "identifier is bound more than once".
     pub const PATTERN_BOUND_TWICE: Code = Code("E0416");
+    /// An or-pattern whose alternatives do not all bind the same names, so the
+    /// arm's body reads a binding one of the paths never assigned.
+    pub const PATTERN_BINDING_NOT_IN_ALL: Code = Code("E0408");
     /// A `let` whose pattern does not cover every value and which has no `else`
     /// clause: rustc's "refutable pattern in local binding".
     pub const REFUTABLE_LET: Code = Code("E0005");
