@@ -56,6 +56,14 @@ own commit titles, so a title-matching exemption would be a branch exempting its
 The branch name is safe only because the path set is checked: naming `capy/derive`
 buys the five files and nothing else.
 
+**Two of the five are pages, and a page is not generated end to end.** `README.md` and
+`compiler/corpus/README.md` carry prose a branch writes around the one region the writer
+renders. The push rule therefore counts a page only where a *rendered region* moved, and
+names that region when it refuses: a landing that documents its own corpus surface beside
+its code is ordinary work, while a line added **inside** a region is still the hand edit the
+rule is about. #354 was refused on master for a paragraph outside `corpus:programs`, after
+its own branch rule — which judges regions, not paths — had allowed it.
+
 So a branch that adds a corpus case now writes: the case file, and nothing else.
 
 ## What replaced each copy
