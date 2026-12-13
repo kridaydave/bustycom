@@ -1289,7 +1289,20 @@ jobs:
         # refuses. `compiler/rust-toolchain.toml` pins the rustc whose
         # `proc_macro` bridge the host speaks, so the build runs from that
         # directory; `head_to_head.py` runs both arms from it for the same reason.
-        run: (cd compiler && cargo build -p busty-driver --bin bustc)
+        #
+        # Two profiles, on purpose, because the job publishes both and each instrument
+        # says which one it measures. The ladder and the bar gate are about the compiler
+        # that ships, so they take `--release`; it used to be debug, and the block read
+        # whole-tree 6.49x on `hello` where the gate, on the release binary, read 6.69x
+        # with nothing in the artifact saying which was which. The shape and phase
+        # instruments are written around debug costs (they say so, and their sizes are
+        # chosen for a build that is 10x slower), so debug is built here for them.
+        # `head_to_head.py` has no default for `--bustc` any more, so no step can pick
+        # one by silence.
+        run: |
+          cd compiler
+          cargo build -p busty-driver --bin bustc
+          cargo build --release -p busty-driver --bin bustc
 
       - name: Measure peak memory head to head, bustc against rustc
         # The number the 10x bar is about, taken on both compilers with one argv,
@@ -1324,7 +1337,8 @@ jobs:
           echo "head-to-head sweep: tiers \`$HEAD_TIERS\`, portable \`$PORTABLE_RUNGS\`, reps $REPS, warmup $WARMUP" \
             > memory/head-to-head/sweep.md
           cat memory/head-to-head/sweep.md >> "$GITHUB_STEP_SUMMARY"
-          ./scripts/head_to_head.py --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
+          ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
+            --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
             --reps "$REPS" --warmup "$WARMUP" --out memory/head-to-head --text \
             --budget-s 5400 --input-timeout 1800 \
             | tee memory/head-to-head/stdout.txt
@@ -1372,7 +1386,8 @@ jobs:
           # ladder itself measured every rung and wrote its JSON, which is a red
           # step on a good measurement.
           mkdir -p memory/scaling
-          ./scripts/head_to_head.py --tiers "" --portable "$SCALING_RUNGS" \
+          ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
+            --tiers "" --portable "$SCALING_RUNGS" \
             --reps 2 --warmup 1 --attribution --out memory/scaling --text \
             | tee memory/scaling/stdout.txt
           cat memory/scaling/summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -1405,13 +1420,12 @@ jobs:
         env:
           SHAPE_SIZES: 5k,10k
       - name: Build the compiler the way it would ship
-        # Every ratio above came from a debug `bustc`, and that is not the compiler
-        # anyone would run: an optimised build inlines, keeps fewer temporaries and
-        # lays out far less code, and whether that raises or lowers peak RSS is an
-        # empirical question. Built from `compiler/` for the same reason as the
-        # debug arm: `rust-toolchain.toml` there pins the rustc the macro host
-        # speaks. A release build of this slice is about a minute, and the release
-        # arm it feeds is faster per rung than the debug one it is compared with.
+        # The arm every ratio above was already taken on: the ladder builds release
+        # first now, so this is the same build and a cache hit. Kept as its own step
+        # because the bar gate below runs `check_bar.py` against this path by name, and
+        # a step that asserts the compiler is the shipped one should not depend on
+        # another step's flag. Built from `compiler/` for the same reason as before:
+        # `rust-toolchain.toml` there pins the rustc the macro host speaks.
         run: (cd compiler && cargo build --release -p busty-driver --bin bustc)
 
       - name: Assert the 10x bar on the compiler's own peak
@@ -1426,40 +1440,67 @@ jobs:
         # why the bar can be enforced on every pull request rather than read by hand.
         #
         # The exit codes are read apart, deliberately. 2 is the bar violated, and red.
-        # 3 (nothing priced) and 4 (no compiler) are a *measurement that did not
-        # happen* -- a refusal, a rung this check cannot enumerate, a missing build --
-        # and they are reported as skipped-not-passed with a warning, because a flake
-        # in this lane must not read as a 10x violation. Any other code is this job's
-        # own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
+        # 3 (nothing priced), 4 (no compiler) and 5 (a reading straddles the bar and the
+        # base pair did not run) are a *measurement that did not happen* -- a refusal, a
+        # rung this check cannot enumerate, a missing build -- and they are reported as
+        # skipped-not-passed with a warning, because a flake in this lane must not read
+        # as a 10x violation. Any other code is this job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
         # peaks'), so a red bar can be read without re-running anything.
         #
         # What a violation prints is the whole enforcement: the rung, the own ratio
-        # with both arms' medians, the whole-tree ratio with both, the rep count, and
-        # the sentence saying which basis it judged. It also names the rungs this
-        # check cannot price (`bench/app`, `bench/mid` -- entry points that need their
-        # libraries built, covered by `cargo_plumbing`), so the coverage gap is in the
-        # log instead of being inferred from an absent row.
+        # with both arms' medians and the spread it was read over, the whole-tree
+        # ratio with both, the rep count, and the sentence saying which basis it
+        # judged. It also names the rungs this check cannot price (`bench/app`,
+        # `bench/mid` -- entry points that need their libraries built, covered by
+        # `cargo_plumbing`), so the coverage gap is in the log instead of being
+        # inferred from an absent row.
+        #
+        # `--against` is the base tree's compiler. The bar is absolute and stays
+        # absolute -- a rung under it on **every** rep still fails -- but an absolute
+        # ratio carries the host: on 12-13 Dec the same tree read 9.96x and 9.92x on
+        # two runners whose own interleaved A/Bs said its memory had not moved, and a
+        # 3-rep median at a 10.00 threshold cannot tell that from a shortfall. So a
+        # reading whose observed range crosses the bar is answered with the question a
+        # change controls: paired, interleaved, this tree against its base on this
+        # host. The base build is a minute of the same cargo cache this job already
+        # warms, and the A/B itself is the cheap arm (about a second per rung here;
+        # only straddling rungs are measured).
         run: |
           set +e
           mkdir -p memory/bar
-          ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" \
+          base="$RUNNER_TEMP/base-compiler"
+          # The checkout a pull request gets is depth 1 and may carry no `origin/master`
+          # at all; the pair is worth a single shallow fetch of the base branch.
+          git fetch --depth=1 -q origin master 2>>memory/bar/base.txt
+          if git worktree add --detach -q "$base/tree" origin/master 2>>memory/bar/base.txt; then
+            (cd "$base/tree/compiler" && cargo build --release -p busty-driver --bin bustc \
+              && cp target/release/bustc "$base/bustc") >>memory/bar/base.txt 2>&1 \
+              || echo "::warning::no base compiler was built, so a straddling reading cannot be paired; see memory/bar/base.txt"
+          else
+            echo "::warning::no base worktree was made, so a straddling reading cannot be paired; see memory/bar/base.txt"
+          fi
+          against=""
+          [ -x "$base/bustc" ] && against="--against $base/bustc"
+          ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" $against \
             --out memory/bar --text 2>&1 | tee memory/bar/report.txt
           code=${PIPESTATUS[0]}
           echo "check_bar exit: $code"
           case "$code" in
             0) echo "::notice::the 10x bar holds on every priced rung; see memory/bar/report.txt" ;;
             2) echo "::error::the 10x bar is violated; see memory/bar/report.txt" ; exit 2 ;;
-            3|4) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
+            3|4|5) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 
-      - name: Scale the ratio again, from a release build
-        # The same ladder, the same rungs, the same reps, on the same host in the
-        # same job -- only the build profile moves. Both slopes are published; the
-        # release one is never substituted for the debug one, because the debug
-        # rows are what every earlier number in this repository was measured
-        # against. `head_to_head.py` reads the profile off the binary's path, so
-        # this artifact says `release` and the other says `debug`.
+      - name: Scale the ratio again, with phase attribution
+        # The same ladder, the same rungs, the same reps, on the same host in the same
+        # job, now on the same profile as the one above: the ladder builds release
+        # first, so this arm splits that slope by input shape and phase rather than
+        # contrasting two builds. It kept its name and its artifact path because every
+        # reader of `memory/scaling-release` -- the comment job, the slope report --
+        # asks for the release arm by that path. `head_to_head.py` reads the profile off
+        # the binary's path, so both artifacts now say `release` and the row cannot be
+        # mistaken for the other one.
         run: |
           set -o pipefail
           mkdir -p memory/scaling-release

@@ -91,6 +91,12 @@ impl SourceMap {
         self.files.get(file.0 as usize)
     }
 
+    /// Every file's text, in id order: what a pass that asks the crate's own
+    /// words a question reads instead of its item tree.
+    pub fn iter(&self) -> impl Iterator<Item = &SourceFile> {
+        self.files.iter()
+    }
+
     pub fn get_mut(&mut self, file: FileId) -> Option<&mut SourceFile> {
         self.files.get_mut(file.0 as usize)
     }

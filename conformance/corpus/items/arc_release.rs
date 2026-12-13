@@ -7,9 +7,9 @@
 // same allocation, the payload's own `Drop` runs when the count reaches zero, and
 // the block goes back to the allocator after it. Before this case the scope-end
 // drop released nothing at all — a program that allocated in a loop grew without
-// bound (`valgrind` on a 200k-iteration `Arc<String>` loop: 400,002 allocs and 2
-// frees, 13,600,000 bytes in use at exit; now 400,002 allocs, 400,002 frees, 0
-// bytes in use at exit).
+// bound (`valgrind` on a 200k-iteration loop that makes an `Arc<String>` and drops
+// the handle: 400,002 allocs and 2 frees, 7,200,000 bytes in use at exit; now
+// 400,002 allocs, 400,002 frees, 0 bytes in use at exit).
 // ---
 use std::sync::Arc;
 

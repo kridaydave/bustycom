@@ -128,6 +128,14 @@ PUBLISHED = {
 # the floor — and leaves `compiler/corpus/floor.tsv` and its page untouched.
 MEASURED = {"conformance/scoreboard.json", "README.md"}
 
+# Two of the five are pages, and a page is not generated end to end: it carries prose a
+# branch writes (the corpus page says what the corpus tests explain; the README states
+# what the instrument does) around one rendered region. Naming the whole file made a
+# landing that added a sentence to that prose beside its code a publisher's hand edit —
+# #354 was refused on master for exactly that, after its own branch rule allowed it,
+# while the rule below judges the other three as generated wholesale.
+PAGES = {"README.md", "compiler/corpus/README.md"}
+
 # The regions that have a writer on master: one job re-renders them, so a branch
 # never carries one and the gate allows them to move only with their renderer. Every
 # other region in the repository is rendered by whoever re-measures its data (the
@@ -242,6 +250,20 @@ def produced_here(changes, allowed):
     return False
 
 
+def moved_regions(change):
+    """The rendered regions of one page that this change set moved, in name order.
+
+    The unit the whole rule is about: a block is generated, the sentences around it are
+    written. A region that appeared or disappeared moved too — removing a rendering by
+    removing its marker is a change to the page either way.
+    """
+    before = regions_of((change or {}).get("base_text") or "")
+    after = regions_of((change or {}).get("head_text") or "")
+    names = [name for name in after if name not in before or before[name][2] != after[name][2]]
+    names.extend(name for name in before if name not in after)
+    return sorted(names)
+
+
 def judged(changes, publisher=False, master_push=False):
     """The violations in one change set. Pure, so `--mutate` can feed it fictions.
 
@@ -262,19 +284,36 @@ def judged(changes, publisher=False, master_push=False):
     change, and neither carries an identity the rule needs — and then `published_problems`
     asks whether each of the five is what its generator produces. One of the five, or
     five plus a line of code, is the hand-written artifact this gate exists to refuse.
+
+    The two pages are counted where a *rendered region* in them moved (`PAGES`,
+    `moved_regions`): a landing that adds a sentence to the corpus page's prose beside its
+    code is a branch's ordinary work, which its own branch rule allows, and naming the
+    whole file refused it on master (#354). A hunk inside a region is the opposite case
+    and is named by region, because that block is the publisher's output.
     """
     problems = []
     if master_push:
-        touched = sorted(path for path in changes if path in PUBLISHED)
+        # The three wholly generated files, and the two pages whose region moved. A page
+        # the push only wrote prose in is not the publisher's file: nothing regenerates a
+        # sentence, and the branch rule says the same (a region moves only with its
+        # renderer).
+        regions = {path: moved_regions(changes[path]) for path in PAGES if path in changes}
+        touched = sorted(path for path in changes
+                         if path in PUBLISHED and (path not in PAGES or regions[path]))
         if touched:
             extra = sorted(path for path in changes if path not in PUBLISHED)
             missing = sorted(MEASURED - set(touched))
             if extra:
+                hand_edit = ""
+                if any(regions.values()):
+                    hand_edit = ("; %s moved a rendered region (%s), and a region is what its renderer writes"
+                                 % (", ".join(path for path in sorted(regions) if regions[path]),
+                                    ", ".join("`%s`" % name for path in sorted(regions) for name in regions[path])))
                 problems.append(
-                    "this push touches %d of the publisher's five files and also %d other path(s) (%s). The five "
+                    "this push touches %d of the publisher's five files and also %d other path(s) (%s)%s. The five "
                     "are written by scripts/derive_publish.py from its own measurement; a landing that carries a "
                     "line of code beside them is the hand-edited artifact this gate exists to refuse"
-                    % (len(touched), len(extra), ", ".join(extra[:6])))
+                    % (len(touched), len(extra), ", ".join(extra[:6]), hand_edit))
             elif missing:
                 problems.append(
                     "this push touches %d of the publisher's five files (%s) and not %s. A measurement rewrites "
@@ -736,12 +775,49 @@ def published_problems(root=ROOT, publisher=False, floor_only=False, changes=Non
     return problems
 
 
-def read(cwd, path):
+def read_bytes(cwd, path):
     try:
-        with open(os.path.join(cwd or ROOT, path), encoding="utf-8") as f:
+        with open(os.path.join(cwd or ROOT, path), "rb") as f:
             return f.read()
     except OSError:
         return None
+
+
+def read(cwd, path):
+    """One path's text, decoded as UTF-8 with replacement, or None when it is not there.
+
+    Replacement rather than strictness because the change set holds whatever the tree
+    holds: `git ls-files --others` lists a stray artifact -- a `.records.tmp` a
+    measurement left in `compiler/`, a `busty_out.objN` beside a corpus case -- as
+    readily as an added source file, and one of those is not text. Dying on it made
+    this gate read as broken when the tree was merely dirty; `not_text_problems` names
+    the path instead.
+    """
+    raw = read_bytes(cwd, path)
+    return None if raw is None else raw.decode("utf-8", errors="replace")
+
+
+def decodes(raw):
+    """Whether these bytes are UTF-8 text at all."""
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def base_text(cwd, base, path):
+    """`git show <base>:<path>` decoded with replacement, or None when it is not there.
+
+    The base side of a changed path can be binary too -- a branch that deletes an
+    artifact has its previous bytes here -- and `git show` through a strict decode
+    would raise where the honest answer is 'not text'.
+    """
+    result = subprocess.run(["git", "show", "%s:%s" % (base, path)], cwd=cwd or ROOT,
+                            capture_output=True)
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode("utf-8", errors="replace")
 
 
 def change_set(base, cwd=None):
@@ -753,8 +829,11 @@ def change_set(base, cwd=None):
         if len(fields) < 2:
             continue
         path = fields[-1]
-        out[path] = {"base_text": git("show", "%s:%s" % (base, path), cwd=cwd, check=False).stdout or None,
+        out[path] = {"base_text": base_text(cwd, base, path),
                      "head_text": read(cwd, path)}
+        raw = read_bytes(cwd, path)
+        if raw is not None and not decodes(raw):
+            out[path]["not_text"] = True
     # A file this branch added is part of its change set before anybody stages it:
     # `git diff` says nothing about an untracked path, so an added program table would
     # not license the region it renders.
@@ -762,7 +841,25 @@ def change_set(base, cwd=None):
     for path in untracked:
         if path and path not in out:
             out[path] = {"base_text": None, "head_text": read(cwd, path)}
+            raw = read_bytes(cwd, path)
+            if raw is not None and not decodes(raw):
+                out[path]["not_text"] = True
     return out
+
+
+def not_text_problems(changes):
+    """Every changed path that is not UTF-8 text, named as the file it is.
+
+    A change set is judged by what its paths contain, and a path with no text in it
+    cannot be compared with a generated file: comparing replacement characters would
+    report the artifact as edited when the truth is that something binary is sitting
+    in the tree. Naming it is the finding -- an untracked temporary is the tree's
+    problem and the gate says so, instead of raising `UnicodeDecodeError` and reading
+    as though the gate itself were broken.
+    """
+    return ["%s is in the change set and is not UTF-8 text; it cannot be compared with a "
+            "generated file, so remove it or keep it out of the change set" % path
+            for path, change in sorted(changes.items()) if change.get("not_text")]
 
 
 def tree_hygiene(root=ROOT):
@@ -824,6 +921,7 @@ def check(base=None, cwd=None, writer=False, master_push=False):
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
     changes = change_set(resolved, cwd=root)
     problems = judged(changes, publisher=writer, master_push=master_push)
+    problems.extend(not_text_problems(changes))
     # A push carrying the publisher's files, and nothing else, is the publisher's own
     # change; this asks whether each of the five on the tree is what its generator
     # produces, which is the difference between publishing and editing. It runs for a
@@ -1303,6 +1401,16 @@ def mutate():
         ("a push touching all five plus one code file", True,
          dict(published, **{"compiler/driver/src/main.rs": {"base_text": "fn old() {}\n",
                                                             "head_text": "fn new() {}\n"}}), False, True),
+        ("a landing that documents a page's prose beside its code", False,
+         dict({"compiler/corpus/README.md": {"base_text": "intro\n" + corpus_region + "a sentence\n",
+                                            "head_text": "intro\n" + corpus_region + "a longer sentence\n"},
+               "compiler/driver/src/main.rs": {"base_text": "fn old() {}\n", "head_text": "fn new() {}\n"}}),
+         False, True),
+        ("a landing that hand-edits a page's rendered region", True,
+         dict({"compiler/corpus/README.md": {"base_text": corpus_region,
+                                            "head_text": corpus_region.replace("\nx\n", "\ny\n")},
+               "compiler/driver/src/main.rs": {"base_text": "fn old() {}\n", "head_text": "fn new() {}\n"}}),
+         False, True),
     ]
     results = []
     for name, expected, change, *rest in cases:

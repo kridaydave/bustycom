@@ -23,12 +23,23 @@ A rung that was not priced is skipped and said to be skipped. A refusal, a timeo
 absent binary: each is named with its reason, and a run that priced nothing fails --
 a check that goes green because it measured nothing is worse than no check.
 
+How a reading is judged. The bar is absolute, and it is judged against the **spread**
+the run recorded, not against a point: under on every rep is a shortfall, clear on every
+rep is a pass, and a range that crosses the bar is answered by the question a change
+controls -- `--against <base bustc>` measures this tree against its base, interleaved and
+paired rep to rep, on this host. An unchanged pair passes a straddling row only when the
+branch is not itself short of the bar in that paired window; a resolved increase fails it
+whatever the absolute number said. Every row names the rule that fired, so a verdict can
+be diagnosed from the log rather than from a thread.
+
     ./scripts/check_bar.py --text
     ./scripts/check_bar.py --artifact memory/bar/head-to-head.json --text
+    ./scripts/check_bar.py --against compiler/target/release/bustc --text   # base pair
 
 Exit 0 when every priced rung clears the bar (a skip is not a pass, but it is not a
 failure either), 2 when a rung is under it or a recorded figure has drifted, 3 when
-nothing was priced, 4 when there is no compiler to measure.
+nothing was priced, 4 when there is no compiler to measure, and 5 when a reading
+straddles the bar and was not paired -- not decision-grade rather than a violation.
 """
 
 import argparse
@@ -36,6 +47,7 @@ import hashlib
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 
@@ -120,14 +132,23 @@ def _row_line(row):
     """
     own = row.get("own_ratio") or {}
     tree = row.get("ratio") or {}
-    return ("%s: own %s (%s MB / %s MB), whole tree %s (%s MB / %s MB), %s reps, judged on `%s`"
+    spread = ""
+    if own.get("value") is not None and own.get("range"):
+        spread = " [%.2f-%.2f]" % (own["range"][0], own["range"][1])
+    # The reference compiler and its peak belong beside the ratio: a runner carries
+    # rustc 1.96.1 at ~84 MB where a quiet box carries 1.99.0 at ~116 MB, and the same
+    # tree reads ~10.1x against the first and ~12.5x against the second.
+    return ("%s: own %s%s (%s MB / %s MB) against %s, whole tree %s (%s MB / %s MB), "
+            "%s reps, judged on `%s`"
             % (row.get("input"),
-               "—" if own.get("value") is None else "%.2fx" % own["value"],
+               "—" if own.get("value") is None else "%.2fx" % own["value"], spread,
                _mb(_own_kb(row, "rustc")), _mb(_own_kb(row, "bustc")),
+               row.get("_reference") or "an unrecorded rustc",
                "—" if tree.get("value") is None else "%.2fx" % tree["value"],
                _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
                _mb(((row.get("arms") or {}).get("bustc") or {}).get("median_kb")),
-               own.get("paired_reps") or (row.get("arms") or {}).get("bustc", {}).get("reps") or "?",
+               own.get("paired_reps")
+               or (row.get("arms") or {}).get("bustc", {}).get("reps") or "?",
                BASIS))
 
 
@@ -142,18 +163,137 @@ def _skip_reason(row):
     return "%s produced no peak (status %s)" % (row.get("input"), row.get("status"))
 
 
-def judge(payload, recorded=None, exempt=None, bar=BAR):
+def _spread(own):
+    """The observed range of the paired ratios, or the point twice when none was kept."""
+    value = own.get("value")
+    values = [float(v) for v in (own.get("range") or []) if isinstance(v, (int, float))]
+    if value is not None and len(values) == 2:
+        return min(values), max(values)
+    return value, value
+
+
+def paired_change(base_peaks, branch_peaks):
+    """What this change costs against its own base, on one host, paired rep to rep.
+
+    The bar is absolute -- 10x on the compiler's own peak -- and an absolute ratio
+    carries the host: tonight it moved ~0.15x between runners, which at a threshold of
+    10.00 puts a tree whose memory did not move at all (an interleaved A/B read 0 kB
+    difference, ratio 1.000 over fifteen reps) on the wrong side of it. So a reading
+    that straddles the bar is answered with the question the change actually controls:
+    does *this* tree cost more than the base it lands on, measured interleaved on the
+    same host, with the same floor `head_to_head.ratio_of` applies to the arms.
+
+    A ratio above 1 is the branch costing more. `claimable` is false when the paired
+    difference is inside the run-to-run floor, which is the honest answer "nothing
+    moved" rather than a number over noise.
+    """
+    pairs = [(b, n) for b, n in zip(base_peaks, branch_peaks) if b and n]
+    if len(pairs) < 2:
+        return {"value": None, "claimable": False, "increases": False,
+                "refused": "fewer than two paired reps, so no change is claimable"}
+    ratios = sorted(n / b for b, n in pairs)
+    diffs = [n - b for b, n in pairs]
+    arms = ([b for b, _ in pairs], [n for _, n in pairs])
+    floor_kb = max([max(a) - min(a) for a in arms] + [0.0])
+    b_median = statistics.median([b for b, _ in pairs])
+    med = statistics.median(ratios)
+    # `statistics.median`, not `_median`: that helper drops falsy values, and a paired
+    # difference of exactly 0 kB is the answer this exists to report.
+    med_diff = statistics.median(diffs)
+    claimable = abs(med_diff) > floor_kb
+    return {"value": round(med, 3),
+            "range": [round(ratios[0], 3), round(ratios[-1], 3)],
+            "paired_reps": len(pairs),
+            "delta_kb": round(med_diff, 1),
+            "noise_floor_kb": round(floor_kb, 1),
+            "ratio_floor": round(1.0 + floor_kb / b_median, 3) if b_median else None,
+            "claimable": claimable,
+            "increases": bool(claimable and med_diff > 0),
+            "refused": None if claimable else
+                       ("the paired difference (%+.1f kB) is inside the run-to-run floor "
+                        "(%s kB): this instrument cannot resolve it" % (med_diff, round(floor_kb, 1)))}
+
+
+def ab(branch_bustc, base_bustc, entry, reps, warmup=1, out_dir=None, timeout=300,
+       rustc_kb=None):
+    """Interleaved A/B of two compilers on one rung: order alternates every round.
+
+    The same measurement `head_to_head.py` runs, over the two binaries a bar verdict
+    needs when a reading straddles the bar: this tree's compiler and its base's. Only
+    the compiler that straddled is measured here, so the cost is the cheap arm.
+    """
+    import head_to_head as h2h
+
+    out_dir = out_dir or os.path.join(ROOT, "memory", "bar", "ab")
+    os.makedirs(out_dir, exist_ok=True)
+    branch_peaks, base_peaks = [], []
+    # `_run_arm` names its output `out<index>` with `%d`, so the counter is one integer
+    # across both arms: two arms of one round must not write the same path.
+    run = 0
+    for index in range(warmup + reps):
+        order = [branch_bustc, base_bustc] if index % 2 == 0 else [base_bustc, branch_bustc]
+        measured = {}
+        for compiler in order:
+            rec = h2h._run_arm(compiler, entry, run, out_dir, timeout)
+            run += 1
+            measured[compiler] = rec.get("process_peak_kb")
+        if index >= warmup:
+            branch_peaks.append(measured[branch_bustc])
+            base_peaks.append(measured[base_bustc])
+    change = paired_change(base_peaks, branch_peaks)
+    # The bar is still an absolute ratio, so the pairing may not be used to pass a
+    # tree that is short of it in the very window the A/B measured: the branch's own
+    # peak against rustc's, taken inside the paired window rather than borrowed from
+    # the sweep that straddled.
+    branch_kb = statistics.median([p for p in branch_peaks if p]) if any(branch_peaks) else None
+    if rustc_kb and branch_kb:
+        change["absolute"] = round(rustc_kb / branch_kb, 3)
+        change["branch_kb"] = round(branch_kb, 1)
+        change["rustc_kb"] = round(rustc_kb, 1)
+    return change
+
+
+def entry_for(name, root=None):
+    """The rung `head_to_head.py` measures, by its `input` name, or None."""
+    import head_to_head as h2h
+
+    root = root or ROOT
+    entries = []
+    if name.startswith("bin:"):
+        path = os.path.join(root, "bench", name.split(":", 1)[1], "main.rs")
+        if os.path.isfile(path):
+            entries = h2h.bin_inputs([path])
+    elif name.startswith("tier:"):
+        entries = h2h.tier_inputs([name.split(":", 1)[1]])
+    elif name.startswith("portable:"):
+        entries = h2h.portable_inputs([name.split(":", 1)[1]],
+                                      os.path.join(root, "memory", "bar"))
+    for entry in entries:
+        if entry.get("name") == name:
+            return entry
+    return None
+
+
+def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     """The verdict on one artifact. Pure: no measurement, no filesystem.
 
     Returns `{"ok", "bar", "basis", "priced", "skipped", "problems", "rows"}` --
     the shape a caller can print and a test can assert without a compiler.
+
+    `against` carries an interleaved branch-vs-base reading per rung (see
+    `paired_change`). It is consulted only where the absolute reading straddles the
+    bar, which is the case it exists for: a ratio whose observed range crosses 10.00
+    is not decision-grade on its own, and the question the change controls is whether
+    the tree costs more than its base on the same host.
     """
     recorded = RECORDED if recorded is None else recorded
     exempt = EXEMPT if exempt is None else exempt
+    against = against or {}
     rows = (payload or {}).get("rows") or []
     problems = []
     skipped = []
     priced = []
+    undecided = []
     for row in rows:
         if row.get("status") != "measured":
             skipped.append(_skip_reason(row))
@@ -171,16 +311,23 @@ def judge(payload, recorded=None, exempt=None, bar=BAR):
 
     if not priced:
         return {"ok": False, "bar": bar, "basis": BASIS, "priced": 0, "skipped": skipped,
-                "rows": [], "not_covered": not_covered,
+                "rows": [], "not_covered": not_covered, "undecided": [],
                 "problems": ["nothing was priced: every rung was skipped or produced no "
                              "compiler peak, and a gate that clears because it measured "
                              "nothing is worse than no check"] + skipped}
 
+    reference = (((payload or {}).get("rustc") or {}).get("vV") or "").splitlines()
+    reference = reference[0].strip() if reference else "an unrecorded rustc"
     out_rows = []
+    pairable = []
     for row in priced:
         own = row["own_ratio"]
         name = row.get("input")
+        row["_reference"] = reference
         verdict = "pass"
+        rule = "exempt" if name in exempt else "unread"
+        low, high = _spread(own)
+        change = against.get(name)
         if name in exempt:
             reason = (exempt[name] or {}).get("reason") or ""
             if not reason.strip():
@@ -193,19 +340,112 @@ def judge(payload, recorded=None, exempt=None, bar=BAR):
                             % (name, own.get("refused") or "no reason recorded",
                                _row_line(row)))
             verdict = "failed"
-        elif own["value"] < bar:
-            problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar. %s"
-                            % (name, own["value"], bar, _row_line(row)))
-            verdict = "failed"
+        elif high is not None and high < bar:
+            # Under on every rep. Without a base pair that is the rung's shortfall and the
+            # row blocks. With one, the pair answers the same question a straddle asks,
+            # and it is the row that needs it most: a host that inflates every process
+            # pushes a correct tree under the bar outright, and a row under on every rep
+            # never took the straddle path that would have asked. The absolute rule still
+            # holds -- a pair inside the floor, or one that resolves against the tree, or
+            # a branch whose own paired-window ratio is short, all still block.
+            if change is None:
+                problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar on "
+                                "every rep. %s"
+                                % (name, own["value"], bar, _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar on every rep"
+                pairable.append(name)
+            elif change.get("absolute") is not None and change["absolute"] < bar:
+                problems.append("%s: **%.2fx** on the compiler's own peak and **%.2fx** in the "
+                                "paired window against this tree's base (%s kB / %s kB), both "
+                                "under the %gx bar. %s"
+                                % (name, own["value"], change["absolute"], _mb(change["rustc_kb"]),
+                                   _mb(change["branch_kb"]), bar, _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar, paired, and still short of it in the paired window"
+            elif change.get("claimable") and change.get("increases"):
+                problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar, and "
+                                "against its own base this tree costs %+.1f%% more (ratio %s over "
+                                "%s paired reps, %s kB above base, floor %s kB). %s"
+                                % (name, own["value"], bar,
+                                   (change["value"] - 1.0) * 100.0, change.get("value"),
+                                   change.get("paired_reps"), change.get("delta_kb"),
+                                   change.get("noise_floor_kb"), _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar, paired, and this tree costs more than its base"
+            elif change.get("claimable"):
+                verdict = "pass"
+                rule = "under the bar, paired, and this tree is cheaper than its base"
+            else:
+                problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar on "
+                                "every rep, and the pair is inside the floor (%s kB against a %s kB "
+                                "floor over %s paired reps), so the shortfall is not explained by "
+                                "the base. %s"
+                                % (name, own["value"], bar, change.get("delta_kb"),
+                                   change.get("noise_floor_kb"), change.get("paired_reps"),
+                                   _row_line(row)))
+                verdict = "failed"
+                rule = "under the bar, paired, and the pair is inside the floor"
+        elif low is not None and low >= bar:
+            verdict = "pass"
+            rule = "clears the bar on every rep"
+        else:
+            # The range crosses the bar. A point estimate here is a coin, and the two
+            # false merge blocks of 12-13 Dec were both coins: 9.96x and 9.92x on hosts
+            # whose own A/B said the tree had not moved.
+            if change is None:
+                problems.append("%s: **%.2fx** on the compiler's own peak straddles the %gx "
+                                "bar (spread %s--%sx over %s reps), so this reading is not "
+                                "decision-grade: it is one host's number, not a statement about "
+                                "the change. Re-run with `--against <base bustc>` for the paired "
+                                "branch-vs-base reading. %s"
+                                % (name, own["value"], bar, low, high,
+                                   own.get("paired_reps") or "?", _row_line(row)))
+                verdict = "undecided"
+                undecided.append(name)
+                rule = "straddles the bar and was not paired"
+            elif change.get("claimable") and change.get("increases"):
+                problems.append("%s: **%.2fx** against the bar, and against its own base this "
+                                "tree costs %+.1f%% more (ratio %s over %s paired reps, %s kB "
+                                "above base, floor %s kB). %s"
+                                % (name, own["value"], (change["value"] - 1.0) * 100.0,
+                                   change.get("value"), change.get("paired_reps"),
+                                   change.get("delta_kb"), change.get("noise_floor_kb"),
+                                   _row_line(row)))
+                verdict = "failed"
+                rule = "straddles the bar, paired, and this tree costs more than its base"
+            elif change.get("absolute") is not None and change["absolute"] < bar:
+                # The pair explains the shortfall away only when the branch is not short
+                # of the bar in the window the pair measured. It is: this blocks.
+                problems.append("%s: **%.2fx** on the compiler's own peak, and **%.2fx** in the "
+                                "paired window against this tree's base (%s kB / %s kB), still "
+                                "under the %gx bar. A change does not buy a shortfall with an "
+                                "unchanged A/B. %s"
+                                % (name, own["value"], change["absolute"], _mb(change["rustc_kb"]),
+                                   _mb(change["branch_kb"]), bar, _row_line(row)))
+                verdict = "failed"
+                rule = "straddles the bar, paired, and still short of it in the paired window"
+            elif change.get("claimable"):
+                # Resolved, and the tree is cheaper than its base: the reading under the
+                # bar belongs to the host, not to this change.
+                verdict = "pass"
+                rule = "straddles the bar, paired, and this tree is cheaper than its base"
+            else:
+                # Inside the floor: the change moved nothing measurable, which is the
+                # answer the two false blocks needed and could not get.
+                verdict = "pass"
+                rule = "straddles the bar, paired, and the difference is inside the floor"
         out_rows.append({"input": name, "own": own.get("value"),
                          "tree": (row.get("ratio") or {}).get("value"),
+                         "rustc": reference,
                          "own_mb": {"rustc": _mb(_own_kb(row, "rustc")),
                                     "bustc": _mb(_own_kb(row, "bustc"))},
                          "tree_mb": {"rustc": _mb(((row.get("arms") or {}).get("rustc") or {})
                                                   .get("median_kb")),
                                      "bustc": _mb(((row.get("arms") or {}).get("bustc") or {})
                                                   .get("median_kb"))},
-                         "reps": own.get("paired_reps"), "verdict": verdict,
+                         "reps": own.get("paired_reps"), "verdict": verdict, "rule": rule,
+                         "spread": [low, high], "against": change,
                          "exempt": name in exempt,
                          "children_mb": _children_mb(row),
                          "recorded": recorded.get(name)})
@@ -217,7 +457,11 @@ def judge(payload, recorded=None, exempt=None, bar=BAR):
 
     return {"ok": not problems, "bar": bar, "basis": BASIS, "priced": len(priced),
             "skipped": skipped, "problems": problems, "rows": out_rows,
-            "not_covered": not_covered}
+            "not_covered": not_covered, "undecided": undecided,
+            # Rows that block outright and would be answered by a base pair: main()
+            # measures those too when `--against` is given, so a hostile host is asked
+            # the same question a straddling row is.
+            "pairable": pairable + undecided}
 
 
 def _record_problems(priced, recorded, bar=None):
@@ -325,11 +569,25 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Exit nonzero when a priced rung is under the 10x bar.")
     ap.add_argument("--artifact", help="judge an artifact `head_to_head.py` already wrote")
     ap.add_argument("--bustc", help="the compiler to measure (default: the release build)")
-    ap.add_argument("--reps", type=int, default=3)
+    # Ten, not three: the `hello` row on a runner sits 1-3% above the bar, and bustc's
+    # own peak on an 8.5 MB process wobbles by more than that between batches. Three
+    # reps against that margin is a verdict about page granularity, not about the
+    # compiler; ten costs a few minutes and answers the question the gate is asking.
+    ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--out", default=os.path.join("memory", "bar"))
     ap.add_argument("--input-timeout", type=int, default=300)
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--against", help="the BASE tree's bustc: on a rung whose absolute "
+                                     "reading straddles the bar, measure this change against it "
+                                     "interleaved on this host and judge that instead")
+    # One rep count for both rows. The paired A/B used to default to five while the row
+    # was measured at `--reps`, so a job could print a five-rep paired reading beside a
+    # ten-rep row and leave a reader comparing two sample sizes as though they were one
+    # measurement. It follows the row unless somebody says otherwise, and the count is
+    # printed with both.
+    ap.add_argument("--ab-reps", type=int, default=None,
+                    help="paired reps per arm for the straddle A/B (default: the row's --reps)")
     ap.add_argument("--text", action="store_true", help="human output instead of one JSON object")
     args = ap.parse_args(argv)
 
@@ -361,16 +619,48 @@ def main(argv=None):
             return _report(False, [error], args.text, {"bustc": bustc})
 
     verdict = judge(payload)
+    # A straddling reading is not decision-grade on its own: answer it with the paired
+    # question, which needs the base compiler on this host. Only the straddling rungs
+    # are measured, and only the bustc arm of each, so this is the cheap half of a sweep.
+    to_pair = verdict.get("pairable") or verdict.get("undecided") or []
+    if to_pair and args.against:
+        against = {}
+        for name in to_pair:
+            entry = entry_for(name)
+            if entry is None:
+                continue
+            rustc_kb = _own_kb(next(r for r in (payload.get("rows") or [])
+                                    if r.get("input") == name), "rustc")
+            against[name] = ab(bustc, os.path.abspath(args.against), entry,
+                               args.ab_reps or args.reps,
+                               warmup=1, out_dir=os.path.join(ROOT, args.out, "ab"),
+                               timeout=args.input_timeout, rustc_kb=rustc_kb)
+        if against:
+            verdict = judge(payload, against=against)
+            facts_ab = {name: {"ratio": c.get("value"), "delta_kb": c.get("delta_kb"),
+                               "noise_floor_kb": c.get("noise_floor_kb"),
+                               "paired_reps": c.get("paired_reps"),
+                               "claimable": c.get("claimable")}
+                        for name, c in against.items()}
+        else:
+            facts_ab = {}
+    else:
+        facts_ab = {}
     facts = {"bustc": bustc, "bustc_md5": _md5(bustc) if bustc else None,
+             "against": (os.path.abspath(args.against) if args.against else None),
+             "against_md5": _md5(args.against) if args.against else None,
+             "ab": facts_ab,
              "rustc": ((payload or {}).get("rustc") or {}).get("vV", "").splitlines()[:1],
              "reps": (payload or {}).get("reps"), "warmup": (payload or {}).get("warmup")}
     if args.text:
         for row in verdict["rows"]:
-            print("%-16s own %6s  tree %6s  %s%s"
+            print("%-16s own %6s  tree %6s  %-24s %s  [%s]%s"
                   % (row["input"],
                      "—" if row["own"] is None else "%.2fx" % row["own"],
                      "—" if row["tree"] is None else "%.2fx" % row["tree"],
-                     row["verdict"],
+                     "%s / %.1f MB" % ((row.get("rustc") or "rustc").split("(")[0].strip(),
+                                       (row.get("own_mb") or {}).get("rustc") or 0.0),
+                     row["verdict"], row.get("rule") or "unread",
                      " (exempt: %s)" % row["exempt"] if row["exempt"] else ""))
         for row in verdict["rows"]:
             rec = row.get("recorded") or {}
@@ -385,10 +675,11 @@ def main(argv=None):
             print("skipped: %s" % reason)
         for name, reason in (verdict.get("not_covered") or {}).items():
             print("not priced by this check: %s -- %s" % (name, reason))
-    return _report(verdict["ok"], verdict["problems"], args.text, dict(facts, **verdict))
+    return _report(verdict["ok"], verdict["problems"], args.text, dict(facts, **verdict),
+                   undecided=verdict.get("undecided") or ())
 
 
-def _report(ok, problems, text, extra):
+def _report(ok, problems, text, extra, undecided=()):
     if text:
         for problem in problems:
             print("problem: %s" % problem)
@@ -398,7 +689,16 @@ def _report(ok, problems, text, extra):
     else:
         print(json.dumps(dict(extra, ok=ok, problems=problems), indent=2, sort_keys=True,
                          default=str))
-    return 0 if ok else (3 if any("nothing was priced" in p for p in problems) else 2)
+    if ok:
+        return 0
+    if any("nothing was priced" in p for p in problems):
+        return 3
+    # 5 is "not decision-grade", not a violation: a reading that straddles the bar and
+    # was never paired says nothing about the change, so a caller can tell it apart from
+    # a measured shortfall (2) without parsing the message.
+    if undecided and len(problems) == len(undecided):
+        return 5
+    return 2
 
 
 if __name__ == "__main__":

@@ -173,62 +173,160 @@ impl Layouts {
 pub fn align_up(x: u64, a: u64) -> u64 { if a<=1 {x} else { (x + a - 1) / a * a } }
 
 // ---------- parser ----------
-pub fn parse_module(text: &str) -> Result<Module, String> {
-    let mut m = Module { named: FxHashMap::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() };
-    let mut lines = text.lines().peekable();
-    while let Some(raw) = lines.next() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with(';') || line.starts_with("source_filename") || line.starts_with("target ") { continue; }
-        if line.starts_with('%') {
-            // %name = type { ... }  or %name = type opaque? only first
-            if let Some(eq) = line.find(" = type ") {
-                let name = line[..eq].trim().trim_start_matches('%').to_string();
-                let rhs = line[eq+8..].trim();
-                let ty = parse_type_full(rhs)?;
-                m.named.insert(name, ty);
-                continue;
-            }
-            continue;
+/// A module assembled one item at a time.
+///
+/// Two feeds produce the same module: lines of IR text, which is what
+/// `parse_module` has always read, and whole `Instr` values, which is what a
+/// direct emitter can hand over without writing text first. They may interleave
+/// — the module is built in the order items arrive — so a converted site and an
+/// unconverted line keep their relative order inside a block.
+pub struct ModuleBuilder {
+    module: Module,
+    cur: Option<Define>,
+    label: String,
+    instrs: Vec<Instr>,
+    dirty: bool,
+}
+impl Default for ModuleBuilder { fn default() -> Self { Self::new() } }
+impl ModuleBuilder {
+    pub fn new() -> Self {
+        Self {
+            module: Module { named: FxHashMap::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() },
+            cur: None,
+            label: "entry".to_string(),
+            instrs: Vec::new(),
+            dirty: false,
         }
-        if line.starts_with('@') && line.contains(" = ") {
-            // global definition (may wrap? strings are single-line in this emitter)
-            let g = parse_global(line)?;
-            if let Some(g) = g { m.globals.push(g); }
-            continue;
+    }
+    /// One line of module text, classified exactly as the whole-text reader did.
+    pub fn line(&mut self, raw: &str) -> Result<(), String> {
+        let line = raw.trim_ascii();
+        if self.cur.is_some() {
+            if line == "}" { self.close_define(); return Ok(()); }
+            if line.is_empty() || line.starts_with(';') { return Ok(()); }
+            if line.ends_with(':') && !line.contains(' ') {
+                self.end_block();
+                self.label = line[..line.len() - 1].to_string();
+                self.dirty = true;
+                return Ok(());
+            }
+            self.dirty = true;
+            let ins = parse_instr(line).map_err(|e| format!("{e} | in: {line}"))?;
+            self.instrs.push(ins);
+            return Ok(());
+        }
+        if line.is_empty() || line.starts_with(';') || line.starts_with("source_filename") || line.starts_with("target ") { return Ok(()); }
+        if line.starts_with('%') {
+            if let Some(eq) = find_eq_type(line) {
+                let name = line[..eq].trim_ascii().trim_start_matches('%').to_string();
+                let rhs = line[eq + 8..].trim_ascii();
+                self.module.named.insert(name, parse_type_full(rhs)?);
+            }
+            return Ok(());
+        }
+        if line.starts_with('@') && find_eq(line).is_some() {
+            if let Some(g) = parse_global(line)? { self.module.globals.push(g); }
+            return Ok(());
         }
         if line.starts_with("declare ") {
-            m.declares.push(parse_declare(line)?);
-            continue;
+            self.module.declares.push(parse_declare(line)?);
+            return Ok(());
         }
         if line.starts_with("define ") {
-            let d = parse_define(line, &mut lines)?;
-            m.defines.push(d);
-            continue;
+            self.cur = Some(parse_define_header(line)?);
+            self.label = "entry".to_string();
+            self.instrs.clear();
+            self.dirty = false;
+            return Ok(());
         }
         // attributes groups etc: ignore
+        Ok(())
     }
-    Ok(m)
+    /// One instruction the emitter built directly, in emission order.
+    pub fn instr(&mut self, i: Instr) -> Result<(), String> {
+        if self.cur.is_none() { return Err("an instruction arrived outside a define".into()); }
+        self.dirty = true;
+        self.instrs.push(i);
+        Ok(())
+    }
+    fn end_block(&mut self) {
+        let has_blocks = self.cur.as_ref().map(|d| !d.blocks.is_empty()).unwrap_or(false);
+        if self.dirty || !self.instrs.is_empty() || has_blocks {
+            let instrs = std::mem::take(&mut self.instrs);
+            let label = self.label.clone();
+            if let Some(d) = self.cur.as_mut() { d.blocks.push(Block { label, instrs }); }
+        }
+    }
+    fn close_define(&mut self) {
+        let instrs = std::mem::take(&mut self.instrs);
+        let label = std::mem::take(&mut self.label);
+        if let Some(mut d) = self.cur.take() {
+            d.blocks.push(Block { label, instrs });
+            self.module.defines.push(d);
+        }
+        self.dirty = false;
+    }
+    /// The module as built. An unterminated define is closed rather than refused,
+    /// which is what the line reader did when the text ran out inside one.
+    pub fn finish(mut self) -> Result<Module, String> {
+        if self.cur.is_some() { self.close_define(); }
+        Ok(self.module)
+    }
+}
+
+/// `" = "` in one pass over the bytes.
+///
+/// Every needle here is ASCII text this compiler emitted, so the standard
+/// library's two-way searcher — built per call for a multi-character needle, and
+/// 2.7% of the whole run in the profile — is buying nothing a byte scan does not.
+fn find_eq(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i] == b' ' && b[i + 1] == b'=' && b[i + 2] == b' ' { return Some(i); }
+        i += 1;
+    }
+    None
+}
+/// `" = type "`, the named-type line's needle.
+fn find_eq_type(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 8 < b.len() {
+        if b[i] == b' ' && b[i + 1] == b'=' && b[i + 2] == b' ' && b[i + 3] == b't'
+            && b[i + 4] == b'y' && b[i + 5] == b'p' && b[i + 6] == b'e' && b[i + 7] == b' '
+        { return Some(i); }
+        i += 1;
+    }
+    None
+}
+pub fn parse_module(text: &str) -> Result<Module, String> {
+    let mut b = ModuleBuilder::new();
+    for raw in text.lines() {
+        b.line(raw)?;
+    }
+    b.finish()
 }
 fn parse_global(line: &str) -> Result<Option<Global>, String> {
     // @name = [linkage] [unnamed_addr] (global|constant) <ty> <init>
-    let eq = line.find(" = ").ok_or("global without =")?;
-    let name = line[1..eq].trim().to_string();
-    let rest = line[eq+3..].trim();
+    let eq = find_eq(line).ok_or("global without =")?;
+    let name = line[1..eq].trim_ascii().to_string();
+    let rest = line[eq+3..].trim_ascii();
     let mut linkage = String::new();
     let mut r = rest;
     for kw in ["private ", "linkonce_odr ", "internal ", "external "] {
-        if r.starts_with(kw) { linkage = kw.trim().to_string(); r = r[kw.len()..].trim_start(); break; }
+        if r.starts_with(kw) { linkage = kw.trim_ascii().to_string(); r = r[kw.len()..].trim_ascii_start(); break; }
     }
-    if r.starts_with("unnamed_addr ") { r = r["unnamed_addr ".len()..].trim_start(); }
+    if r.starts_with("unnamed_addr ") { r = r["unnamed_addr ".len()..].trim_ascii_start(); }
     let (kind, after) = if r.starts_with("global ") { ("global", &r[7..]) } else if r.starts_with("constant ") { ("constant", &r[9..]) } else { return Ok(None) };
-    let after = after.trim();
-    if after.starts_with("ptr") && (after.trim() == "ptr" || kind == "global" && linkage=="external") {
+    let after = after.trim_ascii();
+    if after.starts_with("ptr") && (after.trim_ascii() == "ptr" || kind == "global" && linkage=="external") {
         // external global ptr: rest is just "ptr"
-        if after.trim() == "ptr" { return Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty: Ty::Ptr, init: Init::External })); }
+        if after.trim_ascii() == "ptr" { return Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty: Ty::Ptr, init: Init::External })); }
     }
     // ty then init: init is last token(s). Find by scanning: type parser consumes prefix.
     let (ty, rest2) = parse_type_prefix(after)?;
-    let init_str = rest2.trim();
+    let init_str = rest2.trim_ascii();
     let init = parse_init(&ty, init_str)?;
     Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty, init }))
 }
@@ -250,8 +348,8 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
         let inner = s.trim_start_matches('[').trim_end_matches(']');
         let mut lst = Vec::new();
         for part in split_top(inner, ',') {
-            let p = part.trim();
-            if let Some(at) = p.rfind('@') { lst.push(p[at+1..].trim().to_string()); }
+            let p = part.trim_ascii();
+            if let Some(at) = p.rfind('@') { lst.push(p[at+1..].trim_ascii().to_string()); }
             else if p == "null" { lst.push("null".to_string()); }
         }
         return Ok(Init::PtrList(lst));
@@ -284,26 +382,26 @@ pub fn decode_c_string(s: &str) -> Result<Vec<u8>, String> {
 }
 fn parse_declare(line: &str) -> Result<Declare, String> {
     // declare <ret> @name(params) [attrs]
-    let rest = line.strip_prefix("declare ").unwrap().trim();
+    let rest = line.strip_prefix("declare ").unwrap().trim_ascii();
     let at = rest.rfind('@').ok_or("declare no @")?;
     // ret is before @, trimmed, may contain { } [ ]
-    let ret_s = rest[..at].trim();
+    let ret_s = rest[..at].trim_ascii();
     let ret = parse_type_full(ret_s)?;
     let after = &rest[at+1..];
     let lp = after.find('(').ok_or("declare no (")?;
-    let name = after[..lp].trim().to_string();
+    let name = after[..lp].trim_ascii().to_string();
     let rp = find_matching(after, lp)?;
     let params_s = &after[lp+1..rp];
     let (params, variadic) = parse_param_types(params_s);
     Ok(Declare{ ret, name, params, variadic })
 }
 fn parse_param_types(s: &str) -> (Vec<Ty>, bool) {
-    let s = s.trim();
+    let s = s.trim_ascii();
     if s.is_empty() { return (vec![], false); }
     let mut variadic = false;
     let mut out = Vec::new();
     for p in split_top(s, ',') {
-        let p = p.trim();
+        let p = p.trim_ascii();
         if p == "..." { variadic = true; break; }
         // strip attrs noundef etc from end of single param piece: tokens after type
         let ty = parse_type_prefix(p).map(|(t,_)| t).unwrap_or(Ty::I64);
@@ -311,68 +409,47 @@ fn parse_param_types(s: &str) -> (Vec<Ty>, bool) {
     }
     (out, variadic)
 }
-fn parse_define(line: &str, lines: &mut std::iter::Peekable<std::str::Lines>) -> Result<Define, String> {
+/// The `define` header: linkage, result type, name and parameters.
+/// Its body arrives line by line through `ModuleBuilder`.
+fn parse_define_header(line: &str) -> Result<Define, String> {
     // define [linkage] <ret> @name(params) {
-    let rest = line.strip_prefix("define ").unwrap().trim();
+    let rest = line.strip_prefix("define ").unwrap().trim_ascii();
     let mut linkage = String::new(); let mut r = rest;
-    for kw in ["linkonce_odr ", "internal ", "private ", "external "] { if r.starts_with(kw) { linkage = kw.trim().to_string(); r = r[kw.len()..].trim_start(); break; } }
+    for kw in ["linkonce_odr ", "internal ", "private ", "external "] { if r.starts_with(kw) { linkage = kw.trim_ascii().to_string(); r = r[kw.len()..].trim_ascii_start(); break; } }
     let at = r.find('@').ok_or("define no @")?;
-    let ret = parse_type_full(r[..at].trim())?;
+    let ret = parse_type_full(r[..at].trim_ascii())?;
     let after = &r[at+1..];
     let lp = after.find('(').ok_or("define no (")?;
-    let name = after[..lp].trim().to_string();
+    let name = after[..lp].trim_ascii().to_string();
     let rp = find_matching(after, lp)?;
     let params_s = &after[lp+1..rp];
     let mut params: Vec<(Ty,String)> = Vec::new();
-    if !params_s.trim().is_empty() {
+    if !params_s.trim_ascii().is_empty() {
         for p in split_top(params_s, ',') {
-            let p = p.trim();
+            let p = p.trim_ascii();
             // form: <ty> [noundef] [%name]
             let (ty, _, pname) = parse_typed_value(p)?;
             params.push((ty, pname));
         }
     }
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut cur_label = "entry".to_string();
-    let mut cur: Vec<Instr> = Vec::new();
-    let mut cur_dirty = false;
-    while let Some(nl) = lines.next() {
-        let s = nl.trim();
-        if s == "}" { break; }
-        if s.is_empty() || s.starts_with(';') { continue; }
-        if s.ends_with(':') && !s.contains(' ') {
-            if cur_dirty || !cur.is_empty() || !blocks.is_empty() {
-                let prev = std::mem::take(&mut cur);
-                blocks.push(Block{ label: cur_label.clone(), instrs: prev });
-            }
-            cur_label = s[..s.len()-1].to_string();
-            cur_dirty = true;
-            continue;
-        }
-        // label with trailing comment? labels in this emitter are bare
-        cur_dirty = true;
-        cur.push(parse_instr(s).map_err(|e| format!("{e} | in: {s}"))?);
-    }
-    blocks.push(Block{ label: cur_label, instrs: cur });
-    // definitions without explicit first label: first block may be empty with entry label if instrs before any label
-    Ok(Define{ linkage, ret, name, params, blocks })
+    Ok(Define{ linkage, ret, name, params, blocks: Vec::new() })
 }
 fn parse_instr(s: &str) -> Result<Instr, String> {
     // assigned?
     let (dest, body) = if s.starts_with('%') {
-        if let Some(eq) = s.find(" = ") { (Some(s[1..eq].trim().to_string()), s[eq+3..].trim()) } else { (None, s) }
+        if let Some(eq) = find_eq(s) { (Some(s[1..eq].trim_ascii().to_string()), s[eq+3..].trim_ascii()) } else { (None, s) }
     } else { (None, s) };
     let body0 = body;
     // strip trailing metadata !... (none expected, but be safe: tokens after last operand?) ignore
     if body0.starts_with("alloca ") {
         let (_, _, _) = ((),(),());
-        let rest = body0[7..].trim();
+        let rest = body0[7..].trim_ascii();
         let (ty, _) = parse_type_prefix(rest)?;
         return Ok(Instr::Alloca{ dest: dest.ok_or("alloca no dest")?, ty });
     }
     if body0.starts_with("load ") || body0.starts_with("load atomic ") {
         let atomic = body0.starts_with("load atomic ");
-        let rest = body0.strip_prefix("load atomic ").or_else(|| body0.strip_prefix("load ")).unwrap().trim();
+        let rest = body0.strip_prefix("load atomic ").or_else(|| body0.strip_prefix("load ")).unwrap().trim_ascii();
         let (ty, rest2) = parse_type_prefix(rest)?;
         // rest2: , ptr <op> [, align N] [, syncscope...] [seq_cst ordering tokens after align? atomic: , ptr %x seq_cst, align 8]
         let src = parse_ptr_operand(rest2)?;
@@ -380,13 +457,13 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
     }
     if body0.starts_with("store ") || body0.starts_with("store atomic ") {
         let atomic = body0.starts_with("store atomic ");
-        let rest = body0.strip_prefix("store atomic ").or_else(|| body0.strip_prefix("store ")).unwrap().trim();
+        let rest = body0.strip_prefix("store atomic ").or_else(|| body0.strip_prefix("store ")).unwrap().trim_ascii();
         let (ty2, valop, dst) = parse_store_operands(rest)?;
         return Ok(Instr::Store{ ty: ty2, val: valop, dst, atomic });
     }
     if body0.starts_with("getelementptr ") {
-        let rest = body0.strip_prefix("getelementptr ").unwrap().trim();
-        let rest = rest.strip_prefix("inbounds ").unwrap_or(rest).trim();
+        let rest = body0.strip_prefix("getelementptr ").unwrap().trim_ascii();
+        let rest = rest.strip_prefix("inbounds ").unwrap_or(rest).trim_ascii();
         let (ty, rest2) = parse_type_prefix(rest)?;
         // rest2: , ptr <base> (, <ty> <idx>)*
         let parts = split_top_comma(rest2);
@@ -396,9 +473,9 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         // recompute parts after base: split remaining by top commas
         // Simpler: tokenise rest2 segments
         let segs = split_top_comma(&rest2);
-        let skip_n = if segs.first().map(|s| s.trim().is_empty()).unwrap_or(false) { 2 } else { 1 };
+        let skip_n = if segs.first().map(|s| s.trim_ascii().is_empty()).unwrap_or(false) { 2 } else { 1 };
         for seg in segs.iter().skip(skip_n) {
-            let seg = seg.trim();
+            let seg = seg.trim_ascii();
             if seg.is_empty() { continue; }
             let (ity, op, _) = parse_typed_value(seg)?;
             indices.push((ity, op));
@@ -410,32 +487,32 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         return parse_call(dest, body0);
     }
     if body0.starts_with("ret ") {
-        let rest = body0[4..].trim();
+        let rest = body0[4..].trim_ascii();
         if rest == "void" { return Ok(Instr::Ret{ ty: Ty::Void, val: None }); }
         let (ty, op, _) = parse_typed_value(rest)?;
         return Ok(Instr::Ret{ ty, val: Some(op) });
     }
     if body0.starts_with("br ") {
-        let rest = body0[3..].trim();
+        let rest = body0[3..].trim_ascii();
         if let Some(r2) = rest.strip_prefix("label ") {
             return Ok(Instr::Br{ cond: None, t: label_name(r2), f: None });
         }
         // br i1 %c, label %t, label %f
         let segs = split_top_comma(rest);
-        let (cty, cop, _) = parse_typed_value(segs[0].trim())?;
+        let (cty, cop, _) = parse_typed_value(segs[0].trim_ascii())?;
         let _ = cty;
-        let t = segs[1].trim().strip_prefix("label ").map(label_name).unwrap_or_default();
-        let f = segs.get(2).and_then(|x| x.trim().strip_prefix("label ")).map(label_name);
+        let t = segs[1].trim_ascii().strip_prefix("label ").map(label_name).unwrap_or_default();
+        let f = segs.get(2).and_then(|x| x.trim_ascii().strip_prefix("label ")).map(label_name);
         return Ok(Instr::Br{ cond: Some(cop), t, f });
     }
     if body0.starts_with("switch ") {
-        let rest = body0[7..].trim();
+        let rest = body0[7..].trim_ascii();
         // switch i32 %v, label %def [ i32 K, label %l ... ]
         let lb = rest.find('[').ok_or("switch [")?;
-        let head = rest[..lb].trim().trim_end_matches(',');
+        let head = rest[..lb].trim_ascii().trim_end_matches(',');
         let segs = split_top_comma(head);
-        let (ty, op, _) = parse_typed_value(segs[0].trim())?;
-        let def = segs[1].trim().strip_prefix("label ").map(label_name).ok_or("switch def")?;
+        let (ty, op, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let def = segs[1].trim_ascii().strip_prefix("label ").map(label_name).ok_or("switch def")?;
         let rb = rest.rfind(']').unwrap_or(rest.len());
         let cases_s = &rest[lb+1..rb];
         // A case is `<ty> <key>, label %<label>`, and LLVM puts the comma
@@ -446,23 +523,23 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         // drop-glue arms were emitted and never branched to, so an enum's
         // payload was never dropped.
         let mut cases = Vec::new();
-        let mut at = cases_s.trim_start();
+        let mut at = cases_s.trim_ascii_start();
         while !at.is_empty() {
             let after_type = at.find(char::is_whitespace).ok_or_else(|| format!("switch case {at:?} has no key"))?;
-            at = at[after_type..].trim_start();
+            at = at[after_type..].trim_ascii_start();
             let key_end = at.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(at.len());
             let key: i128 = at[..key_end].parse().map_err(|_| format!("switch key {:?}", &at[..key_end]))?;
-            let after_key = at[key_end..].trim_start().strip_prefix(',').ok_or_else(|| format!("switch case {at:?} has no label"))?;
-            let after_label = after_key.trim_start().strip_prefix("label").ok_or_else(|| format!("switch case {at:?} has no label"))?.trim_start();
+            let after_key = at[key_end..].trim_ascii_start().strip_prefix(',').ok_or_else(|| format!("switch case {at:?} has no label"))?;
+            let after_label = after_key.trim_ascii_start().strip_prefix("label").ok_or_else(|| format!("switch case {at:?} has no label"))?.trim_ascii_start();
             let name_end = after_label.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(after_label.len());
             cases.push((key, label_name(&after_label[..name_end])));
-            at = after_label[name_end..].trim_start();
+            at = after_label[name_end..].trim_ascii_start();
         }
         return Ok(Instr::Switch{ ty, val: op, def, cases });
     }
     if body0.starts_with("unreachable") { return Ok(Instr::Unreachable); }
     if body0.starts_with("phi ") {
-        let rest = body0[4..].trim();
+        let rest = body0[4..].trim_ascii();
         let (ty, rest2) = parse_type_prefix(rest)?;
         // rest2: [ %v, %bb ], [ ... ]
         let mut incoming = Vec::new();
@@ -473,8 +550,8 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
                 let inside = &s2[idx+1..e];
                 let parts = split_top(inside, ',');
                 if parts.len()>=2 {
-                    let v = parse_value_token(parts[0].trim(), &ty);
-                    incoming.push((v, label_name(parts[1].trim())));
+                    let v = parse_value_token(parts[0].trim_ascii(), &ty);
+                    incoming.push((v, label_name(parts[1].trim_ascii())));
                 }
                 idx = e+1;
             } else { idx+=1; }
@@ -482,46 +559,46 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         return Ok(Instr::Phi{ dest: dest.ok_or("phi dest")?, ty, incoming });
     }
     if body0.starts_with("select ") {
-        let rest = body0[7..].trim();
+        let rest = body0[7..].trim_ascii();
         let segs = split_top_comma(rest);
-        let (_, cond, _) = parse_typed_value(segs[0].trim())?;
-        let (ty, a, _) = parse_typed_value(segs[1].trim())?;
-        let (_, b, _) = parse_typed_value(segs[2].trim())?;
+        let (_, cond, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let (ty, a, _) = parse_typed_value(segs[1].trim_ascii())?;
+        let (_, b, _) = parse_typed_value(segs[2].trim_ascii())?;
         return Ok(Instr::Select{ dest: dest.ok_or("select dest")?, cond, ty, a, b });
     }
     if body0.starts_with("extractvalue ") {
-        let rest = body0[13..].trim();
+        let rest = body0[13..].trim_ascii();
         let (ty, op, rest2) = parse_typed_value_full(rest)?;
-        let idx: u32 = rest2.trim().trim_start_matches(',').trim().parse().unwrap_or(0);
+        let idx: u32 = rest2.trim_ascii().trim_start_matches(',').trim_ascii().parse().unwrap_or(0);
         return Ok(Instr::Extract{ dest: dest.ok_or("extract dest")?, ty, val: op, idx });
     }
     if body0.starts_with("insertvalue ") {
-        let rest = body0[12..].trim();
+        let rest = body0[12..].trim_ascii();
         // <ty> <val>, <ins_ty> <ins>, <idx>
         let segs = split_top_comma(rest);
-        let (ty, val, _) = parse_typed_value(segs[0].trim())?;
-        let (ity, iop, _) = parse_typed_value(segs[1].trim())?;
-        let idx: u32 = segs[2].trim().parse().unwrap_or(0);
+        let (ty, val, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let (ity, iop, _) = parse_typed_value(segs[1].trim_ascii())?;
+        let idx: u32 = segs[2].trim_ascii().parse().unwrap_or(0);
         return Ok(Instr::Insert{ dest: dest.ok_or("insert dest")?, ty, val, ins: iop, ins_ty: ity, idx });
     }
     if body0.starts_with("atomicrmw ") {
-        let rest = body0[10..].trim();
+        let rest = body0[10..].trim_ascii();
         let mut toks = rest.splitn(2, ' ');
         let op = toks.next().unwrap_or("").to_string();
         let r2 = toks.next().unwrap_or("");
         // format: atomicrmw add ptr %p, i64 %v seq_cst -- split on the top-level
         // comma; a typed-value parse of "ptr %p, ..." fails on the comma.
         let segs = split_top_comma(r2);
-        let ptr_op = parse_value_str(segs[0].trim().trim_start_matches("ptr ").trim(), &Ty::Ptr)?;
-        let (vty, vop, _) = parse_typed_value(strip_ordering(segs[1].trim()))?;
+        let ptr_op = parse_value_str(segs[0].trim_ascii().trim_start_matches("ptr ").trim_ascii(), &Ty::Ptr)?;
+        let (vty, vop, _) = parse_typed_value(strip_ordering(segs[1].trim_ascii()))?;
         return Ok(Instr::AtomicRmw{ dest, op, ptr: ptr_op, val_ty: vty, val: vop });
     }
     if body0.starts_with("cmpxchg ") {
-        let rest = body0[8..].trim();
+        let rest = body0[8..].trim_ascii();
         let segs = split_top_comma(rest);
-        let ptr_op = parse_value_str(segs[0].trim().trim_start_matches("ptr ").trim(), &Ty::Ptr)?;
-        let (ty, cmp_op, _) = parse_typed_value(segs[1].trim())?;
-        let (_, new_op, _) = parse_typed_value(strip_ordering(segs[2].trim()))?;
+        let ptr_op = parse_value_str(segs[0].trim_ascii().trim_start_matches("ptr ").trim_ascii(), &Ty::Ptr)?;
+        let (ty, cmp_op, _) = parse_typed_value(segs[1].trim_ascii())?;
+        let (_, new_op, _) = parse_typed_value(strip_ordering(segs[2].trim_ascii()))?;
         let pair_ty = Ty::Struct(vec![ty.clone(), Ty::I1]);
         return Ok(Instr::Cmpxchg{ dest: dest.ok_or("cmpxchg dest")?, ptr: ptr_op, ty, cmp: cmp_op, new: new_op, pair_ty });
     }
@@ -529,35 +606,35 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
     let opword = body0.split_whitespace().next().unwrap_or("");
     let binops = ["add","sub","mul","udiv","sdiv","urem","srem","shl","lshr","ashr","and","or","xor","fadd","fsub","fmul","fdiv","frem"];
     if binops.contains(&opword) {
-        let rest = body0[opword.len()..].trim();
+        let rest = body0[opword.len()..].trim_ascii();
         let segs = split_top_comma(rest);
-        let (ty, a, _) = parse_typed_value(segs[0].trim())?;
-        let b = parse_value_str(segs[1].trim(), &ty)?;
+        let (ty, a, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let b = parse_value_str(segs[1].trim_ascii(), &ty)?;
         return Ok(Instr::BinOp{ dest: dest.ok_or("binop dest")?, op: opword.to_string(), ty, a, b });
     }
     if opword=="icmp" || opword=="fcmp" {
-        let rest = body0[opword.len()..].trim();
+        let rest = body0[opword.len()..].trim_ascii();
         let mut sp = rest.splitn(2, ' ');
         let pred = sp.next().unwrap_or("eq").to_string();
-        let r2 = sp.next().unwrap_or("").trim();
+        let r2 = sp.next().unwrap_or("").trim_ascii();
         let segs = split_top_comma(r2);
-        let (ty, a, _) = parse_typed_value(segs[0].trim())?;
-        let b = parse_value_str(segs[1].trim(), &ty)?;
+        let (ty, a, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let b = parse_value_str(segs[1].trim_ascii(), &ty)?;
         if opword=="icmp" { return Ok(Instr::ICmp{ dest: dest.ok_or("icmp dest")?, pred, ty, a, b }); }
         return Ok(Instr::FCmp{ dest: dest.ok_or("fcmp dest")?, pred, ty, a, b });
     }
     let casts = ["trunc","zext","sext","fptrunc","fpext","fptoui","fptosi","uitofp","sitofp","ptrtoint","inttoptr","bitcast"];
     if casts.contains(&opword) {
-        let rest = body0[opword.len()..].trim();
+        let rest = body0[opword.len()..].trim_ascii();
         // <fromty> <val> to <toty>
         let topos = find_to(rest).ok_or("cast no to")?;
-        let left = rest[..topos].trim(); let right = rest[topos+4..].trim();
+        let left = rest[..topos].trim_ascii(); let right = rest[topos+4..].trim_ascii();
         let (from, val, _) = parse_typed_value(left)?;
         let to = parse_type_full(right)?;
         return Ok(Instr::Cast{ dest: dest.ok_or("cast dest")?, op: opword.to_string(), from, val, to });
     }
     if opword=="fneg" {
-        let rest = body0[5..].trim();
+        let rest = body0[5..].trim_ascii();
         let (ty, a, _) = parse_typed_value(rest)?;
         return Ok(Instr::BinOp{ dest: dest.ok_or("fneg dest")?, op: "fneg".to_string(), ty, a, b: Operand::Float(0.0) });
     }
@@ -565,8 +642,8 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
 }
 fn strip_ordering(s: &str) -> &str {
     // remove trailing ordering words seq_cst/acquire/release/acq_rel/monotonic/unordered
-    let mut r = s.trim();
-    for w in [" seq_cst", " acquire", " release", " acq_rel", " monotonic", " unordered"] { if r.ends_with(w) { r = r[..r.len()-w.len()].trim(); } }
+    let mut r = s.trim_ascii();
+    for w in [" seq_cst", " acquire", " release", " acq_rel", " monotonic", " unordered"] { if r.ends_with(w) { r = r[..r.len()-w.len()].trim_ascii(); } }
     r
 }
 fn find_to(s: &str) -> Option<usize> {
@@ -579,30 +656,30 @@ fn find_to(s: &str) -> Option<usize> {
     }
     None
 }
-fn label_name(s: &str) -> String { s.trim().trim_start_matches("label ").trim().trim_start_matches('%').trim().to_string() }
+fn label_name(s: &str) -> String { s.trim_ascii().trim_start_matches("label ").trim_ascii().trim_start_matches('%').trim_ascii().to_string() }
 fn parse_ptr_operand(rest2: &str) -> Result<Operand, String> {
     // rest2 begins with ", ptr <op>" or "ptr <op>" segments; take after first "ptr "
-    let s = rest2.trim();
-    let s = s.strip_prefix(',').map(|x| x.trim()).unwrap_or(s);
+    let s = rest2.trim_ascii();
+    let s = s.strip_prefix(',').map(|x| x.trim_ascii()).unwrap_or(s);
     if let Some(r) = s.strip_prefix("ptr ") {
         // value token until top-level comma
         let segs = split_top_comma(r);
-        let tok = segs[0].trim();
+        let tok = segs[0].trim_ascii();
         // strip trailing ordering for atomic loads: "seq_cst" token after value in same segment? atomic form: ptr %x seq_cst, align ...
         let tok2 = tok.split_whitespace().next().unwrap_or(tok);
         return Ok(parse_value_token(tok2, &Ty::Ptr));
     }
     if let Some(r) = s.strip_prefix('@') { return Ok(Operand::Global(r.to_string())); }
-    Ok(parse_value_token(s.split(',').next().unwrap_or("").trim(), &Ty::Ptr))
+    Ok(parse_value_token(s.split(',').next().unwrap_or("").trim_ascii(), &Ty::Ptr))
 }
 fn parse_store_operands(rest: &str) -> Result<(Ty, Operand, Operand), String> {
     // "<ty> <val>, ptr <dst>[, align..][ seq_cst]"
     // find ", ptr " at top level
     let idx = find_ptr_comma(rest).ok_or("store no , ptr")?;
-    let left = rest[..idx].trim();
-    let right = rest[idx+2..].trim(); // "ptr <dst>..."
+    let left = rest[..idx].trim_ascii();
+    let right = rest[idx+2..].trim_ascii(); // "ptr <dst>..."
     let (ty, val, _) = parse_typed_value(left)?;
-    let dst_s = right.strip_prefix("ptr ").unwrap_or(right).trim();
+    let dst_s = right.strip_prefix("ptr ").unwrap_or(right).trim_ascii();
     let dst_tok = dst_s.split(|c| c==',' || c==' ').next().unwrap_or("");
     // atomic store: "store atomic i64 %v, ptr %p seq_cst, align 8" dst token still first
     let dst = parse_value_token(dst_tok, &Ty::Ptr);
@@ -620,7 +697,7 @@ fn find_ptr_comma(s: &str) -> Option<usize> {
 }
 fn parse_call(dest: Option<String>, body: &str) -> Result<Instr, String> {
     let mut rest = body;
-    for p in ["tail call ", "musttail call ", "call "] { if let Some(r) = rest.strip_prefix(p) { rest = r.trim(); break; } }
+    for p in ["tail call ", "musttail call ", "call "] { if let Some(r) = rest.strip_prefix(p) { rest = r.trim_ascii(); break; } }
     // rest: [fast-math flags?] <ret> [(typed)] @callee(args) | <ret> %callee(args)
     // find callee: '@' or '%' that precedes '('
     // ret may be "{ i32, i1 }" etc. Find first '(' that opens callee args: scan for @ or %var followed by '('
@@ -641,19 +718,19 @@ fn parse_call(dest: Option<String>, body: &str) -> Result<Instr, String> {
         } else { i+=1; }
     }
     let cpos = callee_pos.ok_or(format!("call no callee: {body}"))?;
-    let ret_s = rest[..cpos].trim();
+    let ret_s = rest[..cpos].trim_ascii();
     // strip function type "(...)" prefix if present: ret_s may end with ")" of typed sig
     let ret_clean = {
         let mut r = ret_s;
         // remove trailing "(...)" group(s)
         loop {
-            let t = r.trim_end();
+            let t = r.trim_ascii_end();
             if t.ends_with(')') {
-                if let Some(lp) = find_matching_rev(t) { r = t[..lp].trim(); continue; }
+                if let Some(lp) = find_matching_rev(t) { r = t[..lp].trim_ascii(); continue; }
             }
             break;
         }
-        r.trim()
+        r.trim_ascii()
     };
     let ret = if ret_clean.is_empty() { Ty::Void } else { parse_type_full(ret_clean)? };
     let mut j=cpos+1;
@@ -666,9 +743,9 @@ fn parse_call(dest: Option<String>, body: &str) -> Result<Instr, String> {
     let args_s = &rest[k+1..rp];
     let mut args: Vec<(Ty, Operand)> = Vec::new();
     let mut variadic = false;
-    if !args_s.trim().is_empty() {
+    if !args_s.trim_ascii().is_empty() {
         for part in split_top(args_s, ',') {
-            let p = part.trim();
+            let p = part.trim_ascii();
             if p=="..." { variadic=true; continue; }
             // typed operand: may be "i64 4", "ptr @g", "ptr null", "{ ptr, i64 } { ptr @g, i64 1 }", "i64 ptrtoint (...)"
             let (ty, op, _) = parse_typed_value(p)?;
@@ -733,17 +810,17 @@ fn split_top_comma(s: &str) -> Vec<String> { split_top(s, ',') }
 // parse "<ty> <value> [rest]" where value may be: %var, @glob, number, true/false/null/undef/poison/zeroinitializer,
 //   float literal, struct literal "{...}", constexpr "ptrtoint (...)" / "getelementptr (...)"
 fn parse_typed_value(s: &str) -> Result<(Ty, Operand, String), String> {
-    let (ty, rest) = parse_type_prefix(s.trim())?;
-    let mut r = rest.trim();
+    let (ty, rest) = parse_type_prefix(s.trim_ascii())?;
+    let mut r = rest.trim_ascii();
     loop {
         let mut stripped = false;
         for a in ["noundef ", "zeroext ", "signext ", "inreg ", "returned ", "nocapture ", "readonly ", "writeonly ", "nonnull ", "nest "] {
-            if let Some(x) = r.strip_prefix(a) { r = x.trim_start(); stripped = true; break; }
+            if let Some(x) = r.strip_prefix(a) { r = x.trim_ascii_start(); stripped = true; break; }
         }
         if !stripped { break; }
     }
     // dereferenceable(N) attr
-    if r.starts_with("dereferenceable(") { if let Some(cp) = r.find(')') { r = r[cp+1..].trim_start(); } }
+    if r.starts_with("dereferenceable(") { if let Some(cp) = r.find(')') { r = r[cp+1..].trim_ascii_start(); } }
     let op = parse_value_str(r, &ty)?;
     let nm = match &op { Operand::Var(v) => v.clone(), _ => {
         // param form "<ty> noundef %name": value_str took %name as Var above after skipping attrs? r may start with "noundef %name": parse_value_str fails on that -> handled by caller stripping. fallback empty.
@@ -752,17 +829,17 @@ fn parse_typed_value(s: &str) -> Result<(Ty, Operand, String), String> {
     Ok((ty, op, nm))
 }
 fn parse_typed_value_full(s: &str) -> Result<(Ty, Operand, String), String> {
-    let (ty, rest) = parse_type_prefix(s.trim())?;
+    let (ty, rest) = parse_type_prefix(s.trim_ascii())?;
     // value token: for struct lit / constexpr need full; for scalars first token-ish (but int may be -5) ; take up to top comma
     let segs = split_top_comma(rest);
-    let vstr = segs[0].trim();
+    let vstr = segs[0].trim_ascii();
     // rest after value: rejoin remaining segs with ","
     let after = if segs.len()>1 { segs[1..].join(",") } else { String::new() };
     let op = parse_value_str(vstr, &ty)?;
     Ok((ty, op, after))
 }
 fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
-    let s = s.trim();
+    let s = s.trim_ascii();
     if s == "undef" { return Ok(Operand::Undef); }
     if s == "poison" { return Ok(Operand::Poison); }
     if s == "zeroinitializer" { return Ok(Operand::ZeroInit); }
@@ -782,9 +859,9 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
         let e = s.rfind('}').ok_or("struct lit")?;
         let inner = &s[1..e];
         let mut fields = Vec::new();
-        if !inner.trim().is_empty() {
+        if !inner.trim_ascii().is_empty() {
             for part in split_top(inner, ',') {
-                let (fty, fop, _) = parse_typed_value(part.trim())?;
+                let (fty, fop, _) = parse_typed_value(part.trim_ascii())?;
                 fields.push((fty, fop));
             }
         }
@@ -795,7 +872,7 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
         let e = s.rfind(']').unwrap_or(s.len());
         let inner = &s[1..e];
         let mut fields = Vec::new();
-        if !inner.trim().is_empty() { for part in split_top(inner, ',') { let (fty,fop,_)=parse_typed_value(part.trim())?; fields.push((fty,fop)); } }
+        if !inner.trim_ascii().is_empty() { for part in split_top(inner, ',') { let (fty,fop,_)=parse_typed_value(part.trim_ascii())?; fields.push((fty,fop)); } }
         return Ok(Operand::StructLit(fields));
     }
     if s.starts_with("ptrtoint") || s.starts_with("inttoptr") || s.starts_with("getelementptr") || s.starts_with("bitcast") {
@@ -841,7 +918,7 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
 }
 fn parse_constexpr_gep(inner: &str) -> Result<ConstExpr, String> {
     // inner for getelementptr: "<ty>, ptr null, i32 N"  (for ptrtoint wraps full gep(...)...to..)
-    let s = inner.trim();
+    let s = inner.trim_ascii();
     let s2 = if s.starts_with("ptr getelementptr") {
         let lp = s.find('(').ok_or("ce (")?;
         let rp = find_matching(s, lp)?;
@@ -849,10 +926,10 @@ fn parse_constexpr_gep(inner: &str) -> Result<ConstExpr, String> {
     } else { s };
     let segs = split_top_comma(s2);
     if segs.len() < 2 { return Err("ce gep segs".into()); }
-    let ty = parse_type_full(segs[0].trim())?;
+    let ty = parse_type_full(segs[0].trim_ascii())?;
     let mut idxs = Vec::new();
     for seg in segs.iter().skip(2) {
-        let (_, op, _) = parse_typed_value(seg.trim())?;
+        let (_, op, _) = parse_typed_value(seg.trim_ascii())?;
         match op { Operand::Int(v) => idxs.push(v), Operand::UInt(v) => idxs.push(v as i128), _ => idxs.push(0), }
     }
     Ok(ConstExpr::Gep(ty, "null".to_string(), idxs))
@@ -861,17 +938,17 @@ fn parse_value_token(tok: &str, ty: &Ty) -> Operand {
     parse_value_str(tok, ty).unwrap_or(Operand::Int(0))
 }
 // ---- type parsing ----
-pub fn parse_type_full(s: &str) -> Result<Ty, String> { let (t, rest) = parse_type_prefix(s.trim())?; let _=rest; Ok(t) }
+pub fn parse_type_full(s: &str) -> Result<Ty, String> { let (t, rest) = parse_type_prefix(s.trim_ascii())?; let _=rest; Ok(t) }
 pub fn parse_type_prefix(s: &str) -> Result<(Ty, &str), String> {
-    let s = s.trim_start();
+    let s = s.trim_ascii_start();
     if s.starts_with('{') {
         // find matching }
         let e = find_matching_brace(s).ok_or("struct type")?;
         let inner = &s[1..e];
-        if inner.trim().is_empty() { return Ok((Ty::EmptyStruct, &s[e+1..])); }
+        if inner.trim_ascii().is_empty() { return Ok((Ty::EmptyStruct, &s[e+1..])); }
         let mut fields = Vec::new();
         for part in split_top(inner, ',') {
-            let (fty, _) = parse_type_prefix(part.trim())?;
+            let (fty, _) = parse_type_prefix(part.trim_ascii())?;
             fields.push(fty);
         }
         return Ok((Ty::Struct(fields), &s[e+1..]));
@@ -881,7 +958,7 @@ pub fn parse_type_prefix(s: &str) -> Result<(Ty, &str), String> {
         let e = s.find(']').ok_or("array type")?;
         let inner = &s[1..e];
         let mut it = inner.splitn(2, " x ");
-        let n: u64 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+        let n: u64 = it.next().unwrap_or("0").trim_ascii().parse().unwrap_or(0);
         let et = parse_type_full(it.next().unwrap_or("i8"))?;
         return Ok((Ty::Array(n, Box::new(et)), &s[e+1..]));
     }

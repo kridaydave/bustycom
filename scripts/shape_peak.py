@@ -317,7 +317,7 @@ def main(argv=None):
     ap.add_argument("--sizes", default=DEFAULT_SIZES, help="two sizes are the least a slope needs")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--warmup", type=int, default=1)
-    ap.add_argument("--bustc", default=h2h.BUSTC)
+    ap.add_argument("--bustc", default=h2h.DEBUG_BUSTC)
     ap.add_argument("--out", default="memory/shapes")
     ap.add_argument("--budget-s", type=float, default=1800)
     ap.add_argument("--text", action="store_true")

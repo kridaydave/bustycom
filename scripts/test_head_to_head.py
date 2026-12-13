@@ -410,6 +410,101 @@ class ScalingFromMeasuredRungs(unittest.TestCase):
         self.assertIn("whole tree (10 ms sample)", text)
 
 
+class TheRenderedRow(unittest.TestCase):
+    """The cells beside a ratio are the quantity that ratio was taken from.
+
+    The header said `rustc peak | bustc peak` and both cells carried the whole-tree
+    median, so an own ratio sat beside two tree numbers: on 13 Dec a reader deciding
+    whether `own 9.93x` straddled the bar saw tree peaks 1.5x the own ones, and the
+    row's spread appeared not to bracket the value beside it.
+    """
+
+    def _payload(self):
+        row = {"input": "bin:hello", "lines": 3, "status": "measured",
+               "arms": {"rustc": {"median_mb": 120.0, "process_median_mb": 84.4},
+                        "bustc": {"median_mb": 17.0, "process_median_mb": 7.1}},
+               "own_ratio": {"value": 11.88, "range": [11.7, 12.0], "claimable": True,
+                             "resolved": True},
+               "ratio": {"value": 7.04, "claimable": True, "resolved": True}}
+        return {"rows": [row], "summary": h2h.summary_of([row])}
+
+    def test_an_own_ratio_is_printed_beside_the_own_peaks(self):
+        text = h2h.render(self._payload())
+        line = [row for row in text.splitlines() if row.startswith("| bin:hello")][0]
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        self.assertEqual(cells[2], "84.4 MB", "the rustc cell is the tree median, not its own peak")
+        self.assertEqual(cells[3], "7.1 MB", "the bustc cell is the tree median, not its own peak")
+        self.assertEqual(cells[4], "11.88x")
+        self.assertEqual(cells[5], "11.70-12.00", "the spread has to bracket the ratio beside it")
+        self.assertEqual(cells[6], "7.04x")
+        self.assertEqual(cells[7], "120.0 MB, 17.0 MB", "the tree basis is dropped instead of renamed")
+
+    def test_the_block_names_the_binary_it_measured_and_its_reference(self):
+        """A ratio is a claim against a binary, and the block used to name neither.
+
+        Two hosts read the same tree differently (7.1 MB against 8.6 MB on `hello`), and
+        nothing in the table said which compiler produced which row. The md5 is the
+        identity every crew report quotes; the rustc line is what the ratio is a
+        multiple of.
+        """
+        payload = self._payload()
+        payload["bustc"] = {"path": "/tmp/bustc", "md5": "443bca104c8176a9a53c309457b829ad"}
+        payload["rustc"] = {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}
+        text = h2h.render(payload)
+        self.assertIn("bustc `443bca104c8176a9a53c309457b829ad` at /tmp/bustc", text)
+        self.assertIn("reference rustc 1.96.1 (31fca3adb 2026-06-26)", text)
+
+    def test_the_block_names_the_host_s_page_policy(self):
+        """Two hosts disagree about one binary, and the policy is why.
+
+        Same source read `own 6.75 MB` at `transparent_hugepage=madvise` and `8.89 MB` at
+        `always` here (five reps each, spreads under 0.3 MB), and BUST-205 measured 2.3 MB
+        between two boxes for one binary md5. A row that does not say the policy is not
+        comparable with one that does.
+        """
+        payload = self._payload()
+        payload["host"] = {"hostname": "h", "kernel": "6.1.0",
+                           "transparent_hugepage": {"enabled": "madvise", "defrag": "madvise"},
+                           "page_probe_kb": 3968,
+                           "noise": {"level": "quiet", "can_claim_differences": True}}
+        text = h2h.render(payload)
+        self.assertIn("transparent_hugepage `madvise`", text)
+        self.assertIn("`defrag` `madvise`", text)
+        self.assertIn("3968 kB of RSS", text)
+
+    def test_the_header_names_the_basis_each_cell_carries(self):
+        header = [row for row in h2h.render(self._payload()).splitlines()
+                  if row.startswith("| input")][0]
+        self.assertIn("rustc own", header)
+        self.assertIn("bustc own", header)
+        self.assertIn("spread of paired ratios", header)
+        self.assertIn("tree rustc, bustc", header)
+
+
+class TheCompilerIsNamed(unittest.TestCase):
+    """No silent default: a published sweep has to say which compiler it measured.
+
+    `--bustc` defaulted to `compiler/target/debug/bustc`, and two of the four CI calls
+    passed nothing, so the `memory/head-to-head` block -- the one a reader screenshots --
+    was a debug emitter: whole-tree 6.49x on `hello` where the gate, naming the release
+    binary, read 6.69x. A default that picks one silently is how that survived a year of
+    green runs; no default at all cannot.
+    """
+
+    def test_the_flag_is_required(self):
+        with self.assertRaises(SystemExit) as raised:
+            h2h.main(["--tiers", "10k"])
+        self.assertEqual(raised.exception.code, 2, "a missing compiler is a usage error")
+
+    def test_every_workflow_call_names_a_compiler(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml")) as f:
+            lines = f.read().replace("\\\n", " ").splitlines()
+        calls = [line.strip() for line in lines if "./scripts/head_to_head.py" in line]
+        self.assertTrue(calls, "the workflow no longer runs the sweep")
+        for call in calls:
+            self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
+
+
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):
         with open(LANES) as f:

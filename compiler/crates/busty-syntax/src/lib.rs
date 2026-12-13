@@ -1182,8 +1182,38 @@ fn len_expr_spelling(expr: &ExprTree) -> String {
                 }
             }
         }
+        ExprKind::Block(body) => len_body_spelling(body),
+        ExprKind::If(if_expr) => {
+            let cond = len_expr_spelling(&if_expr.cond);
+            let then = len_body_spelling(&if_expr.then);
+            match &if_expr.otherwise {
+                None => format!("if {cond} {{ {then} }}"),
+                Some(otherwise) => format!("if {cond} {{ {then} }} else {{ {} }}", len_expr_spelling(otherwise)),
+            }
+        }
         other => format!("{other:?}"),
     }
+}
+
+/// A `len_expr` body as source would write it, for the same refusal: statements the
+/// carried set does not have render as `…`, because the refusal has already said
+/// which statement it is.
+fn len_body_spelling(body: &BodyTree) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(body.stmts.len() + 1);
+    for stmt in &body.stmts {
+        match &stmt.form {
+            StmtForm::Expr(expr) => parts.push(format!("{};", len_expr_spelling(expr))),
+            StmtForm::Let(let_stmt) => match &let_stmt.init {
+                Some(init) => parts.push(format!("let {} = {};", let_stmt.name, len_expr_spelling(init))),
+                None => parts.push(format!("let {};", let_stmt.name)),
+            },
+            _ => parts.push("…".to_owned()),
+        }
+    }
+    if let Some(tail) = &body.tail {
+        parts.push(len_expr_spelling(tail));
+    }
+    parts.join(" ")
 }
 
 impl TySrc {
@@ -2378,9 +2408,136 @@ impl SynFrontend {
     pub fn new(specs: &[String]) -> SynFrontend {
         SynFrontend { cfg: CfgSet::for_target(specs) }
     }
+
+    /// The source, item by item.
+    ///
+    /// The source is cut at its top-level items (see [`split_pieces`]) and each
+    /// piece is parsed on its own, so the `syn` tree of one item is converted into
+    /// the store and dropped before the next is parsed. A `mod` is a container:
+    /// its own shell is parsed and its items are parsed in turn, so a prelude that
+    /// is one `pub mod core { … }` costs its widest leaf item and not the whole
+    /// module. The parse's transient peak is then a leaf's tree rather than every
+    /// item's at once.
+    ///
+    /// `None` means this source is not one to cut up: a shape the split does not
+    /// read, a macro anywhere in it (whose tokens are read back after the parse
+    /// and would carry the piece's positions rather than the file's), a piece
+    /// `syn` rejects, or an unreadable header. The caller then parses the file
+    /// whole. Nothing is reported from here, so a file that fails is diagnosed by
+    /// the whole-file path and its message cannot drift.
+    fn parse_pieces(&self, file: FileId, src: &str) -> Option<ParsedFile> {
+        let end = src.len() as u32;
+        let (header, pieces) = {
+            let lexed = fast::lex(src, file, 0).ok()?;
+            if carries_a_macro(&lexed) {
+                return None;
+            }
+            let Region { header, items } = split_pieces(&lexed, end)?;
+            (header, items)
+        };
+        let mut resolved = Vec::new();
+        if let Some((lo, hi)) = header {
+            let header: syn::File = syn::parse_str(&src[lo as usize..hi as usize]).ok()?;
+            if push_attrs(&header.attrs, &self.cfg, &mut resolved).is_none() {
+                return Some(ParsedFile { file, items: Vec::new(), attrs: Vec::new() });
+            }
+        }
+        let attrs: Vec<String> = resolved.into_iter().map(|attr| attr.path).collect();
+        let items = self.parse_region(file, src, &pieces)?;
+        Some(ParsedFile { file, items, attrs })
+    }
+
+    /// Every piece of a region, one `syn` tree at a time.
+    fn parse_region(&self, file: FileId, src: &str, pieces: &[Piece]) -> Option<Vec<ItemTree>> {
+        let mut items = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            items.push(self.parse_piece(file, src, piece)?);
+        }
+        Some(items)
+    }
+
+    /// One item, parsed on its own.
+    ///
+    /// A `mod name { … }` is a container: its own shell is parsed — the file's
+    /// bytes up to the opening brace and a closing one, so the module's name,
+    /// attributes and visibility are `syn`'s answer at the file's own positions —
+    /// and then its items are parsed from the real text, one at a time.
+    fn parse_piece(&self, file: FileId, src: &str, piece: &Piece) -> Option<ItemTree> {
+        let text = &src[piece.lo as usize..piece.hi as usize];
+        let shell;
+        let (item, anchored) = match piece.body {
+            Some((open, _)) => {
+                shell = format!("{}}}", &text[..(open - piece.lo + 1) as usize]);
+                (syn::parse_str::<syn::Item>(&shell).ok()?, shell.as_str())
+            }
+            None => (syn::parse_str::<syn::Item>(text).ok()?, text),
+        };
+        let positioned = OffsetLines { lines: LineIndex::new(anchored), base: piece.lo };
+        let mut tree = item_tree(&item, &positioned, file, &self.cfg)?;
+        let Some((open, close)) = piece.body else { return Some(tree) };
+        // The shell closes where it opens, so the module's own span is written
+        // from the file: its first token to the brace the file closed it with.
+        let width = (piece.end.saturating_sub(tree.span.lo)).min(u16::MAX as u32) as u16;
+        tree.span = Span::new(file, tree.span.lo, width);
+        let lexed = fast::lex(&src[open as usize..close as usize], file, open).ok()?;
+        let Region { header, items } = split_pieces(&lexed, close)?;
+        drop(lexed);
+        // A body's own `#![…]` attributes are the module's header, and this build
+        // reads a module's items, not its header: falling back keeps the
+        // whole-file parse's answer for a module written with one.
+        if header.is_some() {
+            return None;
+        }
+        let inner = self.parse_region(file, src, &items)?;
+        match &mut tree.data {
+            ItemData::Mod(module) => module.items = Some(inner),
+            _ => return None,
+        }
+        Some(tree)
+    }
+}
+
+/// A region's line index shifted by the byte offset of the text it was built from.
+///
+/// A piece's positions are its own, and the tree built from it must carry the
+/// file's: this adds the piece's offset back to every span the item mapper reads.
+/// The delegated answers are the inner index's own — the padding check that
+/// recognises a stripped body reads the slice's text, which is the file's text at
+/// that offset.
+#[cfg(feature = "syn-frontend")]
+struct OffsetLines<'a> {
+    lines: LineIndex<'a>,
+    base: u32,
 }
 
 #[cfg(feature = "syn-frontend")]
+impl SpanSource for OffsetLines<'_> {
+    fn span_of(&self, span: proc_macro2::Span, file: FileId) -> Span {
+        let own = self.lines.span_of(span, file);
+        if own.is_dummy() {
+            return own;
+        }
+        Span::new(own.file, own.lo.saturating_add(self.base), own.width)
+    }
+
+    fn stripped_body_span(&self, block: &syn::Block, file: FileId) -> Option<BodySpan> {
+        let body = self.lines.stripped_body_span(block, file)?;
+        Some(BodySpan { file: body.file, lo: body.lo.saturating_add(self.base), hi: body.hi.saturating_add(self.base) })
+    }
+
+    fn eager_bodies(&self) -> bool {
+        self.lines.eager_bodies()
+    }
+
+    fn cfg_holds(&self, cfg: &Cfg) -> bool {
+        self.lines.cfg_holds(cfg)
+    }
+
+    fn cfg_set(&self) -> Option<&CfgSet> {
+        self.lines.cfg_set()
+    }
+}
+
 /// The deepest delimiter nesting this build will hand to the parser.
 ///
 /// The depth budgets below are checked while the tree is built, which is after
@@ -3508,18 +3665,61 @@ fn skip_item_macro(bytes: &[u8], at: usize) -> Option<usize> {
     match_delim(bytes, i, b'{', b'}').map(|close| close + 1)
 }
 
+/// The struct literal a `for`/`if`/`while` head put where its block belongs, as
+/// `(start, end)` in `slice`: the path the brace follows and the brace's own
+/// close. `at` is the failing byte inside the braces the head mistook for the
+/// block — the `:` of its first field. `None` when the text before the brace is
+/// not a path, which is the case for every head whose block really is a block.
+#[cfg(feature = "syn-frontend")]
+fn struct_literal_head(slice: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = slice.as_bytes();
+    let mut depth = 0i32;
+    let mut open = None;
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => {
+                open = Some(i);
+                break;
+            }
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    let open = open?;
+    let close = match_delim(bytes, open, b'{', b'}')?;
+    // The brace closes a path: `Foo {`, `a::Foo {`, and nothing else. Whitespace
+    // between the two is the only thing allowed, so an expression head
+    // (`if f(x) {`) and a parenthesised literal both fall out here.
+    let mut j = open;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    let end = j;
+    while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_' || bytes[j - 1] == b':') {
+        j -= 1;
+    }
+    if j == end {
+        return None;
+    }
+    Some((j, close + 1))
+}
+
 /// Parse and expand nothing: read one stripped body back into its tree.
 ///
 /// The slice is the body's own bytes — `{ ... }` at `file` in the driver's
 /// source map, or a synthetic file's text — and `base` is the byte offset the
 /// slice starts at in that file, so every span in the tree is the file's own
 /// and a diagnostic points where it pointed when the body was parsed whole.
-/// `None` when the slice does not parse: the caller, which knows the item,
-/// reports it at the item's span, because a body that parsed whole a moment
-/// ago and does not slice-parse is this compiler's own mismatch to name.
+/// `None` when the slice does not parse: the refusal is reported here, at
+/// `base` plus the failing byte, because the item pass never reads body text —
+/// this parse is the first one these bytes get, so the program's own syntax is
+/// what the diagnostic names.
 #[cfg(feature = "syn-frontend")]
-pub fn parse_body(file: FileId, slice: &str, diags: &mut Diags) -> Option<BodyTree> {
-    parse_body_in(file, slice, &CfgSet::host(), diags)
+pub fn parse_body(file: FileId, slice: &str, base: u32, diags: &mut Diags) -> Option<BodyTree> {
+    parse_body_in(file, slice, base, &CfgSet::host(), diags)
 }
 
 /// [`parse_body`] against the crate's own cfg set: a `#[cfg]` on a call
@@ -3529,7 +3729,7 @@ pub fn parse_body(file: FileId, slice: &str, diags: &mut Diags) -> Option<BodyTr
 /// `#[cfg(feature = "small")]` table beside its `#[cfg(not(...))]` twin —
 /// exists in exactly one arm, as rustc writes it.
 #[cfg(feature = "syn-frontend")]
-pub fn parse_body_in(file: FileId, slice: &str, cfg: &CfgSet, diags: &mut Diags) -> Option<BodyTree> {
+pub fn parse_body_in(file: FileId, slice: &str, base: u32, cfg: &CfgSet, diags: &mut Diags) -> Option<BodyTree> {
     // A body is a block: `syn::parse_str::<syn::Block>` reads `{ ... }` and
     // nothing else, which is the slice's shape by construction. The tree's
     // spans are relative to the slice (`LineIndex` over the slice, eager: a
@@ -3542,11 +3742,19 @@ pub fn parse_body_in(file: FileId, slice: &str, cfg: &CfgSet, diags: &mut Diags)
         Err(err) => {
             let start = err.span().start();
             let lo = lines.offset(start.line, start.column);
-            diags.error(
-                busty_diag::Code::UNSUPPORTED,
-                Span::new(file, lo as u32, 1),
-                format!("a function body does not parse on re-read: {err}"),
-            );
+            let at = base as usize + lo;
+            // A `for`/`if`/`while` head ends at its brace, so a struct literal
+            // in one is read as the head's own block and the failing token is
+            // the first `field:` inside it. rustc refuses that program at the
+            // literal, by name; the message this build gives for it is rustc's.
+            let (at, width, message) = match (err.to_string().as_str(), slice.as_bytes().get(lo)) {
+                ("unexpected token, expected `;`", Some(b':')) => match struct_literal_head(slice, lo) {
+                    Some((start_at, end_at)) => (base as usize + start_at, end_at - start_at, "struct literals are not allowed here".to_owned()),
+                    None => (at, 1, err.to_string()),
+                },
+                _ => (at, 1, err.to_string()),
+            };
+            diags.error(busty_diag::Code::UNSUPPORTED, Span::new(file, at as u32, width.min(u16::MAX as usize) as u16), message);
             None
         }
     }
@@ -3876,8 +4084,314 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
     rebase(body, base);
 }
 
+/// One top-level item, as the bytes of the source it covers.
+///
+/// `body` is the range between the braces of a `mod name { … }`, whose items are
+/// parsed one at a time in turn. Nothing else is a container: a function's body
+/// is already padding by the time this runs, and an `impl`'s items are signatures.
+#[cfg(feature = "syn-frontend")]
+struct Piece {
+    /// Where the piece's text begins: the end of the piece before it, so the
+    /// comments written before an item travel with it.
+    lo: u32,
+    /// Where the piece's text ends. For the last piece of a region this is the
+    /// region's end, so text no item owns still reaches `syn`.
+    hi: u32,
+    /// Where the item's own tokens end — its `;` or its closing brace.
+    end: u32,
+    body: Option<(u32, u32)>,
+}
+
+/// A region of a source — a whole file, or the inside of one `mod` — split at its
+/// own items.
+#[cfg(feature = "syn-frontend")]
+struct Region {
+    /// The `#![…]` header's range, when the region opens with one. It is the
+    /// region's attributes, not an item.
+    header: Option<(u32, u32)>,
+    items: Vec<Piece>,
+}
+
+/// What the item at token `i` is, as far as its terminator is concerned.
+#[cfg(feature = "syn-frontend")]
+struct Head {
+    /// The index of the first token after the outer attributes and the
+    /// visibility, so a delimiter inside either is never read as the item's own.
+    body: usize,
+    /// Whether a top-level `{ … }` block ends the item (`fn`, `impl`, `mod {`),
+    /// rather than only a `;` (`use`, `static`, `mod ;`).
+    braced: bool,
+    /// Whether the item is a `mod`, whose braced body is parsed as a region of
+    /// its own.
+    module: bool,
+}
+
+/// The index just past the group that opens at `i`.
+#[cfg(feature = "syn-frontend")]
+fn skip_group(tokens: &[fast::Token], mut i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    loop {
+        match tokens.get(i)?.kind {
+            fast::Kind::Open(_) => depth += 1,
+            fast::Kind::Close(_) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            fast::Kind::Eof => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Whether the region holds a macro invocation or a `macro_rules!` definition.
+///
+/// A macro's own token stream is read back as tokens after the parse, and those
+/// tokens' positions would be the piece's, not the file's. Nothing else in the
+/// tree carries a position that is not this front end's own, so a source with no
+/// macro in it is exactly the set the item-at-a-time parse cannot move, and a
+/// source with one is parsed whole.
+#[cfg(feature = "syn-frontend")]
+fn carries_a_macro(lexed: &fast::Lexed<'_>) -> bool {
+    lexed.tokens.windows(2).any(|pair| {
+        matches!(pair[0].kind, fast::Kind::Ident)
+            && matches!(pair[1].kind, fast::Kind::Punct)
+            && lexed.text(&pair[1]) == "!"
+    })
+}
+
+/// Where the item at token `i` stops, as far as its own keywords say.
+///
+/// This never decides whether an item is valid Rust (`syn` decides that, one
+/// piece at a time) — only which token ends it. A shape it does not recognise
+/// answers `None`, and the caller parses the region whole.
+#[cfg(feature = "syn-frontend")]
+fn item_head(lexed: &fast::Lexed<'_>, mut i: usize) -> Option<Head> {
+    use fast::{Delim, Kind};
+    let tokens = &lexed.tokens;
+    loop {
+        match tokens.get(i)?.kind {
+            Kind::Punct if lexed.text(&tokens[i]) == "#" => {
+                if !matches!(tokens.get(i + 1).map(|t| t.kind), Some(Kind::Open(Delim::Bracket))) {
+                    return None;
+                }
+                i = skip_group(tokens, i + 1)?;
+            }
+            Kind::Ident if lexed.text(&tokens[i]) == "pub" => {
+                i += 1;
+                if matches!(tokens.get(i).map(|t| t.kind), Some(Kind::Open(Delim::Paren))) {
+                    i = skip_group(tokens, i)?;
+                }
+            }
+            _ => break,
+        }
+    }
+    let body = i;
+    let Kind::Ident = tokens.get(i)?.kind else { return None };
+    let word = lexed.text(&tokens[i]);
+    let module = word == "mod";
+    let braced = match word {
+        "fn" | "mod" | "impl" | "trait" | "struct" | "enum" | "union" | "macro" | "macro_rules" => true,
+        // `const fn` is a function; every other `const` is a binding.
+        "const" => matches!(tokens.get(i + 1).map(|t| t.kind), Some(Kind::Ident))
+            && matches!(lexed.text(&tokens[i + 1]), "fn" | "unsafe" | "async" | "extern"),
+        "unsafe" | "async" | "default" | "auto" => return item_head(lexed, i + 1),
+        // `extern crate x;` is a binding; `extern "C" { … }` and `extern fn` are
+        // braced items.
+        "extern" => {
+            let mut j = i + 1;
+            if matches!(tokens.get(j).map(|t| t.kind), Some(Kind::Str)) {
+                j += 1;
+            }
+            match tokens.get(j).map(|t| t.kind) {
+                Some(Kind::Ident) => match lexed.text(&tokens[j]) {
+                    "crate" => false,
+                    "fn" => true,
+                    _ => return None,
+                },
+                Some(Kind::Open(Delim::Brace)) => true,
+                _ => return None,
+            }
+        }
+        "use" | "type" | "static" => false,
+        // `name!` is a macro invocation: the group it names is the item's own
+        // delimiter, and a braced one needs no `;`.
+        _ => {
+            let bang = matches!(tokens.get(i + 1).map(|t| t.kind), Some(Kind::Punct))
+                && lexed.text(&tokens[i + 1]) == "!";
+            if !bang {
+                return None;
+            }
+            match tokens.get(i + 2)?.kind {
+                Kind::Open(Delim::Brace) => true,
+                Kind::Open(_) => false,
+                _ => return None,
+            }
+        }
+    };
+    Some(Head { body, braced, module })
+}
+
+/// A region's header and its top-level items, as byte ranges of the source.
+///
+/// `end` is the last byte the region covers — the source's length for a file, the
+/// closing brace of a `mod` for its body. The last item's range reaches it, so
+/// text no item owns reaches `syn` exactly as it does in the whole-region parse.
+///
+/// `None` is "not a shape this split reads": the caller then parses the region
+/// whole, which always works, and nothing here decides validity.
+#[cfg(feature = "syn-frontend")]
+fn split_pieces(lexed: &fast::Lexed<'_>, end: u32) -> Option<Region> {
+    use fast::{Delim, Kind};
+    let tokens = &lexed.tokens;
+
+    // The header: `#![…]` groups at the head of the region.
+    let mut i = 0usize;
+    let mut header: Option<(u32, u32)> = None;
+    while i + 2 < tokens.len()
+        && matches!(tokens[i].kind, Kind::Punct)
+        && lexed.text(&tokens[i]) == "#"
+        && matches!(tokens[i + 1].kind, Kind::Punct)
+        && lexed.text(&tokens[i + 1]) == "!"
+        && matches!(tokens[i + 2].kind, Kind::Open(Delim::Bracket))
+    {
+        let lo = header.map(|(lo, _)| lo).unwrap_or(tokens[i].lo);
+        let mut j = i + 2;
+        let mut depth = 0usize;
+        loop {
+            match tokens.get(j)?.kind {
+                Kind::Open(_) => depth += 1,
+                Kind::Close(_) => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Kind::Eof => return None,
+                _ => {}
+            }
+            j += 1;
+        }
+        header = Some((lo, tokens[j].hi));
+        i = j + 1;
+    }
+
+    // A piece runs from the end of the piece before it, so the comments between
+    // two items travel with the item they are written on: `///` becomes the
+    // `#[doc]` attribute `syn` attaches to the next item, and an item's own span
+    // begins where the whole-region parse says it does.
+    let mut items: Vec<Piece> = Vec::new();
+    let mut cursor = header.map(|(_, hi)| hi).unwrap_or(lexed.base);
+    let mut k = i;
+    while k < tokens.len() {
+        match tokens[k].kind {
+            Kind::Eof => break,
+            // A `;` written after a braced item (`m! { };`) belongs to no item.
+            Kind::Punct if lexed.text(&tokens[k]) == ";" => {
+                k += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let head = item_head(lexed, k)?;
+        let start = cursor;
+        let mut depth = 0usize;
+        let mut open = None;
+        let mut j = head.body;
+        let mut end_at = None;
+        while let Some(token) = tokens.get(j) {
+            match token.kind {
+                Kind::Eof => break,
+                Kind::Open(open_delim) => {
+                    if depth == 0 && head.module && open_delim == Delim::Brace {
+                        open = Some(token.hi);
+                    }
+                    depth += 1;
+                }
+                Kind::Close(close) => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 && head.braced && close == Delim::Brace {
+                        end_at = Some(token.hi);
+                        j += 1;
+                        break;
+                    }
+                }
+                Kind::Punct if depth == 0 && lexed.text(&tokens[j]) == ";" => {
+                    end_at = Some(token.hi);
+                    j += 1;
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let hi = end_at?;
+        cursor = hi;
+        let body = match open {
+            Some(open) if cursor >= 2 => Some((open, tokens[j - 1].lo)),
+            _ => None,
+        };
+        items.push(Piece { lo: start, hi, end: hi, body });
+        k = j;
+    }
+    if let Some(last) = items.last_mut() {
+        last.hi = last.hi.max(end);
+    }
+    Some(Region { header, items })
+}
+
 impl Frontend for SynFrontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
+        self.check_shape(file, src, diags)?;
+        // One pass strips every function body to padding before the parser
+        // sees the file, so the tree this returns carries signatures and
+        // headers only — the bodies are the driver's to re-read, one item at
+        // a time, from the source it keeps. The stripped text is the same
+        // length as the source and newlines stay put, so every span the
+        // parser reports is a span of the source the caller retries nothing
+        // against. A file with no `fn` body strips to itself.
+        let stripped = strip_fn_bodies(src);
+        // A `const`/`static` table is ten thousand literals the parser would
+        // otherwise build nodes for; packed into one byte string it is one
+        // token, decoded back when the item lowers. Same length, same
+        // newlines: every span that follows still names the source's own byte.
+        let packed = pack_big_const_arrays(&stripped);
+        let src = &packed;
+        // One item at a time where the token split reads the file's shape: each
+        // item's `syn` tree is converted into the store and dropped before the
+        // next is parsed, so the transient peak belongs to the widest item and not
+        // to the file. The preludes are 150 kB of source parsed on every compile;
+        // held whole, their tree is the largest single allocation the parse makes.
+        // A shape the split does not read, or a piece `syn` rejects, falls through
+        // to the whole-file parse below, which diagnoses exactly as it always has.
+        if let Some(parsed) = self.parse_pieces(file, src) {
+            return Some(parsed);
+        }
+        self.parse_whole(file, src, diags)
+    }
+}
+
+/// The same file parsed as one `syn::File` — the reference the item-at-a-time
+/// path is checked against.
+#[cfg(feature = "syn-frontend")]
+impl SynFrontend {
+    /// What [`Frontend::parse_file`] did before it cut a file into items, and what
+    /// that method still falls back to. `tests/piece_parse_diff.rs` runs both over
+    /// every `.rs` file this repository ships and requires the same tree: the split
+    /// is an allocation change or it is not a legitimate one.
+    pub fn parse_file_whole(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
+        self.check_shape(file, src, diags)?;
+        let stripped = strip_fn_bodies(src);
+        let packed = pack_big_const_arrays(&stripped);
+        self.parse_whole(file, &packed, diags)
+    }
+
+    /// The shape guards: the recursions `syn`'s parser and the AST's drop both
+    /// follow, refused before the parser sees them. Both entry points run them, so
+    /// a file the reference refuses is refused by the split path in the same words.
+    fn check_shape(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<()> {
         let (nesting, run, operators) = source_shape(src);
         if nesting > MAX_SOURCE_NESTING {
             diags.error(
@@ -3909,20 +4423,10 @@ impl Frontend for SynFrontend {
             );
             return None;
         }
-        // One pass strips every function body to padding before the parser
-        // sees the file, so the tree this returns carries signatures and
-        // headers only — the bodies are the driver's to re-read, one item at
-        // a time, from the source it keeps. The stripped text is the same
-        // length as the source and newlines stay put, so every span the
-        // parser reports is a span of the source the caller retries nothing
-        // against. A file with no `fn` body strips to itself.
-        let stripped = strip_fn_bodies(src);
-        // A `const`/`static` table is ten thousand literals the parser would
-        // otherwise build nodes for; packed into one byte string it is one
-        // token, decoded back when the item lowers. Same length, same
-        // newlines: every span that follows still names the source's own byte.
-        let packed = pack_big_const_arrays(&stripped);
-        let src = &packed;
+        Some(())
+    }
+
+    fn parse_whole(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
         match syn::parse_file(src) {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
@@ -5670,9 +6174,10 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
 /// A constant expression an array length may be folded from: integer literals and
 /// `bool`s, paths (to a module-level `const`, a `use`-introduced constant, or an
 /// associated one written through its type), the integer and comparison operators,
-/// `!`/unary `-`, `as` casts, and `size_of::<T>()`/`align_of::<T>()`. Anything else
-/// — a call to a function, a block, a range, a method call — is `None`, and the
-/// length is refused by naming the type rather than folded on a guess.
+/// `!`/unary `-`, `as` casts, `if`/`else`, blocks, and
+/// `size_of::<T>()`/`align_of::<T>()`. Anything else — a call to a function, a
+/// range, a method call — is `None`, and the length is refused by naming the type
+/// rather than folded on a guess.
 #[cfg(feature = "syn-frontend")]
 fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
     let span = Span::DUMMY;
@@ -5681,6 +6186,9 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             let (value, suffix) = int_suffix_and_value(int)?;
             ExprKind::Int { value: value.into(), suffix }
         }
+        // `true`/`false`: the condition of a length's `if` is written this way far more
+        // often than as a constant, and the folder reads a `bool` as a `bool`.
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(value), .. }) => ExprKind::Bool(value.value),
         syn::Expr::Paren(paren) => return len_expr(&paren.expr),
         syn::Expr::Group(group) => return len_expr(&group.expr),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
@@ -5766,9 +6274,50 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 args,
             }))
         }
+        // `if c { a } else { b }`: a length whose value a constant condition picks —
+        // `zmij`'s `[u64; if Self::COMPRESS { 0 } else { NUM_POW10S * 2 }]`. The
+        // folder already evaluates this shape and evaluates only the taken branch;
+        // what it did not have was a tree to walk. `if let` binds a pattern the
+        // folder has no environment for, so it stays outside a length's shapes.
+        syn::Expr::If(if_expr) => {
+            if condition_has_let(&if_expr.cond) {
+                return None;
+            }
+            let then = len_block(&if_expr.then_branch)?;
+            let otherwise = match &if_expr.else_branch {
+                Some((_, branch)) => Some(Box::new(len_expr(branch)?)),
+                None => None,
+            };
+            ExprKind::If(Box::new(IfExpr { cond: Box::new(len_expr(&if_expr.cond)?), then, otherwise }))
+        }
+        // A block is where an `else` branch lives (`else { 4 }`), and the folder
+        // reads one as a body: its statements then its tail.
+        syn::Expr::Block(block) => ExprKind::Block(Box::new(len_block(&block.block)?)),
         _ => return None,
     };
     Some(ExprTree { span, kind })
+}
+
+/// One arm of a length's `if`, as the tree the folder walks. Expressions carry, and
+/// every other statement carries as the refusal the folder reports by name — a
+/// length is never folded on a statement this shape cannot fold.
+#[cfg(feature = "syn-frontend")]
+fn len_block(block: &syn::Block) -> Option<BodyTree> {
+    let span = Span::DUMMY;
+    let count = block.stmts.len();
+    let mut stmts = Vec::with_capacity(count);
+    let mut tail = None;
+    for (index, stmt) in block.stmts.iter().enumerate() {
+        let named = |what: &str| StmtTree { span, form: StmtForm::Unsupported(what.to_owned()) };
+        match stmt {
+            syn::Stmt::Expr(expr, None) if index + 1 == count => tail = Some(Box::new(len_expr(expr)?)),
+            syn::Stmt::Expr(expr, _) => stmts.push(StmtTree { span, form: StmtForm::Expr(len_expr(expr)?) }),
+            syn::Stmt::Local(_) => stmts.push(named("a `let` inside an array length's `if`")),
+            syn::Stmt::Item(_) => stmts.push(named("an item inside an array length's `if`")),
+            syn::Stmt::Macro(_) => stmts.push(named("a macro inside an array length's `if`")),
+        }
+    }
+    Some(BodyTree { stmts, tail })
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -10417,7 +10966,7 @@ mod tests {
                         if let Some(span) = f.body_span.take() {
                             let slice = &src[span.lo as usize..span.hi as usize];
                             let mut diags = Diags::new();
-                            let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                            let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                             rebase_body(&mut body, span.lo);
                             f.body = body;
                         }
@@ -10427,7 +10976,7 @@ mod tests {
                             if let Some(span) = method.body_span.take() {
                                 let slice = &src[span.lo as usize..span.hi as usize];
                                 let mut diags = Diags::new();
-                                let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                                let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                                 rebase_body(&mut body, span.lo);
                                 method.body = body;
                             }
@@ -10485,7 +11034,7 @@ mod tests {
                     let source_body = match f.body_span {
                         Some(span) => {
                             let slice = &src_for_expand[span.lo as usize..span.hi as usize];
-                            let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                            let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                             rebase_body(&mut body, span.lo);
                             body
                         }
@@ -10548,7 +11097,7 @@ mod tests {
                     let span = f.body_span.expect("a stripped body");
                     let slice = &src[span.lo as usize..span.hi as usize];
                     let mut diags = Diags::new();
-                    let mut body = parse_body(span.file, slice, &mut diags).expect("the body re-reads");
+                    let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
                     rebase_body(&mut body, span.lo);
                     return body;
                 }

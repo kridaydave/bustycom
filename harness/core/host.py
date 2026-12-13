@@ -48,11 +48,62 @@ def host_info() -> dict:
         "threads": os.cpu_count(),
         "memory": mem,
         "governors": sorted(governors),
+        "hugepages": hugepages(),
+        "alloc": alloc_probe(),
         "rustc": rust.get("release", ""),
         "llvm": rust.get("LLVM version", ""),
         "target": rust.get("host", ""),
         "python": platform.python_version(),
     }
+
+
+def hugepages() -> dict:
+    """How this host backs pages. sysfs only; `unknown` where the kernel has no THP.
+
+    The setting is recorded because a compiler's own peak is a page count before it
+    is a byte count: the same binary measured 23,360 kB on a 4-vCPU runner and
+    21,108 kB on a 1-vCPU VM, and nothing in the source differed.
+    """
+    out = {}
+    for key, path in ("enabled", "/sys/kernel/mm/transparent_hugepage/enabled"), ("defrag", "/sys/kernel/mm/transparent_hugepage/defrag"):
+        raw = _read(path)
+        chosen = re.search(r"\[(\w+)\]", raw)
+        out[key] = chosen.group(1) if chosen else (raw or "unknown")
+    return out
+
+
+def _hwm_kb() -> int:
+    for line in _read("/proc/self/status").splitlines():
+        if line.startswith("VmHWM:"):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return 0
+    return 0
+
+
+def alloc_probe(sizes_mb=(1, 4, 16)) -> dict:
+    """What a touched allocation costs on this host, in kB of high-water mark.
+
+    Each block is kept alive as the next is taken, so a step's figure is the cost of
+    that many bytes and nothing else. On a host that rounds pages up, a step reads
+    above the bytes asked for; the allocation overhead lands on every process the
+    same way, which is why a peak can be compared only between rows that carry this.
+    """
+    steps, blocks = [], []
+    try:
+        for mb in sizes_mb:
+            before = _hwm_kb()
+            block = bytearray(mb * (1 << 20))
+            for offset in range(0, len(block), 4096):
+                block[offset] = 1
+            steps.append({"mb": mb, "hwm_added_kb": _hwm_kb() - before})
+            blocks.append(block)
+    except MemoryError:
+        return {"steps": steps, "note": "a block this size did not fit; the steps above are the ones it reached"}
+    finally:
+        del blocks
+    return {"steps": steps}
 
 
 def load_now() -> dict:
