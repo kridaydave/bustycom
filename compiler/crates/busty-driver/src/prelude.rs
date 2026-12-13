@@ -1365,8 +1365,36 @@ pub mod std {
             p: __ptr<u8>,
         }
 
+        /// `btree_map::Entry`, rustc's two variants over the block-and-key payload
+        /// `BTreeEntry` carries, so the shapes are one model with a tag rather
+        /// than two models. `Vacant` is the first variant and therefore tag 0,
+        /// `Occupied` tag 1 — the value `busty-codegen` writes comes from
+        /// `busty_btree_contains`, so the discriminant is a fact about the table
+        /// rather than a guess at the call site, and both payload slots are
+        /// written by the same instruction sequence.
+        ///
+        /// The payload structs are declared before the enum that names them: a
+        /// prelude item whose field names a type declared *below* it registers no
+        /// layout, and every instantiation is then refused as "declared without a
+        /// layout this build can build". That is the order this needs, not a
+        /// property of the module it sits in.
         pub mod btree_map {
             pub use crate::std::collections::BTreeEntry;
+
+            pub struct VacantEntry<K, V> {
+                map: __ptr<u8>,
+                key: K,
+            }
+
+            pub struct OccupiedEntry<K, V> {
+                map: __ptr<u8>,
+                key: K,
+            }
+
+            pub enum Entry<K, V> {
+                Vacant(VacantEntry<K, V>),
+                Occupied(OccupiedEntry<K, V>),
+            }
         }
 
         /// `std::collections::LinkedList`: order is the type's definition, so the
@@ -1762,7 +1790,9 @@ pub mod std {
         impl Display for Error {
             pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
                 match self.raw == 0 {
-                    true => f.write_str(kind_name(self.kind())),
+                    true => {
+                        f.write_str(kind_name(self.kind()));
+                    }
                     false => {
                         f.write_str(__busty_strerror(self.raw));
                         f.write_str(" (os error ");
@@ -2021,8 +2051,12 @@ pub mod std {
         impl Debug for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("NotPresent"),
-                    false => f.write_str("NotUnicode(..)"),
+                    true => {
+                        f.write_str("NotPresent");
+                    }
+                    false => {
+                        f.write_str("NotUnicode(..)");
+                    }
                 }
                 fmt::Result::Ok(())
             }
@@ -2031,8 +2065,12 @@ pub mod std {
         impl Display for VarError {
             pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 match self.missing() {
-                    true => f.write_str("environment variable not found"),
-                    false => f.write_str("environment variable was not valid unicode: .."),
+                    true => {
+                        f.write_str("environment variable not found");
+                    }
+                    false => {
+                        f.write_str("environment variable was not valid unicode: ..");
+                    }
                 }
                 fmt::Result::Ok(())
             }

@@ -359,6 +359,17 @@ pub struct Method {
     pub def: DefId,
     pub receiver: Option<ReceiverKind>,
     pub sig: FnSig,
+    /// Set on the row a trait's *provided* method gets on an impl that does not
+    /// override it: the arguments the declaration's body is instantiated with, in
+    /// the impl's own parameter scope — the implementing type first, then the
+    /// arguments the impl header wrote. The row's `def` is the declaration's body,
+    /// whose parameters are the trait's with `Self` at position 0, so a call
+    /// substitutes these into it exactly as a generic function's call substitutes
+    /// its arguments.
+    ///
+    /// `None` on every other row: an impl's own method is one body, and a
+    /// declaration's row without a body is read for its signature alone.
+    pub provided: Option<Box<[Ty]>>,
 }
 
 /// The generic parameters a method is checked with: the impl's, which a candidate
@@ -415,7 +426,9 @@ pub struct ProjRow {
 
 /// One method a `trait` declares. Its own signature is a template with `Self` as
 /// [`Ty::Param`] 0 and is read for arity, receiver kind and diagnostics; the body
-/// a call runs is the impl's own method, whose signature is concrete.
+/// a call runs is the impl's own method, whose signature is concrete — or, for a
+/// method the declaration gave a body, this method's own body, instantiated at
+/// the implementing type.
 #[derive(Clone, Debug)]
 pub struct TraitMethod {
     pub name: String,
@@ -426,6 +439,15 @@ pub struct TraitMethod {
     /// own: `trait Hash { fn hash<H: Hasher>(&self, state: &mut H); }` is one
     /// parameter at position 1, and an impl settles it at each call.
     pub own_params: Vec<GenericParam>,
+    /// The def the declaration's own body was lowered to, when it wrote one.
+    ///
+    /// A method with a body is *provided*: an impl may leave it out and the
+    /// call then runs this body with `Self` bound to the implementing type, and
+    /// an impl that writes it overrides that. The body is a template like a
+    /// generic function's — its parameters are the trait's, `Self` first — so the
+    /// same per-instantiation monomorphisation compiles it once per implementing
+    /// type.
+    pub default: Option<DefId>,
     pub span: Span,
 }
 
@@ -1240,6 +1262,12 @@ pub struct Resolution {
     /// Every method and associated function, inherent and through a trait.
     pub methods: Methods,
     pub traits: Vec<TraitDef>,
+    /// The body a `trait` declaration wrote for a provided method, by the def
+    /// lowering wrote for it, mapped to the trait it belongs to. A def here is a
+    /// *template*: its parameters are the trait's with `Self` first, and a call on
+    /// an impl that does not override the method instantiates it at the
+    /// implementing type.
+    pub provided_bodies: HashMap<DefId, DefId>,
     pub impls: Vec<ImplHeader>,
     /// Where each impl sits in `impls`, by the trait it implements: the query
     /// `ty: Trait` reads only the impls of that trait, where it used to match
@@ -3180,6 +3208,16 @@ impl Resolution {
     /// The self type of the body being checked: the impl's type for a method, with
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
+        // A provided method's body belongs to the trait, not to any one impl: it is
+        // a template of its own whose first parameter is `Self`, and the
+        // instantiation that asked for this body supplies the implementing type
+        // there. Asked *before* the rows: a row names the impl it was written for,
+        // and every impl that omits the method has one — reading that would check
+        // the body, and every `Self` inside it, at whichever impl was registered
+        // first.
+        if self.provided_bodies.contains_key(&method_def) {
+            return Some(Ty::Param(0));
+        }
         self.methods.by_def(method_def).map(|method| method.self_ty)
     }
 
@@ -3239,6 +3277,47 @@ impl Resolution {
             _ => false,
         };
         matched.then_some(binds)
+    }
+
+    /// [`impl_method`] with the arguments a *provided* body is instantiated with.
+    ///
+    /// An impl's own method is one body per instantiation of the impl, so its
+    /// arguments are the binds the impl takes from `ty`. A provided method's body
+    /// belongs to the trait, whose parameters are `Self` and then the arguments the
+    /// impl header wrote, so its arguments are those — substituted with the same
+    /// binds. The vtable is the one caller that has the receiver type and needs to
+    /// instantiate without a `Method` row in hand; a call site builds the same list
+    /// from [`Method::provided`].
+    pub fn impl_method_args(&mut self, store: &mut Store, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        let found = {
+            let mut found = None;
+            for header in self.impls_of(trait_def) {
+                let Some(binds) = self.header_binds(header, ty) else { continue };
+                let Some(method) = self
+                    .methods
+                    .iter()
+                    .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def)
+                else {
+                    continue;
+                };
+                let binds: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+                found = Some((method.def, method.provided.as_deref().map(<[Ty]>::to_vec), binds));
+                break;
+            }
+            found
+        };
+        let (def, provided, binds) = found?;
+        match provided {
+            Some(args) => {
+                let mut out = Vec::with_capacity(args.len());
+                for arg in args {
+                    out.push(self.subst_shape(store, arg, &binds));
+                }
+                Some((def, out))
+            }
+            None => Some((def, binds)),
+        }
     }
 
     fn impl_method_where(&self, ty: Ty, trait_def: DefId, name: &str, keep: impl Fn(&ImplHeader) -> bool) -> Option<(DefId, Vec<Ty>)> {
@@ -4681,7 +4760,16 @@ impl Resolution {
             // is the container's own, and the view is shared unless the receiver
             // is a `&mut` — rustc's `&mut self` may hand out either.
             (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
-                (from_mut || !to_mut) && store.pointee_of(pointee) == Some(Ty::Vec { elem: to })
+                (from_mut || !to_mut)
+                    && match store.pointee_of(pointee) {
+                        Some(Ty::Vec { elem }) => elem == to,
+                        // A boxed slice behind a reference supplies a slice of its
+                        // own element, the same way a vector does: `fn view(b: &Box<[u8]>)
+                        // -> &[u8]` and the `as_slice(&self)` an owning variant writes
+                        // both read the block the box owns.
+                        Some(Ty::BoxSlice { elem }) => elem == to,
+                        _ => false,
+                    }
             }
             _ => false,
         }
@@ -5426,6 +5514,9 @@ fn count_methods(items: &[ItemTree]) -> usize {
         .iter()
         .map(|item| match &item.data {
             ItemData::Impl(tree) => tree.methods.len(),
+            // A trait method the declaration gave a body is a def of its own, the
+            // same way an impl's method is: one body, checked per instantiation.
+            ItemData::Trait(tree) => tree.methods.iter().filter(|method| method.has_default).count(),
             ItemData::Mod(tree) => tree.items.as_deref().map(count_methods).unwrap_or(0),
             _ => 0,
         })
@@ -7047,6 +7138,7 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
         params,
         ret,
         own_params: Vec::new(),
+        default: None,
         span: Span::DUMMY,
     };
     let self_ty = Ty::Param(0);
@@ -8382,6 +8474,7 @@ pub fn register(
         layouts: Table::new(),
         methods: Methods::new(),
         traits: Vec::new(),
+        provided_bodies: HashMap::new(),
         impls: Vec::new(),
         impls_by_trait: HashMap::new(),
         impls_by_head: HashMap::new(),
@@ -8908,6 +9001,10 @@ pub fn register(
         let module = res.module_of(impl_def);
         register_impl(store, &mut res, module, impl_def, tree, span, derived, diags);
     }
+    // 7a. A trait method the declaration gave a body, on every impl that left it
+    //     out: the row a call finds there names that body, instantiated at the
+    //     implementing type.
+    register_provided_methods(&mut res);
     // Every `impl` has been read, so a length written as an associated constant can
     // no longer be waiting for one: a field that is still unresolved now names a
     // constant nothing provides, and `array_len` says so.
@@ -13751,6 +13848,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
             params,
             ret,
             own_params: Vec::new(),
+            default: None,
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
@@ -13841,6 +13939,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
             params: Vec::new(),
             ret: Ty::Unit,
             own_params: Vec::new(),
+            default: None,
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
@@ -14008,14 +14107,17 @@ fn register_trait(
 
     let mut methods = Vec::with_capacity(tree.methods.len());
     let mut seen: Vec<String> = Vec::new();
+    // The defs lowering wrote for the methods that carry a body, in the order the
+    // two walks share: the first unclaimed one with the name is this method's.
+    let mut body_defs: Vec<(String, DefId)> = store
+        .defs
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.parent == def && row.kind == def_kind::METHOD)
+        .map(|(index, row)| (store.get_str(row.name).unwrap_or_default().to_owned(), index as DefId))
+        .collect();
+    body_defs.reverse();
     for method in &tree.methods {
-        if method.has_default {
-            // A default body would be run where no impl provides the method, which
-            // is true monomorphisation of a second body per instantiation this
-            // build does not do. Refused by name rather than ignored.
-            refusal(diags, method.f.name_span, "a trait method with a default body");
-            return;
-        }
         if seen.iter().any(|name| name == &method.f.name) {
             diags.error(
                 Code::DUPLICATE_METHOD,
@@ -14029,12 +14131,26 @@ fn register_trait(
         // that is the order a call names them in — the same rule `register_impl`
         // follows for an impl's methods.
         let mut method_params = res.params(def).to_vec();
-        let mut own_params = Vec::new();
+        let own_start = method_params.len();
         if !method.f.generics.params.is_empty() {
             let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), false, diags) else { return };
-            method_params.extend(own.iter().cloned());
-            own_params = own;
+            method_params.extend(own);
         }
+        // A method's `where` clause constrains its own parameters and the
+        // declaration's alike — `fn visit_u8<E>(self, v: u8) -> Result<_, E> where E:
+        // Debug` — and a body the declaration carries is checked against it, so it
+        // folds into the parameter set here exactly as it does for an impl's
+        // method. A predicate on `Self` is the one it does not: `where Self: Sized`
+        // on a declaration is a promise every impl of the trait carries, which the
+        // impl's own header answers, and this build reads no obligations off a
+        // declaration's `Self`. Dropping it here is what lets the method exist at
+        // all; keeping it refused the declaration whole.
+        let mut generics = method.f.generics.clone();
+        generics.where_preds.retain(|predicate| !matches!(predicate.target, busty_syntax::WhereTarget::SelfType));
+        if where_bounds(store, res, module, &generics, &mut method_params, Some(self_ty), Some(def), &[], diags).is_none() {
+            return;
+        }
+        let own_params = method_params[own_start..].to_vec();
         let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
         let mut params = Vec::with_capacity(method.f.params.len());
         let mut failed = false;
@@ -14067,12 +14183,43 @@ fn register_trait(
         if failed {
             return;
         }
+        // A method the declaration gave a body is *provided*: the body is a
+        // template whose parameters are the trait's with `Self` first, registered
+        // exactly as a generic function's are, so an impl that leaves the method
+        // out still has a body to instantiate at its own type.
+        let default = if method.has_default {
+            let Some(position) = body_defs.iter().position(|(name, _)| name == &method.f.name) else {
+                diags.error(
+                    Code::NOT_BUILT,
+                    method.f.name_span,
+                    format!("`{}::{}` has a default body and no def row: lowering and registration disagree", tree.name, method.f.name),
+                );
+                return;
+            };
+            let (_, body_def) = body_defs.remove(position);
+            let receiver_ty = match method.f.receiver.map(|receiver| receiver.kind) {
+                Some(ReceiverKind::Value) => Some(Ty::Param(0)),
+                Some(ReceiverKind::Ref) => Some(Ty::ParamRef { index: 0, mutable: false }),
+                Some(ReceiverKind::MutRef) => Some(Ty::ParamRef { index: 0, mutable: true }),
+                None => None,
+            };
+            let mut sig_params = Vec::with_capacity(params.len() + usize::from(receiver_ty.is_some()));
+            sig_params.extend(receiver_ty);
+            sig_params.extend(params.iter().copied());
+            res.generics.push(body_def, method_params.clone());
+            res.sigs.push(body_def, FnSig { params: sig_params, ret });
+            res.provided_bodies.insert(body_def, def);
+            Some(body_def)
+        } else {
+            None
+        };
         methods.push(TraitMethod {
             name: method.f.name.clone(),
             receiver: method.f.receiver.map(|receiver| receiver.kind),
             params,
             ret,
             own_params,
+            default,
             span: method.f.name_span,
         });
     }
@@ -15050,6 +15197,7 @@ fn register_impl(
             def,
             receiver: f.receiver.map(|receiver| receiver.kind),
             sig,
+            provided: None,
         });
     }
 
@@ -15073,7 +15221,10 @@ fn register_impl(
                 // `description` is the pre-1.42 spelling of `source` and every impl
                 // of the trait in rustc is empty. The same table licenses an impl to
                 // *write* one (E0407), so it decides membership in both directions.
+                // A method the declaration itself wrote a body for is provided for
+                // the same reason, and the body it carries is the one the call runs.
                 if !declared.iter().any(|name| name == &required.name)
+                    && required.default.is_none()
                     && !trait_provided_members(&trait_decl.name).contains(&required.name.as_str())
                 {
                     diags.error(
@@ -15213,6 +15364,77 @@ fn register_impl(
         lists: impl_lists(params, trait_args, bindings, super_bounds),
         derived,
     });
+}
+
+/// The body a `trait` declared for a provided method, registered on every impl
+/// that does not override it — rustc's rule, and the one every `Visitor` impl
+/// leans on: a call to a method the impl left out runs the declaration's body with
+/// `Self` bound to the implementing type.
+///
+/// That is one body per implementing type, which is what this build's
+/// monomorphisation already produces for a generic function: the row a call finds
+/// names the declaration's body, whose parameters are the trait's with `Self`
+/// first, and the arguments the call instantiates it with are the implementing
+/// type and the arguments the impl header wrote. An impl that *does* write the
+/// method keeps its own row, which shadows this one exactly as an inherent method
+/// shadows a trait's.
+///
+/// Read after every impl: a `trait` may be declared below the `impl` that leans on
+/// it, and the row needs the declaration's bodies and the impl's header both.
+fn register_provided_methods(res: &mut Resolution) {
+    let headers: Vec<(DefId, DefId, Ty, Vec<Ty>)> = res
+        .impls
+        .iter()
+        .filter_map(|header| header.trait_def.map(|trait_def| (header.def, trait_def, header.self_ty, header.trait_args().to_vec())))
+        .collect();
+    for (impl_def, trait_def, self_ty, trait_args) in headers {
+        let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
+        if !decl.methods.iter().any(|method| method.default.is_some()) {
+            continue;
+        }
+        // The declaration's body is a template over the trait's parameters, which
+        // are `Self` and then the arguments this header wrote: a header that named
+        // fewer (a parameter default this build could not fill) is one the impl
+        // check already reported, and a row for it would instantiate at the wrong
+        // arity.
+        let arity = res.params(trait_def).len();
+        if 1 + trait_args.len() != arity {
+            continue;
+        }
+        let mut provided_args = Vec::with_capacity(arity);
+        provided_args.push(self_ty);
+        provided_args.extend(trait_args);
+        let impl_params = res.params(impl_def).to_vec();
+        let at = res.module_of(impl_def);
+        let self_def = match res.head(self_ty) {
+            Ty::Adt(def) => def,
+            _ => impl_def,
+        };
+        for method in decl.methods.clone() {
+            let Some(body_def) = method.default else { continue };
+            // The block's own answer wins: an override is a body of its own and the
+            // call runs it.
+            if res.methods.iter().any(|row| row.impl_def == impl_def && row.name == method.name) {
+                continue;
+            }
+            let Some(sig) = res.sig(body_def).cloned() else { continue };
+            let own_params = res.params(body_def).get(arity..).unwrap_or(&[]).to_vec();
+            res.push_method(Method {
+                self_ty,
+                impl_def,
+                self_def,
+                vis: Vis::Public,
+                at,
+                params: boxed_method_params(impl_params.clone(), own_params),
+                trait_def: Some(trait_def),
+                name: method.name.clone(),
+                def: body_def,
+                receiver: method.receiver,
+                sig,
+                provided: Some(provided_args.clone().into_boxed_slice()),
+            });
+        }
+    }
 }
 
 /// Walk the instantiation an `impl` header names, checking every bound the

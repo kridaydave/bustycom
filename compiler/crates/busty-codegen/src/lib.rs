@@ -2387,6 +2387,11 @@ impl LlvmBackend {
                     Statement::Store { place, value } => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        // A write that replaces what a place held releases the old
+                        // value in MIR, which reads it out into a temporary before the
+                        // store and drops that, so the release survives a `Drop::drop`
+                        // that panics mid-write. Releasing the slot again here would
+                        // run the old value's glue a second time.
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
                         }
@@ -5739,6 +5744,12 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // elements are; the live elements' own glue is asked for inside the
         // release, one element at a time.
         Ty::Vec { .. } => true,
+        // A `String` owns the text buffer its first word names. A binding of one
+        // is released by `Statement::DropVec`, whose own path frees it; held as a
+        // field, a tuple's element or an array's element there is no binding to
+        // free it at, so its glue is this free and the end of the owner's scope is
+        // what runs it.
+        Ty::String => true,
         // A tuple releases the elements that own something, in order.
         Ty::Tuple(index) => item
             .tuples
@@ -5842,6 +5853,16 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
                 Ty::Box(_) | Ty::BoxSlice { .. } => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
                 Ty::Vec { .. } => true,
+                // The text buffer a `String` owns is freed from this module's glue,
+                // so the module has to declare `free` even when its body allocates
+                // nothing and frees nothing of its own.
+                Ty::String => true,
+                Ty::Array { elem, len } => len > 0 && container_frees(item, elem.ty(), seen),
+                Ty::Option { elem } => container_frees(item, elem.ty(), seen),
+                Ty::Tuple(row) => item
+                    .tuples
+                    .get(row as usize)
+                    .is_some_and(|elements| elements.iter().copied().any(|element| container_frees(item, element, seen))),
                 _ => false,
             };
             if frees {
@@ -5850,6 +5871,22 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
         }
     }
     false
+}
+
+/// Whether a type held inside another one reaches a `free` of its own: the same
+/// walk as [`adt_frees`], over the types the store names rather than a layout.
+fn container_frees(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
+    match ty {
+        Ty::Box(_) | Ty::Vec { .. } | Ty::String => true,
+        Ty::Adt(inner) => adt_frees(item, inner, seen),
+        Ty::Array { elem, len } => len > 0 && container_frees(item, elem.ty(), seen),
+        Ty::Option { elem } => container_frees(item, elem.ty(), seen),
+        Ty::Tuple(row) => item
+            .tuples
+            .get(row as usize)
+            .is_some_and(|elements| elements.iter().copied().any(|element| container_frees(item, element, seen))),
+        _ => false,
+    }
 }
 
 /// Run a value's drop glue, given a pointer to it. A type with no glue emits
@@ -5958,6 +5995,20 @@ pub(crate) fn emit_drop(
                 "  call void @{}(ptr noundef {pointer})\n",
                 glues.shapes[at].symbol(item.prefix, at)
             ));
+        }
+        // A `String` held by something else: its first word is the text buffer, and
+        // the buffer goes back to the allocator where it sits. The header is then
+        // zeroed — the same empty state `emit_free` leaves — so a second release of
+        // this slot (a frame's unwind walk over a value whose glue already ran, a
+        // `Drop` statement and a cleanup agreeing) finds nothing rather than a
+        // buffer somebody else now owns.
+        Ty::String => {
+            let data_at = temps.next();
+            ir.push_str(&format!("  %{data_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{data_at}\n"));
+            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
         }
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop.
@@ -7749,20 +7800,93 @@ fn emit_btree_entry(
     };
     let (_key_ty, _value_ty) = match (params.first().copied(), params.get(1).copied()) {
         (Some(k), Some(v)) => (k, v),
-        _ => return Err("a `BTreeEntry` instantiation with no key or value".to_owned()),
+        _ => return Err("a `btree_map::Entry` instantiation with no key or value".to_owned()),
     };
     let (block, _) = btree::block_of_place(item, map, temps, ir)?;
     let (key_value, key_actual) = value_of(item, key, temps, ir)?;
     let adt_ty = item.llvm(dest_ty);
-    let with_block = temps.next();
-    ir.push_str(&format!("  %{with_block} = insertvalue {adt_ty} undef, ptr %{block}, 0\n"));
-    let with_key = temps.next();
+    let layout = item.layout(def).cloned().unwrap_or_default();
+    // `entry(k)`'s answer carries the block and the key either way; what an enum
+    // adds is a tag saying which of the two variants is live. The tag is the
+    // table's own answer — `busty_btree_contains` — so no branch is emitted and
+    // nothing is guessed at the call site. The two payload slots are the same
+    // shape (`{ block, key }`), and both are written, so a later read of either
+    // one is a value rather than whatever was on the stack.
+    let payload = |slot_ty: Ty, value: &str, ir: &mut String, temps: &mut TempCounter| -> (String, String) {
+        let slot_llvm = item.llvm(slot_ty);
+        let with_block = temps.next();
+        ir.push_str(&format!("  %{with_block} = insertvalue {slot_llvm} undef, ptr %{block}, 0\n"));
+        let with_key = temps.next();
+        ir.push_str(&format!(
+            "  %{with_key} = insertvalue {slot_llvm} %{with_block}, {} {value}, 1\n",
+            item.llvm(key_actual)
+        ));
+        (with_key, slot_llvm)
+    };
+    if !layout.has_tag {
+        let (with_key, _) = payload(dest_ty, &key_value, ir, temps);
+        ir.push_str(&format!("  store {adt_ty} %{with_key}, ptr %l{}\n", dest.0));
+        return Ok(());
+    }
+    let Some(slots) = layout.variants.iter().map(|variant| variant.fields.first().copied()).collect::<Option<Vec<Ty>>>() else {
+        return Err("a `btree_map::Entry` whose variants carry no payload".to_owned());
+    };
+    if slots.len() != 2 {
+        return Err(format!("a `btree_map::Entry` with {} variants", slots.len()));
+    }
+    let key_address = temps.slot(&item.llvm(key_actual));
     ir.push_str(&format!(
-        "  %{with_key} = insertvalue {adt_ty} %{with_block}, {} {key_value}, 1\n",
-        item.llvm(key_actual)
+        "  store {} {key_value}, ptr %{key_address}, align {}\n",
+        item.llvm(key_actual),
+        align_of(item, key_actual)
     ));
-    ir.push_str(&format!("  store {adt_ty} %{with_key}, ptr %l{}\n", dest.0));
+    let present = temps.next();
+    ir.push_str(&format!("  %{present} = call i32 @busty_btree_contains(ptr noundef %{block}, ptr noundef %{key_address})\n"));
+    let (vacant, vacant_llvm) = payload(slots[0], &key_value, ir, temps);
+    let (occupied, occupied_llvm) = payload(slots[1], &key_value, ir, temps);
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {adt_ty} undef, i32 %{present}, 0\n"));
+    let with_vacant = temps.next();
+    ir.push_str(&format!("  %{with_vacant} = insertvalue {adt_ty} %{tagged}, {vacant_llvm} %{vacant}, 1\n"));
+    let with_occupied = temps.next();
+    ir.push_str(&format!(
+        "  %{with_occupied} = insertvalue {adt_ty} %{with_vacant}, {occupied_llvm} %{occupied}, 2\n"
+    ));
+    ir.push_str(&format!("  store {adt_ty} %{with_occupied}, ptr %l{}\n", dest.0));
     Ok(())
+}
+
+/// The table pointer and the key an entry-shaped value carries: a `BTreeEntry`,
+/// `VacantEntry` or `OccupiedEntry` struct is `{ block, key }`; an `Entry` enum is
+/// the tag followed by the same pair in either variant's slot, and both slots are
+/// written by `emit_btree_entry`, so slot 0 is a value whichever variant is live.
+fn entry_block_and_key(
+    item: &CodegenItem<'_>,
+    value: &str,
+    entry_ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, String), String> {
+    let Ty::Adt(def) = entry_ty else {
+        return Err(format!("an entry shaped `{}`", entry_ty.name()));
+    };
+    let mut base = value.to_owned();
+    let mut base_llvm = item.llvm(entry_ty);
+    if item.layout(def).is_some_and(|layout| layout.has_tag) {
+        let Some(payload_ty) = item.layout(def).and_then(|layout| layout.variants.first()).and_then(|variant| variant.fields.first().copied()) else {
+            return Err("a `btree_map::Entry` whose variants carry no payload".to_owned());
+        };
+        let payload_llvm = item.llvm(payload_ty);
+        let extracted = temps.next();
+        ir.push_str(&format!("  %{extracted} = extractvalue {base_llvm} {base}, 1\n"));
+        base = format!("%{extracted}");
+        base_llvm = payload_llvm;
+    }
+    let block = temps.next();
+    ir.push_str(&format!("  %{block} = extractvalue {base_llvm} {base}, 0\n"));
+    let key = temps.next();
+    ir.push_str(&format!("  %{key} = extractvalue {base_llvm} {base}, 1\n"));
+    Ok((format!("%{block}"), format!("%{key}")))
 }
 
 /// `e.or_insert(v)`: the stored value's address, inserted in sorted position
@@ -7789,14 +7913,13 @@ fn emit_btree_or_insert(
         (Some(k), Some(v)) => (k, v),
         _ => return Err("a `BTreeEntry` instantiation with no key or value".to_owned()),
     };
-    let entry_llvm = item.llvm(entry_ty);
-    let block = temps.next();
-    ir.push_str(&format!("  %{block} = extractvalue {entry_llvm} {entry_value}, 0\n"));
+    // An `Entry` enum is the tag beside the same block-and-key pair, and both
+    // payload slots are written by `emit_btree_entry`, so one extraction serves
+    // `or_insert` on the enum and on the payload struct alike.
+    let (block, key_value) = entry_block_and_key(item, &entry_value, entry_ty, temps, ir)?;
     let key_address = temps.slot(&item.llvm(key_ty));
-    let key_value = temps.next();
-    ir.push_str(&format!("  %{key_value} = extractvalue {entry_llvm} {entry_value}, 1\n"));
     ir.push_str(&format!(
-        "  store {} %{key_value}, ptr %{key_address}, align {}\n",
+        "  store {} {key_value}, ptr %{key_address}, align {}\n",
         item.llvm(key_ty),
         align_of(item, key_ty)
     ));
@@ -7807,14 +7930,15 @@ fn emit_btree_or_insert(
         item.llvm(value_ty),
         align_of(item, value_ty)
     ));
-    let old = temps.slot(&item.llvm(value_ty));
-    let replaced = temps.next();
+    // `or_insert` writes only when the key is absent: `busty_btree_insert` would
+    // replace the stored value, and an existing entry must keep the value it had.
+    let inserted = temps.next();
     ir.push_str(&format!(
-        "  %{replaced} = call i32 @busty_btree_insert(ptr noundef %{block}, ptr noundef %{key_address}, ptr noundef %{value_address}, ptr noundef %{old})\n"
+        "  %{inserted} = call i32 @busty_btree_insert_absent(ptr noundef {block}, ptr noundef %{key_address}, ptr noundef %{value_address})\n"
     ));
-    let _ = replaced;
+    let _ = inserted;
     let at = temps.next();
-    ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef %{block}, ptr noundef %{key_address})\n"));
+    ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef {block}, ptr noundef %{key_address})\n"));
     ir.push_str(&format!("  store ptr %{at}, ptr %l{}\n", dest.0));
     Ok(())
 }
