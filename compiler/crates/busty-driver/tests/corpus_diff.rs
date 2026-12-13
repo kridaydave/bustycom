@@ -401,7 +401,8 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
 /// name, not just that something failed.
 #[test]
 fn a_case_that_writes_when_it_should_refuse_names_only_itself() {
-    let root = std::env::temp_dir().join("bustc-refusal-attribution");
+    let root = std::env::temp_dir()
+        .join(format!("bustc-refusal-attribution-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("refusals")).expect("a fixture corpus");
     let passes = "zz_passes.rs";

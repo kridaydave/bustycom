@@ -76,6 +76,90 @@ permissions:
   actions: read
 
 jobs:
+  settle:
+    # A landing verifies the tip, not the push it happens to be: a merge queues a full
+    # run, and the landing behind it cancels that run mid-`selftest`. Measured over 30
+    # landings (14:43:12Z to 17:24:49Z, before the lanes were narrowed): 141.2
+    # runner-minutes and 93.8 queue-minutes, four jobs each, and 24 of the 30 cancelled
+    # after spending 4,907 runner-seconds — 58% of the window — on runs nothing would
+    # ever read.
+    #
+    # So this job stands in front of `build` and `selftest` and does one thing: it waits
+    # until master's tip has stopped moving, and if the tip is no longer this run's sha
+    # it stands down, because the landing that moved it has a run of its own. A
+    # superseded landing therefore costs a runner for one poll interval instead of a
+    # 90 s build and a partial corpus gate, and `derive` is unaffected: it asks the
+    # `selftest` job for a verdict by name and a skipped one is a tree with no verdict,
+    # which it already measures and labels.
+    #
+    # The cap is short on purpose. If a burst lasts longer than the cap, this run
+    # verifies its own tree anyway and says so in the summary: verifying a tree that is
+    # no longer the tip is a late verdict, and a run that never verifies anything is a
+    # missing one. What it must never be is ambiguous — the summary names the tip it
+    # checked, when the burst settled and how long it waited.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      verify: ${{ steps.wait.outputs.verify }}
+    steps:
+      - name: Wait for master's tip to settle, or stand down for a newer one
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SETTLE_S: '90'
+          CAP_S: '300'
+        shell: bash
+        run: |
+          set -uo pipefail
+          mine="$GITHUB_SHA"
+          started=$(date +%s)
+          stable=0
+          previous=""
+          verify=yes
+          while :; do
+            now=$(date +%s)
+            elapsed=$((now - started))
+            tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha 2>/dev/null || true)
+            if [ -z "$tip" ]; then
+              echo "poll at ${elapsed}s: the tip could not be read; asking again"
+              sleep 10
+              continue
+            fi
+            if [ "$tip" != "$mine" ]; then
+              verify=no
+              echo "superseded at ${elapsed}s: master is now ${tip:0:8} and this run was ${mine:0:8}"
+              break
+            fi
+            if [ "$tip" = "$previous" ]; then
+              stable=$((stable + 10))
+            else
+              stable=0
+            fi
+            previous="$tip"
+            echo "poll at ${elapsed}s: tip is ${tip:0:8} (this run), stable for ${stable}s of ${SETTLE_S}s"
+            if [ "$stable" -ge "$SETTLE_S" ]; then
+              echo "settled at ${elapsed}s"
+              break
+            fi
+            if [ "$elapsed" -ge "$CAP_S" ]; then
+              echo "the cap of ${CAP_S}s was reached with the tip still moving: verifying ${mine:0:8} anyway, and this run is a late verdict rather than a missing one"
+              break
+            fi
+            sleep 10
+          done
+          echo "verify=$verify" >> "$GITHUB_OUTPUT"
+          {
+            echo "### landing verification"
+            echo ""
+            if [ "$verify" = "yes" ]; then
+              echo "- verified tip: \`${mine:0:12}\` (this run)"
+              echo "- burst settled after $(( $(date +%s) - started ))s of polling, window ${SETTLE_S}s, cap ${CAP_S}s"
+            else
+              echo "- stood down: master's tip moved to a newer landing while this run waited, so this run verifies nothing and that landing's run verifies the tip"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
     # One compile, for every gate that runs the compiler. `cargo test --no-run`
     # builds the test binaries as well as `bustc`, so the gate below runs them
@@ -90,6 +174,17 @@ jobs:
     # minutes, not hold a merge open. (It does not cover a worker that is offline —
     # a queued job has no timeout — so an offline box is an alerting problem, not
     # a workflow one.)
+    needs: [settle]
+    # `always()` because `settle` is skipped on every event that is not a push, and a
+    # job that needs a skipped job is skipped whatever its own `if` says. On a push the
+    # condition is the settle job's answer: `no` means a newer landing owns the tip.
+    # Fail open. `settle` has to say `no` in so many words for a landing to skip its
+    # build; a settle that produced nothing (a step that did not run, a token that could
+    # not read the tip) must not be able to turn a landing into an empty green run. On
+    # 108e8406 the whole run read `success` with eleven skipped jobs because this asked
+    # for `== 'yes'` and got an empty string, and the E0063 break it should have caught
+    # surfaced three minutes later on the next landing instead.
+    if: always() && (github.event_name != 'push' || needs.settle.outputs.verify != 'no')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -314,6 +409,29 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Say where master's memory row comes from
+        # On a landing this job's summary is where a reader looks first, so the sentence
+        # that says "this push published no ratio" belongs here rather than in a job of
+        # its own: `memory-ladder-row` was a whole runner slot per landing to print one
+        # ::notice::, and a slot per landing is what the pool is short of.
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -o pipefail
+          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/busty.yml/runs?event=schedule&status=success&per_page=1" \
+                  --jq '.workflow_runs[0] | "\(.head_sha[0:8]) at \(.updated_at[0:10]) \(.updated_at[11:16]) UTC"' 2>/dev/null || true)
+          case "$row" in
+            ""|"null at null") row="none yet: the nightly runs at 20:30 UTC" ;;
+          esac
+          echo "::notice::memory: this push publishes no ratio. Master's memory row comes from the nightly ladder, and the last one that completed measured $row. A dispatch with -f tiers= asks for the full ladder on the current tip."
+          {
+            echo "### memory"
+            echo ""
+            echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Remove this job's scratch
         # Two workers share one 237 GB disk, so a job that walks away from its
         # object files and staged crates fills it. `always()` because a red job
@@ -341,6 +459,57 @@ jobs:
             exit 2
           fi
           df -h "$(dirname "$BUSTY_TMP_ROOT")"
+
+  verdict:
+    # A skipped required check reads as passing: #589's rollup went green while `selftest`
+    # and `memory` had `steps: []`. Making the lanes un-skippable is the first half of the
+    # answer; this is the second, and it is the half that does not depend on any single
+    # `if` being right. It runs on every event, reads what each required lane actually
+    # reported, and turns a silent skip into a red run — except on a landing that `settle`
+    # deliberately stood down, which is not a skip but a decision, and says so.
+    if: always()
+    needs: [settle, build, selftest, memory]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail when a required lane never started
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SETTLE_VERIFY: ${{ needs.settle.outputs.verify }}
+          LANE_BUILD: ${{ needs.build.result }}
+          LANE_SELFTEST: ${{ needs.selftest.result }}
+          LANE_MEMORY: ${{ needs.memory.result }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ "$EVENT_NAME" = "push" ] && [ "$SETTLE_VERIFY" = "no" ]; then
+            echo "this landing stood down: master's tip moved to a newer landing, so nothing here was verified and nothing here is claimed"
+            {
+              echo "### this landing stood down"
+              echo ""
+              echo "Nothing was measured: master's tip moved to a newer landing while this run waited for it to settle, and that landing's run verifies the tip. This is a decision, not a silent skip."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          bad=''
+          case "$LANE_BUILD" in success|failure|cancelled) ;; *) bad="$bad build=$LANE_BUILD" ;; esac
+          case "$LANE_SELFTEST" in success|failure|cancelled) ;; *) bad="$bad selftest=$LANE_SELFTEST" ;; esac
+          # `memory` is a nightly's lane: it is off a landing by design and required everywhere else.
+          if [ "$EVENT_NAME" != "push" ]; then
+            case "$LANE_MEMORY" in success|failure|cancelled) ;; *) bad="$bad memory=$LANE_MEMORY" ;; esac
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::a required lane never started:$bad. A skipped required check reads as a pass, so this job turns the skip into a failure rather than letting a merge take a tree whose gate did not run."
+            {
+              echo "### a required lane never started"
+              echo ""
+              echo "Never started:$bad"
+              echo ""
+              echo "A job that reports \`skipped\` is not a job that passed. Either the lane's \`if\` is false for this event (it must not be, for a required lane) or a gate above it skipped and took it with it — GitHub decides that over the whole \`needs\` chain, not the immediate parent."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "every required lane for a $EVENT_NAME run reported a verdict: build=$LANE_BUILD selftest=$LANE_SELFTEST memory=$LANE_MEMORY"
 
   in-process:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
@@ -407,6 +576,34 @@ jobs:
             *) echo "present=no" >> "$GITHUB_OUTPUT" ;;
           esac
 
+      - name: Key the LLVM 23 package cache to the pin
+        id: apt-key
+        # The cache key is the pin itself — the suite, and the packages this lane
+        # installs — not a hash of this file: a change to any other step has no reason
+        # to throw away 250 MB of packages that are still the right ones, and a change
+        # to the suite or the package list must.
+        if: steps.llvm.outputs.present != 'yes'
+        shell: bash
+        run: |
+          pin="suite=llvm-toolchain-noble-23; packages=llvm-23-dev,libpolly-23-dev,libzstd-dev,zlib1g-dev,valgrind"
+          echo "key=llvm-23-apt-${{ runner.os }}-$(printf '%s' "$pin" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "cache key for: $pin"
+
+      - name: Restore the LLVM 23 packages and their lists
+        id: apt-cache
+        # The lists and the `.debs` together, because the point is a run that does not
+        # need the mirror at all: with both restored, `apt-get update` is skipped and
+        # `apt-get install` resolves and unpacks from the runner's own disk. A mirror
+        # that answers 403 then costs this lane its install and this lane keeps a
+        # verdict — `packages.microsoft.com` and `apt.llvm.org` have each done that to
+        # a pull request in this repository.
+        if: steps.llvm.outputs.present != 'yes'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/apt-lists
+            ${{ runner.temp }}/apt-archives
+          key: ${{ steps.apt-key.outputs.key }}
       - name: Install LLVM 23 development headers
         if: steps.llvm.outputs.present != 'yes'
         # `llvm-sys 231` builds only against LLVM 23 and the hosted image ships
@@ -521,30 +718,54 @@ jobs:
           empty="$RUNNER_TEMP/apt-scope-empty.list"
           : > "$empty"
           echo "apt scope: $(cd "$scope" && ls | tr '\n' ' ')— llvm-23 plus this distribution's, and nothing else the image carries"
+          # The lists and the archives live under `$RUNNER_TEMP` rather than in
+          # `/var/lib/apt` and `/var/cache/apt`: those are root's, `actions/cache`
+          # cannot restore into them, and a run that has both does not have to ask the
+          # mirror anything.
+          lists="$RUNNER_TEMP/apt-lists"
+          archives="$RUNNER_TEMP/apt-archives"
+          mkdir -p "$lists/partial" "$archives/partial"
           scoped() {
             sudo apt-get "$@" -o Dir::Etc::sourcelist="$empty" -o Dir::Etc::sourceparts="$scope" \
-              -o Acquire::Retries=3
+              -o Dir::State::lists="$lists" -o Dir::Cache::archives="$archives" \
+              -o APT::Keep-Downloaded-Packages=true -o Acquire::Retries=3
           }
           # Three attempts each, because the mirror is a third party: the failover is
           # about the network, and the message when it is exhausted says so by name so
           # nobody reads a mirror outage as a defect in the change being gated.
           attempts=3
-          attempt=1
-          while [ "$attempt" -le "$attempts" ]; do
-            echo "attempt $attempt/$attempts: apt-get update, scoped"
-            scoped update -q && break
-            attempt=$((attempt + 1))
-            sleep $((attempt * 5))
-          done
-          if [ "$attempt" -gt "$attempts" ]; then
+          updated=no
+          update_once() {
+            [ "$updated" = "yes" ] && return 0
+            attempt=1
+            while [ "$attempt" -le "$attempts" ]; do
+              echo "attempt $attempt/$attempts: apt-get update, scoped"
+              if scoped update -q; then
+                updated=yes
+                return 0
+              fi
+              attempt=$((attempt + 1))
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls "$lists"/*_Packages >/dev/null 2>&1; then
+            echo "the lists and this suite's .debs came from the cache: the mirror is not on this step's path"
+          elif ! update_once; then
             echo "::error::apt-get update over the scoped lists (llvm-23 plus this distribution's) failed after $attempts attempts; the errors above say what answered. If they name apt.llvm.org, this is the MIRROR, not your change: nothing in the repository can make a third party answer, and a re-run is the fix."
             exit 1
           fi
           attempt=1
           while [ "$attempt" -le "$attempts" ]; do
             echo "attempt $attempt/$attempts: apt-get install llvm-23-dev"
-            scoped install -y --no-install-recommends \
-              llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev valgrind && break
+            if scoped install -y --no-install-recommends \
+                llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev valgrind; then
+              break
+            fi
+            # A cached list can be older than the mirror that serves it, and a package
+            # that moved is a retry of the update rather than an outage: ask once, then
+            # count the attempts.
+            update_once || true
             attempt=$((attempt + 1))
             sleep $((attempt * 5))
           done
@@ -818,7 +1039,17 @@ jobs:
     # and nothing here reads a label. With `cancel-in-progress`, a label toggle
     # cancels this run and starts it again, so a pull request labelled mid-review
     # loses the verdict it had and pays for a second one.
-    if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    # `always()` here is load-bearing and it is not about this job's own condition. GitHub
+    # skips a job whose *transitive* `needs` was skipped, even when the job it directly
+    # needs ran and succeeded: `settle` is push-only, `build` survives that with `always()`,
+    # and this lane and `memory` were then skipped on every pull request with `steps: []`.
+    # A skipped required check reads as green, so the lane disappeared silently. Proven on
+    # #608: a leaf needing an `always()`-rescued middle job skips when its own `if` has no
+    # `always()` and runs when it does.
+    #
+    # `needs.build.result == 'success'` is what the condition was always meant to say: run
+    # when the build built, never on a red or skipped one.
+    if: always() && needs.build.result == 'success' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -1353,7 +1584,9 @@ jobs:
     # reports — the stall this trigger exists to avoid. What it costs there is the
     # pull request's ladder (`TIERS`), measured once for a batch of up to five
     # entries rather than once per entry.
-    if: github.event_name != 'push'
+    # `always()` for the same reason as `selftest`: `settle` is skipped on everything but a
+    # push, and a skipped need two levels up skips this job whatever its own `if` says.
+    if: always() && needs.build.result == 'success' && github.event_name != 'push'
     # `needs: build` since the two profiles this job measures stopped being built
     # here: the shipped `--release` driver and the `--debug` one both arrive in the
     # run's handoff (see `Compile the driver, the test binaries and the shipped
@@ -1727,11 +1960,18 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Keep the measurement
+        # Both of this job's uploads go through `keep-artifact`, because neither one is
+        # what a merge waits on: the bar is `Assert the 10x bar` above, and an upload is
+        # how a reviewer reads the numbers afterwards. On #582 the peaks upload stalled at
+        # 58 MB after every measuring step had passed and `check_bar` had printed `hello`
+        # 10.21x, `workload` 11.51x and `tier:10k` 14.51x — a red required check refusing a
+        # verdict its own log already contained. A stalled network is not a measurement, so
+        # it may cost the artifact and not the PR; the action retries once and says in the
+        # summary when nothing was kept.
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: ./.github/actions/keep-artifact
         with:
           name: busty-pr-memory-${{ github.run_id }}
-          overwrite: true
           path: memory/pr-head-to-head/
           retention-days: 30
 
@@ -2017,15 +2257,15 @@ jobs:
 
       - name: Keep the peaks
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: ./.github/actions/keep-artifact
         with:
           name: busty-memory-${{ github.sha }}
-          overwrite: true
           path: |
             memory/
             runs/
             doctor.json
           retention-days: 90
+          why: every rung this job gated was measured, gated and printed above, and the summary already carries the row
 
       - name: Summarize
         if: always()
@@ -2250,9 +2490,15 @@ jobs:
     # On a pull request it runs only when the pull request asked for `heavy`, which is
     # the label `memory`'s ladder already reads: a lane no merge depends on must not
     # take a runner from a lane a merge blocks on, and at ~60 s and one job this was
-    # the fifth runner a default pull request held. It still runs on every landing,
-    # nightly and dispatch — the series it keeps is from every head master has.
-    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'heavy'))
+    # the fifth runner a default pull request held.
+    #
+    # Not on a push: a landing's verification is `build` and the corpus gate, and this
+    # measurement is advisory wherever it runs. It keeps its place in the nightly and on
+    # a `heavy` pull request, which is where a reviewer asks for it, and a landing pays
+    # no runner slot for a row nothing is gated on. What that leaves is the nightly and
+    # the dispatches, which is where the series gets its points: `docs/tree-distance.md`
+    # says so, so a reader of the page knows which heads it measured.
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -2290,31 +2536,6 @@ jobs:
             distance-run.json
             distance.txt
           retention-days: 90
-
-  memory-ladder-row:
-    # A landing publishes no ratio, and says so where a reader of the run looks
-    # first. Silence would read as a green row that happens not to be printed; the
-    # nightly's sha and date are the row, and naming the last one that completed is
-    # the difference between "not measured here" and "not measured".
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Say where master's memory row comes from
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -o pipefail
-          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/busty.yml/runs?event=schedule&status=success&per_page=1" \
-                  --jq '.workflow_runs[0] | "\(.head_sha[0:8]) at \(.updated_at[0:10]) \(.updated_at[11:16]) UTC"' 2>/dev/null || true)
-          case "$row" in
-            ""|"null at null") row="none yet: the nightly runs at 20:30 UTC" ;;
-          esac
-          echo "::notice::memory: this push publishes no ratio. Master's memory row comes from the nightly ladder, and the last one that completed measured $row. A dispatch with -f tiers= asks for the full ladder on the current tip."
-          {
-            echo "### memory"
-            echo ""
-            echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
-          } >> "$GITHUB_STEP_SUMMARY"
 
   refuse-freshness:
     # A `refuse` row is a claim about the build that is on master *now*: "this

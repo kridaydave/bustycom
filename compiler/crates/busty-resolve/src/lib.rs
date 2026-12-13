@@ -2447,6 +2447,17 @@ impl Resolution {
         self.instantiated_from.get(&def).copied()
     }
 
+    /// Record a def's generic parameters. A def that declares none gets no row:
+    /// the table is read through [`Resolution::params`], which answers `&[]` for an
+    /// absent row, and an empty row per non-generic def was 98.8% of the rows on a
+    /// 100k-line crate — 19,550 of 19,785 — at 32 bytes in the row vector and a
+    /// hash entry each, for a list nothing could ever read differently.
+    pub fn push_params(&mut self, def: DefId, params: Vec<GenericParam>) {
+        if !params.is_empty() {
+            self.generics.push(def, params);
+        }
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
             return params.as_slice();
@@ -2899,16 +2910,14 @@ impl Resolution {
             // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
             // the one-word shape over `Config` — and over `i32`, `&str` and every
             // other element a pointee can be, not only a declared struct.
-            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match args.get(index as usize).copied() {
-                Some(Ty::Adt(def)) => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-                Some(Ty::Param(index)) => Ty::OptRef { elem: ElemTy::Param(index), mutable },
-                Some(Ty::Assoc(id)) => Ty::OptRef { elem: ElemTy::Assoc(id), mutable },
-                Some(other) => match ElemTy::of(other) {
-                    Some(elem) => Ty::OptRef { elem, mutable },
-                    None => ty,
-                },
-                None => ty,
-            },
+            Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.subst_elem(store, elem, args), mutable },
+            // A reference whose pointee is an *element* carries a parameter the
+            // same way a container does: `&(T, u8)` is `PrimRef` over
+            // `ElemTy::Tuple`, and a tuple element is a row of `Ty` that can name a
+            // parameter even though the element itself is not an open one —
+            // `is_open` asks whether the element *is* a variable, not whether one
+            // sits inside it. `&Wrap<T>` is the same shape over an instance.
+            Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.subst_elem(store, elem, args), mutable },
             // The address a standard library smart pointer holds: the pointee is
             // the type argument, so `OnceLock<Config>`'s `get` returns an address of
             // `Config` once it is checked at that instantiation. A `Box`'s pointee is
@@ -2932,6 +2941,11 @@ impl Resolution {
             Ty::Array { elem, len } => Ty::Array { elem: self.subst_elem(store, elem, args), len },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.subst_elem(store, elem, args), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable },
+            // A boxed slice owns its element the same way: `Box<[T]>` at
+            // `T = i64` is `Box<[i64]>`. It is walked rather than listed as a leaf
+            // because it *holds* an element — the exhaustive match is what put this
+            // arm here rather than in a wildcard, when the variant landed.
+            Ty::BoxSlice { elem } => Ty::BoxSlice { elem: self.subst_elem(store, elem, args) },
             // A signature over a parameter is a different signature once the
             // parameter has one: `fn() -> T` under `T = Config` is `fn() -> Config`,
             // which is what `OnceLock::get_or_init` is called with.
@@ -2943,7 +2957,35 @@ impl Resolution {
                 }
                 None => ty,
             },
-            other => other,
+            // A projection this instantiation cannot normalise and an option whose
+            // payload has no element shape are answered in the pre-match and read as
+            // they stand. Every variant that cannot hold a type parameter is listed
+            // below rather than folded into a `_` arm, which is what makes this walk
+            // total by construction: a new `Ty` variant stops the match compiling
+            // until it is classified here, so no future variant can be silently left
+            // unsubstituted the way a container's element was.
+            Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Option { .. } | Ty::Opaque(_) => ty,
+            // `Closure` is one row per closure expression and `Dyn` one trait at its
+            // declaration's parameters (`dyn` of a generic trait is refused where it
+            // is written); `GenVar`/`GenRef` are the checker's own open variables,
+            // settled by unification rather than by an argument's position. A
+            // parameter cannot sit inside any of them.
+            Ty::Bool
+            | Ty::Char
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Unit
+            | Ty::Never
+            | Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::Str
+            | Ty::String
+            | Ty::Const(_)
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::Closure(_)
+            | Ty::FnItem(_)
+            | Ty::Dyn { .. } => ty,
         }
     }
 
@@ -3285,6 +3327,18 @@ impl Resolution {
             _ => false,
         };
         matched.then_some(binds)
+    }
+
+    /// The row for an operator trait, materialised when the crate never named it.
+    ///
+    /// `m += 1` asks about `AddAssign` whether or not the source spells the trait,
+    /// and the answer is "no impl" (`E0368`) rather than "no such trait": a row that
+    /// does not exist yet is the same empty list as one nothing implements.
+    pub fn ensure_operator_trait(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if let Some(found) = self.builtin_trait_def(name) {
+            return Some(found);
+        }
+        operator_trait(store, self, name)
     }
 
     /// [`impl_method`] with the arguments a *provided* body is instantiated with.
@@ -4727,6 +4781,12 @@ impl Resolution {
                 Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
                 other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable }),
             },
+            // A reference to an element that is a tuple or an instance carries the
+            // parameter its element names, exactly as the shape walk does it:
+            // `&(T, u8)` at `T = i64` is `&(i64, u8)`. Without this, an
+            // *instantiation's* parameter type kept the template's `T`, so a
+            // clone's field read through the reference answered the wrong tuple.
+            Ty::PrimRef { elem, mutable } => Some(Ty::PrimRef { elem: self.subst_elem(store, elem, args), mutable }),
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
             // A container whose payload is an `ElemTy`, the same four shapes the
@@ -4798,7 +4858,16 @@ impl Resolution {
             // is the container's own, and the view is shared unless the receiver
             // is a `&mut` — rustc's `&mut self` may hand out either.
             (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
-                (from_mut || !to_mut) && store.pointee_of(pointee) == Some(Ty::Vec { elem: to })
+                (from_mut || !to_mut)
+                    && match store.pointee_of(pointee) {
+                        Some(Ty::Vec { elem }) => elem == to,
+                        // A boxed slice behind a reference supplies a slice of its
+                        // own element, the same way a vector does: `fn view(b: &Box<[u8]>)
+                        // -> &[u8]` and the `as_slice(&self)` an owning variant writes
+                        // both read the block the box owns.
+                        Some(Ty::BoxSlice { elem }) => elem == to,
+                        _ => false,
+                    }
             }
             _ => false,
         }
@@ -7147,7 +7216,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
     if matches!(name, "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut") {
         params.push(param("U"));
     }
-    res.generics.push(def, params);
+    res.push_params(def, params);
     def
 }
 
@@ -8403,6 +8472,15 @@ impl Resolution {
     /// appends to (`instances`, `layouts`, `sigs` via instantiations) regrow
     /// from their live size, which is exactly the peak trade this makes.
     pub fn shrink_to_fit(&mut self) {
+        // One row per def, and a row only for a def that declares parameters:
+        // [`Resolution::push_params`] is the only writer, and the fourth push site
+        // that answers "this def has none" by pushing an empty list was 98.8% of
+        // the rows on a `tier:100k` crate. A debug build fails here rather than in
+        // a measurement if a writer is added beside it.
+        debug_assert!(
+            self.generics.iter().all(|(_, params)| !params.is_empty()),
+            "the generics table holds a row for a def that declares no parameters"
+        );
         self.sigs.shrink_to_fit();
         self.adts.shrink_to_fit();
         self.layouts.shrink_to_fit();
@@ -8710,7 +8788,7 @@ pub fn register(
         };
         if let Some(params) = params {
             if !params.is_empty() {
-                res.generics.push(*def, params);
+                res.push_params(*def, params);
             }
         }
     }
@@ -13915,7 +13993,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     if kind != 2 {
         params.push(param("Rhs", Some(self_ty)));
     }
-    res.generics.push(def, params);
+    res.push_params(def, params);
     Some(def)
 }
 
@@ -13985,7 +14063,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         on_unimplemented: None,
         foreign: None,
     });
-    res.generics.push(def, Vec::new());
+    res.push_params(def, Vec::new());
     Some(def)
 }
 
@@ -14326,7 +14404,7 @@ fn register_impl(
     if where_bounds(store, res, module, &tree.generics, &mut params, None, None, &[], diags).is_none() {
         return;
     }
-    res.generics.push(impl_def, params.clone());
+    res.push_params(impl_def, params.clone());
 
     let trait_def = match &tree.trait_path {
         Some(path) => {
@@ -14670,6 +14748,24 @@ fn register_impl(
                     continue;
                 }
                 seen.push(&method.name);
+                // An override this build cannot honour is worse than a refusal: the
+                // modelled `std::io::Write` provides `write_all` as a body beside the
+                // trait — the `io::write_all` walk over `write` — not as a member an
+                // `impl` may replace, so a declared one would be accepted and then
+                // ignored, and the bytes the override says not to write would be
+                // written. Refused where it is declared, which is the only place that
+                // sees it: a call through `&mut dyn Write` names no concrete type, so
+                // the object path is covered by the declaration being refused rather
+                // than by a check at each call. Dispatching through an override is the
+                // provided-method mechanism's job; until it lands this stays a false
+                // refusal rather than a wrong answer.
+                if method.name == "write_all"
+                    && trait_decl.name == "Write"
+                    && trait_decl.methods.iter().any(|declared| declared.name == "write")
+                {
+                    refusal(diags, method.name_span, "an `impl` of `std::io::Write` that declares `write_all`");
+                    return;
+                }
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
                     || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
                     || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
@@ -15213,7 +15309,7 @@ fn register_impl(
                 continue;
             }
         }
-        res.generics.push(def, method_params.clone());
+        res.push_params(def, method_params.clone());
         res.sigs.push(def, sig.clone());
         res.push_method(Method {
             self_ty,

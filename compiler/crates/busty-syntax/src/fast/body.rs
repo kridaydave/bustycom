@@ -692,7 +692,18 @@ impl<'a> Parser<'a> {
                     };
                 }
                 let inner = ExprTree { span, kind: ExprKind::Binary(binop, Box::new(lhs.clone()), Box::new(rhs)) };
-                self.assign_shape(lhs, inner, span)
+                let built = self.assign_shape(lhs, inner, span);
+                // The operator survives the desugaring: `a += b` means
+                // `a = a + b` for a built-in type, and `AddAssign::add_assign(&mut
+                // a, b)` for one whose impl the crate wrote. Which of the two it is
+                // is a question about `a`'s type, so the checker asks it.
+                match built.kind {
+                    ExprKind::Assign(payload) => {
+                        let AssignExpr { place, value, compound: _ } = *payload;
+                        ExprTree { span, kind: ExprKind::Assign(Box::new(AssignExpr { place, compound: Some(binop), value })) }
+                    }
+                    other => ExprTree { span, kind: other },
+                }
             }
         }
     }
@@ -706,7 +717,7 @@ impl<'a> Parser<'a> {
             }
             ExprKind::Unary(UnOp::Deref, inner) => ExprKind::DerefAssign { place: inner.clone(), value: Box::new(value) },
             _ => match place_of(&lhs) {
-                Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, value: Box::new(value) })),
+                Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, compound: None, value: Box::new(value) })),
                 // As the syn path names them: a field of an indexed value, and a
                 // field of a temporary, are places this build does not project
                 // into — refused by name rather than as an invalid left-hand side.

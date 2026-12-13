@@ -14,7 +14,11 @@ whose lock file resolves 21 crates from crates.io — `serde`, `serde_derive`,
 ./scripts/tree_distance.py run --reps 3        # with a noise reading on the reference
 ```
 
-The CI job `distance` runs it at every head and uploads `distance-run.json`.
+The CI job `distance` runs it on the nightly schedule, on a `workflow_dispatch`, and on a
+pull request labelled `heavy`, and uploads `distance-run.json`. It does not run on every
+landing: a landing pays `build` and the corpus gate and nothing else (see the `distance`
+job's comment in `.github/workflows/busty.yml`), so the series here is nightly points, not
+one per merge.
 
 ## 1. Can cargo drive bustc?
 
