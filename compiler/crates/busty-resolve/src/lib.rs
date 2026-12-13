@@ -7147,10 +7147,11 @@ pub fn resolve_leaf(
         return Err(PathError {
             code: Code::UNSUPPORTED,
             message: format!(
-                "an import of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
+                "an import of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet{}",
                 written.join("::"),
                 res.module_name(module),
-                last
+                last,
+                not_built_reason(&written.join("::"))
             ),
         });
     }
@@ -7168,6 +7169,35 @@ pub fn resolve_leaf(
         });
     }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
+}
+
+/// The names the shipped surface does not build whose *cause* this build can state,
+/// as `(path, why)`.
+///
+/// A refusal is only useful if it says what would have to land for the name to
+/// exist: "`core::borrow` ships as a module and `Borrow` is not built in it yet"
+/// names the module, and the clause this table appends names the construct. The
+/// entry is a wall measured by compiling it, not a guess — `impl Borrow<u64> for S`
+/// and `(&1u8).borrow()` both stop at the same two things.
+///
+/// This is not an inventory of everything the compiler does not build: nothing here
+/// decides *whether* a name is refused, the floor's own test does, so a name this
+/// build does build never reaches these sites and a row whose name lands stops
+/// being reachable at all. Each row is pinned the other way round by a conformance
+/// case whose `phrase` is that clause, so a name that is modelled later fails its
+/// own case until the row is deleted with it.
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[(
+    "core::borrow::Borrow",
+    "an impl's trait argument cannot be `?Sized` in this build, and the blanket `impl<T> Borrow<T> for T` registers but answers no method call",
+)];
+
+/// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
+/// nothing at all for every other name.
+fn not_built_reason(path: &str) -> String {
+    match NOT_BUILT_REASONS.iter().find(|(name, _)| *name == path) {
+        Some((_, why)) => format!(" — {why}"),
+        None => String::new(),
+    }
 }
 
 /// The last segment of a `core::arch::…`/`std::arch::…` import: the vector
@@ -13923,10 +13953,11 @@ fn register_impl(
                                     Code::UNSUPPORTED,
                                     tree.self_ty_span,
                                     format!(
-                                        "an impl of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
+                                        "an impl of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet{}",
                                         segments.join("::"),
                                         qualifier.join("::"),
-                                        segments[segments.len() - 1]
+                                        segments[segments.len() - 1],
+                                        not_built_reason(&segments.join("::"))
                                     ),
                                 );
                                 return;
