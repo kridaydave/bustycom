@@ -178,6 +178,7 @@ comparison. Neither is a discovery.
 | `p_supertrait_sized_through_copy` | a supertrait applied to `Self` by value (`Add<Output = Self>`) is discharged by the `Copy` bound beside it, which promises `Sized` |
 | `p_supertrait_prelude_traits_resolve` | a trait whose supertraits are prelude names the crate never imports (`From`, `PartialOrd`) resolves its rows, where before the declaration stopped at `E0405` |
 | `p_prelude_from_partialord_rows` | the prelude impl rows for the primitives an impl must discharge: `u32: From<u8>`, `u32: Into<u64>`, `u32: PartialOrd` |
+| `p43_user_into_iterator` | a `for` over a container whose walk is its own `impl IntoIterator`, with no `use` in the file: the loop desugars to the container's `into_iter` and steps the iterator that call answers |
 
 <!-- /corpus:programs -->
 

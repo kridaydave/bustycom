@@ -3,24 +3,24 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 831,
-    "sha256": "9b82a92c32bba23d8ef97b560432f108599652b425842657cdf35e896ef352a2"
+    "cases": 833,
+    "sha256": "ee45d5a5839fb011c1a2866a7081dd7d98879688327fff389fce8f2270da628c"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "b4c1ec3698f8082f"
+    "bustc_sha256": "a8e409f2f39a24fb"
   },
-  "host": "runnervmdxvd2",
-  "measured_at": "2026-12-13T03:57:44Z",
-  "run_s": 387.4,
+  "host": "ip-10-0-130-160",
+  "measured_at": "2026-12-13T06:00:32Z",
+  "run_s": 249.2,
   "totals": {
-    "cases": 831,
-    "passed": 761,
-    "refused": 70,
+    "cases": 833,
+    "passed": 764,
+    "refused": 69,
     "failed": 0,
-    "passed_behaviour": 554,
+    "passed_behaviour": 557,
     "passed_diagnostic": 207,
     "passed_promoted": 0
   },
@@ -42,14 +42,14 @@
     {
       "category": "errors",
       "cases": 104,
-      "passed": 95,
-      "refused": 9,
+      "passed": 96,
+      "refused": 8,
       "failed": 0
     },
     {
       "category": "expr",
-      "cases": 204,
-      "passed": 193,
+      "cases": 205,
+      "passed": 194,
       "refused": 11,
       "failed": 0
     },
@@ -118,8 +118,8 @@
     },
     {
       "category": "vec",
-      "cases": 25,
-      "passed": 23,
+      "cases": 26,
+      "passed": 24,
       "refused": 2,
       "failed": 0
     }
@@ -4105,8 +4105,8 @@
     {
       "case": "conformance/corpus/errors/for_user_into_iterator_refused.rs",
       "category": "errors",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -4115,13 +4115,12 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002"
+        "status": "ran",
+        "code": null,
+        "stdout": "6\n",
+        "stdout_sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/errors/from_narrowing_refused.rs",
@@ -6026,6 +6025,26 @@
         "code": null,
         "stdout": "6\n0\n1\n2\n3\n",
         "stdout_sha256": "fcb649818c6d48046cea2461629cb3633a0d1c4c5c075cd8fcc7bbab69ff1ada",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/for_user_into_iterator_used.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "6\n",
+        "stdout_sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "6\n",
+        "stdout_sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
         "exit": 0
       }
     },
@@ -16476,6 +16495,26 @@
       }
     },
     {
+      "case": "conformance/corpus/vec/element_drop_panicking_field.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "field 3 7\ndropE 1\ndropE 2\ndropE 3\ncaught true\ntuple 2 9\ndropF 1\ndropF 2\ncaught true\ntwo 1\ndropE 1\ndropE 2\ndropE 3\ncaught true\nnested 1\ndropE 1\ndropE 2\ndropE 3\ncaught true\nowner 3 5\nowner drop\ndropG 1\ndropG 2\ndropG 3\ncaught true\n",
+        "stdout_sha256": "00a5b4b5bd9fe8ed7d199e300f1e611dba8c26d5cf7028363ab31021ec6956f9",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "field 3 7\ndropE 1\ndropE 2\ndropE 3\ncaught true\ntuple 2 9\ndropF 1\ndropF 2\ncaught true\ntwo 1\ndropE 1\ndropE 2\ndropE 3\ncaught true\nnested 1\ndropE 1\ndropE 2\ndropE 3\ncaught true\nowner 3 5\nowner drop\ndropG 1\ndropG 2\ndropG 3\ncaught true\n",
+        "stdout_sha256": "00a5b4b5bd9fe8ed7d199e300f1e611dba8c26d5cf7028363ab31021ec6956f9",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/vec/element_drop_panicking_for.rs",
       "category": "vec",
       "kind": "pass",
@@ -16820,8 +16859,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 831,
-    "min_passed": 761,
+    "min_cases": 833,
+    "min_passed": 764,
     "slack": {
       "cases": 0,
       "passed": 0
