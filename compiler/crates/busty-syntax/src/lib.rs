@@ -2919,6 +2919,84 @@ pub fn strip_fn_bodies(src: &str) -> String {
     String::from_utf8(out).expect("blanking ASCII over ASCII keeps the text valid")
 }
 
+/// One inner attribute a block opens with: `#![allow(unused_variables)]` written as
+/// the first thing in a function's body.
+///
+/// rustc permits it there — the attribute governs the block — and `syn`'s `Block`
+/// has no field to carry one, so the parser cannot see it at all. It is stripped
+/// before the body is parsed and decided by the caller, which is why the path and
+/// the span come back rather than the attribute's effect.
+#[derive(Clone, Debug)]
+pub struct BlockAttr {
+    /// The attribute's path, as written: `allow`, `cfg`, `no_std`.
+    pub path: String,
+    /// The whole `#![…]` group in the file's own bytes.
+    pub span: Span,
+}
+
+/// `src` with the inner attributes that open its block blanked to spaces, and one
+/// [`BlockAttr`] per attribute removed.
+///
+/// The block a body slice is — `{ … }` at `file`, starting at `base` — is the one
+/// place this build takes them, because it is the one place rustc takes them
+/// unconditionally: a `fn`'s body, a method's body. A block used as an *expression*
+/// (`if c { … }`, a match arm, a closure's body, a const initialiser) is rustc's
+/// E0658 "attributes on expressions are experimental" and stays a refusal here, and
+/// a nested block *statement* (`{ #![allow(..)] }`) is one this build does not take
+/// either — the `syn` parse still refuses it, and that refusal is named.
+///
+/// The bytes blanked become spaces and newlines stay, so every span in the tree the
+/// parser builds is still the source's own; only the body's opening does this, so a
+/// `#!` inside a string, a comment or a macro's token trees is never touched.
+#[cfg(feature = "syn-frontend")]
+pub fn strip_block_inner_attrs(src: &str, file: FileId, base: u32) -> (String, Vec<BlockAttr>) {
+    let bytes = src.as_bytes();
+    let mut attrs: Vec<BlockAttr> = Vec::new();
+    let mut out = bytes.to_vec();
+    if bytes.first() != Some(&b'{') {
+        return (src.to_owned(), attrs);
+    }
+    let mut at = 1usize;
+    loop {
+        let start = skip_ws(bytes, at);
+        if bytes.get(start) != Some(&b'#') || bytes.get(start + 1) != Some(&b'!') {
+            break;
+        }
+        let bracket = skip_ws(bytes, start + 2);
+        if bytes.get(bracket) != Some(&b'[') {
+            break;
+        }
+        let Some(close) = match_delim(bytes, bracket, b'[', b']') else {
+            break;
+        };
+        let path = {
+            let mut i = skip_ws(bytes, bracket + 1);
+            let lo = i;
+            while bytes.get(i).is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') {
+                i += 1;
+            }
+            String::from_utf8_lossy(&bytes[lo..i]).into_owned()
+        };
+        for byte in out[start..=close].iter_mut() {
+            if *byte != b'\n' && *byte != b'\r' {
+                *byte = b' ';
+            }
+        }
+        let width = (close + 1 - start).min(u16::MAX as usize) as u16;
+        attrs.push(BlockAttr { path, span: Span::new(file, base + start as u32, width) });
+        at = close + 1;
+    }
+    match attrs.is_empty() {
+        true => (src.to_owned(), attrs),
+        // SAFETY of the text: only ASCII spaces were written, over bytes that were
+        // ASCII (the `#`, `[`, `]` and the attribute's own path), and every newline
+        // kept. A multi-byte character inside the attribute's arguments — a
+        // `#![doc = "…"]` — is blanked byte by byte to spaces, which is valid UTF-8
+        // of the same length.
+        false => (String::from_utf8(out).expect("blanking ASCII over ASCII keeps the text valid"), attrs),
+    }
+}
+
 /// The heading every packed constant array carries: long enough that a byte
 /// string a program wrote never begins with it by accident, and the decoder
 /// additionally requires the whole string to decode before it believes it.
@@ -3913,6 +3991,12 @@ pub fn parse_body(file: FileId, slice: &str, base: u32, diags: &mut Diags) -> Op
 /// exists in exactly one arm, as rustc writes it.
 #[cfg(feature = "syn-frontend")]
 pub fn parse_body_in(file: FileId, slice: &str, base: u32, cfg: &CfgSet, diags: &mut Diags) -> Option<BodyTree> {
+    // The same take the fast parser does, for the same reason: `syn::Block` has no
+    // field for a body's inner attributes, so the two front ends would disagree
+    // about a body that opens with one unless both blank it. What the attribute
+    // *means* is decided by the driver before this point.
+    let stripped = strip_block_inner_attrs(slice, file, base);
+    let slice = stripped.0.as_str();
     // A body is a block: `syn::parse_str::<syn::Block>` reads `{ ... }` and
     // nothing else, which is the slice's shape by construction. The tree's
     // spans are relative to the slice (`LineIndex` over the slice, eager: a
@@ -8507,6 +8591,23 @@ impl BuiltinExpansion {
             .map(|((def, _), _)| def)
     }
 
+    /// The macro named `name` that `#[macro_export]` put in the crate root, for a
+    /// `crate::name!` path: a definition whose scope is the crate root (`modules`
+    /// empty) and written before this point. `crate::` is an absolute path, so a
+    /// local macro of the same name in a module the caller sits in does not answer
+    /// it — rustc reaches only the exported root one.
+    fn definition_at_root(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
+        self.definitions.iter().zip(self.definition_scopes.iter())
+            .rev()
+            .find(|(def, scope)| {
+                def.name == name
+                    && scope.modules.is_empty()
+                    && scope.seq <= self.position
+                    && (def.span.file == at.file || self.definition_imported.iter().any(|_| true))
+            })
+            .map(|(def, _)| def)
+    }
+
     /// The place the next item the walk reaches holds.
     fn next_position(&mut self) -> u32 {
         self.position += 1;
@@ -9050,6 +9151,33 @@ impl BuiltinExpansion {
         match &expr.kind {
             ExprKind::Macro(payload) => {
                 let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } = &**payload;
+                // `crate::name!` reaches the macro `#[macro_export]` put in the crate
+                // root; a path that does not name one is rustc's E0433, not a macro
+                // this build declines to read. `crate::a::b!` for a plain `macro_rules!`
+                // is E0433 in rustc too (only exported macros are path-addressable),
+                // so a middle segment never resolves here.
+                if !*leading_colon && path.len() >= 2 && path[0] == "crate" {
+                    let mname = path.last().cloned().unwrap_or_default();
+                    let root = if path.len() == 2 { self.definition_at_root(&mname, expr.span).cloned() } else { None };
+                    return match root {
+                        Some(definition) => match self.expand_expression(&mname, &definition, tokens.clone(), expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        },
+                        None => {
+                            diags.error(
+                                busty_diag::Code::RESOLVE_FAILED,
+                                expr.span,
+                                format!("cannot find macro `{mname}!` in this scope"),
+                            );
+                            *failed = true;
+                            keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                        }
+                    };
+                }
                 if !*leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
@@ -11352,6 +11480,34 @@ fn kind_name(kind: &ExprKind) -> String {
 #[cfg(all(test, feature = "syn-frontend"))]
 mod tests {
     use super::*;
+
+    /// A body's opening inner attributes are taken off the text and reported with
+    /// the span they were written at: rustc permits them there and `syn::Block`
+    /// cannot carry one, so the strip is the only way the wrapper a doc fence gets
+    /// parses at all. Length and newlines are kept, so every later span is still the
+    /// source's own, and a `#!` that is not at the start of the block is left for the
+    /// parser to refuse.
+    #[test]
+    fn block_inner_attributes_are_stripped_with_their_own_span() {
+        let src = "{\n    #![allow(unused_variables)]\n    #![doc = \"note\"]\n    let x = 1;\n}\n";
+        let (stripped, attrs) = strip_block_inner_attrs(src, FileId(0), 100);
+        assert_eq!(stripped.len(), src.len(), "the text keeps its length");
+        assert_eq!(stripped.lines().count(), src.lines().count(), "and its newlines");
+        assert_eq!(stripped.lines().nth(3), Some("    let x = 1;"), "the code after them is untouched: {stripped:?}");
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].path, "allow");
+        assert_eq!(attrs[1].path, "doc");
+        assert_eq!(attrs[0].span.lo, 100 + src.find('#').expect("the first attribute") as u32, "the span is the attribute's own");
+        assert_eq!(attrs[1].span.lo, 100 + src.rfind("#![doc").expect("the second attribute") as u32);
+
+        // Not at the start of the block: rustc refuses it ("an inner attribute is not
+        // permitted in this context"), so nothing is stripped and the parse fails.
+        let late = "{\n    let x = 1;\n    #![allow(unused)]\n}\n";
+        let (kept, none) = strip_block_inner_attrs(late, FileId(0), 0);
+        assert!(none.is_empty(), "a misplaced attribute is the parser's to refuse");
+        assert_eq!(kept, late);
+        assert!(syn::parse_str::<syn::Block>(late).is_err(), "and it is still refused");
+    }
 
     #[test]
     fn a_large_packed_table_round_trips() {
