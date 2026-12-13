@@ -454,6 +454,24 @@ class TheRenderedRow(unittest.TestCase):
         self.assertIn("bustc `443bca104c8176a9a53c309457b829ad` at /tmp/bustc", text)
         self.assertIn("reference rustc 1.96.1 (31fca3adb 2026-06-26)", text)
 
+    def test_the_block_names_the_host_s_page_policy(self):
+        """Two hosts disagree about one binary, and the policy is why.
+
+        Same source read `own 6.75 MB` at `transparent_hugepage=madvise` and `8.89 MB` at
+        `always` here (five reps each, spreads under 0.3 MB), and BUST-205 measured 2.3 MB
+        between two boxes for one binary md5. A row that does not say the policy is not
+        comparable with one that does.
+        """
+        payload = self._payload()
+        payload["host"] = {"hostname": "h", "kernel": "6.1.0",
+                           "transparent_hugepage": {"enabled": "madvise", "defrag": "madvise"},
+                           "page_probe_kb": 3968,
+                           "noise": {"level": "quiet", "can_claim_differences": True}}
+        text = h2h.render(payload)
+        self.assertIn("transparent_hugepage `madvise`", text)
+        self.assertIn("`defrag` `madvise`", text)
+        self.assertIn("3968 kB of RSS", text)
+
     def test_the_header_names_the_basis_each_cell_carries(self):
         header = [row for row in h2h.render(self._payload()).splitlines()
                   if row.startswith("| input")][0]

@@ -423,6 +423,62 @@ def _out_suffix(entry):
     return ".bin" if entry.get("crate_type") == "bin" else ".rlib"
 
 
+def transparent_hugepage():
+    """The host's hugepage policy: `enabled` and `defrag`, as the kernel spells them.
+
+    These are the two settings that make two hosts disagree about one binary. A `hello`
+    row on a kernel whose hugepage policy differs reads about 2 MB apart on a 7 MB
+    compiler (measured 13 Dec: `own 6.75 MB` at `madvise`, `8.89 MB` at `always`, five
+    reps each, spreads under 0.3 MB), and BUST-205 has the same effect for one binary
+    md5 on two boxes: `tier:10k` 23,360 kB on a 7.0.0-aws runner against 21,108 kB on a
+    6.1 VM. A row that does not say which policy it was taken under is not comparable
+    with one that does.
+    """
+    out = {}
+    for name in ("enabled", "defrag"):
+        try:
+            with open("/sys/kernel/mm/transparent_hugepage/%s" % name) as f:
+                text = f.read().strip()
+        except OSError:
+            continue
+        chosen = [m for m in text.split() if m.startswith("[")]
+        out[name] = chosen[0].strip("[]") if chosen else text
+    return out or None
+
+
+def page_probe_kb(size_kb=4096):
+    """What a fixed anonymous allocation costs in RSS on this host, kB.
+
+    Four MiB, faulted one page at a time and measured as a `VmRSS` delta. It is a
+    geometry check, not a hugepage test: a host whose pages collapse on fault reads
+    more than the size asked for, and one that hands out 4 KiB pages reads what it was
+    asked for. The policy above is the number that separates two hosts; this is the
+    number that says whether that policy is reaching an allocation at all.
+    """
+    def rss():
+        try:
+            with open("/proc/self/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+        except OSError:
+            return None
+        return None
+
+    import mmap as _mmap
+    before = rss()
+    if before is None:
+        return None
+    buf = _mmap.mmap(-1, size_kb * 1024)
+    try:
+        for offset in range(0, size_kb * 1024, 4096):
+            buf[offset] = 1
+        after = rss()
+    finally:
+        buf.close()
+    return None if after is None else after - before
+
+
 def _run_arm(compiler, entry, index, out_dir, timeout):
     path = os.path.join(out_dir, "out%d%s" % (index, _out_suffix(entry)))
     if os.path.exists(path):
@@ -1214,6 +1270,16 @@ def render(payload):
     # the same tree read two different numbers on two hosts with nothing in the table to
     # say which compiler produced each -- the md5 is the identity every report quotes,
     # and the rustc version is what an own ratio is a multiple of.
+    host = payload.get("host") or {}
+    if host.get("transparent_hugepage") or host.get("page_probe_kb"):
+        huge = host.get("transparent_hugepage") or {}
+        lines.append("")
+        lines.append("kernel %s, transparent_hugepage `%s` (`defrag` `%s`), a fixed 4 MiB "
+                     "allocation costs %s kB of RSS."
+                     % (host.get("kernel") or "unrecorded",
+                        huge.get("enabled") or "unexposed", huge.get("defrag") or "unexposed",
+                        host.get("page_probe_kb") if host.get("page_probe_kb") is not None
+                        else "-"))
     bustc_arm = payload.get("bustc") or {}
     if bustc_arm.get("md5") or bustc_arm.get("path"):
         lines.append("")
@@ -1424,6 +1490,8 @@ def main(argv=None):
                  "cpu": info.get("cpu", {}).get("Model name"),
                  "threads": info.get("threads"),
                  "kernel": info.get("kernel"),
+                 "transparent_hugepage": transparent_hugepage(),
+                 "page_probe_kb": page_probe_kb(),
                  "noise": {"level": noise_after.get("level"),
                            "can_claim_differences": noise_after.get("claimable"),
                            "flags": noise_after.get("flags"),
