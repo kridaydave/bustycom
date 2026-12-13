@@ -5056,7 +5056,7 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
 /// skipped rather than refused on a spelling difference.
 fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
-        ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes => true,
+        ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
         ElemTy::Tuple(id) => store
             .tuples
@@ -5064,7 +5064,7 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
             .is_some_and(|parts| parts.iter().all(|part| comparable_shape(store, res, *part))),
         // `Option<Self::Item>` in a trait signature: the binding the impl supplies
         // is what makes it `Option<u8>`, and that selection is not done here.
-        ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
+        ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => false,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
