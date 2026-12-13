@@ -46,6 +46,8 @@ published sentence cannot blur them. Neither is an empty corpus counted as a pas
 
   ./scripts/conformance.py --gate --shard 0/3            # run a third of the corpus
   ./scripts/conformance.py --gate --union a.json b.json c.json   # decide on the three as one
+  ./scripts/conformance.py --run --shard 1/2             # a split whose verdict is another script's
+  ./scripts/conformance.py --run --merge a.json b.json   # ... made whole again, still no floor
 
 `--shard K/N` is a work split and nothing else: it runs the cases of one shard and
 reports that slice, and it holds them to master's rows one case at a time — a case
@@ -56,6 +58,13 @@ twice, shards that measured different compilers or different corpora), and then
 applies the same gate a single unsharded run gets. **The floor is a property of
 the union, never of a shard** — a shard that reads a rung would be reading one
 third of a corpus against a minimum the whole corpus set.
+
+`--merge` is the same union for a split whose verdict is not a floor: the LLVM
+backend's arms in `.github/workflows/busty.yml` are decided by
+`scripts/llvm_arm_verdicts.py` on the merged rows, not by `conformance/floor.json`, so
+`--run --merge` prints the whole record and reads no rung. It refuses exactly what
+`--union` refuses — a case in no shard, a case in two, records of different splits,
+compilers or corpora — because those make the total not the corpus whoever decides it.
 
 `--write` is the scheduled writer's and needs `--as-writer`: it runs the corpus,
 writes `conformance/scoreboard.json`, raises `conformance/floor.json`'s rungs to
@@ -2185,7 +2194,7 @@ def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master
 
 
 def union_of(paths, corpus=CORPUS):
-    """Merge shard records into the one record the gate decides on.
+    """Merge shard records into the one record their caller decides on.
 
     A shard is a work split, so the union is where the corpus becomes whole again
     and where every whole-corpus rule belongs. What this refuses is a union that is
@@ -2199,9 +2208,9 @@ def union_of(paths, corpus=CORPUS):
     for path in paths:
         record = load_json(path, _label(path, "a shard record"), missing=NoSubject)
         if not isinstance(record.get("shard"), dict):
-            raise NoSubject("%s is not a shard record: `--union` merges the records `--gate --shard K/N` wrote, and "
-                            "this one carries no `shard` block. A whole run is `--gate` without `--union`"
-                            % _label(path, "a shard record"))
+            raise NoSubject("%s is not a shard record: `--union` and `--merge` merge the records `--shard K/N` "
+                            "wrote, and this one carries no `shard` block. A whole run is `--run` or `--gate` "
+                            "without either" % _label(path, "a shard record"))
         records.append((path, record))
     problems = []
     counts = {record["shard"].get("count") for _, record in records}
@@ -2539,11 +2548,31 @@ def main(argv=None):
     ap.add_argument("--union", nargs="+", metavar="RECORD", action="append",
                     help="with --gate: decide on these `--shard K/N` records as one run — refuse a union that is "
                          "not the corpus it claims, then apply the whole-corpus gate to the merged rows")
+    ap.add_argument("--merge", nargs="+", metavar="RECORD", action="append",
+                    help="with --run: union these `--shard K/N` records into the one record their caller decides "
+                         "on, reading no floor — for a split whose verdict belongs to another script and not to "
+                         "conformance/floor.json")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
     args = ap.parse_args(argv)
 
     try:
+        # A merge is a `--run`: it prints the split's rows for another script to
+        # decide, so every mode that decides reads the whole corpus instead. These
+        # are refused before the mode block, because `--merge` alone would otherwise
+        # fall through to the page check and read as a `--check`.
+        merge = [record for group in (args.merge or []) for record in group]
+        if merge and (args.write or args.check or args.mutate):
+            return report(False, ["`--shard`, `--union` and `--merge` are splits of a measured run: `--write`, "
+                                  "`--check` and `--mutate` read the whole corpus and the page it renders, so "
+                                  "they take a run with no `--shard`, `--union` or `--merge`"], text=args.text)
+        if merge and args.gate:
+            return report(False, ["`--merge` prints a split's rows for another script to decide and reads no "
+                                  "floor: a split this repository decides is `--gate --union`"], text=args.text)
+        if merge and not args.run:
+            return report(False, ["`--merge` unions shard records into the record their caller decides on and "
+                                  "reads no floor, so it is a `--run`: pass `--run` with it. A union this "
+                                  "repository decides is `--gate --union`"], text=args.text)
         if args.run or args.write or args.gate:
             # `--gate` reads the committed scoreboard first: a broken one costs a
             # second rather than a corpus run, and the read is testable on a machine
@@ -2573,17 +2602,29 @@ def main(argv=None):
                 except (NoSubject, NoArtifact):
                     before = None
             shard = parse_shard(args.shard) if args.shard else None
-            # `--union` is one flag with many records; `nargs="+"` under `append` makes
-            # the records of one union one list, and a shell glob may arrive as several.
+            # `--union` and `--merge` are one flag with many records; `nargs="+"` under
+            # `append` makes the records of one union one list, and a shell glob may
+            # arrive as several.
             union = [record for group in (args.union or []) for record in group]
             if (shard or union) and (args.write or args.check or args.mutate):
-                return report(False, ["`--shard` and `--union` are splits of a measured run: `--write`, `--check` "
-                                      "and `--mutate` read the whole corpus and the page it renders, so they take "
-                                      "a run with no `--shard` and no `--union`"], text=args.text)
+                return report(False, ["`--shard`, `--union` and `--merge` are splits of a measured run: `--write`, "
+                                      "`--check` and `--mutate` read the whole corpus and the page it renders, so "
+                                      "they take a run with no `--shard`, `--union` or `--merge`"], text=args.text)
+            if merge and union:
+                return report(False, ["`--merge` and `--union` both merge shard records: `--union` decides them "
+                                      "against conformance/floor.json and `--merge` prints them for another script "
+                                      "to decide, and one record cannot be both"], text=args.text)
+            if merge and shard:
+                return report(False, ["`--merge` merges shard records and runs no cases: it cannot also be a shard "
+                                      "of the split it merges"], text=args.text)
+            if merge and args.as_writer:
+                return report(False, ["`--merge` is the record a split's caller decides on: the writer measures "
+                                      "the whole corpus in one process, because the record it commits is the "
+                                      "record of one run"], text=args.text)
             if union and not args.gate:
                 return report(False, ["`--union` decides on the shards' rows as one run, which is a gate: pass "
-                                      "`--gate` with it. `--run` on a union would print a record nobody decided"],
-                              text=args.text)
+                                      "`--gate` with it. `--run` on a union would print a record nobody decided — "
+                                      "that is `--merge`"], text=args.text)
             if union and shard:
                 return report(False, ["`--union` merges shard records and runs no cases: it cannot also be a shard "
                                       "of the split it merges"], text=args.text)
@@ -2591,7 +2632,7 @@ def main(argv=None):
                 return report(False, ["`--union` is the merge gate on a split run: the writer measures the whole "
                                       "corpus in one process, because the record it commits is the record of one "
                                       "run"], text=args.text)
-            artifact = (union_of(union, args.corpus) if union
+            artifact = (union_of(union or merge, args.corpus) if (union or merge)
                         else measure(args.corpus, args.bustc) if shard is None
                         else measure(args.corpus, args.bustc, shard=shard))
             # Before the rungs are raised and before the gate is asked: a row the compiler
@@ -2601,10 +2642,15 @@ def main(argv=None):
             # The floor a branch is held to is master's: a branch that re-states a
             # rung has invented a bound it did not measure, and one that falls behind
             # master's rises would otherwise be judged against an older, weaker bound.
-            floor = (load_floor(args.floor) if args.as_writer
-                     else floor_from(json.loads(master_text(_label(args.floor, "conformance/floor.json"),
-                                                            args.master_ref)),
-                                     _label(args.floor, "conformance/floor.json") + " on " + args.master_ref))
+            # `--merge` reads none at all: the records are an arm's and its verdict is
+            # `scripts/llvm_arm_verdicts.py`'s, so a merge on a machine with no
+            # `origin/master` is not asking this repository's floor anything.
+            floor = None
+            if not merge:
+                floor = (load_floor(args.floor) if args.as_writer
+                         else floor_from(json.loads(master_text(_label(args.floor, "conformance/floor.json"),
+                                                                args.master_ref)),
+                                         _label(args.floor, "conformance/floor.json") + " on " + args.master_ref))
             if args.gate and shard is not None:
                 # A shard's own verdict: its slice against master's rows one case at a
                 # time, and no rung of the floor. `totals=False` and `missing=False`
@@ -2642,8 +2688,9 @@ def main(argv=None):
                         return report(False, problems, artifact, text=args.text)
                     floor = raised
                     changed = True
-            artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor,
-                                       tight=args.write and args.as_writer)
+            if floor is not None:
+                artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor,
+                                           tight=args.write and args.as_writer)
             if args.write:
                 problems = host_failures(artifact) or persist(artifact, args.page, args.artifact, args.corpus, floor)
                 if problems:
