@@ -4131,7 +4131,12 @@ impl<'a> Checker<'a> {
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
-                matches!(elem, ElemTy::Param(_))
+                // `GenVar` joins `Param`: a signature's generic element reaching a
+                // call unsettled can be either, and both are the same wall — a
+                // shape this build does not infer. **Stopgap:** the arm goes when
+                // the PR that makes `first(&v)` compile lands, because then there
+                // is no unsettled element to name.
+                matches!(elem, ElemTy::Param(_) | ElemTy::GenVar(_))
             }
             Ty::RefTo { pointee, .. } => {
                 self.store.pointee_of(pointee).is_some_and(|inner| self.unsettled_element(inner))
@@ -6963,7 +6968,15 @@ self.is_place(base)
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
         // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
-        // payload's own, read through the pointer.
+        // payload's own, read through the pointer. A struct payload's own Debug
+        // is a `fmt` call on the value the pointer names, which this lowering has
+        // no dispatch for; refusing by name keeps an ordinary program from
+        // reaching MIR with an expression it cannot lower (a `BUSTY001`).
+        Ty::OptRef { elem: ElemTy::Adt(def), .. } if debug => {
+            let name = self.res.adt_name(def).unwrap_or("a struct").to_owned();
+            refusal(self.diags, span, &format!("a `{{:?}}` of an `Option<&{name}>` (formatting a struct behind a reference this build does not do)"));
+            return Err(());
+        }
         Ty::OptRef { elem, .. } if debug => {
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
         }

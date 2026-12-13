@@ -8543,6 +8543,26 @@ impl BuiltinExpansion {
         };
         match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
             Ok(parsed) => {
+                // `#[macro_export]` puts the macro in the crate root's macro
+                // namespace. Two exported macros of one name claim the same root
+                // slot, which rustc refuses (`E0428`) rather than letting the later
+                // definition win silently. A non-exported macro of the same name in
+                // another module is module-scoped and does not collide.
+                let exported = item.attrs.has("macro_export");
+                if exported
+                    && self
+                        .definitions
+                        .iter()
+                        .zip(self.definition_scopes.iter())
+                        .any(|(def, scope)| def.name == *name && scope.modules.is_empty())
+                {
+                    diags.error(
+                        busty_diag::Code::DUPLICATE_DEFINITION,
+                        item.span,
+                        format!("the name `{name}` is defined multiple times"),
+                    );
+                    return;
+                }
                 self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
                 // A definition written directly in a `#[macro_use]` module is
                 // imported into the parent module at the `mod` item's place —
@@ -8552,12 +8572,16 @@ impl BuiltinExpansion {
                     .macro_use
                     .as_ref()
                     .is_some_and(|(path, _)| self.module == *path);
-                let scope = match (&self.macro_use, imported) {
-                    (Some((_, scope)), true) => scope.clone(),
-                    _ => match self.context.clone() {
-                        Some(context) => context,
-                        None => MacroScope { modules: self.module_path(), seq: self.position },
-                    },
+                let scope = if exported {
+                    MacroScope { modules: std::sync::Arc::new(Vec::new()), seq: self.position }
+                } else {
+                    match (&self.macro_use, imported) {
+                        (Some((_, scope)), true) => scope.clone(),
+                        _ => match self.context.clone() {
+                            Some(context) => context,
+                            None => MacroScope { modules: self.module_path(), seq: self.position },
+                        },
+                    }
                 };
                 self.definition_scopes.push(scope);
                 self.definition_imported.push(imported);
