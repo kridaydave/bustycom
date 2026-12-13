@@ -611,7 +611,9 @@ pub enum TExprKind {
     /// `m.len()`.
     BTreeLen(Box<TExpr>),
     /// `m.entry(k)`: the block and the key, held until `or_insert` writes in
-    /// sorted position.
+    /// sorted position. The type is the `btree_map::Entry<K, V>` the prelude
+    /// declares — two variants over that payload, tagged by whether the key is
+    /// already there.
     BTreeEntryNew { map: TPlace, map_ty: Ty, key: Box<TExpr>, entry: Ty },
     /// `e.or_insert(v)`: the stored value's address.
     BTreeOrInsert { entry: Box<TExpr>, value: Box<TExpr> },
@@ -13531,9 +13533,13 @@ self.is_place(base)
         if let Some(checked) = self.check_cow_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
-        if let Some(entry_def) = self.btree_entry_def_of(receiver_expr.ty) {
-            if let Some((entry_key, entry_value)) = self.res.decompose(Ty::Adt(entry_def)).and_then(|(_, args)| Some((args.first().copied()?, args.get(1).copied()?))) {
-                return self.check_btree_entry_or_insert(receiver_expr, entry_key, entry_value, name, args, span);
+        if let Some((entry_kind, _)) = self.btree_entry_kind_of(receiver_expr.ty) {
+            // `shape_of` rather than `decompose`: a value's type at this point is
+            // often the declaration with its parameters, not an instance row —
+            // `decompose` answers no arguments for those, and the key and value
+            // would be missing rather than the receiver being unrecognised.
+            if let Some((entry_key, entry_value)) = self.res.shape_of(self.representative(receiver_expr.ty)).and_then(|(_, args)| Some((args.first().copied()?, args.get(1).copied()?))) {
+                return self.check_btree_entry_method(receiver_expr, entry_kind, entry_key, entry_value, name, args, span);
             }
         }
 
@@ -22013,16 +22019,13 @@ self.is_place(base)
                     Ok(k) => k,
                     Err(()) => return Some(Err(())),
                 };
-                let Some(entry_template) = self.res.builtins.btreemap else {
-                    refusal(self.diags, span, "the prelude's `BTreeEntry` type, which did not register");
-                    return Some(Err(()));
-                };
-                let _ = entry_template;
-                // The entry type is the `BTreeEntry<K, V>` instantiation: resolve
-                // it through the `btree_map::BTreeEntry` alias the prelude keeps.
-                let entry = self.btree_entry_ty(key, value, span);
+                // The entry type is `btree_map::Entry<K, V>`, rustc's two-variant
+                // answer: the discardable-scrutinee value a `match` reads and an
+                // `or_insert` writes through. `BTreeEntry` stays beside it as the
+                // payload both variants carry.
+                let entry = self.btree_map_entry_ty(key, value, span);
                 let Some(entry) = entry else {
-                    refusal(self.diags, span, "a `BTreeEntry` instantiation that did not close");
+                    refusal(self.diags, span, "a `btree_map::Entry` instantiation that did not close");
                     return Some(Err(()));
                 };
                 let ty = Ty::Adt(entry);
@@ -22559,12 +22562,12 @@ self.is_place(base)
         }
     }
 
-    /// The `BTreeEntry` instantiation an `entry` call answers: the alias
-    /// template the prelude re-exports, reached by its module path.
-    fn btree_entry_ty(&mut self, key: Ty, value: Ty, span: Span) -> Option<DefId> {
+    /// The `btree_map::Entry` instantiation an `entry` call answers: the enum the
+    /// prelude declares in `btree_map`, reached by its module path.
+    fn btree_map_entry_ty(&mut self, key: Ty, value: Ty, span: Span) -> Option<DefId> {
         let _ = span;
-        let collections = self.res.module_path(self.store, self.module, &["std".to_owned(), "collections".to_owned(), "btree_map".to_owned()], false, Span::DUMMY).ok()?;
-        let template = self.res.lookup_type(self.store, collections, "BTreeEntry")?;
+        let btree_map = self.res.module_path(self.store, self.module, &["std".to_owned(), "collections".to_owned(), "btree_map".to_owned()], false, Span::DUMMY).ok()?;
+        let template = self.res.lookup_type(self.store, btree_map, "Entry")?;
         self.res.instantiate(self.store, template, &[key, value])
     }
 
@@ -22602,20 +22605,124 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::BTreeOrInsert { entry: Box::new(receiver), value: Box::new(default) } })
     }
 
-    /// Whether `ty` is a `BTreeEntry<K, V>` value, and its def.
-    fn btree_entry_def_of(&self, ty: Ty) -> Option<DefId> {
-        let Ty::Adt(def) = self.representative(ty) else { return None };
-        // The entry template: resolve by path equality with the map's own
-        // instantiation table — an entry def whose instance args are two and
-        // whose template is the prelude's `BTreeEntry` alias. The alias is
-        // found once through `check_btree_method`'s path; here the cheaper
-        // test is that the def instantiates a template named `BTreeEntry`.
-        let (template, args) = self.res.decompose(Ty::Adt(def))?;
-        if args.len() == 2 && self.store.def_name(template).is_some_and(|name| name == "BTreeEntry") {
-            Some(def)
-        } else {
-            None
+    /// Whether `ty` is one of the four entry shapes this build declares, and
+    /// which: `Entry` (the enum `entry` answers), `VacantEntry`, `OccupiedEntry`,
+    /// or the `BTreeEntry` payload they carry.
+    ///
+    /// The four are declared under private names in `std::collections` and
+    /// re-exported as rustc spells them by `btree_map` — a type declared inside a
+    /// nested prelude module registers no layout, so the declaration has to sit at
+    /// the module the prelude registers. The names are what dispatch reads here,
+    /// and a hash `Entry` cannot be mistaken for the tree's because its own
+    /// declaration is called `Entry`, not `BTreeMapEntry`.
+    fn btree_entry_kind_of(&self, ty: Ty) -> Option<(&'static str, DefId)> {
+        // A receiver here is often an open application — the declaration with its
+        // parameters — rather than an instance row, so the shape is read off
+        // `shape_of`, which answers arguments for both.
+        let (template, args) = self.res.shape_of(self.representative(ty))?;
+        if args.len() != 2 {
+            return None;
         }
+        let name = self.store.def_name(template)?;
+        let kind = match name {
+            "BTreeEntry" => "BTreeEntry",
+            // `std::collections` declares an `Entry<K, V>` of its own for
+            // `HashMap`; the tree's three are the ones in `btree_map`, and the
+            // module is what tells them apart.
+            "Entry" | "VacantEntry" | "OccupiedEntry" => {
+                if self.res.module_name(self.res.module_of(template)) != "std::collections::btree_map" {
+                    return None;
+                }
+                match name {
+                    "Entry" => "Entry",
+                    "VacantEntry" => "VacantEntry",
+                    _ => "OccupiedEntry",
+                }
+            }
+            _ => return None,
+        };
+        Some((kind, template))
+    }
+
+    /// A method on one of the four entry shapes. `or_insert` keeps the lowering it
+    /// has always had — on the payload and on the enum alike, because both answer
+    /// the same block-and-key pair — and the four names a `match` on the enum uses
+    /// are answered here: `VacantEntry::insert` writes and answers the value's
+    /// address, `OccupiedEntry::into_mut`/`get` answer it without writing. Every
+    /// other name is refused by name rather than with `E0599`.
+    fn check_btree_entry_method(
+        &mut self,
+        receiver: TExpr,
+        kind: &'static str,
+        key: Ty,
+        value: Ty,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        match (kind, name) {
+            // `or_insert` writes through the entry's own block and key and then
+            // re-probes, so it is answerable on the enum and on the payload alike;
+            // the two variant structs have no `or_insert` in rustc, which is
+            // E0599 there and a refusal naming the method here.
+            ("Entry", "or_insert") | ("BTreeEntry", "or_insert") => self.check_btree_entry_or_insert(receiver, key, value, name, args, span),
+            ("VacantEntry", "insert") => self.check_btree_vacant_insert(receiver, value, args, span),
+            // `into_mut`/`get` answer a slot read out of a `{ block, key }` pair,
+            // and that pair is not a borrow of the table: a `remove` between the
+            // `entry` and the read leaves the block without the key, and
+            // `busty_btree_get` answers NULL, which is a dereference of null
+            // rather than a diagnostic. rustc's E0499 refuses that program at
+            // checkout time because its entry *borrows* the map; this build's
+            // entry carries a copy of the block pointer, so the refusal has to
+            // be here, by name, until the entry can prove its slot.
+            ("OccupiedEntry", "into_mut") | ("OccupiedEntry", "get") => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a `btree_map::OccupiedEntry` method this build does not implement (`{name}`): the entry carries the table and the key rather than a borrow of the table, so a slot read through it after a `remove` would be a null dereference"),
+                );
+                Err(())
+            }
+            _ => {
+                refusal(self.diags, span, &format!("a `btree_map::{kind}` method this build does not implement (`{name}`)"));
+                Err(())
+            }
+        }
+    }
+
+    /// `entry.insert(v)` on a vacant entry: the value takes the key's place in
+    /// sorted order and the method answers the slot it now owns. The lowering is
+    /// `or_insert`'s — insert, then re-probe — because a vacant entry that wrote
+    /// earlier in the same statement would have moved the slot.
+    fn check_btree_vacant_insert(&mut self, receiver: TExpr, value: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 1 argument but {} were supplied", args.len()));
+            return Err(());
+        }
+        // `insert(self, value)` takes the entry by value, so the binding is
+        // consumed and a second `insert` on it is E0382 — the rule every
+        // by-value receiver here has.
+        match &receiver.kind {
+            TExprKind::Local(local) => self.move_out(*local, span)?,
+            TExprKind::Read { place } if !place.projections.is_empty() => {
+                refusal(self.diags, span, "an `insert` on a field (the entry would be copied out of a value that still owns it)");
+                return Err(());
+            }
+            _ => {}
+        }
+        let inserted = self.check_expr(&args[0], Some(value))?;
+        let inserted = self.coerce(span, value, inserted)?;
+        let ty = match self.representative(value) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: true },
+            other => match ElemTy::of(other) {
+                Some(elem) => Ty::PrimRef { elem, mutable: true },
+                None => {
+                    refusal(self.diags, span, &format!("an entry over a `{}` value", self.shown(other)));
+                    return Err(());
+                }
+            },
+        };
+        Ok(TExpr { ty, span, kind: TExprKind::BTreeOrInsert { entry: Box::new(receiver), value: Box::new(inserted) } })
     }
 
     /// `Vec::new()` and `Vec::with_capacity(n)`: the two ways a vector is made.
