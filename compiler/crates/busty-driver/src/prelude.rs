@@ -129,130 +129,6 @@ pub mod std {
         // because its body is this module's own.
         pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, MaybeUninit};
     }
-
-    /// `std::rc`: one allocation, a strong count, a weak count, and the value.
-    ///
-    /// The block is `{ value: T, strong: i64, weak: i64 }`, with the two counts
-    /// past the value at a multiple of eight so the value's address is the
-    /// block's. `Rc::new` writes one strong count and one weak count — the
-    /// implicit weak every strong handle owns, which is what keeps a `Weak`'s
-    /// block alive after the last `Rc` is gone — `downgrade` adds a weak count,
-    /// `upgrade` takes a strong one only while some strong handle is alive, and
-    /// dropping the last strong handle runs the value's own glue and then gives
-    /// up the implicit weak. The weak count reaching zero returns the block to
-    /// the allocator, which is the only thing `Weak`'s own drop can do.
-    ///
-    /// The counters are plain integers, not atomics: an `Rc` is not `Sync`, so
-    /// there is no second thread whose ordering they would have to answer.
-    ///
-    /// `Rc::get_mut`/`make_mut`/`try_unwrap` are **not here**, and that is a
-    /// front-end wall rather than a gap: each returns a reference to the type
-    /// parameter's value (`&mut T`, `T` out of a shared handle), and a function
-    /// returning a reference to a *type parameter* is refused by this build. A
-    /// program that needs one meets a name that is not declared rather than a
-    /// count that lies.
-    pub mod rc {
-        /// The shipped `Option`, imported under a name that is not the word
-        /// `Option`: a type position wants the enum's own identity here, and the
-        /// builtin reading of the bare name would make the signature and the
-        /// constructor two different types.
-        pub use crate::std::option::Option as UpgradeResult;
-
-        pub struct Rc<T> {
-            p: __ptr<T>,
-        }
-
-        impl<T> Rc<T> {
-            pub fn new(value: T) -> Self {
-                __busty_rc_new(value)
-            }
-
-            pub fn clone(this: &Rc<T>) -> Self {
-                __busty_rc_clone(this)
-            }
-
-            pub fn strong_count(this: &Rc<T>) -> usize {
-                __busty_rc_strong_count(this)
-            }
-
-            pub fn weak_count(this: &Rc<T>) -> usize {
-                __busty_rc_weak_count(this)
-            }
-
-            pub fn downgrade(this: &Rc<T>) -> Weak<T> {
-                __busty_rc_downgrade(this)
-            }
-
-            pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
-                __busty_rc_ptr_eq(a, b)
-            }
-        }
-
-        pub struct Weak<T> {
-            p: __ptr<T>,
-        }
-
-        impl<T> Weak<T> {
-            pub fn new() -> Self {
-                __busty_weak_new()
-            }
-
-            /// `Some` only while some strong handle is alive. The count and the
-            /// handle it authorizes are one backend instruction pair, and a
-            /// single thread cannot split them.
-            pub fn upgrade(&self) -> UpgradeResult<Rc<T>> {
-                __busty_weak_upgrade(self)
-            }
-
-            pub fn strong_count(&self) -> usize {
-                __busty_weak_strong_count(self)
-            }
-
-            pub fn weak_count(&self) -> usize {
-                __busty_weak_weak_count(self)
-            }
-        }
-
-        fn __busty_rc_new<T>(value: T) -> Rc<T> {
-            loop {}
-        }
-
-        fn __busty_rc_clone<T>(this: &Rc<T>) -> Rc<T> {
-            loop {}
-        }
-
-        fn __busty_rc_strong_count<T>(this: &Rc<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_rc_weak_count<T>(this: &Rc<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_rc_downgrade<T>(this: &Rc<T>) -> Weak<T> {
-            loop {}
-        }
-
-        fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
-            loop {}
-        }
-
-        fn __busty_weak_new<T>() -> Weak<T> {
-            loop {}
-        }
-
-        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Rc<T>> {
-            loop {}
-        }
-
-        fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
-            loop {}
-        }
-    }
     /// `std::hint`: rustc re-exports `core::hint`, which is where this build
     /// declares `unreachable_unchecked`.
     pub use crate::core::hint;
@@ -1071,6 +947,133 @@ pub mod std {
         pub use crate::__busty_alloc_crate::string::ToString;
     }
 
+"#),
+    // rc
+    ("rc", r#"
+
+    /// `std::rc`: one allocation, a strong count, a weak count, and the value.
+    ///
+    /// The block is `{ value: T, strong: i64, weak: i64 }`, with the two counts
+    /// past the value at a multiple of eight so the value's address is the
+    /// block's. `Rc::new` writes one strong count and one weak count — the
+    /// implicit weak every strong handle owns, which is what keeps a `Weak`'s
+    /// block alive after the last `Rc` is gone — `downgrade` adds a weak count,
+    /// `upgrade` takes a strong one only while some strong handle is alive, and
+    /// dropping the last strong handle runs the value's own glue and then gives
+    /// up the implicit weak. The weak count reaching zero returns the block to
+    /// the allocator, which is the only thing `Weak`'s own drop can do.
+    ///
+    /// The counters are plain integers, not atomics: an `Rc` is not `Sync`, so
+    /// there is no second thread whose ordering they would have to answer.
+    ///
+    /// `Rc::get_mut`/`make_mut`/`try_unwrap` are **not here**, and that is a
+    /// front-end wall rather than a gap: each returns a reference to the type
+    /// parameter's value (`&mut T`, `T` out of a shared handle), and a function
+    /// returning a reference to a *type parameter* is refused by this build. A
+    /// program that needs one meets a name that is not declared rather than a
+    /// count that lies.
+    pub mod rc {
+        /// The shipped `Option`, imported under a name that is not the word
+        /// `Option`: a type position wants the enum's own identity here, and the
+        /// builtin reading of the bare name would make the signature and the
+        /// constructor two different types.
+        pub use crate::std::option::Option as UpgradeResult;
+
+        pub struct Rc<T> {
+            p: __ptr<T>,
+        }
+
+        impl<T> Rc<T> {
+            pub fn new(value: T) -> Self {
+                __busty_rc_new(value)
+            }
+
+            pub fn clone(this: &Rc<T>) -> Self {
+                __busty_rc_clone(this)
+            }
+
+            pub fn strong_count(this: &Rc<T>) -> usize {
+                __busty_rc_strong_count(this)
+            }
+
+            pub fn weak_count(this: &Rc<T>) -> usize {
+                __busty_rc_weak_count(this)
+            }
+
+            pub fn downgrade(this: &Rc<T>) -> Weak<T> {
+                __busty_rc_downgrade(this)
+            }
+
+            pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
+                __busty_rc_ptr_eq(a, b)
+            }
+        }
+
+        pub struct Weak<T> {
+            p: __ptr<T>,
+        }
+
+        impl<T> Weak<T> {
+            pub fn new() -> Self {
+                __busty_weak_new()
+            }
+
+            /// `Some` only while some strong handle is alive. The count and the
+            /// handle it authorizes are one backend instruction pair, and a
+            /// single thread cannot split them.
+            pub fn upgrade(&self) -> UpgradeResult<Rc<T>> {
+                __busty_weak_upgrade(self)
+            }
+
+            pub fn strong_count(&self) -> usize {
+                __busty_weak_strong_count(self)
+            }
+
+            pub fn weak_count(&self) -> usize {
+                __busty_weak_weak_count(self)
+            }
+        }
+
+        fn __busty_rc_new<T>(value: T) -> Rc<T> {
+            loop {}
+        }
+
+        fn __busty_rc_clone<T>(this: &Rc<T>) -> Rc<T> {
+            loop {}
+        }
+
+        fn __busty_rc_strong_count<T>(this: &Rc<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_rc_weak_count<T>(this: &Rc<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_rc_downgrade<T>(this: &Rc<T>) -> Weak<T> {
+            loop {}
+        }
+
+        fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_weak_new<T>() -> Weak<T> {
+            loop {}
+        }
+
+        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Rc<T>> {
+            loop {}
+        }
+
+        fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
+            loop {}
+        }
+    }
 "#),
     // io
     ("io", r#"    pub mod io {
@@ -2459,7 +2462,7 @@ pub mod time {
 
 /// Every module a crate may reach without needing: the nine `std` modules this
 /// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 10] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time"];
+pub const DEMANDED: [&str; 11] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time", "rc"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -2575,6 +2578,18 @@ fn names_module(body: &str, module: &str) -> bool {
         let after = &body[at + module.len()..];
         before.ends_with("::") && after.starts_with("::")
     })
+}
+
+/// Whether the crate reaches `Rc` or `Weak` by any spelling. One scan answers for
+/// both halves of the `std::rc` surface: the `"rc"` fragment and the floor's
+/// `alloc::rc` re-export that names it, which must be spliced together or not at
+/// all — see `core_prelude`.
+pub fn names_rc(sources: &busty_span::SourceMap) -> bool {
+    let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for held in sources.iter().filter(|held| !held.name.starts_with('<')) {
+        collect_words(&held.src, &mut words);
+    }
+    words.contains("Rc") || words.contains("Weak")
 }
 
 /// Every identifier in one file's text, borrowed from it.
@@ -3003,6 +3018,20 @@ mod tests {
             splice_text(&mut text, demanded);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
+    }
+
+    /// `std::rc` is demand-only, and its two halves are one decision: the module
+    /// itself, and the floor's `alloc::rc` re-export that names it. A crate that
+    /// never writes `Rc` or `Weak` gets neither, and a crate that writes one gets
+    /// both — the second direction is the one that broke twice before this test.
+    #[test]
+    fn the_rc_surface_is_spliced_only_for_a_crate_that_names_it() {
+        let without = source(&[]);
+        assert!(!without.contains("fn __busty_weak_upgrade"), "`rc` was spliced for a crate that names nothing");
+        let with = source(&["rc"]);
+        assert!(with.contains("pub struct Rc<T>"), "`rc` is in the demand list but its text did not splice");
+        assert!(with.contains("pub struct Weak<T>"), "`rc` spliced without `Weak`");
+        assert!(with.len() > without.len());
     }
 
     /// A name in the demand list that no fragment answers would silently splice

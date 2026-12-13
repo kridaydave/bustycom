@@ -447,6 +447,11 @@ pub enum Intrinsic {
     /// that reads it does not either — the backend holds the operand's type, and
     /// it picks the leaf. Appended last so no existing id moves.
     WriteFloatSpec,
+    /// `busty_fmt_char_spec`: a `char` at a placeholder's flags, as its UTF-8
+    /// bytes through the string leaf — which is where rustc's own `Display for
+    /// char` lands, so a width pads around the scalar and a precision truncates
+    /// it. Appended last for the same reason as the two above.
+    WriteCharSpec,
 }
 
 impl Intrinsic {

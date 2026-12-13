@@ -42,6 +42,9 @@ import time
 
 SAMPLE_S = 0.002
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from harness.core.sampler import BLOCK_KB, image_pages, proc_stat_faults  # noqa: E402
 
 
 def _portable(path):
@@ -129,6 +132,7 @@ def sample_compile(argv, cwd, timeout):
         finally:
             os._exit(127)
     samples, threads, start, status = [], 0, time.perf_counter(), None
+    blocks_kb, blocks_at_peak = 0, {}
     while True:
         wpid, status, ru = os.wait4(pid, os.WNOHANG)
         if wpid == pid:
@@ -143,14 +147,31 @@ def sample_compile(argv, cwd, timeout):
         if regions and rollup:
             n = thread_count(pid)
             threads = max(threads, n or 0)
+            faults = proc_stat_faults(pid)
+            blocks = None
+            # A page count says how much of the image is resident; the windows say how
+            # many 64 kB blocks it landed in, which is the quantity a change moves. Only
+            # walked when the resident set has risen, since it costs a pagemap read.
+            if rollup["Rss"] > blocks_kb + BLOCK_KB - 1 or not blocks_at_peak:
+                blocks = image_pages(pid)
+                if blocks:
+                    blocks_kb = rollup["Rss"]
+                    blocks_at_peak = blocks
             samples.append({"t": round(time.perf_counter() - start, 4), "threads": n,
-                            "regions": regions, "rollup": rollup})
+                            "regions": regions, "rollup": rollup, "faults": faults,
+                            "image": blocks})
         if time.perf_counter() - start > timeout:
             os.kill(pid, 9)
         time.sleep(SAMPLE_S)
     wall = time.perf_counter() - start
     best = max(samples, key=lambda s: s["rollup"]["Rss"]) if samples else None
     return {"exit": os.waitstatus_to_exitcode(status) if status is not None else None,
+            "image": blocks_at_peak,
+            "peak_faults": (best or {}).get("faults") or {},
+            # `wait4`'s own count for the child: the kernel's faults for its whole life,
+            # including the pages it faulted after the peak sample was taken.
+            "exit_minflt": ru.ru_minflt if ru else None,
+            "exit_majflt": ru.ru_majflt if ru else None,
             "wall_ms": round(wall * 1000, 1), "samples": len(samples), "thread_peak": threads,
             # recorded, never used as a peak: see the module docstring
             "ru_maxrss_kb_unusable": ru.ru_maxrss if ru else None, "best": best}
@@ -238,6 +259,15 @@ def main():
                "peak_private_dirty_kb": best["rollup"].get("Private_Dirty") if best else None,
                "peak_anonymous_kb": best["rollup"].get("Anonymous") if best else None,
                "ru_maxrss_kb_unusable": rec["ru_maxrss_kb_unusable"],
+               # Beside the pages: the 64 kB windows of the compiler's own image that hold
+               # a resident page at the peak sample, and the kernel's fault count. Pages
+               # stay the primary number; these say what a text change can move.
+               "own_image": rec.get("image") or None,
+               "block_kb": BLOCK_KB,
+               "peak_minflt": (rec.get("peak_faults") or {}).get("minflt"),
+               "peak_majflt": (rec.get("peak_faults") or {}).get("majflt"),
+               "exit_minflt": rec.get("exit_minflt"),
+               "exit_majflt": rec.get("exit_majflt"),
                "buckets": compose(best) if best else {},
                "note": "peak_rss_kb is smaps_rollup.Rss of the child alone; ru_maxrss is "
                        "recorded and not used"}
@@ -254,10 +284,13 @@ def main():
     with open(out, "w") as f:
         json.dump(payload, f, indent=2)
     if args.text:
-        print("%s: peak %.1f MB RSS / %.1f MB PSS in %d samples, %s threads"
+        img = payload.get("own_image") or {}
+        print("%s: peak %.1f MB RSS / %.1f MB PSS in %d samples, %s threads, "
+              "own text %s blocks in %s pages, %s faults"
               % (label, (payload["peak_rss_kb"] or 0) / 1024.0,
                  (payload["peak_pss_kb"] or 0) / 1024.0, payload["samples"],
-                 payload["thread_peak"]))
+                 payload["thread_peak"], img.get("own_text_blocks", "-"),
+                 img.get("own_text_pages", "-"), payload.get("exit_minflt", "-")))
         for key, v in payload["buckets"].items():
             if v["rss_kb"] < 1024:
                 continue

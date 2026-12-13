@@ -53,6 +53,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::WriteStrSpec
         | Intrinsic::WriteBoolSpec
         | Intrinsic::WriteFloatSpec
+        | Intrinsic::WriteCharSpec
         | Intrinsic::WritePtr
         | Intrinsic::Exit => &[],
         // The C std runtime's entry points: declared where the caller declares
@@ -206,6 +207,7 @@ pub fn emit(
         | Intrinsic::WriteStrSpec
         | Intrinsic::WriteBoolSpec
         | Intrinsic::WriteFloatSpec
+        | Intrinsic::WriteCharSpec
         | Intrinsic::WritePtr
         | Intrinsic::Exit => Err(format!("{intrinsic:?}, which is a `core::fmt` leaf and not a kernel call")),
         Intrinsic::StrFromUtf8Unchecked => Err(format!("{intrinsic:?}, which MIR lowers to `MakeStr` and never calls")),

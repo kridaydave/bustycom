@@ -240,12 +240,20 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         # how much of all of it is shared-clean. A sum that does not say this is a
         # census without a timestamp.
         "process_rss_classes": hwm.classes or None,
+        # The same peak, counted the way a text change can move it: the 64 kB windows
+        # of the compiler's own image that hold at least one resident page, and the
+        # kernel's own fault count (entries into those windows). `own_text_pages` is an
+        # exact page count from the page tables, not the `Rss` line of a mapping walk.
+        "process_image": hwm.blocks or None,
+        "process_peak_faults": hwm.faults or None,
         "process_rss_samples": hwm.rss_samples,
         "hwm_samples": hwm.samples,
         "hwm_peak_at_s": hwm.peak_at_s if hwm.samples else None,
         # `wait4`'s figure. Its floor is the *parent's* resident set at fork
         # (`exec` does not reset it), recorded here so a row shows whose size the
         # number is: `/bin/true` from a 214 MB harness reads 210,492 kB.
+        "process_minflt": ru.ru_minflt if ru else None,
+        "process_majflt": ru.ru_majflt if ru else None,
         "maxrss_kb": maxrss,
         "maxrss_includes_parent_kb": parent_rss,
         # Sampled tree peaks; RSS double counts shared pages, PSS does not.

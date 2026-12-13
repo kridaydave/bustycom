@@ -116,6 +116,7 @@ impl Asm {
     }
     pub fn alu_rm(&mut self, op: u8, w: bool, reg: u32, m: Mem) { self.op_rm_b(&[], op, w, reg, m, Self::alu_byte_op(op)); }
     pub fn add_r64_r64(&mut self,d:u32,s:u32){self.alu_rr(0x01,true,d,s);}
+    pub fn and_r64_r64(&mut self,d:u32,s:u32){self.alu_rr(0x21,true,d,s);}
     pub fn sub_r64_r64(&mut self,d:u32,s:u32){self.alu_rr(0x29,true,d,s);}
     pub fn cmp_r64_r64(&mut self,a:u32,b_:u32){self.alu_rr(0x39,true,a,b_);}
     pub fn test_r64_r64(&mut self,a:u32,b_:u32){self.rex(true,(b_>>3)&1==1,false,(a>>3)&1==1);self.b(0x85);self.modrm_reg(b_,a);}

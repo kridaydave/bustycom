@@ -1818,7 +1818,10 @@ pub mod __busty_alloc_crate {
     }
 
     pub mod boxed {}
+"#;
 
+/// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
+const ALLOC_CRATE_RC: &str = r#"
     /// `alloc::rc`: the `Rc` and `Weak` the `std` splice declares, reached
     /// through the `alloc` crate a crate binds with `extern crate alloc;`. The
     /// two names are re-exports, not a second model: one `Rc` in this build, and
@@ -1829,6 +1832,28 @@ pub mod __busty_alloc_crate {
         pub use crate::std::rc::Weak;
     }
 
+"#;
+
+/// The floor text this crate is built with: the `alloc` crate's `rc` module is
+/// spliced only when the crate reaches `std::rc`.
+///
+/// An always-spliced floor may not name a demand-only module: `alloc::rc` is
+/// `pub use crate::std::rc::{Rc, Weak}`, and resolution walks that import
+/// whether or not a program wrote it — so the re-export and the module it
+/// reaches have to be decided together, by the same word scan that decides the
+/// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
+pub(crate) fn core_prelude(with_alloc_rc: bool) -> String {
+    let mut text = String::with_capacity(CORE_PRELUDE.len() + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 } + CORE_PRELUDE_TAIL.len());
+    text.push_str(CORE_PRELUDE);
+    if with_alloc_rc {
+        text.push_str(ALLOC_CRATE_RC);
+    }
+    text.push_str(CORE_PRELUDE_TAIL);
+    text
+}
+
+/// The rest of the floor, after the `rc` module.
+const CORE_PRELUDE_TAIL: &str = r#"
     /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
     /// is where this build declares it. heck's wrappers write through it.
     pub mod fmt {
@@ -2851,7 +2876,7 @@ impl Session {
                     // diagnostic object. It used to go out as a bare line of text,
                     // which is what a caller parsing this stream chokes on.
                     let summary = format!("aborting due to {} previous error(s)", self.diags.errors());
-                    let d = busty_diag::Diagnostic { level: busty_diag::Level::Error, code: None, labels: Vec::new(), message: summary.clone() };
+                    let d = busty_diag::Diagnostic { level: busty_diag::Level::Error, code: None, labels: Vec::new(), message: summary.clone(), notes: Vec::new() };
                     let rendered = format!("error: {summary}\n");
                     busty_diag::write_json_located(&mut out, &d, Some(&rendered), &|span| self.locate(span))?;
                 }
@@ -3071,7 +3096,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
     if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
-        if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
+        // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
+        // exactly when this crate reaches `std::rc` — the same word scan that keeps
+        // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
+        // module that was demanded away is an import no program wrote, and it fails
+        // resolution for every crate that never names `Rc`.
+        let floor = core_prelude(crate::prelude::names_rc(&s.sources));
+        if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
             // The prelude is this compiler's own source, not the crate's: the census
@@ -3080,7 +3111,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
-            let parsed_prelude = s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags);
+            let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -3109,7 +3140,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, CORE_PRELUDE);
+        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, &floor);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -3496,18 +3527,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     let mut drops_seen = resolution.layouts.len();
     let mut builtin_index: busty_codegen::ByDef<busty_store::BuiltinAdt> =
         resolution.builtin_adts().into_iter().map(|row| (row.def, row)).collect();
-    // Only the instantiations codegen can ask about: an ADT's (the `BTreeEntry`
-    // emitters read a key and a value type) and an intrinsic instance's
-    // (`size_of`/`align_of` read the type they were instantiated at). A function
-    // instantiation nothing reads the arguments of was ~3.7 MB of a
-    // `ByDef<Vec<Ty>>` at `tier:100k`: one allocation and one row per instance for
-    // a lookup no emitter makes.
-    let mut instance_args_index: busty_codegen::ByDef<Vec<Ty>> = resolution
-        .instances
-        .iter()
-        .filter(|row| instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()))
-        .map(|row| (row.def, row.args.to_vec()))
-        .collect();
+    // The emitters that read an instantiation's arguments (`BTreeEntry`'s key and
+    // value, `size_of`/`align_of`'s type) read them from `resolution.instances`
+    // itself, which already holds one row per instantiation: an index built beside
+    // it was a second `Box<[Ty]>` per ADT instance — 956 kB at `tier:100k` — and a
+    // per-item fold to keep it current, for a lookup that table answers.
     let mut drops_index: busty_codegen::ByDef<busty_store::DefId> = resolution
         .layouts
         .iter()
@@ -3796,20 +3820,18 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // identifier, and a Rust identifier's meaning is not a linker's business.
         // An instantiation is a def of its own, so its symbol is its own too.
         let prefix = symbol_prefix(inv);
-        // These three crate-wide tables used to be rebuilt from scratch for
-        // every item — `builtin_adts` walks every instantiation, `instance_args`
-        // clones every instance's arguments, and `drops` walks every layout —
-        // which is quadratic in the crate size and is where `tier:100k` spent
-        // its codegen wall time. They only grow as the item pass creates new
-        // instantiations, so they are folded in incrementally: `builtin` and
-        // `instance_args` gain the rows this body created (the same
-        // `rows_since` fold `intrinsics` already uses), and `drops` gains the
-        // layouts registered since the last item. The tables themselves are
-        // read-only inputs to codegen, so hoisting them changes no answer.
+        // These two crate-wide tables used to be rebuilt from scratch for
+        // every item — `builtin_adts` walks every instantiation and `drops`
+        // walks every layout — which is quadratic in the crate size and is where
+        // `tier:100k` spent its codegen wall time. They only grow as the item pass
+        // creates new instantiations, so they are folded in incrementally:
+        // `builtin` gains the rows this body created (the same `rows_since` fold
+        // `intrinsics` already uses), and `drops` gains the layouts registered
+        // since the last item. The tables themselves are read-only inputs to
+        // codegen, so hoisting them changes no answer. An instantiation's
+        // arguments need no fold at all: codegen reads the resolver's own
+        // instance table, which the pass appends to.
         for row in resolution.instances.rows_since(codegen_instances_seen) {
-            if instance_args_are_read(stored_def_kind(&s.store, row.def), intrinsics_index.get(row.template).is_some()) {
-                instance_args_index.push(row.def, row.args.to_vec());
-            }
             if let Some(kind) = builtin_kind_of_template(&resolution, row.template) {
                 let row_builtin = busty_store::BuiltinAdt { def: row.def, kind, args: row.args.to_vec() };
                 builtin_index.push(row.def, row_builtin);
@@ -3828,7 +3850,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             drops_index.push(def, method);
         }
         drops_seen = resolution.layouts.len();
-        let (builtin, instance_args, drops) = (&builtin_index, &instance_args_index, &drops_index);
+        let (builtin, drops) = (&builtin_index, &drops_index);
+        let instance_args = &resolution.instances;
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
             false => busty_codegen::item_symbol(&prefix, job.instance),
@@ -3929,7 +3952,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     intrinsics.shrink_to_fit();
     intrinsics_index.clear();
     builtin_index.clear();
-    instance_args_index.clear();
     drops_index.clear();
     externs_index.clear();
     // The item pass freed every body's tree as it went; returning those
@@ -4652,23 +4674,6 @@ fn symbol_prefix(inv: &Invocation) -> String {
         });
     }
     prefix
-}
-
-/// The kind the def row carries, and `OTHER` for a def the store does not hold.
-fn stored_def_kind(store: &Store, def: DefId) -> u8 {
-    store.defs.get(def as usize).map(|row| row.kind).unwrap_or(def_kind::OTHER)
-}
-
-/// Whether codegen can ever ask for one instantiation's type arguments.
-///
-/// Two emitters read them and no others: `core::mem`'s `size_of`/`align_of`, which
-/// answer from the type the call was instantiated at, and the `BTreeEntry`
-/// emitters, which read a key and a value type from an ADT instantiation. A
-/// function or method instantiation that is not one of those intrinsics has no
-/// reader, so its arguments are not kept: at `tier:100k` they were all but a few
-/// hundred of ~38,000 instance rows.
-fn instance_args_are_read(kind: u8, template_is_intrinsic: bool) -> bool {
-    template_is_intrinsic || !matches!(kind, def_kind::FN | def_kind::METHOD)
 }
 
 fn bodies_without_objects(
@@ -7529,11 +7534,10 @@ mod tests {
 
     /// `#[diagnostic::on_unimplemented(...)]` is the attribute serde_core writes on
     /// every trait it declares, and it is read here rather than refused: the text a
-    /// failed bound prints decides nothing about the program, and this build checks
-    /// trait-bound failure with its own text rather than the payload's, so the
-    /// message is carried and not applied — said out loud, since an accepted
-    /// attribute that is silently dropped is a weaker diagnostic and this build
-    /// does not do that in silence.
+    /// failed bound prints decides nothing about the program, so it is accepted
+    /// *and applied* — the failure site prints its message instead of the generic
+    /// sentence — and said out loud, since an attribute that changes a diagnostic
+    /// is a change a reader should be able to find in the output.
     ///
     /// What must NOT be accepted is an attribute this build cannot read: a member of
     /// the `diagnostic` namespace it has never heard of, a payload outside the
@@ -7573,7 +7577,7 @@ mod tests {
         assert_eq!(accepted.len(), 1, "{:?}", s.diags.items());
         assert_eq!(accepted[0].level, busty_diag::Level::Warning, "{}", accepted[0].message);
         assert!(accepted[0].message.contains("`Greet`"), "the first carrier is named: {}", accepted[0].message);
-        assert!(accepted[0].message.contains("read and not applied"), "{}", accepted[0].message);
+        assert!(accepted[0].message.contains("is applied"), "{}", accepted[0].message);
 
         for (source, phrase) in [
             ("#[diagnostic::frobnicate]\npub trait T { }\n", "the `diagnostic` namespace"),
@@ -7600,6 +7604,61 @@ mod tests {
                 first.message
             );
         }
+    }
+
+    /// The attribute's payload is what a *failed bound* prints, which is the half of
+    /// `#[diagnostic::on_unimplemented(...)]` serde_core asks for: its traits are
+    /// never implemented by a user's type by accident, and the message says what
+    /// the trait wanted rather than the compiler's generic sentence.
+    ///
+    /// What is pinned here is the substitution, not the code: the program is
+    /// `E0277` before and after (a trait bound is still a trait bound), and its
+    /// `message`, `label` and each `note` are the declaration's own text with
+    /// `{Self}` and a declared parameter filled. A payload whose placeholder names
+    /// nothing the instantiation has falls back to the generic sentence rather than
+    /// printing a brace.
+    #[test]
+    fn a_failed_bound_prints_the_traits_own_on_unimplemented_text() {
+        let source = concat!(
+            "#[diagnostic::on_unimplemented(\n",
+            "    message = \"`{Self}` cannot carry a `{K}`\",\n",
+            "    label = \"`{Self}` is not a carrier for `{K}`\",\n",
+            "    note = \"a `{{literal}}` brace survives, and `{Self}` is filled\",\n",
+            ")]\n",
+            "pub trait Carrier<K> { fn carry(&self) -> u8; }\n",
+            "pub struct Slot { pub n: u64 }\n",
+            "fn put<K, C: Carrier<K>>(c: C) -> u8 { c.carry() }\n",
+            "fn main() { println!(\"{}\", put::<u64, Slot>(Slot { n: 1 })); }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{:?}", s.diags.items());
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{:?}", s.diags.items());
+        assert_eq!(first.message, "`Slot` cannot carry a `u64`", "{:?}", s.diags.items());
+        assert_eq!(first.labels.first().map(|label| label.message.as_str()), Some("`Slot` is not a carrier for `u64`"));
+        assert_eq!(first.notes, vec!["a `{literal}` brace survives, and `Slot` is filled".to_owned()]);
+
+        // A trait with the attribute and a bound that holds prints nothing at all:
+        // the payload is text, and text decides no program.
+        let satisfied = concat!(
+            "#[diagnostic::on_unimplemented(message = \"`{Self}` cannot carry a `{K}`\")]\n",
+            "pub trait Carrier<K> { fn carry(&self) -> u8; }\n",
+            "pub struct Slot { pub n: u64 }\n",
+            "impl Carrier<u64> for Slot { fn carry(&self) -> u8 { 3 } }\n",
+            "fn put<K, C: Carrier<K>>(c: C) -> u8 { c.carry() }\n",
+            "fn main() { println!(\"{}\", put::<u64, Slot>(Slot { n: 1 })); }\n",
+        );
+        let path = write_crate(satisfied);
+        let inv = inv_for(&path, "");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert!(
+            s.diags.items().iter().all(|d| d.level == busty_diag::Level::Warning),
+            "the payload is text and prints nothing when the bound holds: {:?}",
+            s.diags.items()
+        );
     }
 
     /// A `#[cfg]` decides whether an item exists, so it is *evaluated* here — from

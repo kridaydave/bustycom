@@ -178,12 +178,15 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
-    /// The type arguments each instantiation was built with, by the instantiated
-    /// def. A crate intrinsic is emitted at its call site, so the size of a `T`
-    /// is not a number a signature can carry — `size_of::<[u8; 24]>` and
-    /// `size_of::<u8>` have the same shape — and the argument the instantiation
-    /// recorded is where the type is written down.
-    pub instance_args: &'a ByDef<Vec<Ty>>,
+    /// The instantiations the crate built, by the def each one became: the type
+    /// arguments a `size_of`/`align_of`/`BTreeEntry` emitter needs. A crate
+    /// intrinsic is emitted at its call site, so the size of a `T` is not a number
+    /// a signature can carry — `size_of::<[u8; 24]>` and `size_of::<u8>` have the
+    /// same shape — and the resolver's row for the instantiation is where the type
+    /// is written down. It is the resolver's own table rather than an index built
+    /// beside it: a second `ByDef<Vec<Ty>>` was one allocation per ADT instance to
+    /// restate arguments this table already holds.
+    pub instance_args: &'a busty_resolve::Instances,
 }
 
 impl<'a> CodegenItem<'a> {
@@ -193,7 +196,7 @@ impl<'a> CodegenItem<'a> {
 
     /// The type arguments an instantiation was built with, when the def is one.
     fn instance_types(&self, def: DefId) -> Option<&[Ty]> {
-        self.instance_args.get(def).map(|args| args.as_slice())
+        self.instance_args.get(def).map(|row| row.args.as_ref())
     }
 
     /// The intrinsic name a callee was declared with, when it is one.
@@ -898,9 +901,9 @@ fn empty_drops() -> &'static ByDef<DefId> {
     ONCE.get_or_init(ByDef::new)
 }
 
-fn empty_instance_args() -> &'static ByDef<Vec<Ty>> {
-    static ONCE: std::sync::OnceLock<ByDef<Vec<Ty>>> = std::sync::OnceLock::new();
-    ONCE.get_or_init(ByDef::new)
+fn empty_instance_args() -> &'static busty_resolve::Instances {
+    static ONCE: std::sync::OnceLock<busty_resolve::Instances> = std::sync::OnceLock::new();
+    ONCE.get_or_init(busty_resolve::Instances::new)
 }
 
 fn empty_layouts() -> &'static busty_resolve::Table<AdtLayout> {
@@ -1712,6 +1715,7 @@ impl LlvmBackend {
                     }
                     IntMethod::TrailingZeros => format!("declare i{bits} @llvm.cttz.i{bits}(i{bits}, i1)\n"),
                     IntMethod::LeadingZeros => format!("declare i{bits} @llvm.ctlz.i{bits}(i{bits}, i1)\n"),
+                    IntMethod::CountOnes => format!("declare i{bits} @llvm.ctpop.i{bits}(i{bits})\n"),
                     _ => continue,
                 };
                 if !intrinsics.contains(&declaration) {
@@ -3724,6 +3728,14 @@ impl LlvmBackend {
                                         ir.push_str(&format!(
                                             "  call void @busty_fmt_write_str_spec(ptr {f}, {} {s}, ptr {spec})\n",
                                             item.llvm(sty)
+                                        ));
+                                    }
+                                    Intrinsic::WriteCharSpec => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let spec = spec_record(&args[2..], 0, &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_char_spec(ptr {f}, i32 {value}, ptr {spec})\n"
                                         ));
                                     }
                                     Intrinsic::WriteBoolSpec => {
@@ -8623,14 +8635,22 @@ fn int_method(
             ir.push_str(&format!("  %{widened} = {op} {llvm_ty} %{guarded} to i32\n"));
             Ok(format!("%{widened}"))
         }
-        IntMethod::TrailingZeros | IntMethod::LeadingZeros => {
+        IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::CountOnes => {
+            // `count_ones` is a population count with no zero-undefined flag; the
+            // two zero counts take `i1 false` so a zero input is defined. All three
+            // answer a `u32` whatever the receiver's width is.
             let name = match op {
                 IntMethod::TrailingZeros => "cttz",
-                _ => "ctlz",
+                IntMethod::LeadingZeros => "ctlz",
+                _ => "ctpop",
             };
             let counted = temps.next();
+            let extra = match op {
+                IntMethod::CountOnes => "",
+                _ => ", i1 false",
+            };
             ir.push_str(&format!(
-                "  %{counted} = call {llvm_ty} @llvm.{name}.i{bits}({llvm_ty} {value}, i1 false)\n"
+                "  %{counted} = call {llvm_ty} @llvm.{name}.i{bits}({llvm_ty} {value}{extra})\n"
             ));
             // `trailing_zeros` is a `u32` whatever the receiver's width is.
             if bits == 32 {
@@ -9530,6 +9550,10 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("declare ptr @busty_fmt_bool_spec(i32, ptr, ptr)\n");
         out.push_str(FMT_WRITE_BOOL_SPEC);
     }
+    if has(Intrinsic::WriteCharSpec) {
+        out.push_str("declare ptr @busty_fmt_char_spec(i32, ptr, ptr)\n");
+        out.push_str(FMT_WRITE_CHAR_SPEC);
+    }
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
         // One `busty_spec` record for `{:?}` of a string: no width, no precision,
         // a space fill, radix ten and `debug` set, the rest zero. Twelve
@@ -10147,6 +10171,17 @@ entry:
   %len = extractvalue { ptr, i64 } %s, 1
   %outlen = alloca i64
   %text = call ptr @busty_fmt_str_spec(ptr %data, i64 %len, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_CHAR_SPEC: &str = r#"define internal void @busty_fmt_write_char_spec(ptr %f, i32 %c, ptr %spec) {
+entry:
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_char_spec(i32 %c, ptr %outlen, ptr %spec)
   %n = load i64, ptr %outlen
   call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
   call void @free(ptr %text)
