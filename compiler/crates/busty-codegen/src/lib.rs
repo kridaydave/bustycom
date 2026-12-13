@@ -244,7 +244,9 @@ impl<'a> CodegenItem<'a> {
             // pointers are opaque here, so every slice of every element is one
             // type.
             Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem.ty())),
-            Ty::Slice { .. } | Ty::Str => "{ ptr, i64 }".to_owned(),
+            // A boxed slice is the same pair with the allocation's address in
+            // place of the borrowed one: rustc's `Box<[T]>` is `(ptr, len)`.
+            Ty::Slice { .. } | Ty::Str | Ty::BoxSlice { .. } => "{ ptr, i64 }".to_owned(),
             // A `Vec` is three words — the buffer, the live length and the
             // capacity — and an `Option` is its tag beside its payload. Both are
             // written here rather than as a `%adtN`: they are built in, so no
@@ -386,6 +388,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::ClosureFnPtr(operand)
                     | Rvalue::Unary(_, operand)
                     | Rvalue::Heap(operand)
+                    | Rvalue::BoxSliceFrom(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
@@ -428,6 +431,8 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+                    Rvalue::StrJoin { sep, .. } => vec![sep],
+                    Rvalue::VecEq { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
@@ -575,6 +580,7 @@ impl<'a> CodegenItem<'a> {
             | Ty::Slice { elem, .. }
             | Ty::Vec { elem }
             | Ty::Option { elem }
+            | Ty::BoxSlice { elem }
             | Ty::OptRef { elem, .. }
             | Ty::PrimRef { elem, .. } => match elem.adt() {
                 Some(def) => Ty::Adt(def),
@@ -631,7 +637,9 @@ fn is_open(ty: Ty, pointees: &[Ty]) -> bool {
         | Ty::ConstParam(_) => true,
         // An array whose element the checker left open has no length-by-element
         // to emit: it would be an `[4 x i32]` the array's own type never named.
-        Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => elem.is_open(),
+        Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::BoxSlice { elem } => {
+            elem.is_open()
+        }
         // A `Box` or an address of an open pointee is a word pointing at a type
         // nothing replaced: the pointee is what has to be settled, not the word.
         Ty::Box(pointee) | Ty::Ptr(pointee) => pointees
@@ -1059,6 +1067,10 @@ fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> b
             .get(pointee as usize)
             .copied()
             .is_some_and(|pointee| release_can_panic(item, pointee, seen)),
+        // A boxed slice's block is one `free`; only an element whose own release
+        // could unwind makes the release of the block interruptible, and no
+        // construction in this build makes one.
+        Ty::BoxSlice { elem } => needs_glue(item, elem.ty()) && release_can_panic(item, elem.ty(), seen),
         Ty::Array { elem, len } => len > 0 && release_can_panic(item, elem.ty(), seen),
         Ty::Option { elem } => release_can_panic(item, elem.ty(), seen),
         Ty::Tuple(row) => item
@@ -1512,6 +1524,8 @@ impl LlvmBackend {
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         let mut uses_str_replace = false;
+        let mut uses_str_join = false;
+        let mut uses_vec_eq = false;
         // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
         // this module's, emitted below when a turn of a loop uses it.
         let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim(_)))));
@@ -1626,8 +1640,14 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
-                if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::StrJoin { .. }) {
+                    uses_str_join = true;
+                }
+                if matches!(rvalue, Rvalue::VecEq { .. }) {
+                    uses_vec_eq = true;
                 }
                 if matches!(rvalue, Rvalue::StrReplace { .. }) {
                     // `str::replace` reaches the emitter as this rvalue, not as
@@ -1948,7 +1968,7 @@ impl LlvmBackend {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
-                Statement::Assign(_, Rvalue::Heap(_)) | Statement::FreeBox(_) => true,
+                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_)) | Statement::FreeBox(_) => true,
                 _ => false,
             })
         });
@@ -2004,6 +2024,12 @@ impl LlvmBackend {
                 declares.push_str(declaration);
                 declares.push('\n');
             }
+        }
+        if uses_vec_eq {
+            declares.push_str("declare i32 @busty_vec_eq(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
+        }
+        if uses_str_join {
+            declares.push_str("declare ptr @busty_str_join(ptr noundef, i64 noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
         }
         if used_intrinsics.contains(&Intrinsic::StrReplace) || uses_str_replace {
             declares.push_str("declare ptr @busty_str_replace(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
@@ -2435,8 +2461,10 @@ impl LlvmBackend {
                     Statement::StoreIndex { base, index, value } => {
                         let (pointer, element_ty) = checked_element(item, base, index, &mut temps, &mut ir)?;
                         // The element the store overwrites is released first, as
-                        // an assignment to a local releases what it held.
-                        if needs_glue(item, element_ty) {
+                        // an assignment to a local releases what it held. An
+                        // element is released by the owner of the slot, so a
+                        // `String` the slot holds gives its buffer back here.
+                        if sequence_element_glue(item, element_ty) {
                             emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir, &mut glues)?;
                         }
                         let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
@@ -2685,6 +2713,43 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {} {value}, ptr %{allocation}\n", item.llvm(ty)));
                         ir.push_str(&format!("  store ptr %{allocation}, ptr %l{}\n", dest.0));
                     }
+                    // `Box::from(&[T])`: one block sized for the slice's elements,
+                    // a copy of their bytes into it, and the pair the box holds. An
+                    // empty slice is the pair a boxed slice of nothing has — a null
+                    // data word and a length of zero — with no block to free, which
+                    // is why the copy is guarded rather than sized zero.
+                    Rvalue::BoxSliceFrom(operand) => {
+                        let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::BoxSlice { elem } => elem,
+                            other => return Err(format!("a `Box` of a slice into a `{}`", other.name())),
+                        };
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = mul i64 %{len}, {}\n", elem_bytes(item, elem)));
+                        let filled = temps.label();
+                        let absent = temps.label();
+                        let done = temps.label();
+                        let none = temps.next();
+                        ir.push_str(&format!("  %{none} = icmp eq i64 %{bytes}, 0\n"));
+                        ir.push_str(&format!("  br i1 %{none}, label %{absent}, label %{filled}\n{filled}:\n"));
+                        let block = temps.next();
+                        ir.push_str(&format!("  %{block} = call ptr @malloc(i64 %{bytes})\n"));
+                        ir.push_str(&format!(
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{block}, ptr %{data}, i64 %{bytes}, i1 false)\n"
+                        ));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{block}, 0\n"));
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{len}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+                    }
                     // `value as dyn Trait`: the value's one word beside the
                     // address of its table. Nothing is allocated and nothing moves;
                     // only the second word is new.
@@ -2744,6 +2809,12 @@ impl LlvmBackend {
                     }
                     Rvalue::StrReplace { base, from, to } => {
                         emit_str_replace(item, *dest, base, from, to, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrJoin { base, sep, stride } => {
+                        emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::VecEq { left, right, stride, kind } => {
+                        emit_vec_eq(item, *dest, left, right, *stride, *kind, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrTrim(base) => {
                         emit_str_trim(item, *dest, base, &mut temps, &mut ir)?;
@@ -4886,6 +4957,30 @@ pub(crate) fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)
     }
 }
 
+/// The sub-word atomic family: `AtomicU8`/`I8`, `AtomicU16`/`I16` and
+/// `AtomicU32`/`I32`, whose five operations are the eight-byte family's at the
+/// width's own type and alignment. Returns the operation, the LLVM type and the
+/// alignment that width is allowed to assume, and `None` for every other name, so
+/// the match arm that reads it cannot swallow a name it does not lower.
+fn sub_word_atomic(name: &str) -> Option<(&'static str, &'static str, u64)> {
+    let (operation, width) = name.strip_prefix("__busty_atomic_")?.rsplit_once('_')?;
+    let (llvm, align) = match width {
+        "u8" | "i8" => ("i8", 1),
+        "u16" | "i16" => ("i16", 2),
+        "u32" | "i32" => ("i32", 4),
+        _ => return None,
+    };
+    let operation = match operation {
+        "load" => "load",
+        "store" => "store",
+        "add" => "add",
+        "sub" => "sub",
+        "compare_exchange" => "compare_exchange",
+        _ => return None,
+    };
+    Some((operation, llvm, align))
+}
+
 /// Whether the type a `size_of`/`align_of` instantiation names has no size *by
 /// its def* — the shipped `core::ffi::CStr`, or any `AdtLayout` the driver marks
 /// `no_size`. The type checker refuses these as `E0277`; this is the invariant
@@ -4952,6 +5047,42 @@ fn intrinsic_call(
             let third = temps.next();
             ir.push_str(&format!("  %{third} = insertvalue {adt_ty} %{second}, {{ ptr, i64, i64 }} {value}, {owned_at}\n"));
             store_result(ir, &adt_ty, &format!("%{third}"));
+        }
+        // The widths below eight bytes (`AtomicU8`/`I8`, `U16`/`I16`, `U32`/`I32`):
+        // the same five operations the eight-byte family lowers, at the width's own
+        // LLVM type and alignment. The alignment is not decoration — an `i32` atomic
+        // at `align 8` is text LLVM's verifier rejects, and rustc lays these types
+        // out at 1, 2 and 4 — and the width is the type's, not a machine word's, so
+        // a `load` of an `AtomicU16` moves two bytes.
+        other if sub_word_atomic(other).is_some() => {
+            let (operation, llvm, align) = sub_word_atomic(other).unwrap_or(("", "i8", 1));
+            let (pointer, _) = argument(0, temps, ir)?;
+            match operation {
+                "load" => {
+                    let value = temps.next();
+                    ir.push_str(&format!("  %{value} = load atomic {llvm}, ptr {pointer} seq_cst, align {align}\n"));
+                    store_result(ir, llvm, &format!("%{value}"));
+                }
+                "store" => {
+                    let (value, _) = argument(1, temps, ir)?;
+                    ir.push_str(&format!("  store atomic {llvm} {value}, ptr {pointer} seq_cst, align {align}\n"));
+                }
+                "add" | "sub" => {
+                    let (value, _) = argument(1, temps, ir)?;
+                    let previous = temps.next();
+                    ir.push_str(&format!("  %{previous} = atomicrmw {operation} ptr {pointer}, {llvm} {value} seq_cst\n"));
+                    store_result(ir, llvm, &format!("%{previous}"));
+                }
+                _ => {
+                    let (current, _) = argument(1, temps, ir)?;
+                    let (new, _) = argument(2, temps, ir)?;
+                    let pair = temps.next();
+                    let observed = temps.next();
+                    ir.push_str(&format!("  %{pair} = cmpxchg ptr {pointer}, {llvm} {current}, {llvm} {new} seq_cst seq_cst\n"));
+                    ir.push_str(&format!("  %{observed} = extractvalue {{ {llvm}, i1 }} %{pair}, 0\n"));
+                    store_result(ir, llvm, &format!("%{observed}"));
+                }
+            }
         }
         "__busty_atomic_load_usize" | "__busty_atomic_load_u64" | "__busty_atomic_load_isize" | "__busty_atomic_load_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
@@ -5660,16 +5791,21 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
+        // A boxed slice owns its block whatever its elements are: the release is a
+        // `free` of the data word, and an element that itself owns storage is a
+        // release this build has not written (and one nothing constructs).
+        Ty::BoxSlice { .. } => true,
         // An object that owns its value is released through the vtable's own drop
         // slot: the site does not know the concrete type, so the question "is there
         // anything to do" is answered by the table and not here.
         Ty::Dyn { owned: true, .. } => true,
-        // An array releases every element that owns something.
-        Ty::Array { elem, len } => len > 0 && needs_glue(item, elem.ty()),
+        // An array releases every element that owns something, and a `String`
+        // element owns the buffer its first word names.
+        Ty::Array { elem, len } => len > 0 && sequence_element_glue(item, elem.ty()),
         // An `Option` releases the payload its tag says it holds, so it owns what
         // the payload owns — inside a struct, a tuple or a variant, where the
         // payload has no binding of its own to be dropped at the end of.
-        Ty::Option { elem } => needs_glue(item, elem.ty()),
+        Ty::Option { elem } => sequence_element_glue(item, elem.ty()),
         // A vector always owns a buffer the allocator has to get back, whatever its
         // elements are; the live elements' own glue is asked for inside the
         // release, one element at a time.
@@ -5683,43 +5819,18 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if drop_method(item, def).is_some() {
                 return true;
             }
-            // A map owns the block its table lives in, so the end of the binding's
-            // scope releases it. A deque is the same case and the one that showed
-            // the cost of forgetting it: its only declared field is the pointer to
-            // the ring, so the layout walk below calls it inert and every ring
-            // leaks whole. Nothing a conformance gate looks at can see that; a
-            // valgrind run on one program can.
-            if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
-                return true;
-            }
-            if matches!(
-                item.builtin_kind(def),
-                Some(
-                    busty_store::BuiltinKind::BTreeMap
-                        | busty_store::BuiltinKind::BTreeSet
-                        | busty_store::BuiltinKind::VecDeque
-                )
-            ) {
-                return true;
-            }
-            // A list owns every node it holds, whatever they contain: the three
-            // words are the head and tail of a chain the allocator lent it.
-            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-                return true;
-            }
-            // A counted handle owns the block its count lives in, so the end of
-            // the binding's scope is where the count comes off.
-            if matches!(
-                item.builtin_kind(def),
-                Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
-            ) {
-                return true;
-            }
-            // A `Mutex` owns the cell its value lives in and whatever that value
-            // owns. Its one declared field is the cell's address, which the layout
-            // walk below reads as inert, so without this arm a locked value — its
-            // text, its buffer, the cell itself — leaks whole at every drop.
-            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+            // A builtin that owns storage of its own answers for every kind at once:
+            // `BuiltinKind::owns_storage` is the one place that says which those are,
+            // and it is exhaustive, so a new kind cannot be added without a decision.
+            //
+            // This used to be a list here — a map, a deque, a list, a counted handle
+            // — and a list is the defect: a deque whose ring nothing freed, a `Mutex`
+            // whose cell nothing freed and a `OnceLock` in the same state were each
+            // one kind this walk had not been told about. A kind's own field is a
+            // pointer, so the layout walk below reads it as inert and the value leaks
+            // whole; nothing a conformance gate looks at can see that, and a valgrind
+            // run on one program can.
+            if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
                 return true;
             }
             match item.layout(def) {
@@ -5734,12 +5845,21 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     }
 }
 
+/// Whether a *sequence element* of this type gives up something when the
+/// sequence does. A `String` is the one type whose own release is its owner's
+/// statement rather than a glue function, so `needs_glue` answers false for it —
+/// but a live element of a vector or an array has no statement of its own, and
+/// the release that walks the elements is the one that gives its buffer back.
+fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    matches!(ty, Ty::String) || needs_glue(item, ty)
+}
+
 /// Whether `emit_drop` calls `free` for this type itself rather than through
 /// another type's glue. A box is the only one: an array or a struct reaches its
 /// elements' glue through a call, and this language refuses an array whose element
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_))
+    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. })
 }
 
 /// The vtable rows this module's body builds, in the order it builds them and
@@ -5769,26 +5889,28 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
         return false;
     }
     seen.push(def);
-    // A counted handle frees its block from the glue itself, not from a field:
-    // `Rc`, `Weak` and `Arc` are the allocations this build owns, and their
-    // module must declare `free` even when its body never allocates.
-    if matches!(
-        item.builtin_kind(def),
-        Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
-    ) {
-        return true;
-    }
-    // A `Mutex` frees its cell from the glue itself and the value's glue runs in
-    // it: the pointer field is an address this module has to give back, so the
-    // module declares `free` even when its body never allocates.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+    // The kinds whose release calls `free` from the glue itself rather than from a
+    // field — a counted handle's block, a `Mutex`'s or a `OnceLock`'s cell — ask the
+    // register, so this module declares `free` for exactly them even when its body
+    // never allocates. Asking `builtin_release` rather than listing the kinds keeps
+    // this question and the release it is about from drifting apart.
+    if item
+        .builtin_kind(def)
+        .map(builtin_release)
+        .is_some_and(|release| {
+            matches!(
+                release,
+                BuiltinRelease::Cell | BuiltinRelease::CellIfSet | BuiltinRelease::Counted { .. }
+            )
+        })
+    {
         return true;
     }
     let Some(layout) = item.layout(def) else { return false };
     for variant in &layout.variants {
         for field in &variant.fields {
             let frees = match *field {
-                Ty::Box(_) => true,
+                Ty::Box(_) | Ty::BoxSlice { .. } => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
                 Ty::Vec { .. } => true,
                 _ => false,
@@ -5822,6 +5944,24 @@ pub(crate) fn emit_drop(
                 emit_drop(item, pointee, format!("%{loaded}"), temps, ir, glues)?;
             }
             ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+        }
+        // A boxed slice owns one block: the data word is what `free` takes, and
+        // the length is not an allocation. An element that owns storage of its own
+        // would need a release per element, which is a surface this build has not
+        // written — and one nothing constructs, because `Box::from(&[T])` copies a
+        // borrowed slice and refuses an element whose bytes are not its to copy.
+        Ty::BoxSlice { elem } => {
+            if needs_glue(item, elem.ty()) {
+                return Err(format!(
+                    "{CODEGEN_REFUSAL}a `Box` of a slice whose element owns storage (`Box<[{}]>`): this build frees the block but has no release for its elements",
+                    elem.name()
+                ));
+            }
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            ir.push_str(&format!("  call void @free(ptr %{data})\n"));
         }
         // An array and a tuple release their fields through a function of their
         // own, like a struct: a frame that inlined the release would have no
@@ -5863,7 +6003,7 @@ pub(crate) fn emit_drop(
         // whatever the slot happens to contain.
         Ty::Option { elem } => {
             let element = elem.ty();
-            if needs_glue(item, element) {
+            if sequence_element_glue(item, element) {
                 let shape = item.llvm(ty);
                 let tag_at = temps.next();
                 ir.push_str(&format!("  %{tag_at} = getelementptr inbounds {shape}, ptr {pointer}, i64 0, i32 0\n"));
@@ -5897,6 +6037,19 @@ pub(crate) fn emit_drop(
                 "  call void @{}(ptr noundef {pointer})\n",
                 glue_symbol(item.prefix, def)
             ));
+        }
+        // A `String` is a buffer and its length: the first word is the
+        // allocation, and the words are zeroed after it so a second release of
+        // this slot — the unwind walk over a value whose glue already ran —
+        // finds nothing rather than memory somebody else owns.
+        Ty::String => {
+            let (data_slot, len_slot, cap_slot) = vec_words_at(&pointer, temps, ir);
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
+            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            ir.push_str(&format!("  store ptr null, ptr {data_slot}\n"));
+            ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+            ir.push_str(&format!("  store i64 0, ptr {cap_slot}\n"));
         }
         _ => {}
     }
@@ -6344,6 +6497,61 @@ fn emit_field_release(
     Ok(())
 }
 
+/// Where a builtin's storage goes back when the value drops.
+///
+/// This is the only register of its kind in the compiler, and it is one exhaustive
+/// match over the kind on purpose. The two leaks it was written after — a `Mutex`
+/// and a `OnceLock`, each owning a block nothing reclaimed — were both kinds that
+/// existed in `busty-store`, both had a codegen arm for their constructor, and
+/// neither appeared here, because "here" was a chain of `if`s that answered false
+/// for everything it had not been told about. A chain of `if`s cannot be complete
+/// by construction; a match can, and a new `BuiltinKind` now fails this build
+/// until its author says which arm it takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BuiltinRelease {
+    /// The kind owns no storage of its own. Whatever its *fields* own is still
+    /// released: the layout walk below is what runs them, which is why an `Option`
+    /// of a `String` needs no arm here and a `Mutex` of an `i64` does.
+    Nothing,
+    /// A table `busty_map_free` takes from the value's one word.
+    Map,
+    /// A sorted table `busty_btree_free` takes from the value's one word.
+    BTree,
+    /// A chain of nodes the list's own glue walks.
+    List,
+    /// A ring `busty_deque_free` takes from the value's one word.
+    Deque,
+    /// A counted block: the count comes off, and the block goes back at zero.
+    Counted { arc: bool },
+    /// One block holding the value at offset 0, freed after the value's glue.
+    Cell,
+    /// The same block, allocated on the first write rather than at construction, so
+    /// a value that was never written holds null and there is nothing to release.
+    CellIfSet,
+}
+
+fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
+    use busty_store::BuiltinKind;
+    match kind {
+        BuiltinKind::Ordering
+        | BuiltinKind::MutexGuard
+        | BuiltinKind::PoisonError
+        | BuiltinKind::Result
+        | BuiltinKind::Option
+        | BuiltinKind::MapEntry => BuiltinRelease::Nothing,
+        BuiltinKind::HashMap => BuiltinRelease::Map,
+        BuiltinKind::BTreeMap | BuiltinKind::BTreeSet => BuiltinRelease::BTree,
+        BuiltinKind::LinkedList => BuiltinRelease::List,
+        BuiltinKind::VecDeque => BuiltinRelease::Deque,
+        BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
+        BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
+        BuiltinKind::Mutex => BuiltinRelease::Cell,
+        // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
+        // allocates nothing, so the release must ask before it frees.
+        BuiltinKind::OnceLock => BuiltinRelease::CellIfSet,
+    }
+}
+
 /// The body of one type's own glue: the type's `Drop::drop` first, then its
 /// fields, or the live variant's payload for an enum. Every nested owner is
 /// released through `emit_drop`, which calls into another type's glue function.
@@ -6379,78 +6587,110 @@ fn emit_adt_glue(
     }
     // A map's glue frees the table: the block is the struct's one word, and the
     // runtime takes it from there.
-    if item.builtin_row(def).is_some_and(|row| row.kind == busty_store::BuiltinKind::HashMap) {
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
-    }
-    if matches!(item.builtin_kind(def), Some(busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::BTreeSet)) {
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        // The table gives back the key buffers it owns before its own blocks go:
-        // ownership was decided where the table was created, so the glue needs
-        // no per-key loop and no knowledge of the key's shape.
-        let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
-        ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
-    }
-    // A list's glue frees its nodes, and only its nodes: the three words are the
-    // program's own value, and `clear` empties them.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-        list::emit_glue(item, def, pointer, temps, ir, glues)?;
-    }
-    // A deque's glue gives the ring back. The elements are bytes the ring owns,
-    // and the checker admits only elements that own nothing, so the block is the
-    // whole of what goes.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::VecDeque) {
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        ir.push_str(&format!("  call void @busty_deque_free(ptr noundef %{block})\n"));
-    }
-    // An `Rc` and a `Weak` are one counted handle: the block they name is the
-    // allocation, and the count that comes off here is the handle's.
-    if let Some(kind @ (busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)) = item.builtin_kind(def) {
-        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        emit_refcount_release(item, kind, value_ty, pointer, temps, ir, glues, plan)?;
-        return Ok(());
-    }
-    // An `Arc` is one counted handle: the block it names is the allocation, and
-    // the count that comes off here is the handle's.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
-        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        emit_arc_release(item, value_ty, pointer, temps, ir, glues, plan)?;
-        return Ok(());
-    }
-    // A `Mutex` is one pointer to a cell `Mutex::new` allocated and the value it
-    // put in it. The pointer is inert to the field walk below, which is the whole
-    // of the leak: the cell and everything the value owns outlive the program that
-    // dropped it. The value's own glue runs at the cell's address first, then the
-    // cell goes back — the order and the shape a `Box` release already takes, so a
-    // panicking destructor still leaves the cell to the caller.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
-        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-        let block = temps.next();
-        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
-        // A `String` payload is a buffer and nothing else, so its release is one
-        // `free` of the word the cell starts with — the same arm the counted
-        // handle's release carries, and the same reason: there is no binding to
-        // free it at and the cell itself holds no glue of its own.
-        if matches!(value_ty, Ty::String) {
-            let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
-            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-        } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
-            emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+    let builtin = item.builtin_kind(def);
+    match builtin.map(builtin_release).unwrap_or(BuiltinRelease::Nothing) {
+        BuiltinRelease::Nothing => {}
+        BuiltinRelease::Map => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
         }
-        ir.push_str(&format!("  call void @free(ptr %{block})\n"));
-        // The cell's word is emptied once the block is gone, so a second release of
-        // this slot frees a null — the same empty handle a guard-less lock has —
-        // rather than a block somebody else now owns. The address is taken as a
-        // byte cursor: what is cleared is this one word, not the header the value
-        // used to sit in.
-        let cell = temps.next();
-        ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
-        ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
-        return Ok(());
+        BuiltinRelease::BTree => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            // The table gives back the key buffers it owns before its own blocks go:
+            // ownership was decided where the table was created, so the glue needs
+            // no per-key loop and no knowledge of the key's shape.
+            let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
+            let _ = key_ty;
+            ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+        }
+        // A list's glue frees its nodes, and only its nodes: the three words are the
+        // program's own value, and `clear` empties them.
+        BuiltinRelease::List => list::emit_glue(item, def, pointer, temps, ir, glues)?,
+        // A deque's glue gives the ring back. The elements are bytes the ring owns,
+        // and the checker admits only elements that own nothing, so the block is the
+        // whole of what goes.
+        BuiltinRelease::Deque => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            ir.push_str(&format!("  call void @busty_deque_free(ptr noundef %{block})\n"));
+        }
+        // An `Rc` and a `Weak` are one counted handle: the block they name is the
+        // allocation, and the count that comes off here is the handle's.
+        BuiltinRelease::Counted { arc: false } => {
+            let kind = builtin.ok_or("a counted handle with no kind")?;
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            emit_refcount_release(item, kind, value_ty, pointer, temps, ir, glues, plan)?;
+            return Ok(());
+        }
+        // An `Arc` is one counted handle: the block it names is the allocation, and
+        // the count that comes off here is the handle's.
+        BuiltinRelease::Counted { arc: true } => {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            emit_arc_release(item, value_ty, pointer, temps, ir, glues, plan)?;
+            return Ok(());
+        }
+        // A `Mutex` is one pointer to a cell `Mutex::new` allocated and the value it
+        // put in it. The pointer is inert to the field walk below, which is the whole
+        // of the leak: the cell and everything the value owns outlive the program that
+        // dropped it. The value's own glue runs at the cell's address first, then the
+        // cell goes back — the order and the shape a `Box` release already takes, so a
+        // panicking destructor still leaves the cell to the caller.
+        BuiltinRelease::Cell => {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            // A `String` payload is a buffer and nothing else, so its release is one
+            // `free` of the word the cell starts with — the same arm the counted
+            // handle's release carries, and the same reason: there is no binding to
+            // free it at and the cell itself holds no glue of its own.
+            if matches!(value_ty, Ty::String) {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+                ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+                emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+            }
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            // The cell's word is emptied once the block is gone, so a second release
+            // of this slot frees a null — the same empty handle a guard-less lock has
+            // — rather than a block somebody else now owns. The address is taken as a
+            // byte cursor: what is cleared is this one word, not the header the value
+            // used to sit in.
+            let cell = temps.next();
+            ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
+            return Ok(());
+        }
+        // A `OnceLock`'s cell is allocated by the first `set` and not by `new`, so
+        // a value nobody wrote holds null and the release has to ask. Everything
+        // past the read is the `Cell` arm above: the value's glue at the cell, then
+        // the cell back, then the word cleared — which is also what makes the
+        // release idempotent for a slot that ran twice.
+        BuiltinRelease::CellIfSet => {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            let absent = temps.next();
+            let held = temps.label();
+            let done = temps.label();
+            ir.push_str(&format!("  %{absent} = icmp eq ptr %{block}, null\n"));
+            ir.push_str(&format!("  br i1 %{absent}, label %{done}, label %{held}\n{held}:\n"));
+            if matches!(value_ty, Ty::String) {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+                ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+                emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+            }
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            let cell = temps.next();
+            ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+            return Ok(());
+        }
     }
     if layout.is_zst() {
         return Ok(());
@@ -6775,6 +7015,22 @@ fn sequence_parts(
             ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem))
         }
+        // A boxed slice is the same two words again, with the block's address in
+        // the first: `boxed.len()`, `boxed[i]` and a subslice of it read them
+        // exactly as a slice's fat pointer is read.
+        Ty::BoxSlice { elem } => {
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            let length_slot = temps.next();
+            ir.push_str(&format!(
+                "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
+            ));
+            let length = temps.next();
+            ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
+            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+        }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
         // shapes over a third source of the two words.
@@ -6785,6 +7041,15 @@ fn sequence_parts(
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+        }
+        // A place that is itself an address — `&v[i]`, `for x in &v`, a method
+        // receiver taken of an element — names its bytes one step away: the
+        // pointee's own shape is what a length or an index reads.
+        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => {
+            let mut pointee = Place { local: place.local, projections: place.projections.clone() };
+            pointee.projections.push(Projection::Deref);
+            let _ = elem;
+            sequence_parts(item, &pointee, temps, ir)
         }
         // A `String` is a buffer and a length exactly as a `u8` vector is.
         Ty::String => {
@@ -6900,7 +7165,7 @@ fn emit_vec_element_drops(
     ir: &mut String,
     glues: &mut Glues,
 ) -> Result<(), String> {
-    if !needs_glue(item, elem_ty) {
+    if !sequence_element_glue(item, elem_ty) {
         return Ok(());
     }
     let (data_slot, len_slot, _) = vec_words_at(pointer, temps, ir);
@@ -6960,7 +7225,7 @@ fn emit_array_element_drops(
     ir: &mut String,
     glues: &mut Glues,
 ) -> Result<(), String> {
-    if !needs_glue(item, elem_ty) || len == 0 {
+    if !sequence_element_glue(item, elem_ty) || len == 0 {
         return Ok(());
     }
     // A frame that reaches here with no cursor of its own starts at the first
@@ -7177,6 +7442,19 @@ fn emit_vec_extend(
     ir.push_str(&format!("  store i64 %{nidx}, ptr %{idx_slot}\n"));
     ir.push_str(&format!("  br label %{head}\n"));
     ir.push_str(&format!("{done}:\n"));
+    // Each element the loop copied into `v` is now `v`'s, so the sequence they
+    // came from gives up its words: its release runs over an empty vector rather
+    // than freeing the buffers the copy's new owner still holds.
+    if sequence_element_glue(item, elem_ty) {
+        let pointer = place_address(item, other, temps, ir)?.0;
+        let (data_slot, len_slot, cap_slot) = vec_words_at(&pointer, temps, ir);
+        let data = temps.next();
+        ir.push_str(&format!("  %{data} = load ptr, ptr {data_slot}\n"));
+        ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+        ir.push_str(&format!("  store ptr null, ptr {data_slot}\n"));
+        ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+        ir.push_str(&format!("  store i64 0, ptr {cap_slot}\n"));
+    }
     let _ = base_ptr;
     Ok(())
 }
@@ -7305,6 +7583,69 @@ fn emit_str_replace(
     let buffer = temps.next();
     ir.push_str(&format!(
         "  %{buffer} = call ptr @busty_str_replace(ptr noundef {text_data}, i64 {text_len}, ptr noundef {from_data}, i64 {from_len}, ptr noundef {to_data}, i64 {to_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
+    let cap = temps.next();
+    ir.push_str(&format!("  %{cap} = load i64, ptr %{cap_slot}\n"));
+    let whole = temps.next();
+    ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"));
+    let with_len = temps.next();
+    ir.push_str(&format!("  %{with_len} = insertvalue {{ ptr, i64, i64 }} %{whole}, i64 %{len}, 1\n"));
+    let with_cap = temps.next();
+    ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
+    ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `a == b` over two sequences of one element type: the runtime compares the
+/// lengths and then the elements by their kind, which is what rustc's derived
+/// `PartialEq for Vec<T>` does.
+fn emit_vec_eq(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    left: &Place,
+    right: &Place,
+    stride: u64,
+    kind: u8,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (a, a_len, _) = sequence_parts(item, left, temps, ir)?;
+    let (b, b_len, _) = sequence_parts(item, right, temps, ir)?;
+    let equal = temps.next();
+    ir.push_str(&format!(
+        "  %{equal} = call i32 @busty_vec_eq(ptr noundef {a}, i64 {a_len}, ptr noundef {b}, i64 {b_len}, i64 {stride}, i64 {kind})\n"
+    ));
+    let answer = temps.next();
+    ir.push_str(&format!("  %{answer} = icmp ne i32 %{equal}, 0\n"));
+    ir.push_str(&format!("  store i1 %{answer}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `v.join(sep)` over text elements: the runtime reads each element's own bytes
+/// — the stride and the count come from the sequence — and answers a fresh
+/// `String`'s buffer, length and capacity. Nothing in the sequence is copied or
+/// released here, and the answer owns only its own buffer.
+fn emit_str_join(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Place,
+    sep: &Operand,
+    stride: u64,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (items, count, _) = sequence_parts(item, base, temps, ir)?;
+    let (sep_data, sep_len, sep_ty) = sequence_parts_of_value(item, sep, temps, ir)?;
+    if !matches!(sep_ty, Ty::Str) {
+        return Err(format!("`join` separator `{}`", sep_ty.name()));
+    }
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_join(ptr noundef {items}, i64 {count}, i64 {stride}, ptr noundef {sep_data}, i64 {sep_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
     ));
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
@@ -8012,6 +8353,14 @@ fn place_address(
     for projection in &place.projections {
         match projection {
             Projection::Deref => {
+                // A boxed slice: the pair *is* the pointee — the data word and the
+                // length sit where the box sits, exactly as a `&[T]`'s two words sit
+                // in a slice — so the deref is a retype and moves no byte. Every
+                // reader below reads it as the slice the box owns.
+                if let Ty::BoxSlice { elem } = ty {
+                    ty = Ty::Slice { elem, mutable: false };
+                    continue;
+                }
                 // A box: the local holds the allocation's address, and the value
                 // lives there.
                 if let Ty::Box(id) = ty {
@@ -11352,5 +11701,46 @@ mod tests {
     fn a_float_is_written_as_its_bit_pattern() {
         assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F64)), "1.50000000000000000e0");
         assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F32)), "0x3FF8000000000000");
+    }
+}
+
+#[cfg(test)]
+mod builtin_release_tests {
+    use super::*;
+    use busty_store::BuiltinKind;
+
+    /// Kinds whose `owns_storage` and release register disagree today, each with the
+    /// unit that closes the gap.
+    ///
+    /// The list can only shrink: an entry whose two answers have agreed — because the
+    /// release landed — fails the test until it is removed, which is the floor's
+    /// `refused_exempt` rule applied to a register.
+    const KNOWN_UNRELEASED: &[(BuiltinKind, &str)] = &[];
+
+    /// Every kind that owns storage names the arm that gives it back, and every kind
+    /// that does not answers `Nothing`. The two answers are written in two crates —
+    /// `busty-store`'s `owns_storage` and this file's register — so a kind added to
+    /// one and forgotten in the other is a test failure that names it, and a kind
+    /// added to neither is a build failure in both.
+    #[test]
+    fn every_builtin_kind_says_where_its_storage_goes() {
+        for &kind in BuiltinKind::ALL {
+            let owns = kind.owns_storage();
+            let release = builtin_release(kind);
+            let released = release != BuiltinRelease::Nothing;
+            let exemption = KNOWN_UNRELEASED.iter().find(|(known, _)| *known == kind);
+            match (owns == released, exemption) {
+                (false, None) => panic!(
+                    "{kind:?} owns storage ({owns}) and its release is {release:?}: a kind that allocates a \
+                     block must name the arm that gives it back, and a kind that does not must answer \
+                     `Nothing` with a comment saying why"
+                ),
+                (true, Some((_, why))) => panic!(
+                    "{kind:?} is exempted but `owns_storage` and the register now agree ({owns}, {release:?}); \
+                     remove the entry: {why}"
+                ),
+                _ => {}
+            }
+        }
     }
 }

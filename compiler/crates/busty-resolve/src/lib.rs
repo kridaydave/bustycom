@@ -1146,14 +1146,22 @@ pub struct ExternImage {
     /// The public items the image could not carry, with the shape that withheld
     /// them, by the path *inside* that dependency (`inner::Holder`, `Named`).
     pub withheld: Vec<(String, busty_meta::MetaShape)>,
-    /// The `#[macro_export]` names the dependency put at its crate root.
-    pub macros: Vec<String>,
+    /// The `#[macro_export]` macros the dependency put at its crate root, by name,
+    /// with whether the image carried the arms. A name the image carries arms for
+    /// is one a `use` binds; a name it carries without arms is one a `use` is
+    /// refused by, with the reason.
+    pub macros: Vec<(String, bool)>,
 }
 
 impl ExternImage {
     /// The shape that kept `path` (a path inside the dependency) out of its image.
     pub fn withheld(&self, path: &str) -> Option<busty_meta::MetaShape> {
         self.withheld.iter().find(|(item, _)| item == path).map(|(_, shape)| *shape)
+    }
+
+    /// Whether the dependency exports a macro `name` whose arms the image carried.
+    pub fn macro_with_arms(&self, name: &str) -> bool {
+        self.macros.iter().any(|(exported, arms)| exported == name && *arms)
     }
 }
 
@@ -1528,6 +1536,22 @@ impl Resolution {
         }
     }
 
+    /// The module a crate name roots: an `--extern` crate this build read an image
+    /// for, or one of the crates it ships. A module of the crate's own that happens
+    /// to share the name is not a crate and never answers one — a `::name` path
+    /// names the crate or nothing, which is what makes `$crate` in an imported
+    /// macro unambiguous.
+    fn crate_root_named(&self, store: &Store, name: &str) -> Option<ModuleId> {
+        if matches!(name, "crate" | "self" | "super" | "") {
+            return None;
+        }
+        if let Some(root) = self.floor_root(name) {
+            return Some(root);
+        }
+        let root = self.child(store, CRATE_ROOT, name)?.module;
+        self.extern_images.iter().any(|image| image.root == root).then_some(root)
+    }
+
     /// Why a name inside a dependency's image is not one this crate can spell,
     /// when the image says the dependency *does* export it: the shape that
     /// withheld it, or the macro it is. `None` when the dependency does not export
@@ -1546,15 +1570,23 @@ impl Resolution {
             ));
         }
         // `#[macro_export]` puts a macro at the dependency's crate root and nowhere
-        // else: a path naming one is a macro, and a macro's tokens are not an item
-        // any image carries.
-        if at_root && image.macros.iter().any(|mac| mac == last) {
+        // else: a path naming one is a macro, and a macro's *name* is not an item
+        // this crate can reach with an item path. An image that carried the arms is
+        // answered by the import rule in `resolve_import` and never reaches here; a
+        // name it recorded without them is refused by that shape.
+        if at_root && image.macros.iter().any(|(exported, arms)| exported == last && !*arms) {
             return Some(format!(
-                "`{last}` is a macro `{}` exports, and this build's metadata image carries no macros: a macro's tokens are not an item, so a dependent cannot invoke one",
+                "`{last}` is a macro `{}` exports, and this build's metadata image carries no arms for it: a macro a dependent cannot invoke",
                 image.krate
             ));
         }
         None
+    }
+
+    /// Whether `last` is a `#[macro_export]` macro of the dependency `module` roots
+    /// whose arms its image carried — the one shape a `use` of a macro binds.
+    pub fn extern_macro_with_arms(&self, module: ModuleId, last: &str) -> bool {
+        self.extern_image_of(module).is_some_and(|(image, inside)| inside.is_empty() && image.macro_with_arms(last))
     }
 
     /// The trait a method call could be answered by when the trait is one a
@@ -1841,6 +1873,7 @@ impl Resolution {
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_name(elem.ty())),
             Ty::Vec { elem } => format!("Vec<{}>", self.ty_name(elem.ty())),
             Ty::Option { elem } => format!("Option<{}>", self.ty_name(elem.ty())),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_name(elem.ty())),
             // An instantiation is named by its template and its arguments —
             // `MaybeUninit<u8>`, not `{struct}` — because the type is the whole of
             // what a diagnostic like `field `bytes` has type `[MaybeUninit<u8>; 40]`
@@ -1923,35 +1956,41 @@ impl Resolution {
             return Ok((from, 0));
         }
         // A leading `::` is carried as its own first segment, so every position —
-        // a type, an expression, a pattern — answers it the same way: it names an
-        // external crate, and this build loads no crate but its own.
+        // a type, an expression, a pattern — answers it the same way: it names a
+        // crate, and it is the *crate*, not a module of the caller's that happens to
+        // share the name. That distinction is why `$crate` in a macro re-read from
+        // another crate's metadata is written `::dep` rather than `dep`: a module
+        // called `dep` at the call site must not answer it.
         if segments[0] == "::" {
-            return Err(PathError {
-                code: Code::RESOLVE_FAILED,
-                message: format!(
-                    "a path starting with `::` names a crate, and `{}` is not one this build can name",
-                    segments.get(1).cloned().unwrap_or_default()
-                ),
-            });
+            let named = segments.get(1).cloned().unwrap_or_default();
+            return match self.crate_root_named(store, &named) {
+                Some(root) => Ok((root, 2)),
+                None => Err(PathError {
+                    code: Code::RESOLVE_FAILED,
+                    message: format!("a path starting with `::` names a crate, and `{named}` is not one this build can name"),
+                }),
+            };
         }
         if leading {
-            // `::name` is an external crate's name and nothing else, and this
-            // build loads no crate but its own. The keywords are not crate names:
-            // rustc refuses a global path that starts with one, and it is a
-            // resolve failure rather than an unresolved import.
+            // `::name` is a crate's name and nothing else. The keywords are not
+            // crate names: rustc refuses a global path that starts with one, and it
+            // is a resolve failure rather than an unresolved import.
             if matches!(segments[0].as_str(), "crate" | "self" | "super") {
                 return Err(PathError {
                     code: Code::RESOLVE_FAILED,
                     message: format!("global paths cannot start with `{}`", segments[0]),
                 });
             }
-            return Err(PathError {
-                code: Code::RESOLVE_FAILED,
-                message: format!(
-                    "a path starting with `::` names a crate, and `{}` is not one this build can name",
-                    segments[0]
-                ),
-            });
+            return match self.crate_root_named(store, &segments[0]) {
+                Some(root) => Ok((root, 1)),
+                None => Err(PathError {
+                    code: Code::RESOLVE_FAILED,
+                    message: format!(
+                        "a path starting with `::` names a crate, and `{}` is not one this build can name",
+                        segments[0]
+                    ),
+                }),
+            };
         }
         let mut module = from;
         let mut consumed = 0;
@@ -2771,11 +2810,15 @@ impl Resolution {
                     // that can say what the element is. Answering an open element
                     // with the bare parameter instead leaves a `&{type parameter}`
                     // that nothing downstream recognises as a reference at all.
-                    Some(elem) => Ty::PrimRef { elem, mutable },
-                    // `&T` at `T = Vec<u8>`: a reference to a container this build
-                    // names but which has no reference variant of its own, which is
-                    // exactly the `RefTo` row a written `&Vec<u8>` resolves to.
-                    None if reference_pointee(other) => {
+                    // A `String` is a three-word value, not a scalar the borrow
+                    // points at word by word: `&T` at `T = String` is the `RefTo`
+                    // row below, the same one a written `&String` resolves to.
+                    Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+                    // `&T` at `T = Vec<u8>` or `T = String`: a reference to a
+                    // container this build names but which has no reference variant
+                    // of its own, which is exactly the `RefTo` row a written
+                    // `&Vec<u8>` resolves to.
+                    _ if reference_pointee(other) => {
                         Ty::RefTo { pointee: store.intern_pointee(other), mutable }
                     }
                     // A `&T` at a `T` no reference here can name (a `str`, a
@@ -3166,27 +3209,44 @@ impl Resolution {
         })
     }
 
+    /// How many impls of `trait_def` this crate has for `ty`.
+    ///
+    /// One is a choice the receiver alone settles. More than one is the question an
+    /// operator's *right* operand answers — `impl Add<u8> for M` beside
+    /// `impl Add<i64> for M` — and a caller that must read the operand before it
+    /// can pick has to know whether the pick is a question at all.
+    pub fn impl_count(&self, ty: Ty, trait_def: DefId) -> usize {
+        let ty = ty_matched(self, ty);
+        self.impls_of(trait_def).filter(|header| self.header_binds(header, ty).is_some()).count()
+    }
+
+    /// The binds one impl header takes from the subject, or `None` when the header
+    /// describes another type.
+    fn header_binds(&self, header: &ImplHeader, ty: Ty) -> Option<Vec<Option<Ty>>> {
+        let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
+        if self.match_template(header.self_ty, ty, &mut binds) {
+            return Some(binds);
+        }
+        // A template header (`Wrap<T>`) against an instantiated subject (the
+        // instance def of `Wrap<i64>`): the template match above compares `Ty`
+        // shapes directly, and an applied template against an instance def never
+        // reaches the element-wise question. `shape` reads both as (template,
+        // arguments), which is that question.
+        let matched = match (self.shape(header.self_ty), self.shape(ty)) {
+            (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
+                hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_template_in(*harg, *sarg, &mut binds, &[]))
+            }
+            _ => false,
+        };
+        matched.then_some(binds)
+    }
+
     fn impl_method_where(&self, ty: Ty, trait_def: DefId, name: &str, keep: impl Fn(&ImplHeader) -> bool) -> Option<(DefId, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
         for header in self.impls_of(trait_def).filter(|header| keep(header)) {
-            let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-            if !self.match_template(header.self_ty, ty, &mut binds) {
-                // A template header (`Wrap<T>`) against an instantiated
-                // subject (the instance def of `Wrap<i64>`): the template
-                // match above compares `Ty` shapes directly, and an applied
-                // template against an instance def never reaches the
-                // element-wise question. `shape` reads both as
-                // (template, arguments), which is that question.
-                let matched = match (self.shape(header.self_ty), self.shape(ty)) {
-                    (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
-                        hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_template_in(*harg, *sarg, &mut binds, &[]))
-                    }
-                    _ => false,
-                };
-                if !matched {
-                    continue;
-                }
-            }
+            let Some(mut binds) = self.header_binds(header, ty) else {
+                continue;
+            };
             let Some(method) = self.methods.iter().find(|method| {
                 method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
             }) else {
@@ -4384,7 +4444,7 @@ impl Resolution {
                     // reference is to the number the binding named, which is what
                     // `&u8` is everywhere else.
                     other => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable }),
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable }),
                         // A binding that is not a reference's pointee makes this
                         // instantiation impossible rather than silently wrong.
                         _ => None,
@@ -4559,6 +4619,9 @@ impl Resolution {
             Ty::Vec { elem } => Some(Ty::Vec { elem: self.subst_elem(store, elem, args) }),
             Ty::Array { elem, len } => Some(Ty::Array { elem: self.subst_elem(store, elem, args), len }),
             Ty::Slice { elem, mutable } => Some(Ty::Slice { elem: self.subst_elem(store, elem, args), mutable }),
+            // `Box<[T]>` over a parameter: the block's address beside its length,
+            // at the element the instantiation names.
+            Ty::BoxSlice { elem } => Some(Ty::BoxSlice { elem: self.subst_elem(store, elem, args) }),
             Ty::RawPtr { elem, mutable } => Some(Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable }),
             Ty::Tuple(index) => {
                 let elements = store.tuple_of(index)?.to_vec();
@@ -5176,7 +5239,7 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
 /// skipped rather than refused on a spelling difference.
 fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
-        ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes => true,
+        ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
         ElemTy::Tuple(id) => store
             .tuples
@@ -6261,7 +6324,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             krate: krate.name.clone(),
             root,
             withheld: krate.opaque.iter().map(|item| (item.path.clone(), item.shape)).collect(),
-            macros: krate.macros.clone(),
+            macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
         });
     }
 }
@@ -6401,6 +6464,7 @@ fn resolve_meta_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Op
         MetaTy::Bool => Some(Ty::Bool),
         MetaTy::Char => Some(Ty::Char),
         MetaTy::Str => Some(Ty::Str),
+        MetaTy::String => Some(Ty::String),
         MetaTy::Primitive(name) => match IntTy::from_name(name) {
             Some(int) => Some(Ty::Int(int)),
             None => FloatTy::from_name(name).map(Ty::Float),
@@ -7234,6 +7298,14 @@ pub fn resolve_leaf(
     if builtin_type_import(res, module, last) {
         return Ok((Target { module: None, defs: Vec::new() }, name));
     }
+    // `use dep::name;` for a `#[macro_export]` macro `dep`'s image carried the arms
+    // of. A macro is a name in a namespace of its own — there is no item row to
+    // bind, and no def the rest of this crate could reach it through — so the
+    // import binds nothing here and expansion has already registered the arms under
+    // the bound name, which is where an invocation of it is answered.
+    if res.extern_macro_with_arms(module, last) {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
     // `use core::arch::asm;` imports a builtin *macro*, not an item: expansion
@@ -7402,6 +7474,23 @@ pub fn arch_intrinsic_message(name: &str) -> String {
 
 /// Whether `use <module>::<last>;` names one of the three collection types this
 /// build provides as builtins, in the module that really carries it.
+/// The builtin a written *type path* names, when the path is the one rustc's own
+/// module puts it in: `std::boxed::Box`, `alloc::boxed::Box` and the `Vec` sibling.
+/// [`builtin_type_import`] already answers the `use` spelling of the same names; a
+/// path is that name written at the point of use, and rustc resolves both.
+/// `memchr`'s `cow.rs` writes `alloc::boxed::Box<[u8]>` as a field.
+///
+/// `String` is absent on purpose: it takes no arguments, so a written path to it is
+/// resolved by a different site, and this rule would claim a spelling it does not
+/// answer.
+pub fn builtin_path_name(name: &str) -> Option<&'static str> {
+    match name {
+        "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => Some("Box"),
+        "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => Some("Vec"),
+        _ => None,
+    }
+}
+
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
     let module_name = res.module_name(module);
     match last {
@@ -7454,10 +7543,19 @@ fn leaf_modules(
                 module = child.module;
             }
             None if written.len() == 1 && consumed == 0 => {
-                // A `use`'s first segment that names no module here is a crate's
-                // name — `use std::fmt;` — and this build reads no crate's
-                // metadata. Refused by name rather than reported unresolved, which
-                // would claim rustc refuses a program it accepts.
+                // A `use` path's first segment can name a crate: `use dep::x;`
+                // written in a *nested* module still reaches the dependency, which
+                // is why a `use` written below the crate root is not resolved
+                // against the module it sits in. A plain local module needs
+                // `crate::` there, and rustc says so too.
+                if let Some(root) = res.crate_root_named(store, segment) {
+                    module = root;
+                    continue;
+                }
+                // A crate this build loaded no image for: `use std::fmt;` is a crate
+                // this compiler ships, and one it has no image of is refused by name
+                // rather than reported unresolved, which would claim rustc refuses a
+                // program it accepts.
                 return Err(PathError {
                     code: Code::UNSUPPORTED,
                     message: format!(
@@ -9415,7 +9513,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // another name, and a borrow of one is a borrow.
         Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
         // A tuple is `Copy` when each of its members is, which is rustc's builtin
         // impl for every tuple whose elements are `Copy`.
         Ty::Tuple(index) => match store.tuple_of(index) {
@@ -12097,6 +12195,14 @@ fn ty_of(
                 }
             }
         }
+        // A builtin written as a path (`alloc::boxed::Box<u8>`, `std::vec::Vec<u8>`):
+        // the same name the `use` spelling binds, so it is read as the bare one and
+        // every arm below answers it exactly as it answers `Box<u8>`.
+        TySrc::App { name, args } if builtin_path_name(name).is_some() => {
+            let name = builtin_path_name(name).expect("guarded above").to_owned();
+            let rewritten = TySrc::App { name, args: args.clone() };
+            ty_of(store, res, module, &rewritten, scope, what, span, diags)
+        }
         // `Box<dyn Trait>`: a trait object that owns its value. The object's two
         // words are the allocation's address and its vtable, so a box of one is
         // the same value shape a `&dyn Trait` is and differs only in who releases
@@ -12133,6 +12239,14 @@ fn ty_of(
                     refusal(diags, span, BOX_OF_UNSIZED);
                     return None;
                 }
+            }
+            // A `Box` of a slice is its own type rather than a `Box` of the two-word
+            // `&[T]` value this build spells a written slice with: the box owns the
+            // block and the slice borrows one, and rustc's `Box<[T]>` is the
+            // block's address beside its length. `Ty::BoxSlice` carries the element
+            // so that `size_of` answers 16 without a pointee-table lookup.
+            if let Ty::Slice { elem, .. } = pointee {
+                return Some(store.intern_box_slice(elem));
             }
             let pointee = match pointee {
                 // Monomorphisation substitutes a parameter in a signature; a
@@ -12224,7 +12338,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+                            &format!("a vector of `{}` (a vector element is a number, a bool, a char, a `&str`, a `String`, a struct or an enum; a container element is carried without indirection, so a vector of vectors is its own change)", res.ty_name(inner)),
                         );
                         None
                     }
@@ -12351,7 +12465,7 @@ fn ty_of(
                 None
             }
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
+                Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
                 // type this build does name, but which has no reference variant of
                 // its own. The pointee goes in the interned table `Ty::Ptr` and
@@ -12385,7 +12499,9 @@ fn ty_of(
             // the settled pointee. An element inference has not settled is a
             // different question — nothing supplies it — and stays refused.
             Some(other) => match ElemTy::of(other) {
-                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) => Some(Ty::RawPtr { elem, mutable: *mutable }),
+                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) && !matches!(elem, ElemTy::String) => {
+                    Some(Ty::RawPtr { elem, mutable: *mutable })
+                }
                 _ => {
                     refusal(
                         diags,
@@ -12544,9 +12660,13 @@ fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         Ty::Param(index) => Ty::ParamRef { index, mutable },
         Ty::Str => Ty::Str,
         other => match ElemTy::of(other) {
-            Some(elem) => Ty::PrimRef { elem, mutable },
-            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
-            None => return None,
+            // A `String` is a three-word value, not a scalar the borrow can point
+            // at word by word: `&self` on an `impl ... for String` is the
+            // pointee-carrying reference below, the same row a written `&String`
+            // resolves to.
+            Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+            _ if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            _ => return None,
         },
     })
 }
@@ -14686,17 +14806,17 @@ fn register_impl(
                     // address of the value, which is what `&0` already is here
                     // ([`Ty::PrimRef`]) and what `*self` reads back through.
                     (ReceiverKind::Ref, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: false },
-                        Some(_) => {
-                            refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
-                            return;
-                        }
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: false },
                         // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
                         // borrow of a container is the `RefTo` row a written
                         // `&String` already resolves to, so the receiver is the
                         // type a parameter of that shape has.
-                        None if reference_pointee(other) => {
+                        _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: false }
+                        }
+                        Some(_) => {
+                            refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
+                            return;
                         }
                         None => {
                             refusal(
@@ -14711,7 +14831,7 @@ fn register_impl(
                         }
                     },
                     (ReceiverKind::MutRef, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: true },
+                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: true },
                         _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }
                         }
@@ -14946,7 +15066,16 @@ fn register_impl(
                 // The block's own names, not the type's: one type may implement
                 // one trait at two argument lists, and the other impl's method is
                 // not this block's answer.
-                if !declared.iter().any(|name| name == &required.name) {
+                //
+                // A method rustc *provides* is one an impl may leave out, and this
+                // build's own declaration of the trait names it only because it has
+                // no default body to carry instead: `std::error::Error`'s
+                // `description` is the pre-1.42 spelling of `source` and every impl
+                // of the trait in rustc is empty. The same table licenses an impl to
+                // *write* one (E0407), so it decides membership in both directions.
+                if !declared.iter().any(|name| name == &required.name)
+                    && !trait_provided_members(&trait_decl.name).contains(&required.name.as_str())
+                {
                     diags.error(
                         Code::MISSING_TRAIT_ITEM,
                         tree.self_ty_span,
@@ -15283,7 +15412,8 @@ fn names_projection(store: &Store, res: &Resolution, ty: Ty) -> bool {
         Ty::Array { elem, .. }
         | Ty::Slice { elem, .. }
         | Ty::Vec { elem }
-        | Ty::Option { elem } => names_projection(store, res, elem.ty()),
+        | Ty::Option { elem }
+        | Ty::BoxSlice { elem } => names_projection(store, res, elem.ty()),
         Ty::Adt(_) | Ty::App(_) | Ty::Ref { .. } | Ty::AppRef { .. } => {
             res.shape(ty).is_some_and(|(_, args)| args.iter().any(|arg| names_projection(store, res, *arg)))
         }

@@ -1804,10 +1804,41 @@ def promote_outgrown(artifact, root=ROOT):
         row.pop("promote", None)
         promoted.append(row["case"])
     if promoted:
+        record_promotions(root, promoted)
         artifact["promoted"] = promoted
         artifact["totals"] = derive_totals(artifact["cases"])
         artifact["categories"] = derive_categories(artifact["cases"])
     return promoted
+
+
+PROMOTIONS = os.path.join("compiler", "corpus", "promotions.tsv")
+
+
+def record_promotions(root, promoted):
+    """Append this run's promotions to the corpus record, once each.
+
+    The record is the writer's because a branch that appends to it conflicts with every
+    other branch that did: GitHub computes a pull request's mergeability without running a
+    custom merge driver, so `merge=union` cannot save a shared line. A branch promotes a
+    case by flipping its header and says why in its commit; the row -- and the
+    `min_passed` raise over it -- is written here, on master.
+    """
+    path = os.path.join(root, PROMOTIONS)
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    recorded = {line.split("\t")[0].strip() for line in text.splitlines()
+                if line.strip() and not line.strip().startswith("#")}
+    missing = [case for case in promoted if case not in recorded]
+    if not missing:
+        return
+    if text and not text.endswith("\n"):
+        text += "\n"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text + "".join("%s\tnow_passes\n" % case for case in missing))
 
 
 def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
