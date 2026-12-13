@@ -537,8 +537,13 @@ def main(argv=None):
     ap.add_argument("--against", help="the BASE tree's bustc: on a rung whose absolute "
                                      "reading straddles the bar, measure this change against it "
                                      "interleaved on this host and judge that instead")
-    ap.add_argument("--ab-reps", type=int, default=5,
-                    help="paired reps per arm for the straddle A/B (default 5)")
+    # One rep count for both rows. The paired A/B used to default to five while the row
+    # was measured at `--reps`, so a job could print a five-rep paired reading beside a
+    # ten-rep row and leave a reader comparing two sample sizes as though they were one
+    # measurement. It follows the row unless somebody says otherwise, and the count is
+    # printed with both.
+    ap.add_argument("--ab-reps", type=int, default=None,
+                    help="paired reps per arm for the straddle A/B (default: the row's --reps)")
     ap.add_argument("--text", action="store_true", help="human output instead of one JSON object")
     args = ap.parse_args(argv)
 
@@ -581,7 +586,8 @@ def main(argv=None):
                 continue
             rustc_kb = _own_kb(next(r for r in (payload.get("rows") or [])
                                     if r.get("input") == name), "rustc")
-            against[name] = ab(bustc, os.path.abspath(args.against), entry, args.ab_reps,
+            against[name] = ab(bustc, os.path.abspath(args.against), entry,
+                               args.ab_reps or args.reps,
                                warmup=1, out_dir=os.path.join(ROOT, args.out, "ab"),
                                timeout=args.input_timeout, rustc_kb=rustc_kb)
         if against:

@@ -12,8 +12,10 @@ cases are synthetic artifacts shaped exactly like the ones `head_to_head.py` wri
   python3 scripts/test_check_bar.py -v
 """
 
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -360,10 +362,6 @@ class ThePairedChange(unittest.TestCase):
         self.assertIsNone(change["value"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
     """A gate whose margin is smaller than its own spread is measuring the allocator.
 
@@ -376,15 +374,58 @@ class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
         message = " ".join(check_bar.judge(_payload([_row(own=9.87)]))["problems"])
         self.assertIn("own 9.87x [9.77-9.97]", message)
 
-    def test_a_failure_inside_the_rows_own_spread_says_so(self):
+    def test_a_median_under_the_bar_inside_the_spread_is_not_the_verdict(self):
+        """Inside the spread the median is one host's number, and the row says which rule fired."""
         verdict = check_bar.judge(_payload([_row(own=9.95)]))
         message = " ".join(verdict["problems"])
-        self.assertIn("the row's own range reaches past it", message)
-        self.assertFalse(verdict["ok"], "the bar still fails; the wording explains, it does not excuse")
+        self.assertIn("straddles the 10x bar", message)
+        self.assertIn("--against", message, "a straddle has to be answered by the paired reading")
+        self.assertEqual(verdict["undecided"], ["bin:hello"])
+        self.assertFalse(verdict["ok"], "undecided is not a pass; the hand-off is not an excuse")
 
     def test_a_failure_outside_the_spread_does_not_borrow_that_excuse(self):
         verdict = check_bar.judge(_payload([_row(own=8.0)]))
-        self.assertNotIn("the row's own range reaches past it", " ".join(verdict["problems"]))
+        message = " ".join(verdict["problems"])
+        self.assertIn("under the 10x bar on every rep", message)
+        self.assertNotIn("straddles", message)
+        self.assertEqual(verdict["undecided"], [])
+
+    def test_the_straddle_pair_is_measured_over_the_row_s_rep_count(self):
+        """Both rows of a job are read over the same sample.
+
+        The row is measured at `--reps`; the paired A/B defaulted to five, so one job
+        could publish a five-rep paired reading beside a ten-rep row and invite the
+        reader to compare them. The pair follows the row unless it is told otherwise.
+        """
+        seen = {}
+        original = check_bar.ab
+        check_bar.ab = lambda branch, base, entry, reps, **kw: seen.update(reps=reps) or _change()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                artifact = os.path.join(d, "a.json")
+                with open(artifact, "w", encoding="utf-8") as f:
+                    json.dump(_payload([_row(own=9.95, own_range=(9.85, 10.05))]), f)
+                code = check_bar.main(["--artifact", artifact, "--against", "/nonexistent/base",
+                                       "--reps", "7", "--out", d, "--input-timeout", "1"])
+        finally:
+            check_bar.ab = original
+        self.assertEqual(seen.get("reps"), 7, "the pair was read over a different sample")
+        self.assertEqual(code, 0)
+
+    def test_an_explicit_ab_rep_count_is_honoured(self):
+        seen = {}
+        original = check_bar.ab
+        check_bar.ab = lambda branch, base, entry, reps, **kw: seen.update(reps=reps) or _change()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                artifact = os.path.join(d, "a.json")
+                with open(artifact, "w", encoding="utf-8") as f:
+                    json.dump(_payload([_row(own=9.95, own_range=(9.85, 10.05))]), f)
+                check_bar.main(["--artifact", artifact, "--against", "/nonexistent/base",
+                                "--reps", "10", "--ab-reps", "3", "--out", d])
+        finally:
+            check_bar.ab = original
+        self.assertEqual(seen.get("reps"), 3)
 
     def test_the_default_sample_is_ten_reps(self):
         parsed = check_bar.main.__globals__
@@ -397,3 +438,7 @@ class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
         # number is asserted where it is written.
         src = open(os.path.join(HERE, "check_bar.py")).read()
         self.assertIn('ap.add_argument("--reps", type=int, default=10)', src)
+
+
+if __name__ == "__main__":
+    unittest.main()
