@@ -753,7 +753,7 @@ def published_problems(root=ROOT, publisher=False, floor_only=False, changes=Non
                 problems.append("conformance/floor.json's `%s` is %d and the record it ships with holds %s %d: a "
                                 "floor above its own record fails every branch"
                                 % (key, floor[key], other, totals[other]))
-    # The corpus page is the writer's first step, not this gate's finding: the derive job
+    # The corpus page is the writer's first step, not this gate's finding: the derive workflow
     # runs `scripts/compiler_corpus.py --write`, which renders this table from the corpus
     # it reads, so on the tree the writer is handed the table is one landing behind by
     # construction — its staleness is the reason the writer runs.
@@ -880,7 +880,7 @@ def tree_hygiene(root=ROOT):
 
 
 def writer_input_problems(root=ROOT):
-    """The publisher's five on the tree the `derive` job is handed, before it writes.
+    """The publisher's five on the tree the `derive` workflow is handed, before it writes.
 
     The writer's own precondition, and the one question a master that has only grown its
     corpus can answer: are the five what their generators produce *apart from* the two
@@ -889,7 +889,7 @@ def writer_input_problems(root=ROOT):
     as its input (`writer_input`) and refuses everything else — a record that is not the
     sum of its rows, a block behind its record, a rung above its corpus, a marker.
 
-    Its caller is the `derive` job, and the tree check in `harness/tests/test_derived.py`
+    Its caller is the `derive` workflow, and the tree check in `harness/tests/test_derived.py`
     asks the same question of a master whose corpus has grown: without it, the assertion
     that master's five are re-derivable was false precisely while the writer had not run
     yet, `selftest` was red on that, and `derive` needs a green `selftest`.
@@ -900,7 +900,7 @@ def writer_input_problems(root=ROOT):
 def check(base=None, cwd=None, writer=False, master_push=False):
     """The gate: what this branch changed that it may not.
 
-    `writer` is the `capy/derive` pull request the `derive` job opens when master
+    `writer` is the `capy/derive` pull request the `derive` workflow opens when master
     refuses its push. It may move the five files `scripts/derive_publish.py` owns and
     nothing else; the markers and the stale-list check below still run. It is granted by
     that branch's name and by nothing else — a branch writes its own commit titles, so a
@@ -1444,13 +1444,13 @@ def main(argv=None):
     what.add_argument("--raise-floors", action="store_true",
                       help="the writer: raise compiler/corpus/floor.tsv to what the corpus holds")
     what.add_argument("--writer-input", action="store_true",
-                      help="the writer's precondition: judge this tree as the one the `derive` job is handed, where "
+                      help="the writer's precondition: judge this tree as the one the `derive` workflow is handed, where "
                            "a floor under its corpus and a corpus page behind it are that job's own next steps and "
                            "not findings. A rung above its corpus is still a finding, and no branch's gate runs "
                            "this way")
     ap.add_argument("--legacy", action="store_true", help="with --simulate: add what a branch had to write before")
     ap.add_argument("--writer", action="store_true",
-                    help="this caller is the `capy/derive` pull request the derive job opens when master refuses its "
+                    help="this caller is the `capy/derive` pull request the derive workflow opens when master refuses its "
                          "push: the publisher's own five files and nothing else, granted by that branch's name and "
                          "never inferred from a commit title, which a branch writes for itself")
     ap.add_argument("--master-push", action="store_true",

@@ -229,7 +229,7 @@ def body_of(run_url, head, measured=None):
     where = " (run %s)" % run_url if run_url else ""
     tree = (" The tree these numbers were measured on is `%s`, and that commit is the base "
             "of this branch." % measured[:9]) if measured else ""
-    return ("The `derive` job wrote these five files from its own run's artifact%s and "
+    return ("The `derive` workflow wrote these five files from its own run's artifact%s and "
             "master refused the push: a `GITHUB_TOKEN` push cannot satisfy the required "
             "checks. The numbers are the run's, not typed; the commit is `%s`.%s\n\n"
             "Merging this is the ordinary landing of a measurement: the same five files "

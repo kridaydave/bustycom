@@ -1783,6 +1783,10 @@ pub struct FieldExpr {
 pub struct StructLitExpr {
     pub path: Vec<String>,
     pub path_span: Span,
+    /// The type arguments a turbofish writes on the template:
+    /// `Wrap::<i64> { v: 0 }` names one instantiation rather than one the
+    /// fields and the expected type have to settle between them.
+    pub type_args: Vec<TySrc>,
     pub fields: Vec<(FieldName, ExprTree, Span)>,
 }
 
@@ -7105,12 +7109,35 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }))
         }
         syn::Expr::Struct(literal) => {
-            for segment in literal.path.segments.iter() {
-                if !matches!(segment.arguments, syn::PathArguments::None) {
+            // `Wrap::<i64> { v: 0 }`: the turbofish on the *last* segment names the
+            // instantiation the literal builds. Arguments on an earlier segment
+            // (`A::<T>::B { … }`) are still a shape this build does not read.
+            let count = literal.path.segments.len();
+            let mut type_args: Vec<TySrc> = Vec::new();
+            for (index, segment) in literal.path.segments.iter().enumerate() {
+                let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else { continue };
+                if index + 1 != count {
                     return ExprTree {
                         span,
                         kind: ExprKind::Unsupported(format!("the type `{}`", quote::quote!(#literal.path))),
                     };
+                }
+                for argument in &arguments.args {
+                    match argument {
+                        syn::GenericArgument::Lifetime(_) => {}
+                        _ => match generic_arg_src(argument) {
+                            Some(src) => type_args.push(src),
+                            None => {
+                                return ExprTree {
+                                    span,
+                                    kind: ExprKind::Unsupported(format!(
+                                        "a struct literal whose type arguments include `{}`",
+                                        quote::quote!(#argument)
+                                    )),
+                                };
+                            }
+                        },
+                    }
                 }
             }
             let segments = path_segments(&literal.path);
@@ -7131,7 +7158,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     lines.span_of(field.span(), file),
                 ));
             }
-            ExprKind::StructLit(Box::new(StructLitExpr { path: segments, path_span: span, fields }))
+            ExprKind::StructLit(Box::new(StructLitExpr { path: segments, path_span: span, type_args, fields }))
         }
         syn::Expr::Try(try_expr) => ExprKind::Try(Box::new(expr_tree(&try_expr.expr, lines, file))),
         // `()` is the unit value, which this build has and a tuple of one or more
@@ -8748,10 +8775,11 @@ impl BuiltinExpansion {
             })))
             }
             ExprKind::StructLit(payload) => {
-                let StructLitExpr { path, path_span, fields } = &**payload;
+                let StructLitExpr { path, path_span, type_args, fields } = &**payload;
                 keep(ExprKind::StructLit(Box::new(StructLitExpr {
                 path: path.clone(),
                 path_span: *path_span,
+                type_args: type_args.clone(),
                 fields: fields
                     .iter()
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))

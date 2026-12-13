@@ -1184,9 +1184,25 @@ pub mod core {
     /// which is a promise this build cannot keep — the branch that calls it
     /// diverges here rather than falling through, so a program that reaches
     /// it stops instead of continuing on invented values.
+    ///
+    /// `black_box` is rustc's identity the optimiser may not see through: rustc
+    /// compiles it to an empty `asm!` barrier, so the value crosses unchanged and
+    /// the optimiser may not assume where it came from or that it is unused. This
+    /// build folds no expression across a call and hoists nothing out of a loop, so
+    /// the barrier has nothing to stop and the honest body is the value itself —
+    /// the observable semantics rustc gives (the argument returned, no side
+    /// effects, any `T` including a reference or an `Option`) are what it must
+    /// match, and an optimiser that could see through it is not one this build has.
+    /// Generic in `T` for the same reason: a caller black-boxes a scalar, a
+    /// reference and an `Option` alike, and a concrete signature would refuse two
+    /// of the three.
     pub mod hint {
         pub unsafe fn unreachable_unchecked() -> ! {
             loop {}
+        }
+
+        pub fn black_box<T>(dummy: T) -> T {
+            dummy
         }
     }
 
@@ -6881,7 +6897,10 @@ mod tests {
     fn crate_rows(s: &Session) -> (u32, u32, u32) {
         let preludes = s.preludes();
         let owner_of = |def: DefId| s.store.defs.get(def as usize).map(|row| row.file);
-        let of_prelude = |file: busty_span::FileId| preludes.contains(&file);
+        // A row with no source file is one the compiler synthesised rather than
+        // one this crate wrote — the trait a `core::ops` path names before the
+        // module declares it — so it is the preludes' rows, not the crate's.
+        let of_prelude = |file: busty_span::FileId| file == busty_span::FileId::DUMMY || preludes.contains(&file);
         let defs = s.store.defs.iter().filter(|row| !of_prelude(row.file)).count() as u32;
         let hir = s.store.hir.iter().filter(|row| !of_prelude(row.span.file)).count() as u32;
         let bodies = s.store.bodies.iter().filter(|body| !owner_of(body.owner).is_some_and(of_prelude)).count() as u32;
@@ -7648,17 +7667,19 @@ mod tests {
 
         // A name inside a shipped module is not invented either, and a name the
         // module does not ship is a surface this build owes rather than a typo in
-        // the crate: `core::hint` ships `unreachable_unchecked` and not
-        // `black_box`, so the import is refused by its full path. The floor covers
-        // the *spliced* modules too — this test used to expect `E0432` here, which
-        // is what TBE-371 named as the defect.
-        let path = write_crate("use core::hint::black_box;\npub fn f() -> u8 { 1 }\n");
+        // the crate: `core::hint` ships `unreachable_unchecked` and `black_box` and
+        // not `spin_loop`, so the import is refused by its full path. The floor
+        // covers the *spliced* modules too — this test used to expect `E0432` here,
+        // which is what TBE-371 named as the defect. `black_box` was this test's
+        // example until it was implemented; the example moved so the rule it pins
+        // stays a refusal.
+        let path = write_crate("use core::hint::spin_loop;\npub fn f() -> u8 { 1 }\n");
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
-        assert!(first.message.contains("core::hint::black_box"), "{}", first.message);
+        assert!(first.message.contains("core::hint::spin_loop"), "{}", first.message);
     }
 
     /// `use core::…` and `use std::…` resolve against the modules this compiler

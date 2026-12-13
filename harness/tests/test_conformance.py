@@ -1510,7 +1510,7 @@ class WriteRefusalTest(unittest.TestCase):
             with open(artifact_path) as f:
                 self.assertEqual(f.read(), "committed\n")
 
-    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive workflow")
     def test_write_reports_whether_there_was_anything_to_commit(self):
         """The writer's `changed` has to reach the JSON the workflow reads, not just the artifact."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1633,7 +1633,7 @@ class WriteTest(unittest.TestCase):
             self.assertEqual(f.read(), "committed\n")
         self.assertEqual(open(self.page, encoding="utf-8").read(), before)
 
-    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive workflow")
     def test_a_page_that_cannot_be_written_leaves_the_artifact_alone(self):
         """Both files move into place together, or neither does."""
         if os.geteuid() == 0:
@@ -1655,7 +1655,7 @@ class WriteTest(unittest.TestCase):
         with open(self.artifact_path) as f:
             self.assertEqual(f.read(), "committed\n")
 
-    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive workflow")
     def test_an_artifact_that_cannot_be_replaced_puts_the_page_back(self):
         """Two renames cannot be atomic, so the second one failing restores the first."""
         with open(self.artifact_path, "w") as f:
@@ -1686,7 +1686,7 @@ class WriteTest(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn("cannot be read", problems[0])
 
-    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive job")
+    @unittest.skipUnless(WRITER, "the writer's mode: BUSTY_WRITER is set by the derive workflow")
     def test_a_page_that_rederives_is_written_with_the_artifact(self):
         problems = conformance.persist(self.artifact, self.page, self.artifact_path, CORPUS,
                                        conformance.load_floor())
