@@ -1034,6 +1034,48 @@ fn item_rows_are_named_the_way_rustdoc_names_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fence's leading `#![…]` lines are the *crate's* attributes: rustdoc hoists
+/// them above the program it generates, so `#![allow(unused_variables)]` at the top
+/// of a fence applies to the wrapper and is not a statement the parser has to read.
+/// Measured on rustdoc 1.99: the fence runs and reports `ok`. An inner attribute
+/// *after* a statement is rustc's error in both stages — rustdoc says "an inner
+/// attribute is not permitted in this context" and this build's parser says the
+/// attribute's brackets are unexpected, one sentence apart on the same refusal.
+#[test]
+fn a_crate_attribute_at_the_top_of_a_fence_is_hoisted() {
+    let dir = scratch("doctest-inner-attribute");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("a.rs"),
+        "/// ```\n\
+         /// #![allow(unused_variables)]\n\
+         /// fn ignored(v: i64, w: i64) -> i64 { v }\n\
+         /// assert_eq!(ignored(1, 2), 1);\n\
+         /// ```\n\
+         pub fn leading() {}\n\
+         \n\
+         /// ```\n\
+         /// let x = 1;\n\
+         /// #![allow(unused_variables)]\n\
+         /// assert_eq!(x, 1);\n\
+         /// ```\n\
+         pub fn trailing() {}\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("a.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "the trailing attribute is a refusal, so the stage fails:\n{stdout}{stderr}");
+    assert!(stdout.contains(" - leading (line 1) ... ok"), "a hoisted crate attribute leaves the fence passing:\n{stdout}");
+    assert!(stdout.contains(" - trailing (line 8) ... FAILED"), "and one written after a statement is refused:\n{stdout}");
+    assert!(stdout.contains("test result: FAILED. 1 passed; 1 failed"), "the summary counts both:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Compile one dependency exactly as cargo does, and answer the archive a
 /// dependent is handed.
 fn compile_dependency(dir: &std::path::Path, source: &str) -> PathBuf {
