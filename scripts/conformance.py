@@ -111,10 +111,19 @@ CASE_MANIFEST = "Cargo.toml"
 MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
 # The same name after `mod`, for the scanner below.
 MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
-# An item-level `include!` with the two arguments a case directory can satisfy: one
-# string literal, or a `concat!` of them.
-INCLUDE = re.compile(r'\binclude!\s*\(\s*(?:"((?:[^"\\]|\\.)*)"|concat!\(([^()]*)\))\s*\)')
-CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
+# An `include!`, `include_str!` or `include_bytes!` with the two arguments a case
+# directory can satisfy: one string literal, or a `concat!` of them. The family is
+# one pattern because all three read a file at a path resolved against the file that
+# writes the invocation, which is the relationship the staging scan follows; only
+# `include!` splices source rather than a value, and that difference is the
+# compiler's, not the walk's.
+INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*(?:"((?:[^"\\]|\\.)*)"|concat!\(([^()]*)\))\s*\)')
+CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "phrase", "notes")
+# The `rustc_code` an `error` case writes when rustc refuses the program with no
+# diagnostic code at all: `include_str!` of a file that is not valid UTF-8 is
+# `error: \`f\` wasn't a utf-8 file` and carries no `E0xxx` to compare. The busty
+# side still names a code, so parity is "both refused, and rustc had none".
+NO_RUSTC_CODE = "none"
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
 CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
@@ -302,7 +311,8 @@ def module_files(text):
 
 
 def included_files(text):
-    """Every path an item-level `include!` in a source names, as written.
+    """Every path an `include!`, `include_str!` or `include_bytes!` in a source names,
+    as written.
 
     A case directory stages a file at its own path under `src/`, so a written path
     is resolved against the directory of the file that writes it — the rule rustc
@@ -445,8 +455,12 @@ def case_files(directory):
     """Every file under a case directory except the root, the root's path, and the
     manifest the case ships if it ships one.
 
-    Returns `(root, manifest, [(path relative to the case directory, text)])`. A case
-    without a manifest is the generated layout, and a `.rs` file neither a `mod`
+    Returns `(root, manifest, [(path relative to the case directory, text)],
+    [(path, bytes)])`. The second list is the case's fixtures: files that are not
+    UTF-8 text, shipped for `include_bytes!` to fold — or for an `include_str!` that
+    must refuse them — and staged byte for byte.
+
+    A case without a manifest is the generated layout, and a `.rs` file neither a `mod`
     declaration nor an `include!` reaches is an error there: neither compiler would
     see it, so the case would count a file it never compiled. A case that ships a
     manifest owns its layout, so a file nothing reaches is then a decoy the case
@@ -454,13 +468,20 @@ def case_files(directory):
     declares `mod b;` is the shape, and only one of those two files is the module
     rustc reads.
 
+    A file that is neither a `.rs` nor a declared crate's manifest is a fixture only
+    when a reached file names it in `include!`, `include_str!` or `include_bytes!`. A
+    directory that could also hold an unreferenced `.txt` or `.bin` could not tell its
+    fixtures from its litter, and a fixture nothing reads is a file neither compiler
+    sees either way.
+
     A manifest below the case root is a second crate, and it is a source only when the
     case's own manifests reach it — the root's dependency tables, a `[patch]` entry, a
     `[workspace]` member, and the same in a crate already reached from there. The walk
     below resolves that relationship rather than the file's name, so a `Cargo.toml`
     nothing declares is refused like any other file the case does not build.
     """
-    found = {}
+    text = {}
+    blobs = {}
     for root, dirs, names in os.walk(directory, onerror=_walk_error):
         dirs.sort()
         if not names and not dirs:
@@ -470,37 +491,46 @@ def case_files(directory):
             path = os.path.join(root, name)
             relative = os.path.relpath(path, directory)
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    found[relative] = f.read()
-            except (OSError, UnicodeDecodeError) as e:
-                raise CaseError("%s cannot be read as UTF-8 source: %s" % (os.path.relpath(path, ROOT), e))
-    root = crate_root(directory, found)
+                with open(path, "rb") as f:
+                    raw = f.read()
+            except OSError as e:
+                raise CaseError("%s cannot be read: %s" % (os.path.relpath(path, ROOT), e))
+            try:
+                text[relative] = raw.decode("utf-8")
+            except UnicodeDecodeError as e:
+                # A source is text by definition, so a `.rs` or a manifest that does
+                # not decode is a broken case and not a fixture: `include_bytes!` is
+                # how a case ships bytes, and a file rustc reads as a source has to
+                # survive the decode rustc gives it. `replace` would measure a source
+                # the author did not write, and the failure would then read as the
+                # case's expectation being wrong.
+                if name.endswith(".rs") or name == CASE_MANIFEST:
+                    raise CaseError("%s cannot be read as UTF-8 source: %s" % (os.path.relpath(path, ROOT), e))
+                blobs[relative] = raw
+    root = crate_root(directory, text)
     # What the case builds, by the relationship its manifests state: the root, and
     # every crate a reached manifest names. A file that is neither a source nor the
-    # manifest of one of those is refused here, so a `Cargo.toml` nothing declares is
-    # an error rather than a crate staged on the strength of its name.
-    declared = {""} | declared_crates(directory, found)
-    for relative in sorted(found):
-        name = os.path.basename(relative)
-        if name.endswith(".rs"):
-            continue
-        if name == CASE_MANIFEST and os.path.dirname(relative) in declared:
-            continue
-        raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s`, the `.rs` "
-                        "files its `mod` declarations reach, and the `%s` of a crate its manifests declare"
-                        % (os.path.relpath(os.path.join(directory, relative), ROOT), CASE_ROOT, CASE_MANIFEST))
+    # manifest of one of those is refused below — after the walk, because only a
+    # reached file can name a fixture, so a `Cargo.toml` nothing declares is an error
+    # rather than a crate staged on the strength of its name.
+    declared = {""} | declared_crates(directory, text)
     # What the crate loads: the root, then every `mod name;` in a file already
     # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
     # where the declaring place of an inline module is a directory named after it,
     # because rustc follows the module's own path — and every path an item-level
-    # `include!` in a reached file names, resolved from that file's own directory
-    # and not from a module's. One pass reaches a fixpoint because a file can only
-    # declare or include something once it is read.
+    # `include!`/`include_str!`/`include_bytes!` in a reached file names, resolved
+    # from that file's own directory and not from a module's. One pass reaches a
+    # fixpoint because a file can only declare or include something once it is read.
     reached = {root}
     frontier = [root]
     while frontier:
         current = frontier.pop()
-        text = strip_comments(found[current])
+        if current in blobs:
+            # A fixture that is not text holds bytes rather than tokens: it declares
+            # nothing and includes nothing, so the scan stops here.
+            continue
+        text_here = text[current]
+        source = strip_comments(text_here)
         # The module's own directory: the crate root uses its own, `mod.rs` its own,
         # and any other module file a directory named after its stem — the rule the
         # compiler and rustc share, so `shapes.rs`'s `mod point;` is
@@ -512,24 +542,40 @@ def case_files(directory):
         # other, so the exclusion is the path, not the name.
         if current != root and name != "mod.rs":
             base = os.path.join(base, os.path.splitext(name)[0])
-        for prefix, name in module_files(text):
+        for prefix, name in module_files(source):
             where = os.path.join(base, *prefix) if prefix else base
             for candidate in (os.path.join(where, name + ".rs"), os.path.join(where, name, "mod.rs")):
-                if candidate in found and candidate not in reached:
+                if candidate in text and candidate not in reached:
                     reached.add(candidate)
                     frontier.append(candidate)
-        for rel in included_files(found[current]):
+        for rel in included_files(text_here):
             candidate = os.path.normpath(os.path.join(os.path.dirname(current), rel))
-            if candidate in found and candidate not in reached:
+            if (candidate in text or candidate in blobs) and candidate not in reached:
                 reached.add(candidate)
                 frontier.append(candidate)
-    invisible = sorted(set(found) - reached - {CASE_MANIFEST})
-    if invisible and CASE_MANIFEST not in found:
+    # Every file is the root, a module a reached file declares, a fixture a reached
+    # file names, or a declared crate's manifest. Anything else is refused: a case
+    # directory is the crate it builds and nothing else, so an unreferenced note or
+    # blob is a file that would be staged without either compiler reading it.
+    for relative in sorted(set(text) | set(blobs)):
+        name = os.path.basename(relative)
+        if name.endswith(".rs") or relative in reached:
+            continue
+        if name == CASE_MANIFEST and os.path.dirname(relative) in declared:
+            continue
+        raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s`, the `.rs` "
+                        "files its `mod` declarations reach, the `%s` of a crate its manifests declare, and a "
+                        "fixture only when a reached file names it in `include!`, `include_str!` or "
+                        "`include_bytes!`"
+                        % (os.path.relpath(os.path.join(directory, relative), ROOT), CASE_ROOT, CASE_MANIFEST))
+    invisible = sorted(set(text) - reached - {CASE_MANIFEST})
+    if invisible and CASE_MANIFEST not in text:
         raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration or an `include!`, so "
                         "neither compiler would compile it"
                         % (os.path.relpath(directory, ROOT), ", ".join(invisible), CASE_ROOT))
-    return (root, found.get(CASE_MANIFEST),
-            [(name, found[name]) for name in sorted(found) if name not in (root, CASE_MANIFEST)])
+    return (root, text.get(CASE_MANIFEST),
+            [(name, text[name]) for name in sorted(text) if name not in (root, CASE_MANIFEST)],
+            [(name, blobs[name]) for name in sorted(blobs)])
 
 
 def parse_case(path):
@@ -544,10 +590,11 @@ def parse_case(path):
     a decoy).
     """
     extra = []
+    blobs = []
     manifest = None
     root = path
     if os.path.isdir(path):
-        relative, manifest, extra = case_files(path)
+        relative, manifest, extra, blobs = case_files(path)
         root = os.path.join(path, relative)
     try:
         with open(root, "rb") as f:
@@ -632,9 +679,9 @@ def parse_case(path):
                             "and an `error` case is how another code is demanded"
                             % (os.path.relpath(root, ROOT), code, SURFACE_CODE))
     rustc_code = header.get("rustc_code", header.get("code"))
-    if kind == "error" and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
-        raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r" % (
-            os.path.relpath(root, ROOT), "E0277"))
+    if kind == "error" and rustc_code != NO_RUSTC_CODE and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
+        raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r, or %r when rustc refuses the "
+                        "program with no code at all" % (os.path.relpath(root, ROOT), "E0277", NO_RUSTC_CODE))
     # A key that cannot mean anything for this kind is an error: it is a case that
     # says one thing in its header and another in its kind, and a header is the
     # whole contract.
@@ -647,6 +694,16 @@ def parse_case(path):
     if kind == "pass" and "code" in header:
         raise CaseError("%s: `code` belongs to a `refuse` or `error` case, and a `pass` case is compared on "
                         "stdout and exit" % os.path.relpath(root, ROOT))
+    # A refusal's sentence is part of its contract: the code says which class of the
+    # compiler declined the program, and the phrase says which construct it named.
+    # An `error` case is compared on rustc's code, and a `pass` case never refuses,
+    # so the key means nothing there.
+    if "phrase" in header:
+        if kind != "refuse":
+            raise CaseError("%s: `phrase` pins a refusal's sentence, and this case is %r"
+                            % (os.path.relpath(root, ROOT), kind))
+        if not isinstance(header["phrase"], str) or not header["phrase"].strip():
+            raise CaseError("%s: `phrase` must be a non-empty quoted string" % os.path.relpath(root, ROOT))
     # The header is part of the contract too: a case whose declared code moved is a
     # changed case, even when the source under it did not. A case directory's digest
     # covers every file, named, so moving a line between two files changes it.
@@ -659,12 +716,18 @@ def parse_case(path):
         digest.update(CASE_MANIFEST.encode("utf-8") + b"\0" + manifest.encode("utf-8") + b"\0")
     for name, text in sorted(extra):
         digest.update(name.encode("utf-8") + b"\0" + text.encode("utf-8") + b"\0")
+    # A fixture is its bytes, not a rendering of them: the digest takes them raw, and
+    # the marker keeps a fixture apart from a text file that happens to spell the same
+    # bytes, so a case whose blob moved is a changed case and the gate sees it.
+    for name, body in sorted(blobs):
+        digest.update(name.encode("utf-8") + b"\0" + b"fixture\0" + body + b"\0")
     return {
         "path": repo_path(path),
         "category": os.path.basename(os.path.dirname(path)),
         "name": os.path.splitext(os.path.basename(path))[0],
         "kind": kind,
         "expect_code": header.get("code"),
+        "expect_phrase": header.get("phrase"),
         "rustc_code": rustc_code if kind == "error" else header.get("code"),
         "expect_stdout": header.get("stdout"),
         "expect_exit": header.get("exit"),
@@ -672,6 +735,8 @@ def parse_case(path):
         "source": source,
         # The modules beside the root, relative to the case directory, verbatim.
         "files": extra,
+        # The fixtures: files that are not text, staged byte for byte.
+        "blobs": blobs,
         # Where the crate root sits in the case directory, and the manifest the case
         # ships instead of the generated one (`None` when it ships none).
         "root": label,
@@ -775,6 +840,26 @@ def load_corpus(corpus=CORPUS):
     for case in sorted(cases, key=lambda c: c["path"]):
         digest.update(case["path"].encode("utf-8") + b"\0" + case["file_sha256"].encode("ascii") + b"\n")
     return cases, digest.hexdigest()
+
+
+def corpus_fixtures(corpus=CORPUS):
+    """Every fixture the corpus ships, as a path relative to the corpus directory.
+
+    A fixture is the one non-source a case directory may hold: a file that is not
+    UTF-8 text and that a reached file names in `include!`, `include_str!` or
+    `include_bytes!` (`case_files` is the rule). The set exists for `check_derived`,
+    which refuses a changed path with no text in it because such a path cannot be
+    compared against a generated file — a fixture is the exception that proves the
+    rule, because the corpus compares its bytes rather than its lines.
+    """
+    cases, _ = load_corpus(corpus)
+    top = os.path.abspath(corpus)
+    out = set()
+    for case in cases:
+        where = case["path"] if os.path.isabs(case["path"]) else os.path.join(ROOT, case["path"])
+        for name, _ in case.get("blobs") or []:
+            out.add(os.path.relpath(os.path.join(os.path.abspath(where), name), top))
+    return out
 
 
 def crate_name(case):
@@ -936,6 +1021,11 @@ def stage(case, root):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w", encoding="utf-8") as f:
                 f.write(text)
+        for where, body in case.get("blobs", []):
+            target = os.path.join(crate_dir, where)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(body)
         return crate_dir
     os.makedirs(os.path.join(crate_dir, "src"), exist_ok=True)
     name = crate_name(case)
@@ -949,13 +1039,19 @@ def stage(case, root):
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "w", encoding="utf-8") as f:
             f.write(text)
+    # And its fixtures, at the same paths and as the bytes the case holds.
+    for name, body in case.get("blobs", []):
+        target = os.path.join(crate_dir, "src", name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(body)
     return crate_dir
 
 
 # --- the verdict ------------------------------------------------------------
 
 
-def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None):
+def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None, expect_phrase=None):
     """What conformance says about one case, from the two observations alone.
 
     Pure and total: every path returns one of the three verdicts with a reason, so
@@ -988,17 +1084,28 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
                            % printed)
             return "failed", {"reason": "corpus-invalid", "detail": detail}
     else:
-        if rustc_obs["status"] != "refused":
+        # An `error` case declares the reference rustc's refusal. `rustc_code = "none"`
+        # declares a refusal with no diagnostic code at all — `include_str!` of a file
+        # that is not valid UTF-8 is one — which `build` reports as `nocode`, so that
+        # is the status the reference arm has to land in rather than `refused`.
+        expected_rustc_code = None if rustc_code == NO_RUSTC_CODE else (rustc_code or expect_code)
+        expected_rustc_status = "nocode" if rustc_code == NO_RUSTC_CODE else "refused"
+        if rustc_obs["status"] != expected_rustc_status:
             if rustc_obs["status"] == "ran":
                 return "failed", {"reason": "corpus-invalid",
                                   "detail": "rustc built a program this case declares invalid"}
+            if expected_rustc_status == "nocode" and rustc_obs["status"] == "refused":
+                return "failed", {"reason": "corpus-invalid",
+                                  "detail": "rustc refused with %r; the case declares that rustc's diagnostic "
+                                            "carries no code, so the declaration is stale"
+                                            % rustc_obs.get("code")}
             return "failed", {"reason": rustc_obs["status"],
                               "detail": "the reference rustc %s: %s"
                                         % (rustc_obs["status"], rustc_obs.get("detail") or "no detail")}
-        if rustc_obs.get("code") != (rustc_code or expect_code):
+        if rustc_obs.get("code") != expected_rustc_code:
             return "failed", {"reason": "corpus-invalid",
                               "detail": "rustc rejected with %r; the case declares %r"
-                                        % (rustc_obs.get("code"), rustc_code or expect_code)}
+                                        % (rustc_obs.get("code"), expected_rustc_code)}
 
     if kind == "pass":
         if busty_obs["status"] == "ran":
@@ -1025,7 +1132,16 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
                 return "failed", {"reason": "wrong-code",
                                   "detail": "busty refused with %r; the corpus expects %r"
                                             % (busty_obs.get("code"), expect_code)}
-            return "refused", {"code": busty_obs["code"]}
+            # A case that names the sentence it refuses with is a case no rewording
+            # can pass: the code says a surface is unimplemented, the phrase says
+            # which construct the compiler met, and a build that renamed the
+            # diagnostic while keeping the code would otherwise read as coverage.
+            message = busty_obs.get("message") or ""
+            if expect_phrase and expect_phrase not in message:
+                return "failed", {"reason": "wrong-phrase",
+                                  "detail": "busty refused with a sentence that does not carry %r: %r"
+                                            % (expect_phrase, message), "message": message}
+            return "refused", {"code": busty_obs["code"], "message": message}
         if busty_obs["status"] == "ran":
             # A refusal the compiler has outgrown. Not a pass — the corpus is stale
             # and the case wants promoting — but not a failure either.
@@ -1047,7 +1163,7 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
         # compilers still gets refused, so it is not a miscompile, but the codes
         # are not yet conformant and the exemption that carries it must be retired
         # once they are.
-        if rustc_code and rustc_code != expect_code:
+        if expected_rustc_code is not None and expected_rustc_code != expect_code:
             return "failed", {"reason": "code-divergence",
                               "detail": "busty refuses with %r and rustc refuses with %r; both reject the "
                                         "program and neither compiles it, but the codes differ"
@@ -1064,7 +1180,8 @@ def run_case(case, work, bustc):
     rustc_obs = observe(crate_dir, crate_name(case), None)
     busty_obs = observe(crate_dir, crate_name(case), bustc)
     verdict, extra = classify(case["kind"], case["expect_code"], case["expect_stdout"],
-                              case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"])
+                              case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"],
+                              case["expect_phrase"])
     row = {
         "case": case["path"],
         "category": case["category"],
@@ -1988,6 +2105,13 @@ def host_failures(artifact):
     for row in rows:
         reference = (row.get("rustc") or {}).get("status")
         if reference in REFERENCE_FAILURES:
+            # An `error` case that passed with no coded reference is the case that
+            # declares `rustc_code = "none"` — no other declaration can pass with a
+            # code-less reference — so `nocode` there is its own contract and not the
+            # host failing. Every other code-less row is the host, which is why this
+            # is narrowed to a passing row of that kind and not to the status.
+            if row.get("kind") == "error" and row.get("verdict") == "passed":
+                continue
             problems.append("%s: the reference rustc %s here (%s), so this run measured the host and not the "
                             "case — this is not a `--write`, and the committed scoreboard must not be replaced"
                             % (row["case"], reference, (row.get("rustc") or {}).get("detail")

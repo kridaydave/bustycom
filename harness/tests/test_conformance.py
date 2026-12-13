@@ -71,8 +71,9 @@ def ran(stdout, exit_code=0):
             "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(), "exit": exit_code, "detail": ""}
 
 
-def refused(code):
-    return {"status": "refused", "code": code, "stdout": None, "exit": None, "detail": ""}
+def refused(code, message=""):
+    return {"status": "refused", "code": code, "stdout": None, "exit": None, "detail": "",
+            "message": message}
 
 
 def failed_with(reason, detail=""):
@@ -261,6 +262,9 @@ class CorpusTest(unittest.TestCase):
             '// kind = "error"\n// code = "E0601"\n// stdout = "x\\n"\n// exit = 0\n// ---\nfn main() {}\n',
             '// kind = "refuse"\n// code = "BUSTY002"\n// rustc_code = "E0999"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
             '// kind = "pass"\n// code = "BUSTY001"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
+            '// kind = "pass"\n// phrase = "on a `char`"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
+            '// kind = "error"\n// code = "E0601"\n// phrase = "on a `char`"\n// ---\nfn main() {}\n',
+            '// kind = "refuse"\n// code = "BUSTY002"\n// phrase = "  "\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
         ]:
             with tempfile.TemporaryDirectory() as corpus:
                 os.makedirs(os.path.join(corpus, "slice"))
@@ -268,6 +272,33 @@ class CorpusTest(unittest.TestCase):
                     f.write(body)
                 with self.assertRaises(conformance.CaseError):
                     conformance.load_corpus(corpus)
+
+    def test_a_refuse_row_carries_the_phrase_it_pins(self):
+        body = ('// kind = "refuse"\n// code = "BUSTY002"\n// stdout = "x\\n"\n// exit = 0\n'
+                '// phrase = "on a `char`"\n// ---\nfn main() {}\n')
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "fmt"))
+            with open(os.path.join(corpus, "fmt", "case.rs"), "w") as f:
+                f.write(body)
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["expect_phrase"], "on a `char`")
+    def test_an_error_case_may_declare_that_rustc_emits_no_code(self):
+        """`rustc_code = "none"` is the reference for a refusal that carries no
+        `E0xxx`; anything else in `rustc_code` is still a code or an error."""
+        accepted = '// kind = "error"\n// code = "BUSTY002"\n// rustc_code = "none"\n// ---\nfn main() {}\n'
+        rejected = '// kind = "error"\n// code = "BUSTY002"\n// rustc_code = "nothing"\n// ---\nfn main() {}\n'
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            with open(os.path.join(corpus, "slice", "case.rs"), "w") as f:
+                f.write(accepted)
+            cases, _ = conformance.load_corpus(corpus)
+            self.assertEqual(cases[0]["rustc_code"], conformance.NO_RUSTC_CODE)
+            with open(os.path.join(corpus, "slice", "case.rs"), "w") as f:
+                f.write(rejected)
+            with self.assertRaises(conformance.CaseError) as raised:
+                conformance.load_corpus(corpus)
+        self.assertIn("rustc_code", str(raised.exception))
 
     def test_editing_a_header_changes_the_corpus_digest(self):
         """The header is the contract, so a moved `code` is a changed corpus."""
@@ -552,6 +583,90 @@ class CorpusTest(unittest.TestCase):
                 conformance.load_corpus(corpus)
         self.assertIn("is not a source", str(caught.exception))
 
+    def binary_case(self, case, source_body, blob_name="blob.bin", blob=b"\x80\xff\x41"):
+        """A case directory whose root is `main.rs` and which ships one fixture."""
+        os.makedirs(case)
+        with open(os.path.join(case, "main.rs"), "w") as f:
+            f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n' + source_body)
+        if blob is not None:
+            path = os.path.join(case, blob_name)
+            os.makedirs(os.path.dirname(path) or case, exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(blob)
+
+    def test_a_binary_fixture_an_include_names_is_collected_byte_for_byte(self):
+        """The whole point of the shape: `0x80 0xff 0x41` beside a case is a fixture
+        when the case names it, and the rig hands the bytes on exactly."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "macros", "blob")
+            self.binary_case(case, 'fn main() {\n    let b = include_bytes!("blob.bin");\n    println!("{}", b.len());\n}\n')
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(cases[0]["blobs"], [("blob.bin", b"\x80\xff\x41")])
+        self.assertEqual(cases[0]["files"], [])
+
+    def test_a_binary_fixture_in_a_subdirectory_is_reached_by_its_path(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "macros", "blob")
+            self.binary_case(case, 'fn main() {\n    let b = include_bytes!("data/blob.bin");\n}\n',
+                             blob_name="data/blob.bin", blob=b"\x00\xc3\x28")
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(cases[0]["blobs"], [(os.path.join("data", "blob.bin"), b"\x00\xc3\x28")])
+
+    def test_a_binary_fixture_nothing_names_is_not_a_source(self):
+        """A `.bin` beside a case is a fixture only when the case reads it: otherwise
+        it is litter that would be staged without either compiler seeing it."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "macros", "blob")
+            self.binary_case(case, "fn main() {}\n")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("is not a source", str(caught.exception))
+        self.assertIn("include_bytes!", str(caught.exception))
+
+    def test_a_source_that_is_not_utf8_is_refused_as_a_source(self):
+        """A fixture is a file `include_bytes!` folds, not an escape hatch for a broken
+        `.rs`: rustc reads a source as text, so a case whose root will not decode is a
+        case the rig cannot state."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "macros", "blob")
+            self.binary_case(case, "fn main() {}\n")
+            with open(os.path.join(case, "main.rs"), "ab") as f:
+                f.write(b"\xff")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("cannot be read as UTF-8 source", str(caught.exception))
+
+    def test_staging_writes_a_fixture_at_its_path_with_its_own_bytes(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "macros", "blob")
+            self.binary_case(case, 'fn main() {\n    let b = include_bytes!("data/blob.bin");\n}\n',
+                             blob_name="data/blob.bin")
+            cases, _ = conformance.load_corpus(corpus)
+            with tempfile.TemporaryDirectory() as work:
+                staged = conformance.stage(cases[0], work)
+                with open(os.path.join(staged, "src", "data", "blob.bin"), "rb") as f:
+                    written = f.read()
+        self.assertEqual(written, b"\x80\xff\x41")
+
+    def test_a_fixture_change_changes_the_case(self):
+        """The digest covers the fixture's bytes, so a blob that moved is a changed
+        case and the derived record has to be rewritten for it."""
+        digests = []
+        for blob in (b"\x80\xff\x41", b"\x80\xff\x42"):
+            with tempfile.TemporaryDirectory() as corpus:
+                case = os.path.join(corpus, "macros", "blob")
+                self.binary_case(case, 'fn main() {\n    let b = include_bytes!("blob.bin");\n}\n', blob=blob)
+                digests.append(conformance.load_corpus(corpus)[0][0]["file_sha256"])
+        self.assertNotEqual(digests[0], digests[1])
+
+    def test_corpus_fixtures_names_exactly_the_files_cases_ship_as_blobs(self):
+        """`check_derived` asks this question of a change set, so it has to be the
+        corpus's own answer and not a filename rule."""
+        with tempfile.TemporaryDirectory() as corpus:
+            self.binary_case(os.path.join(corpus, "macros", "named"),
+                             'fn main() {\n    let b = include_bytes!("blob.bin");\n}\n')
+            self.assertEqual(conformance.corpus_fixtures(corpus), {os.path.join("macros", "named", "blob.bin")})
+
     def test_staging_a_case_directory_writes_its_modules_beside_the_root(self):
         """The paths are the contract: `mod shapes;` in `main.rs` finds `src/shapes.rs`,
         and `shapes/mod.rs`'s children find `src/shapes/*.rs`."""
@@ -730,7 +845,10 @@ class CorpusTest(unittest.TestCase):
             if case["kind"] in ("refuse", "error"):
                 self.assertRegex(case["expect_code"] or "", conformance.CODED, case["path"])
             if case["kind"] == "error":
-                self.assertRegex(case["rustc_code"] or "", conformance.CODED, case["path"])
+                # `none` is the one value that is not a code: an `error` case declares
+                # it for a rustc refusal that carries no `E0xxx` at all.
+                if case["rustc_code"] != conformance.NO_RUSTC_CODE:
+                    self.assertRegex(case["rustc_code"] or "", conformance.CODED, case["path"])
 
 
 class GateTest(unittest.TestCase):
@@ -1092,6 +1210,21 @@ class GateTest(unittest.TestCase):
                                   "reason": "wrong-code", "rustc": {"status": "ran"},
                                   "busty": {"status": "refused", "code": "BUSTY001"}}])
         self.assertEqual(conformance.host_failures(healthy), [])
+
+    def test_an_error_case_whose_reference_has_no_code_is_not_the_host(self):
+        """`include_str!` of a non-UTF-8 file is refused by rustc with no code, and a
+        case declares that (`rustc_code = "none"`); the passing row must not read as a
+        host that failed to build it. Any other code-less row still does."""
+        rows = [{"case": "a", "category": "macros", "kind": "error", "verdict": "passed",
+                 "rustc": {"status": "nocode", "detail": "`bad.txt` wasn't a utf-8 file"},
+                 "busty": {"status": "refused", "code": "BUSTY002"}},
+                {"case": "b", "category": "slice", "kind": "pass", "verdict": "failed", "reason": "nocode",
+                 "rustc": {"status": "nocode", "detail": "no linker"},
+                 "busty": {"status": "ran"}}]
+        live = self.artifact(rows)
+        problems = conformance.host_failures(live)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("b:"), problems[0])
 
     def test_a_busty_hang_is_not_reported_as_a_reference_failure(self):
         """The refusal keys on the reference's status, so this toolchain's hang stays its own finding."""
@@ -1698,8 +1831,9 @@ class WriteTest(unittest.TestCase):
 class VerdictTest(unittest.TestCase):
     """A refusal is a result, and nothing else is a pass."""
 
-    def verdict(self, kind, rustc, busty, code="BUSTY002", stdout="x\n", exit_code=0, rustc_code=None):
-        return conformance.classify(kind, code, stdout, exit_code, rustc, busty, rustc_code)
+    def verdict(self, kind, rustc, busty, code="BUSTY002", stdout="x\n", exit_code=0, rustc_code=None,
+                phrase=None):
+        return conformance.classify(kind, code, stdout, exit_code, rustc, busty, rustc_code, phrase)
 
     def test_a_refusal_is_never_a_pass(self):
         verdict, extra = self.verdict("pass", ran("x\n"), refused("BUSTY002"))
@@ -1730,6 +1864,26 @@ class VerdictTest(unittest.TestCase):
     def test_a_coded_refusal_of_the_declared_case_is_refused(self):
         verdict, _ = self.verdict("refuse", ran("x\n"), refused("BUSTY002"))
         self.assertEqual(verdict, "refused")
+
+    def test_a_refuse_row_that_pins_a_sentence_is_refused_by_a_message_that_carries_it(self):
+        verdict, extra = self.verdict(
+            "refuse", ran("x\n"),
+            refused("BUSTY002", "a width or precision on a `char` is not implemented in this build"),
+            phrase="a width or precision on a `char`")
+        self.assertEqual(verdict, "refused")
+        self.assertIn("on a `char`", extra["message"], "the sentence that answered the case is recorded")
+
+    def test_a_refuse_row_whose_sentence_moved_fails_rather_than_reading_as_coverage(self):
+        """The code says a surface is unimplemented; the phrase says which construct."""
+        verdict, extra = self.verdict(
+            "refuse", ran("x\n"),
+            refused("BUSTY002", "a width or precision is not implemented in this build"),
+            phrase="a width or precision on a `char`")
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "wrong-phrase")
+        self.assertIn("does not carry", extra["detail"])
+        self.assertIn("is not implemented in this build", extra["message"],
+                      "the sentence that did answer the case is in the record")
 
     def test_a_refusal_with_the_wrong_code_fails(self):
         verdict, extra = self.verdict("refuse", ran("x\n"), refused("BUSTY001"))
@@ -1821,6 +1975,30 @@ class VerdictTest(unittest.TestCase):
     def test_an_error_case_that_busty_accepts_fails(self):
         verdict, extra = self.verdict("error", refused("E0601"), ran(""), code="E0601")
         self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "silent-accept")
+
+    def test_an_error_case_declaring_no_rustc_code_passes_when_rustc_emits_none(self):
+        """`include_str!` of a file that is not UTF-8 is refused by rustc with no
+        `E0xxx`, and a case has to be able to declare that reference."""
+        verdict, _ = self.verdict("error", failed_with("nocode", "`bad.txt` wasn't a utf-8 file"),
+                                  refused("BUSTY002"), code="BUSTY002", rustc_code="none")
+        self.assertEqual(verdict, "passed")
+
+    def test_an_error_case_declaring_no_rustc_code_needs_rustc_to_emit_no_code(self):
+        verdict, extra = self.verdict("error", refused("E0601"), refused("BUSTY002"),
+                                      code="BUSTY002", rustc_code="none")
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "corpus-invalid")
+        self.assertIn("carries no code", extra["detail"])
+        self.assertIn("E0601", extra["detail"])
+
+    def test_an_error_case_declaring_no_rustc_code_still_needs_bustys_code(self):
+        verdict, extra = self.verdict("error", failed_with("nocode", "wasn't a utf-8 file"),
+                                      refused("BUSTY001"), code="BUSTY002", rustc_code="none")
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "wrong-code")
+        verdict, extra = self.verdict("error", failed_with("nocode", "wasn't a utf-8 file"),
+                                      ran("7\n"), code="BUSTY002", rustc_code="none")
         self.assertEqual(extra["reason"], "silent-accept")
 
 

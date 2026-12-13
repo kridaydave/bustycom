@@ -1,5 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
+// phrase = "the fill character `é` is not one byte"
 // stdout = "\u00e9\u00e9\u00e9\u00e9ab|\n"
 // exit = 0
 //

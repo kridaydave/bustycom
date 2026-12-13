@@ -1472,33 +1472,47 @@ impl<'a> Parser<'a> {
 
     /// Parse an `if`/`while` condition, folding a `let` (and the `&&` chain it sits
     /// in) into the [`Cond`] shape the lowering reads.
+    ///
+    /// `&&` binds tighter than `||` and both fold to the left, which is the tree the
+    /// `syn` front end lowers a condition to. Folding the right operand by calling
+    /// back into `cond` instead made the parse right-associative and gave `&&` and
+    /// `||` the same precedence: `if a && b || c` read as `a && (b || c)`, a wrong
+    /// answer rather than a refusal, since the two differ exactly when `a` is false
+    /// and `c` is true.
     fn cond(&mut self) -> Result<Cond, Refusal> {
-        if self.at_kw("let") {
-            let start = self.pos;
-            self.bump(); // let
-            let pattern = self.pattern()?;
-            self.expect_punct("=")?;
-            let scrutinee = self.binary(3)?; // stop above `&&`/`||`
-            let span = self.span_from(start);
-            let lhs = Cond::Let { pattern, scrutinee, span };
-            return self.cond_tail(lhs);
-        }
-        let e = self.binary(3)?;
-        self.cond_tail(Cond::Plain(e))
-    }
-
-    fn cond_tail(&mut self, lhs: Cond) -> Result<Cond, Refusal> {
-        if self.at_punct("&&") {
+        let mut lhs = self.cond_and()?;
+        while self.at_punct("||") {
             self.bump();
-            let rhs = self.cond()?;
-            return Ok(Cond::Bin(BinOp::And, Box::new(lhs), Box::new(rhs)));
-        }
-        if self.at_punct("||") {
-            self.bump();
-            let rhs = self.cond()?;
-            return Ok(Cond::Bin(BinOp::Or, Box::new(lhs), Box::new(rhs)));
+            let rhs = self.cond_and()?;
+            lhs = Cond::Bin(BinOp::Or, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
+    }
+
+    /// A run of `&&` operands, the tighter of the condition's two levels.
+    fn cond_and(&mut self) -> Result<Cond, Refusal> {
+        let mut lhs = self.cond_operand()?;
+        while self.at_punct("&&") {
+            self.bump();
+            let rhs = self.cond_operand()?;
+            lhs = Cond::Bin(BinOp::And, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    /// One operand of a condition: a `let` pattern or an expression that stops above
+    /// `&&`/`||`.
+    fn cond_operand(&mut self) -> Result<Cond, Refusal> {
+        if !self.at_kw("let") {
+            return Ok(Cond::Plain(self.binary(3)?));
+        }
+        let start = self.pos;
+        self.bump(); // let
+        let pattern = self.pattern()?;
+        self.expect_punct("=")?;
+        let scrutinee = self.binary(3)?;
+        let span = self.span_from(start);
+        Ok(Cond::Let { pattern, scrutinee, span })
     }
 
     /// Lower a `let`/`&&` condition to the `match` it means — mirrors the `syn`

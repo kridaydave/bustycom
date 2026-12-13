@@ -133,7 +133,7 @@ fn block_of(item: &CodegenItem<'_>, value: &str, ty: Ty, temps: &mut TempCounter
 
 /// The `Option<V>` a runtime call's status and a slot holding the payload build:
 /// a tag from the status and the value beside it.
-fn store_option_value(
+pub(crate) fn store_option_value(
     item: &CodegenItem<'_>,
     dest: Local,
     value_ty: Ty,

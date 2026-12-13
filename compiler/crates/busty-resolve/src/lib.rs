@@ -612,8 +612,12 @@ pub struct Builtins {
     /// `std::collections::HashMap` and its `Entry`.
     pub hashmap: Option<DefId>,
     pub map_entry: Option<DefId>,
-    /// `std::collections::BTreeMap`.
+    /// `std::collections::BTreeMap`, and `BTreeSet` — the same table
+    /// without a value column.
     pub btreemap: Option<DefId>,
+    pub btreeset: Option<DefId>,
+    /// `std::collections::LinkedList`.
+    pub linkedlist: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -642,7 +646,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 13] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 15] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -657,6 +661,8 @@ impl Builtins {
             (self.hashmap, BuiltinKind::HashMap),
             (self.map_entry, BuiltinKind::MapEntry),
             (self.btreemap, BuiltinKind::BTreeMap),
+            (self.btreeset, BuiltinKind::BTreeSet),
+            (self.linkedlist, BuiltinKind::LinkedList),
         ]
     }
 }
@@ -1012,6 +1018,20 @@ pub struct Resolution {
     /// splices `core` and `std`, so the root recorded here is the spliced module
     /// and the floor adds only the children it does not have.
     pub floor_roots: Vec<(String, ModuleId)>,
+    /// The modules this crate's spliced surface left out, each with the fragment
+    /// that declares it: `std::collections` in a crate whose splice carried no
+    /// `collections` fragment.
+    ///
+    /// The floor table stands a module node up for every name a shipped crate
+    /// could declare, so a path through one answers with the surface this build
+    /// owes instead of a bare `E0433`. That is the right answer for a name *no*
+    /// fragment declares (`std::net`, `core::task`). It is the wrong answer for a
+    /// module a fragment does declare and this crate's splice omitted: the text
+    /// exists in this build and not in the crate, so an answer here names a module
+    /// the emitted crate does not contain. The two states are kept apart by
+    /// [`Resolution::is_unspliced`], so a path's answer is keyed on what the
+    /// splice carried rather than on what the table declares.
+    pub unspliced: Vec<(ModuleId, &'static str)>,
     /// Every def this crate names from a dependency's metadata, and the linker
     /// symbol the dependency exported it under. The symbol cannot be derived
     /// here — it was chosen when the dependency was compiled, from that crate's
@@ -1160,8 +1180,21 @@ pub struct Resolution {
     pub infinite: Option<DefId>,
     /// An instantiation whose field is a projection over a parameter that its
     /// arguments left bound to nothing: the template has no size there, and the
-    /// layout is refused by name rather than laid out as zero bytes.
+    /// layout is refused by name rather than laid out at the width an unsettled
+    /// projection reads as.
     pub stuck_projection: Option<DefId>,
+    /// Instantiations built while reading declarations, before the impls that
+    /// bind their projections exist: their fields are substituted again once the
+    /// bindings are in, and the layouts follow from that answer.
+    pub pending_layouts: Vec<(DefId, DefId, Vec<Ty>)>,
+    /// Whether the impls that bind associated types have been read. A projection
+    /// that is still open before this point may yet be bound; after it, an
+    /// instantiation that still carries one is one nothing binds.
+    pub impls_read: bool,
+    /// Where a declaration-time instantiation was written: the field or the
+    /// signature that named it, so a refusal about it can point there once the
+    /// impls are in and the answer is known.
+    pub pending_sites: HashMap<DefId, Span>,
     /// The standard library items this build implements itself, by the path the
     /// prelude declares them at.
     pub builtin: Builtins,
@@ -1269,6 +1302,42 @@ impl Resolution {
     /// yet, not a typo in the crate.
     pub fn is_floor(&self, module: ModuleId) -> bool {
         self.floor.contains(&module)
+    }
+
+    /// Record that this crate's spliced surface left `omitted` out: each entry is a
+    /// module the surface declares and the fragment that declares it.
+    ///
+    /// A name is recorded only where the tree has no text for it — a module the
+    /// splice carried is never in here, whatever the caller says — so the record
+    /// cannot turn a spliced module into a missing one. A name the surface table
+    /// never stood up is not recorded either: the floor table is what makes a
+    /// shipped name answerable at all. Only a shipped root's own children are
+    /// read, which is where every demand-only fragment declares its module; a
+    /// module below one is refused with the parent it hangs from.
+    pub fn mark_unspliced(&mut self, omitted: &[(&str, &'static str)]) {
+        let roots: Vec<ModuleId> = self.floor_roots.iter().map(|(_, root)| *root).collect();
+        let mut marked: Vec<(ModuleId, &'static str)> = Vec::new();
+        for root in roots {
+            for child in &self.module(root).children {
+                let scope = self.module(child.module);
+                let Some((_, fragment)) = omitted.iter().find(|(name, _)| *name == scope.name.as_str()) else { continue };
+                if scope.def.is_none() {
+                    marked.push((child.module, *fragment));
+                }
+            }
+        }
+        for entry in marked {
+            if !self.unspliced.contains(&entry) {
+                self.unspliced.push(entry);
+            }
+        }
+    }
+
+    /// Whether this crate's surface carries no text for `module`: a module whose
+    /// fragment the splice left out. Distinct from a module no fragment declares,
+    /// which the floor table answers as the surface this build owes.
+    pub fn is_unspliced(&self, module: ModuleId) -> bool {
+        self.unspliced.iter().any(|(id, _)| *id == module)
     }
 
     /// The module an item was declared in. An item this table does not know (a
@@ -1699,6 +1768,20 @@ impl Resolution {
                     message: format!("module `{segment}` is private"),
                 });
             }
+            // A module the surface declares and this crate's splice left out is not
+            // a module the crate has: the answer names the fragment that owes it
+            // rather than resolving into a module the emitted crate does not
+            // contain, which would leave the disagreement to surface wherever the
+            // path is used.
+            if let Some((_, fragment)) = self.unspliced.iter().find(|(id, _)| *id == child.module) {
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "`{}` is the module the `{fragment}` fragment declares, and this crate's surface was spliced without that fragment",
+                        self.module_name(child.module)
+                    ),
+                });
+            }
             module = child.module;
         }
         Ok(module)
@@ -1775,6 +1858,10 @@ impl Resolution {
     /// The caller wants to know whether a prefix is a real module path at all —
     /// a struct literal asks this to tell `m::Missing` (a module that exists, no
     /// struct in it) from `nosuch::Missing` (no module either).
+    ///
+    /// `Ok` is a module this crate's surface carries the text for: a module a
+    /// fragment declares and the splice left out is refused by fragment name, so
+    /// the answer cannot name a module the emitted crate does not contain.
     pub fn module_path(
         &self,
         store: &Store,
@@ -3872,11 +3959,15 @@ impl Resolution {
             // load and a store of that scalar, so dropping this case made every
             // `&mut T` generic item unusable for the type a program is most likely
             // to pass it.
-            Ty::ParamRef { index, mutable } => match args.get(index as usize).copied()? {
-                Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
-                Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
-                Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable }),
+            // `&U` at `U = String` or `U = Vec<u8>`: the reference is the `RefTo`
+            // row a written `&String` resolves to, which is what `register_impl`
+            // already builds for a `&self` receiver on a builtin. It used to answer
+            // `None` — the instantiation failed and the caller reported a definition
+            // that "is not a function or a type this build instantiates" about a
+            // call the program wrote correctly.
+            Ty::ParamRef { index, mutable } => {
+                let arg = args.get(index as usize).copied()?;
+                referenced(store, arg, mutable)
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a
@@ -4124,13 +4215,23 @@ impl Resolution {
                 // template stays declared and the instantiation is refused where
                 // it was asked for.
                 let settled_args = args.iter().all(|arg| self.is_closed(*arg));
-                if settled_args && variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, self, field.ty))) {
+                let stuck = settled_args && variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, self, field.ty)));
+                // A field or a signature that names a closed instantiation is
+                // resolved in the declaration pass, before the impls that bind the
+                // projection are read: the instantiation is built now and its
+                // fields are substituted again once the bindings exist. A layout
+                // would be a guess until then, so none is pushed for it.
+                if stuck && self.impls_read {
                     self.stuck_projection = Some(template);
                     return None;
                 }
                 let def = store.add_def(DefRow { sig: 0, ..row });
                 let adt = AdtDef { variants, ..adt };
-                self.layouts.push(def, layout_from_adt(&adt));
+                if stuck {
+                    self.pending_layouts.push((def, template, args.to_vec()));
+                } else {
+                    self.layouts.push(def, layout_from_adt(&adt));
+                }
                 self.adts.push(def, adt);
                 def
             }
@@ -4225,6 +4326,7 @@ impl Footprint for Resolution {
                 })
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.places)
+            + busty_span::vec_capacity_bytes(&self.unspliced)
             + self.sigs.capacity_bytes()
             + self.sigs.iter().map(|(_, sig)| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + self.adts.capacity_bytes()
@@ -7219,6 +7321,7 @@ pub fn register(
         }] },
         floor: Vec::new(),
         floor_roots: Vec::new(),
+        unspliced: Vec::new(),
         main: None,
         sigs: Table::new(),
         adts: Table::new(),
@@ -7261,6 +7364,9 @@ pub fn register(
         building: Vec::new(),
         infinite: None,
         stuck_projection: None,
+        pending_layouts: Vec::new(),
+        impls_read: false,
+        pending_sites: HashMap::new(),
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         ambiguous: Vec::new(),
@@ -7453,7 +7559,11 @@ pub fn register(
                     continue;
                 }
             };
-            let found = match res.trait_path(store, *module, name) {
+            // The same entry point a parameter's bound uses: a supertrait list is a
+            // bound written after a colon, and `trait W: core::ops::Add<Output = Self>`
+            // has to reach the row an impl header materialises exactly as
+            // `T: core::ops::Add` does.
+            let found = match bound_trait(store, &mut res, *module, name) {
                 Some(def) => def,
                 None if marker_bound(name) => continue,
                 // A prelude trait that no `impl` or import has materialised yet gets
@@ -7847,6 +7957,80 @@ pub fn register(
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
     // a `Copy` check, the zero-sized-use check and the backend lay one out.
+    // The impls that bind associated types are read, so an instantiation built
+    // while the declarations were being read can be substituted again: a field
+    // that named `T::Buffer` while `T` stood for `u8` now names what the impl
+    // bound it to. A projection that survives this is one nothing binds, and it is
+    // refused by name rather than sized at the width of an open type.
+    res.impls_read = true;
+    for (clone, template, args) in std::mem::take(&mut res.pending_layouts) {
+        let Some(adt) = res.adt(template).cloned() else { continue };
+        let site = res.pending_sites.get(&clone).copied().unwrap_or(Span::DUMMY);
+        // The template's bounds are obligations here exactly as they are at a
+        // call: `Holder<u64>` written as a signature names an instantiation whose
+        // argument does not implement `Sealed`, and rustc answers `E0277` at the
+        // place it was written rather than at the projection that cannot settle.
+        let params = res.params(template).to_vec();
+        let broken = res.broken_bounds(template, &args).into_iter().find(|(arg, bound, _)| {
+            let copy = res.trait_of(*bound).is_some_and(|decl| decl.builtin && decl.name == "Copy");
+            !copy || !res.copy_holds(store, *arg)
+        });
+        if let Some((arg, bound, bound_args)) = broken {
+            let trait_name = res.bound_name(bound, &bound_args, &params);
+            let arg_name = res.ty_name(arg);
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                site,
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+            );
+            continue;
+        }
+        let mut variants = Vec::with_capacity(adt.variants.len());
+        for variant in &adt.variants {
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            for field in &variant.fields {
+                match res.subst_ty(store, field.ty, &args) {
+                    Some(ty) => fields.push(FieldDef { ty, ..field.clone() }),
+                    None => {
+                        diags.error(
+                            Code::UNSUPPORTED,
+                            field.span,
+                            format!(
+                                "an instantiation of `{}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than read an open type as its width",
+                                adt.name
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            }
+            variants.push(VariantDef { fields, ..variant.clone() });
+        }
+        let repaired = AdtDef { variants, ..adt };
+        // The span is the field's, not the instantiation's: a refusal that cannot
+        // say where it happens sends a reader to the whole file.
+        if let Some(_unbound) = repaired
+            .variants
+            .iter()
+            .flat_map(|variant| variant.fields.iter())
+            .find(|field| names_projection(store, &res, field.ty))
+        {
+            diags.error(
+                Code::UNSUPPORTED,
+                site,
+                format!(
+                    "an instantiation of `{}` whose field is an associated type nothing binds: no impl in scope settles the projection, and this build refuses rather than read an open type as its width",
+                    repaired.name
+                ),
+            );
+            continue;
+        }
+        if let Some(row) = res.adts.get_mut(clone) {
+            *row = repaired.clone();
+        }
+        res.layouts.push(clone, layout_from_adt(&repaired));
+    }
+
     compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
@@ -8322,6 +8506,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let hashmap = lookup(res, &["std", "collections", "HashMap"]);
     let map_entry = lookup(res, &["std", "collections", "Entry"]);
     let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
+    let btreeset = lookup(res, &["std", "collections", "BTreeSet"]);
+    let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -8343,6 +8529,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.hashmap = hashmap;
     res.builtins.map_entry = map_entry;
     res.builtins.btreemap = btreemap;
+    res.builtins.btreeset = btreeset;
+    res.builtins.linkedlist = linkedlist;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
@@ -8368,6 +8556,15 @@ enum PendingItem<'a> {
 /// an `Adt`, `Ty::PrimRef`, `Ty::ParamRef`, `Ty::AssocRef`, `Ty::Slice`,
 /// `Ty::Str`, `Ty::Dyn`) and except a type still holding an inference variable,
 /// whose size nothing has settled.
+/// Whether this build can form a reference to `ty` at all. A `&U` parameter of a
+/// generic item is instantiated at `U = arg` only when this answers `true`: a
+/// `String`, a `Vec<T>` or a tuple is the `RefTo` row a written `&String` already
+/// resolves to, a number is its own `PrimRef`, and a `str` is the value this build
+/// already spells for it.
+fn referenced_shape(ty: Ty) -> bool {
+    matches!(ty, Ty::Adt(_) | Ty::App(_) | Ty::Param(_) | Ty::Str) || ElemTy::of(ty).is_some() || reference_pointee(ty)
+}
+
 fn reference_pointee(ty: Ty) -> bool {
     !matches!(
         ty,
@@ -8386,6 +8583,19 @@ fn reference_pointee(ty: Ty) -> bool {
             | Ty::Str
             | Ty::Dyn { .. }
     )
+}
+
+/// Whether this type is a container whose element is one of the enclosing item's
+/// parameters: `Vec<A>`, `Option<A>` or `[A; N]` written in an `impl<A>` header. The
+/// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
+/// such a self type cannot be keyed against a concrete receiver (see the refusal in
+/// [`register_impl`]).
+fn open_container_element(ty: Ty) -> bool {
+    match ty {
+        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        _ => false,
+    }
 }
 
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
@@ -8791,6 +9001,21 @@ fn generic_params(
 /// Fold one written bound into the parameter it constrains. A parameter list and a
 /// `where` clause write the same bound set — `fn f<T: Clone>` and
 /// `fn f<T>() where T: Clone` are the same function — so both come through here.
+/// The trait a bound names: the ordinary path lookup first, then the traits this
+/// build materialises on first use. `core::ops::Add` has no row in the floor — an
+/// operator trait is synthesised at its first use — and until now the only use that
+/// materialised it was an impl head, so `impl<T: core::ops::Add> Add for W<T>`
+/// refused its own bound with `E0405` while the identical path resolved in the `for`
+/// that follows it. rustc lets a generic wrapper promise `T: Add<Output = T>` (every
+/// arithmetic wrapper in the ecosystem does), so both positions have to reach the
+/// same row.
+fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
+    match res.trait_path(store, module, name) {
+        Some(def) => Some(def),
+        None => prelude_trait(store, res, name),
+    }
+}
+
 fn apply_bound(
     store: &mut Store,
     res: &mut Resolution,
@@ -8811,7 +9036,7 @@ fn apply_bound(
     diags: &mut Diags,
 ) -> Option<()> {
     match bound {
-        BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+        BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
             Some(def) => {
                 bounds.push(def);
                 // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
@@ -8884,7 +9109,7 @@ fn apply_bound(
         // `I: IntoIterator<Item = Comparator>`: the trait bound is the ordinary one,
         // and each written argument is a fact about the instantiation's associated
         // type, resolved here in the scope that holds every parameter of the item.
-        BoundTree::Assoc { name, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Assoc { name, bindings } => match bound_trait(store, res, module, name) {
             // As in the bare-trait arm: a prelude trait named with a binding
             // (`T: Iterator<Item = u8>` shape) materialises its row first.
             None if materialisable_builtin_bound(name) => {
@@ -8925,7 +9150,7 @@ fn apply_bound(
         // arguments are half of what the bound asks — `Carrier<u8>` and
         // `Carrier<i64>` are different promises — so they are resolved here in the
         // scope of the whole parameter list and carried beside the trait.
-        BoundTree::Applied { name, args, bindings } => match res.trait_path(store, module, name) {
+        BoundTree::Applied { name, args, bindings } => match bound_trait(store, res, module, name) {
             // A prelude trait applied to its argument (`T: Into<U>`,
             // `T: AsRef<str>`) is read exactly as a declared trait's applied
             // bound is: the materialised row carries the parameters, the
@@ -10152,11 +10377,59 @@ fn len_intrinsic(
     let Some(ty) = ty_of(store, res, module, ty_src, &scope, "a `size_of` in an array length", span, &mut scratch) else {
         return Err(LenMiss::Refused(format!("the size of `{}`, a type this build does not lay out here", ty_src.spelling())));
     };
+    // A length folded here runs while the declarations are being read, and a
+    // type's layout is laid out after them: a template and every instantiation of
+    // it have no row yet, and `size_of` answers an absent row with zero. Refused
+    // rather than folded, because `[u8; size_of::<Holder<u8>>()]` would then be a
+    // zero-length array this build accepted and rustc sized at eight.
+    if !layout_is_known(res, store, ty) {
+        // The length is foldable exactly when the type's layout is: one that names
+        // no projection can be laid out here, from its own fields, and one that
+        // names one is refused below rather than folded from the zero an absent
+        // row reads as.
+        if !names_projection(store, res, ty) {
+            let adts: Vec<(DefId, AdtDef)> = res.adts.iter().cloned().collect();
+            let mut done: Vec<(DefId, AdtLayout)> = Vec::new();
+            let mut state: HashMap<DefId, Visit> = HashMap::new();
+            let mut scratch = Diags::new();
+            if let Ty::Adt(def) = ty {
+                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples);
+            }
+            for (def, layout) in done {
+                if res.layouts.get(def).is_none() {
+                    res.layouts.push(def, layout);
+                }
+            }
+        }
+    }
+    if !layout_is_known(res, store, ty) {
+        return Err(LenMiss::Refused(format!(
+            "the size of `{}`, a type whose layout is not laid out before this length is folded",
+            ty_src.spelling()
+        )));
+    }
     let folded = match name {
         "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples),
         _ => busty_store::size_of(ty, &res.layouts, &store.tuples),
     };
     Ok(LenVal::Int(folded as i128))
+}
+
+/// Whether `ty`'s layout is in the table, so that a fold of it is an answer
+/// rather than the zero an absent row reads as. An open application has no row by
+/// construction, and an aggregate is only as known as its members.
+fn layout_is_known(res: &Resolution, store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Adt(def) => res.layouts.get(def).is_some(),
+        Ty::App(_) | Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Param(_) | Ty::ParamRef { .. } => false,
+        Ty::Array { elem, .. } => layout_is_known(res, store, elem.ty()),
+        Ty::Option { elem } => layout_is_known(res, store, elem.ty()),
+        Ty::Tuple(index) => match store.tuple_of(index) {
+            Some(members) => members.iter().all(|member| layout_is_known(res, store, *member)),
+            None => true,
+        },
+        _ => true,
+    }
 }
 
 /// A path in a length expression: a module-level `const` (`TAIL_BYTES`,
@@ -10691,6 +10964,10 @@ fn ty_of(
             }
             match res.instantiate(store, def, &concrete) {
                 Some(clone) => {
+                    // A declaration names an instantiation before the impls that
+                    // answer for it are read; the site is kept so the bound that
+                    // breaks can be reported there once they are.
+                    res.pending_sites.insert(clone, span);
                     // Substitution composes, so the bound is measured on the
                     // instance: `Pair<[i64; 40000]>` is 80000 elements although
                     // every length in the source is small.
@@ -10927,6 +11204,24 @@ fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span)
     res.item_path(store, module, &path, false, Namespace::Type, span).ok()
 }
 
+/// The type a `&U` parameter becomes at `U = arg`: the row a written reference to
+/// `arg` resolves to, or `None` for an argument this build has no reference to at
+/// all — a `&U` at such an argument cannot be instantiated rather than silently
+/// wrong.
+fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
+    Some(match arg {
+        Ty::Adt(def) => Ty::Ref { def, mutable },
+        Ty::App(id) => Ty::AppRef { app: id, mutable },
+        Ty::Param(index) => Ty::ParamRef { index, mutable },
+        Ty::Str => Ty::Str,
+        other => match ElemTy::of(other) {
+            Some(elem) => Ty::PrimRef { elem, mutable },
+            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            None => return None,
+        },
+    })
+}
+
 pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
     // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would
@@ -10941,7 +11236,7 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
             Code::UNSUPPORTED,
             span,
             format!(
-                "an instantiation of `{name}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than size it at zero"
+                "an instantiation of `{name}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than read an open type as its width"
             ),
         );
         return;
@@ -12144,7 +12439,7 @@ fn register_trait(
                     refusal(diags, assoc.span, "a bound on an associated type that names type arguments (`Carrier<K>`)");
                     return;
                 }
-                BoundTree::Trait(name) => match res.trait_path(store, module, name) {
+                BoundTree::Trait(name) => match bound_trait(store, res, module, name) {
                     Some(def) => bounds.push(def),
                     None if marker_bound(name) => {}
                     None => {
@@ -12532,6 +12827,18 @@ fn register_impl(
         }
         None => return,
     };
+    // `impl<A> Mk for Vec<A>`: a trait impl whose self type is a container naming
+    // the impl's own parameter as its element. A method is reached through the head
+    // of its self type, and a container has no template row to key an open shape
+    // against — the element is an `ElemTy`, which holds a parameter but no
+    // instantiation slot — so no call settles this block and every caller of it is
+    // told the method does not exist (`E0599`). Refused at the header, naming the
+    // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
+    // this build cannot answer.
+    if trait_def.is_some() && open_container_element(self_ty) {
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
+        return;
+    }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
     // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
@@ -12574,7 +12881,18 @@ fn register_impl(
                 }
             }
             if complete {
-                trait_args = resolved;
+                // An operator trait declares its own parameters — `Self`, and
+                // `Rhs = Self` — so an impl that writes none of them still names
+                // one instantiation: `impl Add for M` is `impl Add<M> for M`. Left
+                // argument-less, the header could not answer `M: Add<M>`, which is
+                // why a supertrait naming `Add` refused the very impl that
+                // implements it. A materialised trait that declares no parameters
+                // (`From`, `Display`, the comparison traits) keeps the row it had:
+                // its arity is the prelude's business.
+                trait_args = match fill_trait_args(res, store, def, resolved, self_ty) {
+                    Some(filled) => filled,
+                    None => trait_args,
+                };
             }
         }
         if !materialised {
@@ -12900,8 +13218,16 @@ fn register_impl(
                     (ReceiverKind::Ref, Ty::App(app)) => Ty::AppRef { app, mutable: false },
                     (ReceiverKind::MutRef, Ty::App(app)) => Ty::AppRef { app, mutable: true },
                     // `impl Trait for str`: `&self` is the `&str` view, which is the
-                    // value this build already has for it. `&mut str` stays refused.
+                    // value this build already has for it. `&mut str` stays refused:
+                    // no `&mut str` value is spellable here — a parameter of that type
+                    // is refused by name — so an impl whose receiver is one could
+                    // never be called, and the numbers below would give it a `&str`
+                    // that its body cannot write through.
                     (ReceiverKind::Ref, Ty::Str) => Ty::Str,
+                    (ReceiverKind::MutRef, Ty::Str) => {
+                        refusal(diags, f.name_span, "a `&mut str` receiver");
+                        return;
+                    }
                     // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
                     // a borrow of a number, a `bool`, a `char` or a tuple is the
                     // address of the value, which is what `&0` already is here
@@ -12912,12 +13238,19 @@ fn register_impl(
                             refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
                             return;
                         }
+                        // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
+                        // borrow of a container is the `RefTo` row a written
+                        // `&String` already resolves to, so the receiver is the
+                        // type a parameter of that shape has.
+                        None if reference_pointee(other) => {
+                            Ty::RefTo { pointee: store.intern_pointee(other), mutable: false }
+                        }
                         None => {
                             refusal(
                                 diags,
                                 f.name_span,
                                 &format!(
-                                    "a `&self`/`&mut self` receiver on `{}` (this build has references only to a struct, an enum or a number)",
+                                    "a `&self`/`&mut self` receiver on `{}` (this build has references only to a struct, an enum, a number or a container)",
                                     res.ty_name(other)
                                 ),
                             );
@@ -12926,12 +13259,15 @@ fn register_impl(
                     },
                     (ReceiverKind::MutRef, other) => match ElemTy::of(other) {
                         Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: true },
+                        _ if reference_pointee(other) => {
+                            Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }
+                        }
                         _ => {
                             refusal(
                                 diags,
                                 f.name_span,
                                 &format!(
-                                    "a `&mut self` receiver on `{}` (this build has references only to a struct, an enum or a number)",
+                                    "a `&mut self` receiver on `{}` (this build has references only to a struct, an enum, a number or a container)",
                                     res.ty_name(other)
                                 ),
                             );

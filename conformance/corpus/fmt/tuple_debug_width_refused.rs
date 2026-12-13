@@ -1,5 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
+// phrase = "a width or precision on a tuple's `{:?}`"
 // stdout = "(     1,      2)\n"
 // exit = 0
 //
