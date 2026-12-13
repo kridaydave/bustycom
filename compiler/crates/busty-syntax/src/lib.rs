@@ -1182,8 +1182,38 @@ fn len_expr_spelling(expr: &ExprTree) -> String {
                 }
             }
         }
+        ExprKind::Block(body) => len_body_spelling(body),
+        ExprKind::If(if_expr) => {
+            let cond = len_expr_spelling(&if_expr.cond);
+            let then = len_body_spelling(&if_expr.then);
+            match &if_expr.otherwise {
+                None => format!("if {cond} {{ {then} }}"),
+                Some(otherwise) => format!("if {cond} {{ {then} }} else {{ {} }}", len_expr_spelling(otherwise)),
+            }
+        }
         other => format!("{other:?}"),
     }
+}
+
+/// A `len_expr` body as source would write it, for the same refusal: statements the
+/// carried set does not have render as `…`, because the refusal has already said
+/// which statement it is.
+fn len_body_spelling(body: &BodyTree) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(body.stmts.len() + 1);
+    for stmt in &body.stmts {
+        match &stmt.form {
+            StmtForm::Expr(expr) => parts.push(format!("{};", len_expr_spelling(expr))),
+            StmtForm::Let(let_stmt) => match &let_stmt.init {
+                Some(init) => parts.push(format!("let {} = {};", let_stmt.name, len_expr_spelling(init))),
+                None => parts.push(format!("let {};", let_stmt.name)),
+            },
+            _ => parts.push("…".to_owned()),
+        }
+    }
+    if let Some(tail) = &body.tail {
+        parts.push(len_expr_spelling(tail));
+    }
+    parts.join(" ")
 }
 
 impl TySrc {
@@ -5721,9 +5751,10 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
 /// A constant expression an array length may be folded from: integer literals and
 /// `bool`s, paths (to a module-level `const`, a `use`-introduced constant, or an
 /// associated one written through its type), the integer and comparison operators,
-/// `!`/unary `-`, `as` casts, and `size_of::<T>()`/`align_of::<T>()`. Anything else
-/// — a call to a function, a block, a range, a method call — is `None`, and the
-/// length is refused by naming the type rather than folded on a guess.
+/// `!`/unary `-`, `as` casts, `if`/`else`, blocks, and
+/// `size_of::<T>()`/`align_of::<T>()`. Anything else — a call to a function, a
+/// range, a method call — is `None`, and the length is refused by naming the type
+/// rather than folded on a guess.
 #[cfg(feature = "syn-frontend")]
 fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
     let span = Span::DUMMY;
@@ -5732,6 +5763,9 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             let (value, suffix) = int_suffix_and_value(int)?;
             ExprKind::Int { value: value.into(), suffix }
         }
+        // `true`/`false`: the condition of a length's `if` is written this way far more
+        // often than as a constant, and the folder reads a `bool` as a `bool`.
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(value), .. }) => ExprKind::Bool(value.value),
         syn::Expr::Paren(paren) => return len_expr(&paren.expr),
         syn::Expr::Group(group) => return len_expr(&group.expr),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
@@ -5817,9 +5851,50 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 args,
             }))
         }
+        // `if c { a } else { b }`: a length whose value a constant condition picks —
+        // `zmij`'s `[u64; if Self::COMPRESS { 0 } else { NUM_POW10S * 2 }]`. The
+        // folder already evaluates this shape and evaluates only the taken branch;
+        // what it did not have was a tree to walk. `if let` binds a pattern the
+        // folder has no environment for, so it stays outside a length's shapes.
+        syn::Expr::If(if_expr) => {
+            if condition_has_let(&if_expr.cond) {
+                return None;
+            }
+            let then = len_block(&if_expr.then_branch)?;
+            let otherwise = match &if_expr.else_branch {
+                Some((_, branch)) => Some(Box::new(len_expr(branch)?)),
+                None => None,
+            };
+            ExprKind::If(Box::new(IfExpr { cond: Box::new(len_expr(&if_expr.cond)?), then, otherwise }))
+        }
+        // A block is where an `else` branch lives (`else { 4 }`), and the folder
+        // reads one as a body: its statements then its tail.
+        syn::Expr::Block(block) => ExprKind::Block(Box::new(len_block(&block.block)?)),
         _ => return None,
     };
     Some(ExprTree { span, kind })
+}
+
+/// One arm of a length's `if`, as the tree the folder walks. Expressions carry, and
+/// every other statement carries as the refusal the folder reports by name — a
+/// length is never folded on a statement this shape cannot fold.
+#[cfg(feature = "syn-frontend")]
+fn len_block(block: &syn::Block) -> Option<BodyTree> {
+    let span = Span::DUMMY;
+    let count = block.stmts.len();
+    let mut stmts = Vec::with_capacity(count);
+    let mut tail = None;
+    for (index, stmt) in block.stmts.iter().enumerate() {
+        let named = |what: &str| StmtTree { span, form: StmtForm::Unsupported(what.to_owned()) };
+        match stmt {
+            syn::Stmt::Expr(expr, None) if index + 1 == count => tail = Some(Box::new(len_expr(expr)?)),
+            syn::Stmt::Expr(expr, _) => stmts.push(StmtTree { span, form: StmtForm::Expr(len_expr(expr)?) }),
+            syn::Stmt::Local(_) => stmts.push(named("a `let` inside an array length's `if`")),
+            syn::Stmt::Item(_) => stmts.push(named("an item inside an array length's `if`")),
+            syn::Stmt::Macro(_) => stmts.push(named("a macro inside an array length's `if`")),
+        }
+    }
+    Some(BodyTree { stmts, tail })
 }
 
 #[cfg(feature = "syn-frontend")]
