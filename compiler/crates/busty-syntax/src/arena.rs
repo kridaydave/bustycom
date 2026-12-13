@@ -569,6 +569,7 @@ impl Tree {
                         fields,
                         span: place_span,
                     },
+                    compound: None,
                     value: Box::new(self.to_expr(value)),
                 }))
             }

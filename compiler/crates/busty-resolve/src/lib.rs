@@ -3236,6 +3236,18 @@ impl Resolution {
         matched.then_some(binds)
     }
 
+    /// The row for an operator trait, materialised when the crate never named it.
+    ///
+    /// `m += 1` asks about `AddAssign` whether or not the source spells the trait,
+    /// and the answer is "no impl" (`E0368`) rather than "no such trait": a row that
+    /// does not exist yet is the same empty list as one nothing implements.
+    pub fn ensure_operator_trait(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if let Some(found) = self.builtin_trait_def(name) {
+            return Some(found);
+        }
+        operator_trait(store, self, name)
+    }
+
     fn impl_method_where(&self, ty: Ty, trait_def: DefId, name: &str, keep: impl Fn(&ImplHeader) -> bool) -> Option<(DefId, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
         for header in self.impls_of(trait_def).filter(|header| keep(header)) {
