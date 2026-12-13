@@ -954,14 +954,35 @@ pub struct ReceiverTree {
     pub span: Span,
 }
 
+/// A macro invocation written at item position inside an `impl` block:
+/// `impl X { m!(); }`. What it expands to is spliced into the block where it
+/// stood, so the items it writes are the block's items — the same namespace a
+/// written method or associated type lands in, under the same duplicate rules.
+#[derive(Clone, Debug)]
+pub struct ImplMacroTree {
+    /// The path the invocation names, `::` between its segments.
+    pub name: String,
+    /// The invocation's own argument tokens, which the definition's matcher
+    /// reads: an `impl` item's call site carries no `syn` item to re-read them
+    /// from once the tree is built.
+    pub tokens: proc_macro2::TokenStream,
+    pub span: Span,
+}
+
 /// An `impl` block: the type it is for, and the functions and methods in it.
 #[derive(Clone, Debug)]
 pub struct ImplTree {
     pub self_ty: TySrc,
     pub self_ty_span: Span,
-    /// Macro items inside the block. A `const` is carried as one, and a `type`
-    /// as [`ImplTree::assoc_types`]; a macro item is counted and refused rather
-    /// than dropped, because a dropped one makes a use of it an unresolved name.
+    /// Macro items inside the block, in source order, still unexpanded. The
+    /// expansion pass splices what each writes into this tree's `methods`,
+    /// `consts` and `assoc_types`; one that survives to registration means the
+    /// block was never expanded, which is refused rather than read with the
+    /// items silently missing.
+    pub macro_items: Vec<ImplMacroTree>,
+    /// Items of a kind this build does not read at all (a `syn` verbatim item):
+    /// counted and refused rather than dropped, because dropping one makes a use
+    /// of it an unresolved name.
     pub other_items: usize,
     /// The trait an `impl Trait for T` names. A trait this build does not
     /// declare is refused by name before any body runs.
@@ -1505,10 +1526,21 @@ pub fn release_parsed_spans() {
 pub fn drop_tokens(items: &mut [ItemTree]) {
     for item in items.iter_mut() {
         item.tokens = proc_macro2::TokenStream::new();
-        if let ItemData::Mod(tree) = &mut item.data {
-            if let Some(inner) = &mut tree.items {
-                drop_tokens(inner);
+        match &mut item.data {
+            ItemData::Mod(tree) => {
+                if let Some(inner) = &mut tree.items {
+                    drop_tokens(inner);
+                }
             }
+            // An `impl` block's invocations are token streams for the same
+            // reason an item-level call is: a matcher reads them, and nothing
+            // the expansion pass leaves behind does.
+            ItemData::Impl(tree) => {
+                for invocation in &mut tree.macro_items {
+                    invocation.tokens = proc_macro2::TokenStream::new();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1527,10 +1559,18 @@ pub fn token_bytes(items: &[ItemTree]) -> u64 {
     let mut total = 0;
     for item in items {
         total += stream_bytes(&item.tokens);
-        if let ItemData::Mod(tree) = &item.data {
-            if let Some(inner) = &tree.items {
-                total += token_bytes(inner);
+        match &item.data {
+            ItemData::Mod(tree) => {
+                if let Some(inner) = &tree.items {
+                    total += token_bytes(inner);
+                }
             }
+            ItemData::Impl(tree) => {
+                for invocation in &tree.macro_items {
+                    total += stream_bytes(&invocation.tokens);
+                }
+            }
+            _ => {}
         }
     }
     total
@@ -5374,6 +5414,33 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     Ok(file.items.iter().filter_map(|item| item_tree_at(item, at, cfg)).collect())
 }
 
+/// A list of `impl` items, parsed from the text of an expansion. `syn` reads an
+/// `impl` block's item list only through a `syn::ItemImpl`, so an expansion is
+/// parsed item by item rather than re-parsed as a file and read back out.
+#[cfg(feature = "syn-frontend")]
+struct ImplItemsReader(Vec<syn::ImplItem>);
+
+#[cfg(feature = "syn-frontend")]
+impl syn::parse::Parse for ImplItemsReader {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let mut items = Vec::new();
+        while !input.is_empty() {
+            items.push(input.parse::<syn::ImplItem>()?);
+        }
+        Ok(ImplItemsReader(items))
+    }
+}
+
+/// What a macro wrote at item position inside an `impl` block, read as the
+/// block's own items and positioned at the invocation: the same
+/// [`impl_items`] reading a written block gets, so a produced method is a
+/// method of the block and nothing sets it apart from one written there.
+#[cfg(feature = "syn-frontend")]
+fn parse_impl_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<ImplItems, String> {
+    let read = syn::parse_str::<ImplItemsReader>(tokens).map_err(|err| err.to_string())?;
+    Ok(impl_items(&read.0, &SpanMap(at), at.file, cfg))
+}
+
 /// One item written in real source text, at real spans: the text is an item's
 /// own bytes (a nested item a body declares), `at` is where those bytes sit in
 /// `at.file`, and the tree's spans are file-absolute. The fast body parser
@@ -6138,6 +6205,74 @@ fn trait_tree<S: SpanSource>(
     }
 }
 
+/// One `impl` block's items, read the same way whether the block was written or
+/// a macro wrote it — which is what makes an expansion's item an item of the
+/// block rather than a second kind of thing.
+#[cfg(feature = "syn-frontend")]
+struct ImplItems {
+    methods: Vec<FnTree>,
+    consts: Vec<ConstTree>,
+    assoc_types: Vec<AssocTypeTree>,
+    macro_items: Vec<ImplMacroTree>,
+    other_items: usize,
+}
+
+#[cfg(feature = "syn-frontend")]
+fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, cfg: &CfgSet) -> ImplItems {
+    use syn::spanned::Spanned;
+    let mut read = ImplItems {
+        methods: Vec::new(),
+        consts: Vec::new(),
+        assoc_types: Vec::new(),
+        macro_items: Vec::new(),
+        other_items: 0,
+    };
+    for item in items {
+        match item {
+            syn::ImplItem::Fn(function) => {
+                let Some(method_attrs) = attrs_of(&function.attrs, cfg) else { continue };
+                // A method's visibility is the impl's: rustc reads `pub` on a
+                // method of an inherent impl as legal and meaningless, and
+                // resolution never looks a method up by module name.
+                read.methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), &function.block, lines, file));
+            }
+            syn::ImplItem::Const(constant) => {
+                if let Some(const_attrs) = attrs_of(&constant.attrs, cfg) {
+                    read.consts.push(const_tree(constant, const_attrs, lines, file));
+                }
+            }
+            // `type Target = Point;`: an associated type binding. Registration
+            // reads it for the traits whose item it knows (`Deref`'s `Target`) and
+            // refuses the rest by name.
+            syn::ImplItem::Type(item) => read.assoc_types.push(AssocTypeTree {
+                name: item.ident.to_string(),
+                ty: ty_src(&item.ty),
+                span: lines.span_of(item.span(), file),
+            }),
+            // `m!(…)` at item position: an associated item a macro writes. Its
+            // `#[cfg]` is decided here like any other item's, and the tokens are
+            // kept for the expansion pass, which splices what they write into
+            // this block. Any other attribute on the invocation is not carried:
+            // rustc copies it onto every item the expansion writes, and this
+            // build reads no attribute there that it does not read on a written
+            // item anyway — the same reading an item-level invocation gets.
+            syn::ImplItem::Macro(invocation) => {
+                if attrs_of(&invocation.attrs, cfg).is_none() {
+                    continue;
+                }
+                let name = dotted(&invocation.mac.path);
+                read.macro_items.push(ImplMacroTree {
+                    name,
+                    tokens: invocation.mac.tokens.clone(),
+                    span: lines.span_of(invocation.span(), file),
+                });
+            }
+            _ => read.other_items += 1,
+        }
+    }
+    read
+}
+
 #[cfg(feature = "syn-frontend")]
 fn impl_tree<S: SpanSource>(
     block: &syn::ItemImpl,
@@ -6147,35 +6282,8 @@ fn impl_tree<S: SpanSource>(
     cfg: &CfgSet,
 ) -> ImplTree {
     use syn::spanned::Spanned;
-    let mut methods = Vec::new();
-    let mut consts = Vec::new();
-    let mut assoc_types = Vec::new();
-    let mut other_items = 0usize;
-    for item in &block.items {
-        match item {
-            syn::ImplItem::Fn(function) => {
-                let Some(method_attrs) = attrs_of(&function.attrs, cfg) else { continue };
-                // A method's visibility is the impl's: rustc reads `pub` on a
-                // method of an inherent impl as legal and meaningless, and
-                // resolution never looks a method up by module name.
-                methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), &function.block, lines, file));
-            }
-            syn::ImplItem::Const(constant) => {
-                if let Some(const_attrs) = attrs_of(&constant.attrs, cfg) {
-                    consts.push(const_tree(constant, const_attrs, lines, file));
-                }
-            }
-            // `type Target = Point;`: an associated type binding. Registration
-            // reads it for the traits whose item it knows (`Deref`'s `Target`) and
-            // refuses the rest by name.
-            syn::ImplItem::Type(item) => assoc_types.push(AssocTypeTree {
-                name: item.ident.to_string(),
-                ty: ty_src(&item.ty),
-                span: lines.span_of(item.span(), file),
-            }),
-            _ => other_items += 1,
-        }
-    }
+    let ImplItems { methods, consts, assoc_types, macro_items, other_items } =
+        impl_items(&block.items, lines, file, cfg);
     let (trait_args, trait_args_unsupported) = match block.trait_.as_ref().and_then(|(_, path, _)| path.segments.last()) {
         Some(segment) => match &segment.arguments {
             syn::PathArguments::None => (Vec::new(), None),
@@ -6231,6 +6339,7 @@ fn impl_tree<S: SpanSource>(
         methods,
         consts,
         assoc_types,
+        macro_items,
         generics: generics_tree(&block.generics, lines, file),
         attrs,
     }
@@ -8550,10 +8659,75 @@ impl BuiltinExpansion {
                     }
                     made.push(item);
                 }
+                ItemKind::Impl => {
+                    // A macro may write the `impl` itself, and the block it wrote
+                    // may invoke one at item position: expanded here, under this
+                    // expansion's place in the walk.
+                    self.expand_impl_macros(&mut item, diags, depth + 1);
+                    made.push(item);
+                }
                 _ => made.push(item),
             }
         }
         made
+    }
+
+    /// Expand the macro invocations written at item position inside an `impl`
+    /// block, splicing what each writes into the block's own item lists where
+    /// the invocation stood.
+    ///
+    /// This is the whole of what an item macro inside an `impl` means: the
+    /// items are the block's items, indistinguishable from written ones, so a
+    /// method an expansion writes shares the block's namespace with a written
+    /// method and its duplicate is the same `E0592` rustc reports. Nothing
+    /// downstream has a second list to consult.
+    fn expand_impl_macros(&mut self, item: &mut ItemTree, diags: &mut Diags, depth: usize) {
+        let ItemData::Impl(tree) = &mut item.data else { return };
+        if tree.macro_items.is_empty() {
+            return;
+        }
+        let mut queue: std::collections::VecDeque<ImplMacroTree> = tree.macro_items.drain(..).collect();
+        while let Some(invocation) = queue.pop_front() {
+            let Some(definition) = self.definition(&invocation.name, invocation.span).cloned() else {
+                // The invocation's place in the walk decides which definitions it
+                // can see, so a macro defined below the block is not in scope —
+                // rustc's "cannot find macro" is the same rule.
+                self.no_definition(&invocation.name, invocation.span, diags, "item");
+                continue;
+            };
+            let Some(expanded) = self.expand_tokens(&invocation.name, &definition, invocation.tokens, invocation.span, depth, diags)
+            else {
+                continue;
+            };
+            // Parsed under the expansion count for the same reason an item-level
+            // expansion is: an inline format argument in a body the macro wrote is
+            // written in the macro's context, not the caller's.
+            let literals = std::mem::take(&mut self.expansion_literals);
+            let read = match as_expansion(literals, || parse_impl_items(&expanded.to_string(), invocation.span, &self.cfg)) {
+                Ok(read) => read,
+                Err(err) => {
+                    diags.error(
+                        busty_diag::Code::MACRO_FAILED,
+                        invocation.span,
+                        format!(
+                            "the macro `{}!` expanded to tokens that are not items of an `impl` block, because {err}: `{}`",
+                            invocation.name,
+                            one_line(&expanded.to_string())
+                        ),
+                    );
+                    continue;
+                }
+            };
+            tree.methods.extend(read.methods);
+            tree.consts.extend(read.consts);
+            tree.assoc_types.extend(read.assoc_types);
+            tree.other_items += read.other_items;
+            // An arm that writes another invocation at item position expands in
+            // turn, in the order the expansion wrote it.
+            for nested in read.macro_items {
+                queue.push_back(nested);
+            }
+        }
     }
 
     /// The tokens of an item-level `include!` this build splices, or `None` when
@@ -8714,7 +8888,14 @@ impl BuiltinExpansion {
             (true, _, _) => format!(
                 "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it: a `use` path or `#[macro_export]` that would reach it is not read"
             ),
-            (false, true, _) => format!("the {at}-level macro `{name}!` is not expanded in this build"),
+            // No definition the walk has reached is in scope: either none is
+            // written where the call can see it, or one is written below it —
+            // and a `macro_rules!` is in scope only after the definition that
+            // writes it, which is the rule the missing arm broke in the first
+            // place.
+            (false, true, _) => format!(
+                "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
+            ),
         };
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     }
@@ -9585,6 +9766,13 @@ impl BuiltinExpansion {
                             self.macro_use = saved;
                         }
                     }
+                    at += 1;
+                }
+                ItemKind::Impl => {
+                    // A macro invoked at item position inside an `impl` block
+                    // writes items of that block, so they are spliced in where
+                    // the invocation stood, in the walk's own order.
+                    self.expand_impl_macros(&mut items[at], diags, depth);
                     at += 1;
                 }
                 _ => at += 1,
@@ -12156,6 +12344,80 @@ mod tests {
             "{written:?}"
         );
         assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+    }
+
+    /// `token_bytes` and `drop_tokens` are two halves of one contract, and the
+    /// contract is about the **item** tree: every field of it that holds a token
+    /// stream is counted by one and released by the other. A body is outside it —
+    /// a macro invocation written in one keeps its tokens, stamped at the call site,
+    /// for the phases that read them back — so this asserts that an item-level
+    /// holder is counted and then released, not that the finished tree holds no
+    /// token stream at all. A field taught to only one of the two leaks the parse's
+    /// copy of the source for the rest of the compile, which is what
+    /// `ImplTree::macro_items` did until the piece-parse differential caught it.
+    #[test]
+    fn every_field_that_holds_tokens_is_counted_and_then_released() {
+        for (what, src) in [
+            ("an item-level invocation", "macro_rules! m { () => { fn f() {} } }\nm!(1, 2, 3);\n"),
+            ("a `macro_rules!` definition", "macro_rules! m { () => { 1 } }\n"),
+            ("an `impl` block's invocation", "macro_rules! m { () => { fn f(&self) {} } }\nstruct S;\nimpl S { m!(1, 2, 3); }\n"),
+            ("a module's invocation", "mod a { macro_rules! m { () => { fn f() {} } } m!(1, 2, 3); }\n"),
+        ] {
+            let mut parsed = parsed(src);
+            let held = token_bytes(&parsed.items);
+            assert!(held > 0, "{what}: the parse holds tokens and `token_bytes` counted none of them");
+            drop_tokens(&mut parsed.items);
+            assert_eq!(token_bytes(&parsed.items), 0, "{what}: `drop_tokens` left a token stream behind, so `token_bytes` and it disagree about a field");
+            // The instrument is one reading of the contract and the printed tree is
+            // the other: a field taught to neither would keep the parse's copy of the
+            // source with the instrument reporting nothing. No body in these rows
+            // invokes a macro, so no retained body stream can show up here and a
+            // stream that survives is an item field — a released one prints as
+            // `TokenStream []`, one line.
+            let printed = format!("{:#?}", parsed.items);
+            assert!(
+                !printed.contains("TokenStream [\n"),
+                "{what}: `drop_tokens` left a token stream behind that `token_bytes` does not count either"
+            );
+        }
+    }
+
+    /// An `impl` block's macro item writes items of that block, not a list of its
+    /// own: the invocation is gone from the tree afterwards and what it wrote is
+    /// where a written method or associated type sits, which is what gives it the
+    /// block's namespace and the block's duplicate rule.
+    #[test]
+    fn a_macro_item_inside_an_impl_writes_that_blocks_items() {
+        let src = "macro_rules! parts { () => { type Item = i64; fn get(&self) -> i64 { 1 } } }\n\
+                   struct S;\n\
+                   impl S { parts!(); }\n";
+        let (items, diags) = expand_all(src);
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let Some(ItemData::Impl(tree)) = items.iter().map(|item| &item.data).find(|data| matches!(data, ItemData::Impl(_)))
+        else {
+            panic!("the impl block")
+        };
+        assert!(tree.macro_items.is_empty(), "the invocation is replaced by what it wrote");
+        assert_eq!(tree.methods.iter().map(|method| method.name.as_str()).collect::<Vec<_>>(), ["get"]);
+        assert_eq!(tree.assoc_types.iter().map(|assoc| assoc.name.as_str()).collect::<Vec<_>>(), ["Item"]);
+    }
+
+    /// The other order. A `macro_rules!` is in scope only for the code after the
+    /// definition that writes it, and an `impl` item's invocation is code like any
+    /// other: the block written above the definition expands to nothing and says
+    /// so, where a block below it would have written the method.
+    #[test]
+    fn an_impl_item_written_above_its_definition_is_out_of_scope() {
+        let src = "struct S;\nimpl S { parts!(); }\nmacro_rules! parts { () => { fn get(&self) -> i64 { 1 } } }\n";
+        let (items, diags) = expand_all(src);
+        let written: Vec<String> = diags.items().iter().map(|diag| diag.message.clone()).collect();
+        assert!(written.iter().any(|m| m.contains("is not in scope where it is used")), "{written:?}");
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        let Some(ItemData::Impl(tree)) = items.iter().map(|item| &item.data).find(|data| matches!(data, ItemData::Impl(_)))
+        else {
+            panic!("the impl block")
+        };
+        assert!(tree.methods.is_empty(), "an invocation out of scope writes nothing");
     }
 
     #[test]

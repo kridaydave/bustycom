@@ -1073,13 +1073,62 @@ pub struct FnCtx<'a> {
     // is laid out from what the slots actually hold, not from the widest type in
     // the function: an array of ten thousand words through one temp would
     // otherwise put eighty kilobytes behind every slot the function has.
-    pub tmp_sizes: FxHashMap<u32, u64>,
+    //
+    // Indexed by the temp's own number, and `tmp_slot` beside it holds the frame
+    // offset the pool reserved: a temp is minted from a counter, so its number
+    // *is* its pool index and neither needs a map entry or a formatted name.
+    pub tmp_sizes: Vec<u64>,
+    pub tmp_slot: Vec<i32>,
+}
+
+/// A `__ntmpN` name, written into a fixed buffer.
+///
+/// The name a temp is addressed by is `"__ntmp"` and its number, and the number
+/// is the pool index: formatting it into a `String` heap-allocated the name,
+/// then threw it away, for every temp in every function. This holds the same
+/// characters on the stack so the call sites that want `&str` still get one.
+#[derive(Clone, Copy)]
+pub struct TempName {
+    buf: [u8; 24],
+    len: usize,
+}
+
+impl TempName {
+    pub fn new(id: u32) -> Self {
+        const PREFIX: &[u8] = b"__ntmp";
+        let mut buf = [0u8; 24];
+        buf[..PREFIX.len()].copy_from_slice(PREFIX);
+        let mut digits = [0u8; 10];
+        let mut d = 0usize;
+        let mut n = id;
+        loop {
+            digits[d] = b'0' + (n % 10) as u8;
+            d += 1;
+            n /= 10;
+            if n == 0 { break; }
+        }
+        for k in 0..d { buf[PREFIX.len() + k] = digits[d - 1 - k]; }
+        TempName { buf, len: PREFIX.len() + d }
+    }
+    pub fn as_str(&self) -> &str { std::str::from_utf8(&self.buf[..self.len]).unwrap_or("__ntmp") }
 }
 impl<'a> FnCtx<'a> {
     pub fn sz(&self, t: &Ty) -> u64 { let mut s=Vec::new(); self.layouts.size_align(t,&mut s).0 }
     pub fn al(&self, t: &Ty) -> u64 { let mut s=Vec::new(); self.layouts.size_align(t,&mut s).1 }
-    pub fn slot(&self, name: &str) -> i32 { *self.slots.get(name).unwrap_or(&0) }
+    pub fn slot(&self, name: &str) -> i32 {
+        if let Some(rest) = name.strip_prefix("__ntmp") {
+            // A temp past the pool is the counting pass discovering the body
+            // needs more slots than the pool it was laid out with: that pass's
+            // code is discarded, and the second pass lays out a pool that fits.
+            // Zero is the same answer the map gave before it existed.
+            if let Ok(n) = rest.parse::<u32>() { return self.tmp_slot.get(n as usize).copied().unwrap_or(0); }
+        }
+        *self.slots.get(name).unwrap_or(&0)
+    }
     pub fn tmp(&mut self) -> String { let n = self.tmp_counter; self.tmp_counter+=1; format!("__ntmp{n}") }
+    pub fn tmp_id(&mut self) -> u32 { let n = self.tmp_counter; self.tmp_counter += 1; n }
+    pub fn tmp_name(&self, id: u32) -> String { format!("__ntmp{id}") }
+    pub fn tmp_off(&self, id: u32) -> i32 { self.tmp_slot.get(id as usize).copied().unwrap_or(0) }
     pub fn fresh_label(&mut self) -> String { self.label_counter+=1; format!("{}.L{}", self.label_prefix, self.label_counter) }
     pub fn is_agg(&self, t: &Ty) -> bool {
         match t { Ty::Void => false, Ty::Float|Ty::Double => false, Ty::Ptr => false,
@@ -1312,8 +1361,8 @@ impl<'a> FnCtx<'a> {
             let (fo, _) = self.field_offset_of(ty, i as u32);
             // materialize field into a temp slot then memcpy fo.. 
             if self.is_agg(&fty2) || matches!(fty2, Ty::I128) {
-                let tmp = self.tmp(); let toff = self.alloc_tmp_slot(&tmp, &fty2);
-                self.materialize_to_slot(&tmp, &fty2, fop)?;
+                let tmp = TempName::new(self.tmp_id()); let toff = self.alloc_tmp_slot(tmp.as_str(), &fty2);
+                self.materialize_to_slot(tmp.as_str(), &fty2, fop)?;
                 self.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP, doff + fo as i32));
                 self.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP, toff));
                 self.asm.mov_r64_imm32(RCX, self.sz(&fty2) as i32);
@@ -1343,17 +1392,20 @@ impl<'a> FnCtx<'a> {
     // one ever holds, so every write into one says how wide that value is.
     fn note_tmp_size(&mut self, dest: &str, ty: &Ty) {
         if let Some(n) = dest.strip_prefix("__ntmp").and_then(|s| s.parse::<u32>().ok()) {
-            let need = self.sz(ty).max(8);
-            let e = self.tmp_sizes.entry(n).or_insert(0);
-            if need > *e { *e = need; }
+            self.note_tmp_size_at(n, ty);
         }
+    }
+    fn note_tmp_size_at(&mut self, id: u32, ty: &Ty) {
+        let need = self.sz(ty).max(8);
+        if self.tmp_sizes.len() <= id as usize { self.tmp_sizes.resize(id as usize + 1, 0); }
+        let e = &mut self.tmp_sizes[id as usize];
+        if need > *e { *e = need; }
     }
     pub fn alloc_tmp_slot(&mut self, name: &str, ty: &Ty) -> i32 {
         self.note_tmp_size(name, ty);
-        // slots preallocated for all vars + temps discovered in prepass; this is fallback (should be preallocated)
-        if let Some(o) = self.slots.get(name) { return *o; }
-        // grow frame: bump frame_size (prologue already emitted? temps preallocated in prepass, so unreachable in practice)
-        0
+        // The pool is laid out before the body is lowered, so a temp's offset is
+        // already reserved; `slot` reads it straight out of the pool vector.
+        self.slot(name)
     }
     // ---- value helpers ----
     pub fn load_operand_to_reg(&mut self, op: &Operand, ty: &Ty, reg: u32) {
@@ -1402,8 +1454,8 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
     // scalar functions) is skipped. Temps are numbered from 0 so the count
     // is the pool size with no offset; the prologue's snapshot/sret slots
     // live in a reserved region ahead of the pool, never inside it.
-    let (first, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &FxHashMap::default())?;
-    if (needed as usize) <= TEMP_POOL_MIN && sizes.values().all(|&v| v <= 16) {
+    let (first, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &[])?;
+    if (needed as usize) <= TEMP_POOL_MIN && sizes.iter().all(|&v| v <= 16) {
         return Ok(first);
     }
     let pool = (needed as usize).max(TEMP_POOL_MIN);
@@ -1412,7 +1464,7 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
     // A slot is sized from what the counting pass saw it hold; a second pass that
     // asked a slot for more than it was given would be writing over its
     // neighbour, so it is an error rather than silent corruption.
-    for (slot, want) in &grown {
+    for (slot, want) in grown.iter().enumerate() {
         if *want > sizes.get(slot).copied().unwrap_or(0) {
             return Err(format!("{}: temp slot {slot} needed {want} bytes, pool laid out {} for it", def.name, sizes.get(slot).copied().unwrap_or(0)));
         }
@@ -1445,7 +1497,7 @@ pub const MAX_FRAME_BYTES: i64 = 5 * 1024 * 1024;
 
 const TEMP_POOL_MIN: usize = 64;
 
-fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>, pool: usize, tmp_sizes: &FxHashMap<u32,u64>) -> Result<(LoweredFn, u32, FxHashMap<u32,u64>), String> {
+fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
     let mut asm = Asm::new();
     // Prepass: collect slots for params, allocas and SSA dests, then the
     // reserved prologue region, then the `__ntmpN` temp pool. The pool's
@@ -1540,11 +1592,12 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     for s in &mut snap_gp { frame += 8; *s = -frame as i32; }
     let mut snap_xmm = [0i32; 8];
     for s in &mut snap_xmm { frame += 8; *s = -frame as i32; }
+    let mut tmp_slot: Vec<i32> = Vec::with_capacity(pool);
     for i in 0..pool {
-        let need = tmp_sizes.get(&(i as u32)).copied().unwrap_or(16).max(16);
+        let need = tmp_sizes.get(i).copied().unwrap_or(16).max(16);
         let sz = need.next_multiple_of(16).max(16) as i32;
         frame += sz as i64;
-        slots.insert(format!("__ntmp{i}"), -frame as i32);
+        tmp_slot.push(-frame as i32);
         // No slot_ty entry for pool slots: the only readers look up MIR
         // variable names, and a temp is never one. (The entry used to be
         // a boxed Array type per slot per pass for no reader.)
@@ -1564,7 +1617,7 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);
     let label_prefix = sanitize_label(&def.name);
-    let mut ctx = FnCtx { asm: &mut asm, layouts, slots, slot_ty, sret_reserved, snap_gp, snap_xmm, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 0, label_counter: 100, tmp_sizes: FxHashMap::default(), declares, defines_sig, globals_set, phi_map: FxHashMap::default(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.as_str())} else {None}).collect() };
+    let mut ctx = FnCtx { asm: &mut asm, layouts, slots, slot_ty, sret_reserved, snap_gp, snap_xmm, frame_size, is_main, sret_off: None, ret_ty: def.ret.clone(), label_prefix: label_prefix.clone(), tmp_counter: 0, label_counter: 100, tmp_sizes: Vec::new(), tmp_slot, declares, defines_sig, globals_set, phi_map: FxHashMap::default(), cur_block: String::new(), alloca_vars: def.blocks.iter().flat_map(|b| b.instrs.iter()).filter_map(|i| if let Instr::Alloca{dest,..}=i {Some(dest.as_str())} else {None}).collect() };
     // prologue
     ctx.asm.push_r(RBP);
     ctx.asm.mov_r64_r64(RBP, RSP);
@@ -1655,13 +1708,13 @@ fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<
     for (k,&r) in gp_regs.iter().enumerate().take(std::cmp::min(gp,6)) {
         let o = ctx.snap_gp[k];
         ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,o), r);
-        ctx.slots.insert(format!("__nsnap{k}"), o);
+
     }
     let xmm_regs: Vec<u32> = (0..8).collect();
     for (k,&r) in xmm_regs.iter().enumerate().take(std::cmp::min(xp,8)) {
         let o = ctx.snap_xmm[k];
         ctx.asm.movsd_mem_xmm(Mem::BaseDisp(RBP,o), r);
-        ctx.slots.insert(format!("__nsnapx{k}"), o);
+
     }
     // now assign
     let mut stk = 16i32;
@@ -1677,19 +1730,19 @@ fn emit_prologue_params(ctx: &mut FnCtx, def: &Define, ret_agg: bool) -> Result<
         let (is_f,is_a,idx) = classes[pi]; pi+=1;
         let dest = ctx.slot(name);
         if is_f {
-            if (idx as usize) < 8 { let so = ctx.slot(&format!("__nsnapx{}",idx)); ctx.asm.movsd_xmm_mem(0, Mem::BaseDisp(RBP,so)); if matches!(ty,Ty::Float) { } ctx.store_xmm0_to_slot(name, ty); }
+            if (idx as usize) < 8 { let so = ctx.snap_xmm[idx as usize]; ctx.asm.movsd_xmm_mem(0, Mem::BaseDisp(RBP,so)); if matches!(ty,Ty::Float) { } ctx.store_xmm0_to_slot(name, ty); }
             else { ctx.load_xmm0_from_mem(Mem::BaseDisp(RBP,stk), ty); ctx.store_xmm0_to_slot(name, ty); stk+=8; }
         } else if is_a {
             // pointer to caller copy in gp reg or stack
             let src_addr_regval: i32;
-            if (idx as usize) < 6 { let so=ctx.slot(&format!("__nsnap{}",idx)); ctx.asm.mov_r64_mem(RSI, Mem::BaseDisp(RBP,so)); }
+            if (idx as usize) < 6 { let so=ctx.snap_gp[idx as usize]; ctx.asm.mov_r64_mem(RSI, Mem::BaseDisp(RBP,so)); }
             else { ctx.asm.mov_r64_mem(RSI, Mem::BaseDisp(RBP,stk)); stk+=8; }
             ctx.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP,dest));
             ctx.asm.mov_r64_imm32(RCX, ctx.sz(ty) as i32);
             ctx.asm.raw(&[0xF3,0xA4]); // rep movsb (rsi=src, rdi=dst) -- note RSI set above, RDI set, RCX set: order! lea RDI after mov RSI is fine (rdi!=rsi unless same... distinct)
             let _ = src_addr_regval;
         } else {
-            if (idx as usize) < 6 { let so=ctx.slot(&format!("__nsnap{}",idx)); ctx.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,so)); }
+            if (idx as usize) < 6 { let so=ctx.snap_gp[idx as usize]; ctx.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,so)); }
             else { ctx.asm.mov_r64_mem(RAX, Mem::BaseDisp(RBP,stk)); stk+=8; }
             // width truncate
             match ty { Ty::I1|Ty::I8 => ctx.asm.movzx_r64_r8(RAX,RAX), Ty::I16 => ctx.asm.movzx_r64_r16(RAX,RAX), Ty::I32 => {}, _=>{} }
@@ -1731,9 +1784,8 @@ fn addr_of_operand(ctx: &mut FnCtx, op: &Operand, ty: &Ty) -> Result<u32,String>
         Operand::Var(v) => { let o=ctx.slot(v); ctx.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); Ok(RAX) }
         Operand::Global(g) => { ctx.asm.lea_sym(RAX,g,RelocKind::Pc32); Ok(RAX) }
         _ => {
-            let tmp=ctx.tmp(); let o=ctx.alloc_tmp_slot(&tmp, ty);
-            // ensure slot exists in map (temp pool prealloc names __ntmpN; tmp() returns __ntmpN matching pool)
-            ctx.materialize_to_slot(&tmp, ty, op)?;
+            let tmp=TempName::new(ctx.tmp_id()); let o=ctx.alloc_tmp_slot(tmp.as_str(), ty);
+            ctx.materialize_to_slot(tmp.as_str(), ty, op)?;
             ctx.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o)); Ok(RAX)
         }
     }
@@ -1783,10 +1835,10 @@ fn lower_store(ctx: &mut FnCtx, ty: &Ty, val: &Operand, dst: &Operand, _atomic: 
     ctx.load_ptr_operand(dst)?;
     ctx.asm.mov_r64_r64(R11, RAX);
     if ctx.is_agg(ty) || matches!(ty, Ty::I128) {
-        let tmp = ctx.tmp();
+        let tmp = TempName::new(ctx.tmp_id());
         // ensure tmp slot registered size: materialize (pool slot __ntmpN exists w/ max_sz region)
-        ctx.materialize_to_slot(&tmp, ty, val)?;
-        let toff = ctx.slot(&tmp);
+        ctx.materialize_to_slot(tmp.as_str(), ty, val)?;
+        let toff = ctx.slot(tmp.as_str());
         ctx.asm.mov_r64_r64(RDI, R11);
         ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP,toff));
         ctx.asm.mov_r64_imm32(RCX, ctx.sz(ty) as i32);
@@ -2351,7 +2403,8 @@ fn lower_extract(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, idx: u32) 
     // A field read needs an address: when the aggregate is a literal or a
     // constant expression rather than a variable, lay it out in a temp first.
     if !matches!(val, Operand::Var(_) | Operand::Global(_)) {
-        let tmp = ctx.tmp();
+        let id = ctx.tmp_id();
+        let tmp = ctx.tmp_name(id);
         ctx.materialize_to_slot(&tmp, ty, val)?;
         return lower_extract(ctx, dest, ty, &Operand::Var(tmp), idx);
     }
@@ -2405,9 +2458,9 @@ fn lower_insert(ctx: &mut FnCtx, dest: &str, ty: &Ty, val: &Operand, iv: &Operan
     let (fo, fty) = ctx.layouts.field_offset(ty, idx);
     let doff = ctx.slot(dest);
     if ctx.is_agg(&fty) || matches!(fty, Ty::I128) {
-        let tmp=ctx.tmp();
-        ctx.materialize_to_slot(&tmp,&fty,iv)?;
-        let toff=ctx.slot(&tmp);
+        let tmp=TempName::new(ctx.tmp_id());
+        ctx.materialize_to_slot(tmp.as_str(),&fty,iv)?;
+        let toff=ctx.slot(tmp.as_str());
         ctx.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP, doff+fo as i32));
         ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP, toff));
         ctx.asm.mov_r64_imm32(RCX, ctx.sz(&fty) as i32);
@@ -2448,8 +2501,8 @@ fn lower_atomicrmw(ctx: &mut FnCtx, dest: Option<&str>, op: &str, ptr: &Operand,
 fn lower_cmpxchg(ctx: &mut FnCtx, dest: &str, ptr: &Operand, ty: &Ty, cmp: &Operand, newv: &Operand) -> Result<(),String> {
     ctx.load_ptr_operand(ptr)?;
     ctx.asm.mov_r64_r64(R11, RAX);
-    let tmp=ctx.tmp(); ctx.materialize_to_slot(&tmp, ty, newv)?;
-    let toff=ctx.slot(&tmp);
+    let tmp=TempName::new(ctx.tmp_id()); ctx.materialize_to_slot(tmp.as_str(), ty, newv)?;
+    let toff=ctx.slot(tmp.as_str());
     ctx.load_val(cmp, ty);
     ctx.asm.mov_r64_mem(RCX, Mem::BaseDisp(RBP,toff));
     match ty {
@@ -2486,7 +2539,7 @@ fn lower_ret(ctx: &mut FnCtx, ty: &Ty, val: Option<&Operand>) -> Result<(),Strin
             // rdi, so the return pointer is read into it only after that is done.
             match v {
                 Operand::Var(name) => { let o=ctx.slot(name); ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP,o)); }
-                _ => { let tmp=ctx.tmp(); ctx.materialize_to_slot(&tmp,ty,v)?; let o=ctx.slot(&tmp); ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP,o)); }
+                _ => { let tmp=TempName::new(ctx.tmp_id()); ctx.materialize_to_slot(tmp.as_str(),ty,v)?; let o=ctx.slot(tmp.as_str()); ctx.asm.lea_r64_mem(RSI, Mem::BaseDisp(RBP,o)); }
             }
             ctx.asm.mov_r64_mem(RDI, Mem::BaseDisp(RBP,so));
             ctx.asm.mov_r64_imm32(RCX, ctx.sz(ty) as i32);
@@ -2665,18 +2718,18 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
     // allocate outgoing args area: sub rsp,total_stack (frame already aligned before call? prologue: rsp = rbp-frame(16-aligned) -8? At function entry rsp%16==8 (return addr). push rbp -> rsp%16==0. sub frame(16-aligned) -> rsp%16==0. Before call need rsp%16==0 (callee expects rsp%16==8 after call pushes ret). So sub total_stack(16-aligned) keeps 0. Good.
     if total_stack>0 { ctx.asm.sub_rsp_imm(total_stack); }
     // sret temp
-    let sret_tmp = if sret_needed { let t=ctx.tmp(); ctx.materialize_to_slot(&t, ret, &Operand::ZeroInit)?; Some(t) } else { None };
+    let sret_tmp = if sret_needed { let id=ctx.tmp_id(); let t=TempName::new(id); ctx.materialize_to_slot(t.as_str(), ret, &Operand::ZeroInit)?; Some(id) } else { None };
     // materialize agg pointer args and constant float args into temps first, before
     // the register moves clobber them
-    let mut arg_temps: Vec<Option<String>> = Vec::new();
+    let mut arg_temps: Vec<Option<u32>> = Vec::new();
     for (aty,aop) in args.iter() {
         if internal && (is_agg_ty(aty,&ctx.layouts) || matches!(aty,Ty::I128)) {
-            let t=ctx.tmp(); ctx.materialize_to_slot(&t, aty, aop)?; arg_temps.push(Some(t));
+            let id=ctx.tmp_id(); let t=TempName::new(id); ctx.materialize_to_slot(t.as_str(), aty, aop)?; arg_temps.push(Some(id));
         } else if aty.is_float() && !matches!(aop, Operand::Var(_)) {
             // `xmm0` is the only register a constant can be read into, so a constant
             // argument is put in its slot here: read later, in the register loop, it
             // would overwrite the argument already sitting in `xmm0`.
-            let t=ctx.tmp(); ctx.materialize_to_slot(&t, aty, aop)?; arg_temps.push(Some(t));
+            let id=ctx.tmp_id(); let t=TempName::new(id); ctx.materialize_to_slot(t.as_str(), aty, aop)?; arg_temps.push(Some(id));
         } else { arg_temps.push(None); }
     }
     // stack args first (offsets from rsp)
@@ -2689,8 +2742,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
                 stk_off+=8;
             }
             "aggptr_stack" => {
-                let t=arg_temps[i].clone().unwrap();
-                let o=ctx.slot(&t);
+                let o=ctx.tmp_off(arg_temps[i].unwrap());
                 ctx.asm.lea_r64_mem(RAX, Mem::BaseDisp(RBP,o));
                 ctx.asm.mov_mem_r64(Mem::BaseDisp(RSP,stk_off),RAX);
                 stk_off+=8;
@@ -2708,7 +2760,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
             if reg!=RAX { ctx.mov_to_reg(reg,RAX); }
         } else if let Some(g)=cls.strip_prefix("aggptr") {
             let gi: usize=g.parse().unwrap(); let reg=gp_regs[gi];
-            let t=arg_temps[i].clone().unwrap(); let o=ctx.slot(&t);
+            let o=ctx.tmp_off(arg_temps[i].unwrap());
             ctx.asm.lea_r64_mem(reg, Mem::BaseDisp(RBP,o));
         } else if let Some(x)=cls.strip_prefix("xmm") {
             let xi: usize=x.parse().unwrap();
@@ -2718,7 +2770,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
             // a byte at `xmm1`, which panicked the compiler in a debug build and wrote
             // the wrong register in a release one.
             let o = match (&arg_temps[i], aop) {
-                (Some(t), _) => ctx.slot(t),
+                (Some(id), _) => ctx.tmp_off(*id),
                 (None, Operand::Var(v)) => ctx.slot(v),
                 (None, other) => return Err(format!("float argument {other:?} has no slot")),
             };
@@ -2727,7 +2779,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
         }
     }
     if sret_needed {
-        let t=sret_tmp.clone().unwrap(); let o=ctx.slot(&t);
+        let o=ctx.tmp_off(sret_tmp.unwrap());
         ctx.asm.lea_r64_mem(RDI, Mem::BaseDisp(RBP,o));
     }
     // callee function ptr snapshot before setting AL (call reg in R11)
@@ -2754,7 +2806,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
     // result
     if let Some(d)=dest {
         if sret_needed {
-            let t=sret_tmp.unwrap();
+            let t=ctx.tmp_name(sret_tmp.unwrap());
             ctx.materialize_to_slot(d, ret, &Operand::Var(t))?;
         } else if ret.is_float() {
             ctx.store_xmm0_to_slot(d, ret);
@@ -2920,15 +2972,15 @@ fn lower_overflow128_full(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args:
             // helper call, and a call may destroy every register but the frame:
             // they are kept in slots. The flag lives in RSI, which these calls
             // also destroy, so it is set on every path out of them.
-            let prod = ctx.tmp(); ctx.note_tmp_size(&prod, &Ty::I128);
-            let po = ctx.slot(&prod);
+            let prod = TempName::new(ctx.tmp_id()); ctx.note_tmp_size(prod.as_str(), &Ty::I128);
+            let po = ctx.slot(prod.as_str());
             ctx.mov_to_reg(RDI,R8); ctx.mov_to_reg(RSI,R9); ctx.mov_to_reg(RDX,R10); ctx.mov_to_reg(RCX,R11);
             ctx.asm.call_sym("__multi3");
             ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,po), RAX);
             ctx.asm.mov_mem_r64(Mem::BaseDisp(RBP,po+8), RDX);
-            let btmp = ctx.tmp(); ctx.materialize_to_slot(&btmp, &Ty::I128, &args[1].1)?;
-            let atmp = ctx.tmp(); ctx.materialize_to_slot(&atmp, &Ty::I128, &args[0].1)?;
-            let bo=ctx.slot(&btmp); let ao=ctx.slot(&atmp);
+            let btmp = TempName::new(ctx.tmp_id()); ctx.materialize_to_slot(btmp.as_str(), &Ty::I128, &args[1].1)?;
+            let atmp = TempName::new(ctx.tmp_id()); ctx.materialize_to_slot(atmp.as_str(), &Ty::I128, &args[0].1)?;
+            let bo=ctx.slot(btmp.as_str()); let ao=ctx.slot(atmp.as_str());
             // A zero operand multiplies to zero, which always fits — and it is
             // the only operand value the division below cannot be asked for.
             let ldiv=ctx.fresh_label();

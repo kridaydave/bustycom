@@ -6,7 +6,7 @@ makes most of them `mergeable_state: dirty`, and each rebase pays a full re-gate
 2 succeeded**, one push run every 6.9 minutes, each landing killing the previous landing's
 run before it measured anything. One pull-request-shaped gate is about **1,900
 runner-seconds (~32 runner-minutes)** — `build` 50 s, `selftest` 385 s, `memory` 400 s in
-parallel, `distance` 70 s, `in-process` ~400 s, `memory-comment` 72 s — so the 16 rebase
+parallel, `distance` 70 s, `in-process` ~400 s (two arms, one job) — so the 16 rebase
 events the `derived-artifacts` census found across 9 landings in 8.5 hours were roughly
 **8.5 runner-hours of pure re-gating** on a four-lane pool that is the throughput ceiling.
 
@@ -25,10 +25,15 @@ merge is gated on:
 | `build` | yes — `selftest` gates the binary it packages |
 | `selftest` | yes — **required check** |
 | `memory` | yes — **required check**, at the pull request's `10k` rung |
-| `compat`, `codegen`, `benchmark`, `coverage` | no — push-only measurement lanes |
-| `distance` | no — advisory; the push run re-measures the landed tree |
-| `in-process`, `memory-comment` | no — `pull_request`-only, as before |
+| `compat`, `codegen`, `benchmark`, `coverage` | no — nightly and dispatch measurement lanes |
+| `distance` | no — advisory, and on a pull request it asks for the `heavy` label |
+| `in-process` | no — `pull_request`-only, as before |
 | `memory-ladder-row` | no — `push`-only, as before |
+
+A default pull request now asks for four jobs — `build`, `selftest`, `memory`, `in-process` —
+and a landing for four: `build`, `selftest`, `distance`, `memory-ladder-row`. The four
+measurement lanes run on the nightly and on a dispatch, because on a landing they spent
+four runners to publish a record the next landing cancelled.
 
 `memory` cannot be dropped from an entry: branch protection requires it by name, so a queue
 that skipped it would wait on a check that never reports. What it must not do is pay the

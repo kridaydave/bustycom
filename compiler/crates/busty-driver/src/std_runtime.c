@@ -242,9 +242,19 @@ static size_t busty_write_debug(double value, int is_f32, char *out) {
     return busty_write_plain(digits, ndigits, exp10, 1, out);
 }
 
-/* The buffer `sprintf`-style writers below fill: a plain decimal of the
- * largest finite double is 309 digits plus a sign and a point; 400 covers
- * every spelling both shapes take. */
+/* The buffer `sprintf`-style writers below fill, and the *only* block in this
+ * file a caller sizes: its reader is codegen's `alloca [400 x i8]`, emitted at
+ * four call sites for `{}` and `{:?}` of an `f64`/`f32` (`busty-codegen/src/lib.rs`,
+ * the `busty_fmt_f64`/`f32` declarations). The bound is not the integer part
+ * alone. A plain decimal of the largest finite double is 309 digits, but the
+ * fraction side is longer: Display never uses an exponent, so the smallest
+ * subnormal is written out as `0.` and 323 zeros and its digit — `{}` of
+ * `-5e-324` is 327 bytes, the widest spelling either shape takes, and Debug adds
+ * `.0` only to a whole number rather than widening a fraction. So the bound is
+ * 328 including the NUL, and the headroom is 72 bytes. A caller that shrinks this
+ * constant, or a writer that starts spelling a fraction out to more places than
+ * it does today, is what breaks it: nothing in this file checks the length
+ * against the block, because the length is the caller's. */
 #define BUSTY_FLOAT_BUF 400
 
 /* `f64` Display: the digits written plain, never an exponent. */
@@ -629,6 +639,12 @@ static const char *busty_spec_integer(uint64_t magnitude, int negative, const bu
     char digits[72];
     size_t ndigits = 0;
     const char *body = busty_spec_digits(magnitude, spec, digits, &ndigits);
+    /* `-` or `+`, then `0x`/`0o`/`0b` when `#` named a radix: exactly three bytes
+     * at `{:#x}` of a value that takes a sign, which is the worst case and fills
+     * the block. It stays safe because the prefix's length is two literals plus
+     * one sign, all decided here; what would break it is a fourth prefix byte —
+     * a `0b`/`0o`/`0x` widened to a word, or a sign written separately from the
+     * radix — and nothing else in the function writes `prefix`. */
     char prefix[3];
     size_t prefix_len = 0;
     if (negative) {
@@ -956,6 +972,12 @@ static int busty_escaped(uint32_t code) {
  * caller declared, and a size argument that is merely large enough for the
  * digits — not for the whole block — aborts the process. */
 static size_t busty_write_hex(char *out, uint32_t value) {
+    /* Exactly full at a `u32`'s worst case: `\u{ffffffff}` is eight hex digits,
+     * and the loop shifts until the value is zero, so it cannot write a ninth.
+     * The caller's block has room for the escape it was sized for (`len * 6 + 2`,
+     * where one escaped scalar spends at most eleven of its twenty-four bytes),
+     * so this block is the only thing that would break if the shift ever stopped
+     * early. */
     char digits[8];
     size_t n = 0;
     do {
@@ -1068,6 +1090,12 @@ const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, co
  * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
  * is only this call's. */
 const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
+    /* Exactly full at a four-byte scalar — the widest UTF-8 encoding a `char`
+     * has — and the four branches below write 1, 2, 3 or 4 bytes with no path
+     * that exceeds four. The string leaf copies what it is given before it
+     * answers, so this block's lifetime is this call's. What would break it is a
+     * fifth branch, or an encoder that wrote a replacement character instead of
+     * the scalar it was handed. */
     char text[4];
     size_t len = 0;
     uint32_t scalar = (uint32_t)code;

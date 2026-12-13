@@ -44,6 +44,19 @@ published sentence cannot blur them. Neither is an empty corpus counted as a pas
   ./scripts/conformance.py --gate             # run, then hold master's floor and record
   ./scripts/conformance.py --text             # for humans; JSON is the default
 
+  ./scripts/conformance.py --gate --shard 0/3            # run a third of the corpus
+  ./scripts/conformance.py --gate --union a.json b.json c.json   # decide on the three as one
+
+`--shard K/N` is a work split and nothing else: it runs the cases of one shard and
+reports that slice, and it holds them to master's rows one case at a time — a case
+master passes may not fail here. What it does not do is read a floor. `--union`
+is where the floor is decided: it merges the shard records, refuses a union that
+is not the corpus it claims (a case missing from every shard, a case measured
+twice, shards that measured different compilers or different corpora), and then
+applies the same gate a single unsharded run gets. **The floor is a property of
+the union, never of a shard** — a shard that reads a rung would be reading one
+third of a corpus against a minimum the whole corpus set.
+
 `--write` is the scheduled writer's and needs `--as-writer`: it runs the corpus,
 writes `conformance/scoreboard.json`, raises `conformance/floor.json`'s rungs to
 what it measured and re-renders the block, all in one commit
@@ -1442,7 +1455,42 @@ def subject_path(bustc):
     return bustc
 
 
-def measure(corpus=CORPUS, bustc=BUSTC):
+def parse_shard(text):
+    """`K/N` as `(K, N)`, or a refusal naming the shape the caller wrote."""
+    try:
+        index, count = (int(part) for part in str(text).split("/"))
+    except ValueError:
+        raise NoSubject("`--shard %s` is not a shard of a run: it is `K/N`, two integers" % text)
+    if count < 1 or not 0 <= index < count:
+        raise NoSubject("`--shard %s` names no shard: the index is 0..%d for %d shards"
+                        % (text, count - 1, count))
+    return index, count
+
+
+def shard_of(cases, index, count):
+    """One shard's cases, and the categories it holds.
+
+    Whole categories go to a shard, largest first into the emptiest shard, so a
+    slice's own category table is the set of categories it declares rather than a
+    fraction of each one, and the shards' case counts stay within one category of
+    each other. The rule is deterministic in the corpus alone: two processes given
+    the same corpus and the same `N` agree on every shard, which is what lets the
+    union refuse a gap instead of guessing one.
+    """
+    sizes = {}
+    for case in cases:
+        sizes[case["category"]] = sizes.get(case["category"], 0) + 1
+    holdings = [[] for _ in range(count)]
+    totals = [0] * count
+    for category in sorted(sizes, key=lambda name: (-sizes[name], name)):
+        at = totals.index(min(totals))
+        holdings[at].append(category)
+        totals[at] += sizes[category]
+    mine = set(holdings[index])
+    return [case for case in cases if case["category"] in mine], sorted(mine)
+
+
+def measure(corpus=CORPUS, bustc=BUSTC, shard=None):
     # Both limits are read before anything is staged, so a typo in one costs nothing
     # rather than 62 cargo invocations before the message arrives.
     _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
@@ -1455,6 +1503,14 @@ def measure(corpus=CORPUS, bustc=BUSTC):
     if not cases:
         raise NoSubject("%s holds no case: an empty corpus is not a corpus that passed"
                         % repo_path(corpus))
+    shard_block = None
+    if shard is not None:
+        cases, categories = shard_of(cases, shard[0], shard[1])
+        if not cases:
+            raise NoSubject("shard %d of %d holds no case: the corpus is smaller than the split"
+                            % shard)
+        shard_block = {"index": shard[0], "count": shard[1], "cases": len(cases),
+                       "categories": categories}
     bustc = subject_path(bustc)
     with tempfile.TemporaryDirectory(prefix="conformance-") as work:
         started = time.time()
@@ -1468,7 +1524,7 @@ def measure(corpus=CORPUS, bustc=BUSTC):
     totals = derive_totals(rows)
     categories = derive_categories(rows)
     probe = version([bustc, "-vV"]).splitlines()
-    return {
+    artifact = {
         "tool": "scripts/conformance.py",
         "interface": "cargo build with RUSTC naming bustc, then run both binaries",
         "subject": {
@@ -1490,6 +1546,11 @@ def measure(corpus=CORPUS, bustc=BUSTC):
         "cases": rows,
         "notes": NOTES,
     }
+    if shard_block is not None:
+        # Which shard this record is, and what a union owes it: the split it was
+        # taken under, the categories it holds, and no verdict about a floor.
+        artifact["shard"] = shard_block
+    return artifact
 
 
 # The artifact's own sentence about how to read it. A published field, so `check()`
@@ -2076,7 +2137,7 @@ def committed_pair_problems(committed, page_text, page_path=PAGE):
     return problems
 
 
-def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master"):
+def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master", totals=True, missing=True):
     """What master's record claims and this head does not.
 
     The merge gate of a branch, and the reason a branch no longer needs the artifacts
@@ -2086,6 +2147,11 @@ def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master
     a swap: a case master passes must still pass, a case master refuses must still be
     refused, and a case master counts may not vanish — a branch that deletes a case is
     shrinking the corpus, which is the floor's whole purpose.
+
+    `totals=False` and `missing=False` are a shard's reading of the same rule: a
+    shard holds a slice, so a case master records outside that slice is not a case
+    this head lost, and a rung is the union's to meet. What a shard can still say —
+    and must — is that every case it did measure still agrees with master's row.
     """
     problems = []
     live = {row.get("case"): row for row in artifact.get("cases") or []}
@@ -2094,8 +2160,9 @@ def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master
         recorded = row.get("verdict")
         mine = live.get(case)
         if mine is None:
-            problems.append("%s is in %s's scoreboard and not in this head's corpus: a case is removed by a "
-                            "decision recorded on master, never by a branch falling behind" % (case, ref))
+            if missing:
+                problems.append("%s is in %s's scoreboard and not in this head's corpus: a case is removed by a "
+                                "decision recorded on master, never by a branch falling behind" % (case, ref))
             continue
         verdict = mine.get("verdict")
         if recorded == "passed" and verdict != "passed":
@@ -2104,15 +2171,103 @@ def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master
         elif recorded == "refused" and verdict == "failed":
             problems.append("%s is refused on %s and fails here: %s"
                             % (case, ref, mine.get("reason") or mine.get("detail") or "no detail"))
-    totals = artifact.get("totals") or {}
+    totals_block = artifact.get("totals") or {}
     for field in ("min_cases", "min_passed"):
-        if isinstance(floor.get(field), int) and totals.get(field.replace("min_", ""), 0) < floor[field]:
+        if not totals:
+            continue
+        if isinstance(floor.get(field), int) and totals_block.get(field.replace("min_", ""), 0) < floor[field]:
             problems.append("%s holds `%s` = %d and this head counts %d: %s"
                             % (_label(floor_path, "conformance/floor.json"), field, floor[field],
-                               totals.get(field.replace("min_", ""), 0),
+                               totals_block.get(field.replace("min_", ""), 0),
                                "the corpus shrank" if field == "min_cases" else "a case that passed on master no "
                                "longer does"))
     return problems
+
+
+def union_of(paths, corpus=CORPUS):
+    """Merge shard records into the one record the gate decides on.
+
+    A shard is a work split, so the union is where the corpus becomes whole again
+    and where every whole-corpus rule belongs. What this refuses is a union that is
+    not the corpus it claims — a case missing from every shard, a case measured
+    twice, a record that is not a shard at all, shards from different splits, and
+    shards that measured different compilers or different corpora. Those are
+    refusals rather than a merged total, because a total over a set nobody
+    collected is the failure mode a floor exists to catch.
+    """
+    records = []
+    for path in paths:
+        record = load_json(path, _label(path, "a shard record"), missing=NoSubject)
+        if not isinstance(record.get("shard"), dict):
+            raise NoSubject("%s is not a shard record: `--union` merges the records `--gate --shard K/N` wrote, and "
+                            "this one carries no `shard` block. A whole run is `--gate` without `--union`"
+                            % _label(path, "a shard record"))
+        records.append((path, record))
+    problems = []
+    counts = {record["shard"].get("count") for _, record in records}
+    if len(counts) != 1:
+        raise NoSubject("these records are shards of different splits (%s): a union needs one N"
+                        % ", ".join(str(count) for count in sorted(counts)))
+    count = counts.pop()
+    indices = sorted(record["shard"].get("index") for _, record in records)
+    if indices != list(range(count)):
+        problems.append("these records cover shards %s of %d: every shard must report for the union to be the "
+                        "corpus" % (indices, count))
+    digests = {record["subject"].get("sha256") for _, record in records}
+    if len(digests) != 1:
+        problems.append("these records measured different corpora (%s)"
+                        % ", ".join(str(digest) for digest in sorted(digests)))
+    compilers = {json.dumps(record.get("compilers"), sort_keys=True) for _, record in records}
+    if len(compilers) != 1:
+        problems.append("these records measured different compilers: a union of two builds is not one run")
+    rows, seen = [], {}
+    for path, record in records:
+        declared = set(record["shard"].get("categories") or [])
+        for row in record.get("cases") or []:
+            case = row.get("case")
+            if case in seen:
+                problems.append("%s was measured by two shards (%s and %s): a case counted twice is a total that "
+                                "is not the corpus" % (case, seen[case], _label(path, "a shard record")))
+                continue
+            if row.get("category") not in declared:
+                problems.append("%s carries category %r and its shard declares %s: the slice's table would not "
+                                "describe the rows it holds"
+                                % (case, row.get("category"), sorted(declared)))
+            seen[case] = _label(path, "a shard record")
+            rows.append(row)
+    cases, corpus_digest = load_corpus(corpus)
+    expected = {case["path"] for case in cases}
+    if digests and digests != {corpus_digest}:
+        problems.append("%s is sha256 %s and these records measured %s: the union is not this corpus"
+                        % (repo_path(corpus), corpus_digest, ", ".join(sorted(d for d in digests if d))))
+    for case in sorted(expected - set(seen)):
+        problems.append("%s is in the corpus and in no shard: a case nobody measured cannot be counted as passed"
+                        % case)
+    for case in sorted(set(seen) - expected):
+        problems.append("%s was measured and is not in the corpus: the shard ran a tree this union is not")
+    if problems:
+        raise NoSubject("; ".join(problems))
+    rows.sort(key=lambda row: row["case"])
+    heads = records[0][1]
+    merged = {
+        "tool": heads["tool"],
+        "interface": heads["interface"] + " (run as %d shards and unioned)" % count,
+        "subject": {"corpus": repo_path(corpus), "cases": len(rows), "sha256": corpus_digest},
+        "compilers": heads["compilers"],
+        "host": heads.get("host"),
+        "measured_at": max(record.get("measured_at") or "" for _, record in records),
+        "run_s": round(sum(record.get("run_s") or 0 for _, record in records), 1),
+        "totals": derive_totals(rows),
+        "categories": derive_categories(rows),
+        "cases": rows,
+        "notes": heads["notes"],
+        "shards": [{"index": record["shard"]["index"], "cases": record["shard"].get("cases"),
+                    "categories": record["shard"].get("categories"), "host": record.get("host"),
+                    "run_s": record.get("run_s")}
+                   for _, record in sorted(records, key=lambda pair: pair[1]["shard"]["index"])],
+    }
+    return merged
+
 
 
 def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None):
@@ -2377,6 +2532,13 @@ def main(argv=None):
                     help="with --gate on a branch: the revision whose floor and scoreboard this head is judged "
                          "against (default: origin/master). The artifacts in a branch's own tree are its base's, "
                          "and a measurement is master's to state")
+    ap.add_argument("--shard", metavar="K/N",
+                    help="run shard K of N: whole categories, largest first into the emptiest shard. A shard "
+                         "reports its slice and holds its rows to master's rows; it reads no floor, because a "
+                         "floor is a property of the union")
+    ap.add_argument("--union", nargs="+", metavar="RECORD", action="append",
+                    help="with --gate: decide on these `--shard K/N` records as one run — refuse a union that is "
+                         "not the corpus it claims, then apply the whole-corpus gate to the merged rows")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
     args = ap.parse_args(argv)
@@ -2410,7 +2572,28 @@ def main(argv=None):
                     before = load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json"))
                 except (NoSubject, NoArtifact):
                     before = None
-            artifact = measure(args.corpus, args.bustc)
+            shard = parse_shard(args.shard) if args.shard else None
+            # `--union` is one flag with many records; `nargs="+"` under `append` makes
+            # the records of one union one list, and a shell glob may arrive as several.
+            union = [record for group in (args.union or []) for record in group]
+            if (shard or union) and (args.write or args.check or args.mutate):
+                return report(False, ["`--shard` and `--union` are splits of a measured run: `--write`, `--check` "
+                                      "and `--mutate` read the whole corpus and the page it renders, so they take "
+                                      "a run with no `--shard` and no `--union`"], text=args.text)
+            if union and not args.gate:
+                return report(False, ["`--union` decides on the shards' rows as one run, which is a gate: pass "
+                                      "`--gate` with it. `--run` on a union would print a record nobody decided"],
+                              text=args.text)
+            if union and shard:
+                return report(False, ["`--union` merges shard records and runs no cases: it cannot also be a shard "
+                                      "of the split it merges"], text=args.text)
+            if union and args.as_writer:
+                return report(False, ["`--union` is the merge gate on a split run: the writer measures the whole "
+                                      "corpus in one process, because the record it commits is the record of one "
+                                      "run"], text=args.text)
+            artifact = (union_of(union, args.corpus) if union
+                        else measure(args.corpus, args.bustc) if shard is None
+                        else measure(args.corpus, args.bustc, shard=shard))
             # Before the rungs are raised and before the gate is asked: a row the compiler
             # outgrew is a `pass` row now, and the promotion is the writer's because it is
             # the only actor that can raise `min_passed` in the same commit.
@@ -2422,6 +2605,32 @@ def main(argv=None):
                      else floor_from(json.loads(master_text(_label(args.floor, "conformance/floor.json"),
                                                             args.master_ref)),
                                      _label(args.floor, "conformance/floor.json") + " on " + args.master_ref))
+            if args.gate and shard is not None:
+                # A shard's own verdict: its slice against master's rows one case at a
+                # time, and no rung of the floor. `totals=False` and `missing=False`
+                # are the same rule read on a slice — the cases outside it are not
+                # cases this head lost — and every floor-shaped check that follows
+                # (`gate_of`, the exemptions, the union's row set) belongs to the
+                # process that merges the records. A shard that fails here still
+                # fails the run: a case master passes and this build does not is a
+                # regression wherever it is measured.
+                problems = regressions(artifact, committed, floor, args.floor, args.master_ref,
+                                       totals=False, missing=False)
+                problems.extend(host_failures(artifact))
+                problems.extend("%s: the reference compiler no longer does what this case records (%s) — this is a "
+                                "corpus decision, not a `--write`" % (row["case"], row.get("detail", ""))
+                                for row in artifact["cases"] if row.get("reason") == "corpus-invalid")
+                artifact["gate"] = {"shard": shard, "ok": not problems, "reasons": problems}
+                artifact["ok"] = not problems
+                artifact["problems"] = problems
+                reference = (committed.get("compilers") or {}).get("rustc")
+                live = (artifact["compilers"] or {}).get("rustc")
+                artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
+                if args.text:
+                    return report(not problems, problems, artifact, text=True,
+                                  extra={"reference": artifact["reference"]})
+                print(json.dumps(artifact, indent=2))
+                return 0 if not problems else 2
             changed = not same_measurement(artifact, before)
             if args.write:
                 # The writer leaves no slack: the rungs become what this run measured

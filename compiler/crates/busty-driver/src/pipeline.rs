@@ -2327,6 +2327,15 @@ pub trait Linker {
     fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, out: &Path) -> Result<(), String> {
         pack.finish_into(out).map_err(|e| format!("could not write {}: {e}", out.display()))
     }
+    /// Merge objects into one relocatable object: what `--emit=obj -o <path>`
+    /// asks for, since one path holds one object and the objects that go in it
+    /// are this crate's own items. A relocatable link, not a concatenation —
+    /// two items each name their literals `.str.0`, so the symbols have to keep
+    /// their identity rather than their spelling.
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+        let _ = (objects, out, inv);
+        Err("this linker cannot merge objects into one relocatable object".to_owned())
+    }
 }
 
 /// The system C compiler, which is what rustc uses on this host too.
@@ -2422,6 +2431,40 @@ impl CcLinker {
                 }
             }
             Err(e) => Err(format!("could not run `{cc}`: {e}")),
+        }
+    }
+
+    /// `cc -r`: the driver's relocatable link, the operation that puts several
+    /// objects in one file without resolving anything across crates. `-C linker`
+    /// names the driver, as it does for the final link, so a project that pins
+    /// one keeps it here too.
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+        let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
+        let mut cmd = std::process::Command::new(&cc);
+        cmd.arg("-r");
+        for object in objects {
+            cmd.arg(&object.name);
+        }
+        cmd.arg("-o").arg(out);
+        match cmd.output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let why = match stderr.is_empty() {
+                    true => format!("`{cc} -r` exited with {} and said nothing", output.status),
+                    false => stderr,
+                };
+                Err(format!(
+                    "`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` \
+could not do it: {why}. `--emit=obj --out-dir <dir>` writes one object per item and needs no linker.",
+                    out.display()
+                ))
+            }
+            Err(e) => Err(format!(
+                "`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` could \
+not run: {e}. `--emit=obj --out-dir <dir>` writes one object per item and needs no linker.",
+                out.display()
+            )),
         }
     }
 }
@@ -2623,6 +2666,11 @@ pub struct Session {
     /// them as files: decided at session creation from the crate types and
     /// the emit set, never mid-pass.
     pub stream_archive: bool,
+    /// The scratch directory `--emit=obj -o <path>` writes the crate's objects
+    /// through, merged into the named path by `one_object_at` and removed whole
+    /// by `finish`. `None` for every other build, which writes the store's own
+    /// per-item files where a link line can name them.
+    pub single_object_dir: Option<PathBuf>,
     /// One lowered body per body row, in `bodies` order. A body is *taken* by the
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
@@ -2743,6 +2791,7 @@ pub struct NativeLinker;
 impl Linker for NativeLinker {
     fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link(objects, out, inv) }
     fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link_shared(objects, out, inv) }
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.merge_relocatable(objects, out, inv) }
     fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
         // write_object empties Object.bytes and leaves the bytes in the .o file
         // named by Object.name. The archive streams those files straight to
@@ -2813,6 +2862,7 @@ impl Session {
             written: Vec::new(),
             pack: None,
             stream_archive: matches!(Artifact::of(inv), Artifact::Archive | Artifact::StaticArchive) && !inv.emit.obj,
+            single_object_dir: None,
             bodies: Vec::new(),
             hoisted: Vec::new(),
             stop_request: std::env::var("BUSTY_STOP_AFTER").ok(),
@@ -4014,6 +4064,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
         return finish(s, inv, input_path.as_deref());
+    }
+    if !s.diags.has_errors() {
+        // `--emit=obj -o <path>`: the crate's objects become the one file the
+        // caller named. The merge runs here because the pass is the only place
+        // that knows how many objects a crate has — an instantiation is one the
+        // pass creates as it goes.
+        if let Err(message) = one_object_at(s, inv) {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+        }
     }
 
     if s.diags.has_errors() {
@@ -6607,15 +6666,112 @@ fn record_object(s: &mut Session, inv: &Invocation, stem: &str, def: DefId, obje
         }
         return;
     }
-    let object_path = write_object(inv, stem, def, object, &mut s.diags);
-    wrote_object(s, &object_path);
+    // `--emit=obj -o <path>` names one file for the crate, and this compiler has
+    // one object per item. The items still go to disk one at a time — the
+    // residency rule — into a scratch directory, and `one_object_at` merges them
+    // into the named path once the pass is over. Not into the named path item by
+    // item: a path holds one object, so that overwrote the last writer and left a
+    // file carrying only the final item's symbols, which linked into a program
+    // with every other item's code missing.
+    let scratch = match object_only_output(inv) {
+        Some(_) => match single_object_dir(s, inv) {
+            Ok(dir) => Some(dir),
+            Err(message) => {
+                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                return;
+            }
+        },
+        None => None,
+    };
+    let object_path = write_object(inv, stem, def, object, scratch.as_deref(), &mut s.diags);
+    if scratch.is_none() {
+        wrote_object(s, &object_path);
+    }
 }
 
-fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags: &mut Diags) -> PathBuf {
+/// The one path `--emit=obj -o <path>` names for the crate's object: the shape
+/// where the invocation asked for objects alone, with no link to consume them.
+fn object_only_output(inv: &Invocation) -> Option<&Path> {
+    match (&inv.output, inv.emit.obj, inv.emit.link) {
+        (Some(path), true, false) => Some(path),
+        _ => None,
+    }
+}
+
+/// The directory this shape writes its per-item objects through, created on the
+/// first one. It is this run's scratch: `finish` removes it whole on every
+/// terminal path, so a refusal cannot leave a second copy of the crate's objects
+/// behind for a later link to find.
+fn single_object_dir(s: &mut Session, inv: &Invocation) -> Result<PathBuf, String> {
+    if let Some(dir) = &s.single_object_dir {
+        return Ok(dir.clone());
+    }
+    let dir = Path::new(&inv.out_dir).join(format!(".busty-one-object-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    s.single_object_dir = Some(dir.clone());
+    Ok(dir)
+}
+
+/// The merged artifact `--emit=obj -o <path>` names: the crate's objects, in one
+/// file.
+///
+/// rustc answers this shape by collapsing the crate into a single codegen unit
+/// and warning that it reset `-C codegen-units`; the artifact it writes is one
+/// object holding every item. This compiler's objects are one per item and are
+/// merged here by a relocatable link (`cc -r`), which is the operation that gets
+/// this right: each item's IR names its own string literals `.str.0`, so
+/// concatenating the objects would resolve item B's relocations against item A's
+/// literals, while a partial link keeps item-local symbols distinct by identity.
+/// One object needs no link at all and is copied, so a crate of one item writes
+/// byte-for-byte what it wrote before this shape was merged.
+///
+/// A host whose linker is missing refuses the merged shape by name; `--emit=obj
+/// --out-dir` writes the objects and needs no linker, which is the alternative
+/// the message names.
+fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
+    let Some(dir) = s.single_object_dir.as_ref() else {
+        // Not this shape, or no item produced an object (a crate of no items
+        // emits none, as rustc emits none for it).
+        return Ok(());
+    };
+    let Some(named) = object_only_output(inv) else { return Ok(()) };
+    let mut objects: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("could not read {}: {e}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    objects.sort();
+    let written = match objects.len() {
+        0 => Ok(()),
+        1 => std::fs::copy(&objects[0], named)
+            .map(drop)
+            .map_err(|e| format!("could not write {}: {e}", named.display())),
+        _ => s.linker.merge_relocatable(&object_views(&objects), named, inv),
+    };
+    if let Some(dir) = s.single_object_dir.take() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    written?;
+    if !objects.is_empty() {
+        // A failure further down takes the artifact back with the rest of them.
+        s.written.push(named.to_path_buf());
+    }
+    Ok(())
+}
+
+fn write_object(
+    inv: &Invocation,
+    stem: &str,
+    def: DefId,
+    object: &Object,
+    scratch: Option<&Path>,
+    diags: &mut Diags,
+) -> PathBuf {
     // `-o` names the artifact rustc was asked for, and for an object-only build
     // that artifact is the object: `rustc --emit=obj -o x.o a.rs` writes `x.o`.
     // Ignoring it left the requested file unwritten and the object under the
-    // out-dir, which is the one thing `-o` exists to decide.
+    // out-dir, which is the one thing `-o` exists to decide. That shape writes
+    // through `scratch` instead, because one path cannot hold a crate's objects:
+    // `one_object_at` merges them into the path once they all exist.
     // One file per item in one directory is the crate's object store, and
     // ext4 create cost in a single directory grows with its entry count —
     // measured 9,037 files/s empty to 609/s at 40k files on this host, which
@@ -6623,9 +6779,9 @@ fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags
     // 1,461 -> 560 across the item pass). Sharding by def keeps every
     // directory at ~1/64th of the crate's objects; the archive's member
     // names are basenames, so the `.rlib` it writes is unchanged.
-    let path = match (&inv.output, inv.emit.obj && !inv.emit.link) {
-        (Some(output), true) => output.clone(),
-        _ => {
+    let path = match scratch {
+        Some(dir) => dir.join(format!("{stem}.{def}.o")),
+        None => {
             let shard = Path::new(&inv.out_dir).join(format!("{stem}.obj{}", def % 64));
             let _ = std::fs::create_dir_all(&shard);
             shard.join(format!("{stem}.{def}.o"))
@@ -6726,6 +6882,12 @@ reading is reported for `{}`",
     // terminal path, so no `.busty-pack-*` temp outlives the build.
     if let Some(pack) = s.pack.take() {
         pack.discard();
+    }
+    // The one-object shape's per-item objects are this run's scratch too: the
+    // merge that consumed them is the artifact, and a copy left beside it reads
+    // as objects a later link could name.
+    if let Some(dir) = s.single_object_dir.take() {
+        let _ = std::fs::remove_dir_all(&dir);
     }
     if s.diags.has_errors() {
         // A build that did not finish leaves nothing of its own behind: the objects
@@ -6966,6 +7128,12 @@ mod tests {
         fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, _out: &Path) -> Result<(), String> {
             self.called += 1;
             self.objects = pack.member_count();
+            Ok(())
+        }
+
+        fn merge_relocatable(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
+            self.called += 1;
+            self.objects = objects.len();
             Ok(())
         }
     }
