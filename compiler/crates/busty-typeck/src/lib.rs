@@ -15905,8 +15905,13 @@ self.is_place(base)
         }
         let is_sequence = |ty: Ty, ours: &Self| {
             // `&mut str` is one too: its length is the fat pointer's second word,
-            // the same answer `&str` gives.
-            matches!(ours.representative(ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::String)
+            // the same answer `&str` gives. A `Vec` is a sequence whose length is
+            // its own field rather than the pointer's, and `#569` is why both
+            // spellings answer here.
+            matches!(
+                ours.representative(ty),
+                Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::String | Ty::Vec { .. }
+            )
         };
         // A reference to a sequence is a sequence: rustc reads `len()` on
         // `&[T; N]`, `&[T]` and `&str` by dereferencing the receiver, and the length
