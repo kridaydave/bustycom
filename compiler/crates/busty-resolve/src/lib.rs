@@ -1918,6 +1918,24 @@ impl Resolution {
         self.lookup_trait(store, path).map(|found| found.def)
     }
 
+    /// Whether `ty` is `Copy`, decided where a bound needs it: the owning
+    /// containers never are, an array or a tuple by its members, a struct by the
+    /// implementation a `derive` wrote, and everything else that is not an `Adt` —
+    /// a number, a reference, a function pointer — is.
+    pub fn copy_holds(&self, store: &Store, ty: Ty) -> bool {
+        match self.head(ty) {
+            Ty::String | Ty::Vec { .. } => false,
+            Ty::Adt(_) => self.is_copy(ty),
+            Ty::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => elements.iter().all(|member| self.copy_holds(store, *member)),
+                None => true,
+            },
+            Ty::Array { elem, .. } => self.copy_holds(store, elem.ty()),
+            Ty::Option { elem } => self.copy_holds(store, elem.ty()),
+            _ => true,
+        }
+    }
+
     /// [`Resolution::is_copy`] with the tuple table in reach: a tuple is `Copy`
     /// exactly when each of its members is, which is rustc's builtin impl. A caller
     /// that holds the store asks this one; `is_copy` alone cannot see a tuple's
@@ -2127,6 +2145,12 @@ impl Resolution {
             // A closure, a function pointer, a function item and a captured
             // address are concrete types: they hold no parameter and no variable.
             Ty::Closure(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => true,
+            // The builtin containers are concrete types too: `String` holds no
+            // parameter, and a `Vec<u8>`'s element is written at the head. They
+            // were "open" here, so `fn g<T: Copy>(x: T)` given a `String` skipped
+            // the bound question altogether.
+            Ty::String | Ty::Str | Ty::Slice { .. } | Ty::Vec { .. } | Ty::Option { .. } | Ty::Array { .. } => true,
+            Ty::Tuple(_) | Ty::RawPtr { .. } | Ty::OptRef { .. } => true,
             // The pointee's row lives in the store, which this method cannot read;
             // a reference to a container is settled as far as a bound is concerned,
             // and the container's own arguments are substituted at instantiation.
@@ -3122,6 +3146,13 @@ impl Resolution {
                 // matrix that answers four types and not the fifth is a bound that
                 // type-checks in a test and not in a crate.
                 "From" if args.len() == 1 && numeric_from(settled(args[0]), ty) => return true,
+                // `impl From<&str> for String`, which rustc ships and no crate
+                // writes: it is what makes `&str: Into<String>` hold, and a call
+                // that asks the conversion at a settled `String` is where it is
+                // needed.
+                "From" if args.len() == 1 && matches!(ty, Ty::String) && matches!(settled(args[0]), Ty::Str) => {
+                    return true;
+                }
                 "AsRef" if args.len() == 1 => {
                     if !self.closed_under(ty, subst) || !self.closed_under(settled(args[0]), subst) {
                         return true;
@@ -3244,6 +3275,12 @@ impl Resolution {
     /// Whether a type satisfies one bound, at the arguments that bound wrote, with
     /// the bound's own parameters read through `subst`.
     pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        // The bound's own arguments are written in the item's parameter space: one
+        // that is not a settled type here says nothing decidable, and judging it
+        // would refuse `T: Into<U>` for a `U` the instantiation has not named yet.
+        if bound_args.iter().any(|written| !self.closed_under(*written, subst)) {
+            return true;
+        }
         let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin);
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
@@ -8381,6 +8418,14 @@ fn marker_bound(name: &str) -> bool {
         && qualifier.is_none_or(|head| head == "std::marker" || head == "core::marker")
 }
 
+/// Whether this build can answer a marker bound's obligation for a concrete
+/// argument: `Copy` alone, whose builtin rule is a scalar or an implementation.
+/// `Sized` is settled where a type is declared, and the auto traits are not
+/// modelled at all, so neither is judged at a call.
+fn enforced_marker(name: &str) -> bool {
+    name == "Copy"
+}
+
 /// The marker's own name, without a module path in front of it.
 fn marker_name(name: &str) -> &str {
     name.rsplit_once("::").map(|(_, bare)| bare).unwrap_or(name)
@@ -8695,10 +8740,19 @@ fn apply_bound(
                     }
                 }
             }
-            // A marker bound is not enforced at a call, but coherence has to
-            // see it: the parameter carries the name so that `bounds_hold`
-            // can tell `impl<T: Copy> Show for T` from `impl<T> Show for T`.
-            None if marker_bound(name) => markers.push(marker_name(name).to_owned()),
+            // A marker bound the build can decide is also an obligation: `Copy`
+            // owns a builtin trait row and a rule this crate answers (a scalar, or
+            // an implementation some `derive` wrote), so `fn g<T: Copy>` refuses a
+            // `String` the way rustc does instead of compiling it. `Send`, `Sync`
+            // and `Unpin` are auto traits whose rules this build does not have, and
+            // a bound on them stays a name coherence sees and no call is judged by.
+            None if marker_bound(name) => {
+                markers.push(marker_name(name).to_owned());
+                if enforced_marker(marker_name(name)) {
+                    let bare = marker_name(name).to_owned();
+                    bounds.push(ensure_builtin_trait(store, res, &bare));
+                }
+            }
             // A prelude trait no `impl` or import has materialised yet gets
             // its row here, at the bound that names it — bounds are resolved
             // before impls are, and a bare `T: Clone` is rustc's prelude name,
