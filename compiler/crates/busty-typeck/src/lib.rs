@@ -160,8 +160,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 18] = [
-    "is_empty",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
     "insert",
     "remove",
     "retain",
@@ -11866,7 +11865,7 @@ self.is_place(base)
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "clear" => 0,
+                    "len" | "capacity" | "pop" | "clear" | "is_empty" => 0,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
@@ -11903,6 +11902,18 @@ self.is_place(base)
                     "len" => {
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) });
+                    }
+                    // `v.is_empty()` is the length against zero, with nothing new
+                    // emitted: `String::is_empty` is the same two expressions.
+                    "is_empty" => {
+                        let value = through(&place, receiver_expr.ty);
+                        let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) };
+                        let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                        return Ok(TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
+                        });
                     }
                     // A method `std`'s vector has and this build does not is a
                     // surface it has not implemented, which is `BUSTY002` — a
