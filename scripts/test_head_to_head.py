@@ -529,6 +529,25 @@ class TheUnobservedPeak(unittest.TestCase):
         self.assertEqual(h2h._peaks(arms, "page"), ([80_000], [8_000]))
 
 
+class TheBandHasAFloor(unittest.TestCase):
+    """Two scaled MADs of a tight cluster is smaller than the between-rep difference.
+
+    On CI the band excludes 4 reps of 10 whose peaks sit 1.6 MB under the best. A near-tie
+    is not a miss, and a reader who sees "6 of 10" assumes the worst, so the band never
+    goes below half a megabyte -- while a ten-megabyte miss is still excluded.
+    """
+
+    def test_a_near_tie_is_kept(self):
+        band = h2h._observed_band([81_400, 81_390, 81_410, 81_000])
+        self.assertEqual(band["process_rss_dropped_reps"], 0, "a tie within 512 kB is not a miss")
+        self.assertEqual(band["process_rss_band_kb"], 512.0)
+
+    def test_a_ten_megabyte_miss_is_still_dropped(self):
+        band = h2h._observed_band([81_400, 81_200, 69_000])
+        self.assertEqual(band["process_rss_excluded"], [69_000])
+        self.assertEqual(band["process_rss_observed"], [81_400, 81_200])
+
+
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):
         with open(LANES) as f:
