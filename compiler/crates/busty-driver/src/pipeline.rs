@@ -1801,7 +1801,10 @@ pub mod __busty_alloc_crate {
     }
 
     pub mod boxed {}
+"#;
 
+/// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
+const ALLOC_CRATE_RC: &str = r#"
     /// `alloc::rc`: the `Rc` and `Weak` the `std` splice declares, reached
     /// through the `alloc` crate a crate binds with `extern crate alloc;`. The
     /// two names are re-exports, not a second model: one `Rc` in this build, and
@@ -1812,6 +1815,28 @@ pub mod __busty_alloc_crate {
         pub use crate::std::rc::Weak;
     }
 
+"#;
+
+/// The floor text this crate is built with: the `alloc` crate's `rc` module is
+/// spliced only when the crate reaches `std::rc`.
+///
+/// An always-spliced floor may not name a demand-only module: `alloc::rc` is
+/// `pub use crate::std::rc::{Rc, Weak}`, and resolution walks that import
+/// whether or not a program wrote it — so the re-export and the module it
+/// reaches have to be decided together, by the same word scan that decides the
+/// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
+pub(crate) fn core_prelude(with_alloc_rc: bool) -> String {
+    let mut text = String::with_capacity(CORE_PRELUDE.len() + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 } + CORE_PRELUDE_TAIL.len());
+    text.push_str(CORE_PRELUDE);
+    if with_alloc_rc {
+        text.push_str(ALLOC_CRATE_RC);
+    }
+    text.push_str(CORE_PRELUDE_TAIL);
+    text
+}
+
+/// The rest of the floor, after the `rc` module.
+const CORE_PRELUDE_TAIL: &str = r#"
     /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
     /// is where this build declares it. heck's wrappers write through it.
     pub mod fmt {
@@ -3054,7 +3079,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
     if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
-        if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
+        // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
+        // exactly when this crate reaches `std::rc` — the same word scan that keeps
+        // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
+        // module that was demanded away is an import no program wrote, and it fails
+        // resolution for every crate that never names `Rc`.
+        let floor = core_prelude(crate::prelude::names_rc(&s.sources));
+        if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
             // The prelude is this compiler's own source, not the crate's: the census
@@ -3063,7 +3094,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
-            let parsed_prelude = s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags);
+            let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -3092,7 +3123,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, CORE_PRELUDE);
+        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, &floor);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
