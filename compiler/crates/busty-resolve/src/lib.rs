@@ -342,18 +342,47 @@ pub struct Method {
     pub self_def: DefId,
     pub vis: Vis,
     pub at: ModuleId,
-    /// The impl's parameters, which are the ones a candidate test settles the
-    /// receiver against.
-    pub impl_params: Vec<GenericParam>,
-    /// The method's own parameters, in the positions they hold *after* the impl's:
-    /// `impl Buffer { fn format<I: Integer>(…) }` is one parameter at position 1,
-    /// and a call settles it from the argument types.
-    pub own_params: Vec<GenericParam>,
+    /// The impl's parameters and the method's own, boxed together and absent when
+    /// both are empty — which is every method of a non-generic impl, and at
+    /// `tier:100k` that is most of 9,874 rows whose two empty `Vec` headers were
+    /// 48 of their 176 bytes. The rows are live from the impls pass to the end of
+    /// the compile and copied as the table grows, so a row's bytes cost slightly
+    /// more than their own size at the peak.
+    params: Option<Box<MethodParams>>,
     pub trait_def: Option<DefId>,
     pub name: String,
     pub def: DefId,
     pub receiver: Option<ReceiverKind>,
     pub sig: FnSig,
+}
+
+/// The generic parameters a method is checked with: the impl's, which a candidate
+/// test settles the receiver against, and the method's own, in the positions they
+/// hold *after* the impl's.
+#[derive(Clone, Debug, Default)]
+pub struct MethodParams {
+    pub impl_params: Vec<GenericParam>,
+    pub own_params: Vec<GenericParam>,
+}
+
+/// A method's two parameter lists, boxed when either is non-empty.
+fn boxed_method_params(impl_params: Vec<GenericParam>, own_params: Vec<GenericParam>) -> Option<Box<MethodParams>> {
+    if impl_params.is_empty() && own_params.is_empty() {
+        return None;
+    }
+    Some(Box::new(MethodParams { impl_params, own_params }))
+}
+
+impl Method {
+    /// The impl's parameters, which a candidate test settles the receiver against.
+    pub fn impl_params(&self) -> &[GenericParam] {
+        self.params.as_deref().map_or(&[], |params| &params.impl_params)
+    }
+
+    /// The method's own parameters, in the positions they hold after the impl's.
+    pub fn own_params(&self) -> &[GenericParam] {
+        self.params.as_deref().map_or(&[], |params| &params.own_params)
+    }
 }
 
 /// One associated type a `trait` declares: `type Buffer;` with the bounds every
@@ -473,17 +502,41 @@ pub struct TraitDef {
     pub foreign: Option<String>,
 }
 
+/// The four lists an `impl` header carries, together.
+///
+/// A header is one row per `impl`, and at `tier:100k` there are 9,750 of them,
+/// live from the impls pass to the end of the compile. Four `Vec` headers are 96
+/// of its 160 bytes and every one of them is empty for an impl that declares no
+/// parameters, implements a trait that takes no arguments, binds no associated
+/// type and has no supertrait to substitute — which is most of them. Boxed
+/// together and absent when empty, the row is 72 bytes, and a row's bytes cost
+/// slightly *more* than their own size at the peak here because the impls pass
+/// copies the rows as its vector grows (measured: 64 padded bytes per header
+/// moved `tier:100k` by 924 kB).
+#[derive(Clone, Debug, Default)]
+pub struct ImplLists {
+    pub params: Vec<GenericParam>,
+    /// The type arguments the header wrote, in the impl's parameter scope:
+    /// `Carrier<u8>` and `Carrier<K>` are two rows. Empty for a trait that takes
+    /// none, and what `implements` matches when a bound names arguments.
+    pub trait_args: Vec<Ty>,
+    /// The associated type bindings the block declares, with the types it gave
+    /// them; a projection reads one of these through the self type's match.
+    pub assoc: Vec<(String, Ty)>,
+    /// The trait's supertraits at *this* impl's instantiation: the declaration's
+    /// bounds with `Self` replaced by the impl's self type and the trait's own
+    /// parameters by the arguments the header wrote. Substituted once, here,
+    /// because the obligation is asked after every impl exists and the pass that
+    /// asks it cannot intern the types it would have to build.
+    pub super_bounds: Vec<SuperTrait>,
+}
+
 /// One `impl` block's header: the type it is for (a template), the trait it
 /// implements, and the parameters the block declares.
 #[derive(Clone, Debug)]
 pub struct ImplHeader {
     pub def: DefId,
-    pub params: Vec<GenericParam>,
     pub trait_def: Option<DefId>,
-    /// The type arguments the header wrote, in the impl's parameter scope:
-    /// `Carrier<u8>` and `Carrier<K>` are two rows. Empty for a trait that takes
-    /// none, and what `implements` matches when a bound names arguments.
-    pub trait_args: Vec<Ty>,
     /// The one lifetime the header wrote as a lifetime of its own instead of a
     /// parameter of the block: `impl Tr<'static> for X` names `'static` here and
     /// `impl<'a> Tr<'a> for X` names nothing. Lifetimes are erased, so the two are
@@ -492,9 +545,9 @@ pub struct ImplHeader {
     pub trait_lifetime_specific: Option<String>,
     pub self_ty: Ty,
     pub span: Span,
-    /// The associated type bindings the block declares, with the types it gave
-    /// them; a projection reads one of these through the self type's match.
-    pub assoc: Vec<(String, Ty)>,
+    /// The parameters, trait arguments, associated-type bindings and substituted
+    /// supertraits, present only when one of them is non-empty.
+    lists: Option<Box<ImplLists>>,
     /// Whether a builtin `#[derive(…)]` wrote this impl rather than the crate.
     ///
     /// rustc's derive writes the field walk itself, so the traits it names oblige
@@ -502,12 +555,37 @@ pub struct ImplHeader {
     /// only what its own body uses. The difference is a diagnostic rustc has and
     /// this pass may not invent for a body someone wrote by hand.
     pub derived: bool,
-    /// The trait's supertraits at *this* impl's instantiation: the declaration's
-    /// bounds with `Self` replaced by the impl's self type and the trait's own
-    /// parameters by the arguments the header wrote. Substituted once, here,
-    /// because the obligation is asked after every impl exists and the pass that
-    /// asks it cannot intern the types it would have to build.
-    pub super_bounds: Vec<SuperTrait>,
+}
+
+impl ImplHeader {
+    /// The block's own generic parameters.
+    pub fn params(&self) -> &[GenericParam] {
+        self.lists.as_deref().map_or(&[], |lists| &lists.params)
+    }
+
+    /// The type arguments the header wrote after the trait's name.
+    pub fn trait_args(&self) -> &[Ty] {
+        self.lists.as_deref().map_or(&[], |lists| &lists.trait_args)
+    }
+
+    /// The associated types the block binds, with the type it gave each.
+    pub fn assoc(&self) -> &[(String, Ty)] {
+        self.lists.as_deref().map_or(&[], |lists| &lists.assoc)
+    }
+
+    /// The trait's supertraits at this impl's instantiation.
+    pub fn super_bounds(&self) -> &[SuperTrait] {
+        self.lists.as_deref().map_or(&[], |lists| &lists.super_bounds)
+    }
+}
+
+/// A header's four lists, boxed when any of them is non-empty and absent
+/// otherwise: `None` *is* the four-empty-lists case, so nothing has to ask twice.
+fn impl_lists(params: Vec<GenericParam>, trait_args: Vec<Ty>, assoc: Vec<(String, Ty)>, super_bounds: Vec<SuperTrait>) -> Option<Box<ImplLists>> {
+    if params.is_empty() && trait_args.is_empty() && assoc.is_empty() && super_bounds.is_empty() {
+        return None;
+    }
+    Some(Box::new(ImplLists { params, trait_args, assoc, super_bounds }))
 }
 
 /// One `impl Deref for T` (or `DerefMut`): what `T` dereferences to and the
@@ -3092,7 +3170,7 @@ impl Resolution {
     pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
         for header in self.impls_of(trait_def) {
-            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             if !self.match_template(header.self_ty, ty, &mut binds) {
                 // A template header (`Wrap<T>`) against an instantiated
                 // subject (the instance def of `Wrap<i64>`): the template
@@ -3161,10 +3239,10 @@ impl Resolution {
     pub fn assoc_sources(&self, trait_def: DefId, name: &str, binding: Ty) -> Vec<Ty> {
         let mut out: Vec<Ty> = Vec::new();
         for header in self.impls_of(trait_def) {
-            if !header.params.is_empty() {
+            if !header.params().is_empty() {
                 continue;
             }
-            let Some((_, bound)) = header.assoc.iter().find(|(declared, _)| declared == name) else { continue };
+            let Some((_, bound)) = header.assoc().iter().find(|(declared, _)| declared == name) else { continue };
             if *bound == binding && !out.contains(&header.self_ty) {
                 out.push(header.self_ty);
             }
@@ -3301,7 +3379,7 @@ impl Resolution {
             .impls
             .iter()
             .filter(|header| trait_def.is_none_or(|wanted| header.trait_def == Some(wanted)))
-            .map(|header| (header.self_ty, header.params.clone(), header.assoc.clone(), header.trait_args.clone()))
+            .map(|header| (header.self_ty, header.params().to_vec(), header.assoc().to_vec(), header.trait_args().to_vec()))
             .collect();
         let mut out: Vec<Ty> = Vec::new();
         for (template, params, assoc, trait_args) in headers {
@@ -3381,12 +3459,12 @@ impl Resolution {
             if header.trait_def != Some(trait_def) {
                 continue;
             }
-            let Some((_, binding)) = header.assoc.iter().find(|(declared, _)| declared == name) else { continue };
-            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            let Some((_, binding)) = header.assoc().iter().find(|(declared, _)| declared == name) else { continue };
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             if !self.match_template(header.self_ty, self_ty, &mut binds) {
                 continue;
             }
-            if !self.trait_args_match(&header.trait_args, args, &mut binds, &[]) {
+            if !self.trait_args_match(&header.trait_args(), args, &mut binds, &[]) {
                 continue;
             }
             found = Some((binds, *binding));
@@ -3631,7 +3709,7 @@ impl Resolution {
             }
         }
         self.implementers_of(ty, trait_def).any(|header| {
-            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             // The answering impl is generic over the subject: unifying its header
             // with the open subject is the direction that records what its own
             // parameters stand for, so both directions are tried.
@@ -3640,10 +3718,10 @@ impl Resolution {
             {
                 return false;
             }
-            if !self.trait_args_match(&header.trait_args, args, &mut binds, subst) {
+            if !self.trait_args_match(&header.trait_args(), args, &mut binds, subst) {
                 return false;
             }
-            header.params.iter().enumerate().all(|(index, param)| {
+            header.params().iter().enumerate().all(|(index, param)| {
                 let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
                 // An argument that is the asking impl's own parameter is answered by
                 // its header, through the supertrait chain.
@@ -4533,6 +4611,15 @@ impl Resolution {
             // is rustc's E0596).
             (Ty::Slice { elem: from, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
                 from == to && (from_mut || !to_mut)
+            }
+            // A container's shared borrow supplies a slice of its own element:
+            // `impl Borrow<[u8]> for Vec<u8>`'s `fn borrow(&self) -> &[u8]` views
+            // the vector's buffer, which is what `&self[..]` in that body reads,
+            // and it is the same source rule read one container out. The element
+            // is the container's own, and the view is shared unless the receiver
+            // is a `&mut` — rustc's `&mut self` may hand out either.
+            (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
+                (from_mut || !to_mut) && store.pointee_of(pointee) == Some(Ty::Vec { elem: to })
             }
             _ => false,
         }
@@ -8974,17 +9061,17 @@ pub fn register(
     for header in res.impls.clone() {
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
-        for supertrait in &header.super_bounds {
+        for supertrait in header.super_bounds() {
             let Some(args) = &supertrait.args else { continue };
             let shown = &args[..supertrait.written.min(args.len())];
-            let bound = res.bound_name(supertrait.def, shown, &header.params);
-            if !obligation_holds_args(&res, header.self_ty, supertrait.def, args, &header.params) {
+            let bound = res.bound_name(supertrait.def, shown, &header.params());
+            if !obligation_holds_args(&res, header.self_ty, supertrait.def, args, &header.params()) {
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     header.span,
                     format!(
                         "the trait bound `{}: {}` is not satisfied: `{}` requires it",
-                        obligation_name(&res, header.self_ty, &header.params),
+                        obligation_name(&res, header.self_ty, &header.params()),
                         bound,
                         decl.name
                     ),
@@ -9013,7 +9100,7 @@ pub fn register(
                         header.span,
                         format!(
                             "type mismatch resolving `<{} as {}>::{} == {}`",
-                            obligation_name(&res, header.self_ty, &header.params),
+                            obligation_name(&res, header.self_ty, &header.params()),
                             bound,
                             name,
                             res.ty_name(*wanted)
@@ -9032,7 +9119,7 @@ pub fn register(
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: nothing binds `{}` for this instantiation",
-                            obligation_name(&res, header.self_ty, &header.params),
+                            obligation_name(&res, header.self_ty, &header.params()),
                             bound,
                             name
                         ),
@@ -9040,16 +9127,16 @@ pub fn register(
                 }
             }
         }
-        for (name, binding) in &header.assoc {
+        for (name, binding) in header.assoc() {
             let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
             for bound in &declared.bounds {
-                if !obligation_holds(&res, *binding, *bound, &header.params) {
+                if !obligation_holds(&res, *binding, *bound, &header.params()) {
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
-                            obligation_name(&res, *binding, &header.params),
+                            obligation_name(&res, *binding, &header.params()),
                             res.trait_name(store, *bound),
                             name
                         ),
@@ -9127,7 +9214,7 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
         let mut refused = false;
         for (variant, laid) in layout.variants.iter().enumerate() {
             for (index, field_ty) in laid.fields.iter().enumerate() {
-                let copy = copyable_field(store, res, def, *field_ty, &args, &header.params);
+                let copy = copyable_field(store, res, def, *field_ty, &args, &header.params());
                 if copy == FieldCopy::Copy {
                     continue;
                 }
@@ -9144,7 +9231,7 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
                     _ => None,
                 };
                 let shown = match *field_ty {
-                    Ty::Param(which) => match header.params.get(which as usize) {
+                    Ty::Param(which) => match header.params().get(which as usize) {
                         Some(param) => param.name.clone(),
                         None => "a generic parameter".to_owned(),
                     },
@@ -12815,20 +12902,14 @@ fn resolve_fields(
         // that rustc refuses with `E0106`. Nothing checks how long the referent
         // lives, which is the divergence the corpus README names: a reference field
         // is a borrowed pointer this build stores and reads like any other.
-        if matches!(ty, Ty::Slice { .. }) {
-            // A slice is a fat pointer, and as a *field* it is a shape this build
-            // has no storage for — a different question from the lifetime the field
-            // would also need.
-            diags.error(
-                Code::MISSING_LIFETIME,
-                field.span,
-                format!(
-                    "missing lifetime specifier: {what} `{}` is a slice, and a slice field needs a lifetime and a length this build does not store",
-                    field.describe()
-                ),
-            );
-            return None;
-        }
+        //
+        // A *slice* field is the same answer with one more word: `&'a [T]` is
+        // `Ty::Slice`, a fat `{ptr, i64}` that `size_of` already measures at 16 and
+        // whose length `sequence_parts` already reads from the second slot, exactly
+        // as it does for the two-word `Ty::Str` a field has long accepted. It was
+        // refused here with `E0106` on the claim that the length had nowhere to go;
+        // `conformance/corpus/slice/field_slice.rs` is the shape that falsifies it
+        // (`memchr`'s `enum Imp<'a> { Borrowed(&'a [u8]) }` is the same field).
         if field.name.is_some() && resolved.iter().any(|seen| seen.name == field.name) {
             diags.error(
                 Code::DUPLICATE_FIELD_DECL,
@@ -12879,7 +12960,14 @@ fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
 /// substituted fields, which is why the two can never disagree about a position.
 fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
     let mut layout = AdtLayout {
-        has_tag: adt.kind == AdtKind::Enum,
+        // An enum with one variant has nothing to tell apart, so rustc gives it no
+        // discriminant: `enum One { A }` is a zero-sized type and `enum One { A(u8) }`
+        // is its payload's width. The pattern side of this build already reads it
+        // that way (`tagged` is `adt.variants.len() > 1` in the checker); the layout
+        // was the half that said otherwise, and a tag nobody reads is four bytes and
+        // an alignment floor that a struct holding such an enum inherits — `struct
+        // Outer { a: u8, e: One, b: u8 }` is 2 bytes aligned 1 in rustc.
+        has_tag: adt.kind == AdtKind::Enum && adt.variants.len() > 1,
         variants: Vec::with_capacity(adt.variants.len()),
         align: adt.align,
         // Set by the driver for the one prelude type whose body rustc declares
@@ -12972,14 +13060,14 @@ fn layout_of(
 
 /// Whether a zero-sized `def` is a value this build can place.
 ///
-/// A struct is: `layout_from_adt` gives every field a slot, `()` included, so a
-/// marker struct is carried the way the unit type is. An enum is not — its tag is
-/// a shape with no slot in this model — and neither is the shipped `CStr`, whose
-/// rustc body is an unsized slice: a value of either is refused where a marker,
-/// which rustc accepts, is not.
+/// A one-variant shape is: `layout_from_adt` gives every field a slot, `()` included,
+/// and gives no tag to an enum with a single variant, so a marker is carried the way
+/// the unit type is — `struct Zst;` and `enum One { A }` alike. What is not placeable
+/// is a *tagged* enum (which has no slot for a marker in this model) or the shipped
+/// `CStr`, whose rustc body is an unsized slice: a value of either is refused where a
+/// marker, which rustc accepts, is not.
 fn zero_sized_is_placeable(store: &Store, res: &Resolution, def: DefId) -> bool {
-    res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants.len() == 1)
-        && shipped_cstr(store, res) != Some(def)
+    res.adt(def).is_some_and(|adt| adt.variants.len() == 1) && shipped_cstr(store, res) != Some(def)
 }
 
 /// The name of the shipped unsized type a written type places by value, if any.
@@ -14838,8 +14926,7 @@ fn register_impl(
                 None => f.visibility.clone(),
             },
             at: module,
-            impl_params: params.clone(),
-            own_params: method_params[params.len()..].to_vec(),
+            params: boxed_method_params(params.clone(), method_params[params.len()..].to_vec()),
             trait_def,
             name: f.name.clone(),
             def,
@@ -14992,15 +15079,12 @@ fn register_impl(
     };
     res.push_impl(ImplHeader {
         def: impl_def,
-        params,
         trait_def,
-        trait_args,
         trait_lifetime_specific: tree.trait_lifetime_specific.clone(),
         self_ty,
         span,
-        assoc: bindings,
+        lists: impl_lists(params, trait_args, bindings, super_bounds),
         derived,
-        super_bounds,
     });
 }
 
@@ -15044,21 +15128,21 @@ fn obligation_holds_args(res: &Resolution, subject: Ty, bound: DefId, args: &[Ty
             }
         }
         return res.impls.iter().any(|row| {
-            if row.trait_def != Some(bound) || row.trait_args.len() != args.len() {
+            if row.trait_def != Some(bound) || row.trait_args().len() != args.len() {
                 return false;
             }
             // The row has to cover the *subject* as well as the trait: a blanket
             // `impl<R> Add2<R> for Other` promises nothing about `S`, and taking it
             // answered every open-argument obligation in the crate.
-            let mut binds: Vec<Option<Ty>> = vec![None; row.params.len()];
+            let mut binds: Vec<Option<Ty>> = vec![None; row.params().len()];
             if !res.match_template(row.self_ty, subject, &mut binds) && !res.match_template(subject, row.self_ty, &mut binds) {
                 return false;
             }
             let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
-            if !res.bounds_hold(&row.params, &filled) {
+            if !res.bounds_hold(&row.params(), &filled) {
                 return false;
             }
-            row.trait_args
+            row.trait_args()
                 .iter()
                 .zip(args)
                 .all(|(wrote, asked)| matches!(wrote, Ty::Param(_) | Ty::ParamRef { .. }) || wrote == asked)
@@ -15088,7 +15172,7 @@ fn obligation_holds_args(res: &Resolution, subject: Ty, bound: DefId, args: &[Ty
 /// (`T: Add2<u8, Output = u8>`) says nothing about this one.
 fn header_binding(header: &ImplHeader, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
     let Ty::Param(index) = header.self_ty else { return None };
-    let mine = header.params.get(index as usize)?;
+    let mine = header.params().get(index as usize)?;
     let wrote = mine
         .applied
         .iter()
@@ -15471,10 +15555,10 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
             // Two impls of one trait on one type conflict only where their trait
             // *arguments* can be one type too: `impl Extend<u8> for S` and
             // `impl Extend<i64> for S` are two legal impls in rustc.
-            if !res.trait_args_meet(&one.trait_args, &one.params, &other.trait_args, &other.params) {
+            if !res.trait_args_meet(&one.trait_args(), &one.params(), &other.trait_args(), &other.params()) {
                 continue;
             }
-            if res.overlaps_with(one.self_ty, &one.params, other.self_ty, &other.params) {
+            if res.overlaps_with(one.self_ty, &one.params(), other.self_ty, &other.params()) {
                 diags.error(
                     Code::CONFLICTING_IMPL,
                     other.span,
