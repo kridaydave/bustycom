@@ -2894,6 +2894,11 @@ impl Resolution {
             Ty::Array { elem, len } => Ty::Array { elem: self.subst_elem(store, elem, args), len },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.subst_elem(store, elem, args), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable },
+            // A boxed slice owns its element the same way: `Box<[T]>` at
+            // `T = i64` is `Box<[i64]>`. It is walked rather than listed as a leaf
+            // because it *holds* an element — the exhaustive match is what put this
+            // arm here rather than in a wildcard, when the variant landed.
+            Ty::BoxSlice { elem } => Ty::BoxSlice { elem: self.subst_elem(store, elem, args) },
             // A signature over a parameter is a different signature once the
             // parameter has one: `fn() -> T` under `T = Config` is `fn() -> Config`,
             // which is what `OnceLock::get_or_init` is called with.
