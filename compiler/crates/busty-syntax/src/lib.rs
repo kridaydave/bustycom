@@ -7740,9 +7740,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
 fn condition_has_let(cond: &syn::Expr) -> bool {
     match cond {
         syn::Expr::Let(_) => true,
-        syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
-            condition_has_let(&binary.left) || condition_has_let(&binary.right)
-        }
+        syn::Expr::Binary(binary) => condition_has_let(&binary.left) || condition_has_let(&binary.right),
         syn::Expr::Paren(paren) => condition_has_let(&paren.expr),
         _ => false,
     }
@@ -7795,9 +7793,19 @@ fn condition_tree<S: SpanSource>(
             };
             condition_tree(&binary.left, then, otherwise, span, lines, file)
         }
-        // A `let` anywhere else in a condition (`!let …`, `let … || …`, the left
-        // side of `==`) is not a chain rustc reads either, and the plain lowering
-        // refuses it by name when it meets the `let` expression itself.
+        // `t || let Some(x) = o`: rustc forbids `||` beside a `let` in a condition,
+        // and that is the sentence it reports. Naming the `let` instead would
+        // describe a let-chain the program does not have: the operator is what
+        // rustc refuses.
+        syn::Expr::Binary(binary)
+            if matches!(binary.op, syn::BinOp::Or(_))
+                && (condition_has_let(&binary.left) || condition_has_let(&binary.right)) =>
+        {
+            ExprKind::Unsupported(crate::fast::body::LET_CHAIN_OR_REFUSAL.to_owned())
+        }
+        // A `let` anywhere else in a condition (`!let …`, the left side of `==`) is
+        // not a chain rustc reads either, and the plain lowering refuses it by name
+        // when it meets the `let` expression itself.
         other => ExprKind::If(Box::new(IfExpr {
             cond: Box::new(expr_tree(other, lines, file)),
             then,
