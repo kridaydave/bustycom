@@ -135,8 +135,23 @@ def compile_ir(compiler, source, opt, outdir, tag):
         return handle.read()
 
 
+def refusal_reason(done):
+    """The first error line a compiler printed, for a case that has no object."""
+    lines = [line.strip() for line in (done.get("stderr") or "").splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith("error")]
+    return (errors or lines or ["the compiler printed nothing"])[0][:300]
+
+
 def object_suite(reference, candidate, outdir, cases=None):
-    """Byte-identical object code over the corpus at two optimisation levels."""
+    """Byte-identical object code over the corpus at two optimisation levels.
+
+    A row has one of three verdicts. `identical` and `differing` are comparisons,
+    which need an object from both compilers. A case where either side produced
+    no object is `unavailable`: a refusal is a wall or a broken fixture, never a
+    codegen difference, so it is not counted as one and it is not counted as a
+    match. The suite passes only when every case was compared and every
+    comparison held, so a case the candidate refuses fails the gate by name.
+    """
     known = load_known_differences()
     crates = sorted(name for name in os.listdir(CRATES) if name.endswith(".rs"))
     cases = cases if cases is not None else [(crate, opt) for crate in crates for opt in (0, 3)]
@@ -149,31 +164,54 @@ def object_suite(reference, candidate, outdir, cases=None):
                "reference": left.get("sha256"), "candidate": right.get("sha256"),
                "reference_bytes": left.get("bytes"), "candidate_bytes": right.get("bytes")}
         row["cause"] = known.get(f"{crate}@o{opt}")
-        if not left["ok"] or not right["ok"]:
+        silent = [side for side, done in (("reference", left), ("candidate", right))
+                  if not done["ok"]]
+        if silent:
+            row["verdict"] = "unavailable"
             row["identical"] = False
-            row["diagnosis"] = "compile failed: " + (
-                left.get("stderr") or right.get("stderr") or "")[:400]
             row["cause"] = None
+            row["unavailable_sides"] = silent
+            row["diagnosis"] = "; ".join(
+                f"{side} produced no object: "
+                + refusal_reason(left if side == "reference" else right)
+                for side in silent)
         else:
-            row["identical"] = left["sha256"] == right["sha256"]
+            row["verdict"] = "identical" if left["sha256"] == right["sha256"] else "differing"
+            row["identical"] = row["verdict"] == "identical"
             if not row["identical"]:
                 row["first_difference"] = first_difference(left["path"], right["path"])
                 row["ir_identical"], row["diagnosis"] = explain_ir(
                     reference, candidate, source, opt, outdir)
         rows.append(row)
-    differing = [row for row in rows if not row["identical"]]
+    available = [row for row in rows if row["verdict"] != "unavailable"]
+    unavailable = [row for row in rows if row["verdict"] == "unavailable"]
+    differing = [row for row in available if not row["identical"]]
     # An explained difference is one a person signed off in
     # `known-differences.json`. The harness's own diagnosis says *what* differs
     # — the same IR modulo naming, say — and never decides that it is fine.
     unexplained = [row for row in differing if not row.get("cause")]
+    reasons = []
+    if not rows:
+        reasons.append("the corpus produced no case")
+    elif not available:
+        reasons.append(f"every case was unavailable ({len(unavailable)} of {len(rows)})")
+    elif unavailable:
+        reasons.append(f"{len(unavailable)} unavailable case(s): "
+                       + ", ".join(row["case"] for row in unavailable))
+    if unexplained:
+        reasons.append(f"{len(unexplained)} differing case(s)")
     return {
         "suite": "object",
         "cases": len(rows),
-        "identical": len(rows) - len(differing),
+        "available": len(available),
+        "identical": len(available) - len(differing),
         "differing": len(differing),
         "unexplained": len(unexplained),
+        "unavailable": len(unavailable),
+        "unavailable_cases": [row["case"] for row in unavailable],
         "rows": rows,
-        "ok": not unexplained and bool(rows),
+        "ok": not reasons,
+        "reason": "; ".join(reasons),
     }
 
 
@@ -199,7 +237,10 @@ def explain_ir(reference, candidate, source, opt, outdir):
     left = compile_ir(reference, source, opt, outdir, "ir-ref")
     right = compile_ir(candidate, source, opt, outdir, "ir-cand")
     if left is None or right is None:
-        return False, "could not emit LLVM IR for both compilers"
+        silent = [compiler.name for compiler, ir in ((reference, left), (candidate, right))
+                  if ir is None]
+        return False, ("could not emit LLVM IR from " + " and ".join(silent)
+                       + ": the object difference is not explained")
     left_blocks = ir_fingerprint(left)
     right_blocks = ir_fingerprint(right)
     if left_blocks == right_blocks:
@@ -626,8 +667,9 @@ def null_test(reference, outdir, ui_count):
         left = compile_object(reference, source, opt, outdir, f"null-a-{crate}")
         right = compile_object(twin, source, opt, outdir, f"null-b-{crate}")
         objects.append({"case": f"{crate}@o{opt}",
-                        "identical": left["sha256"] == right["sha256"],
-                        "sha256": left["sha256"], "bytes": left["bytes"]})
+                        "identical": left["ok"] and right["ok"]
+                                     and left["sha256"] == right["sha256"],
+                        "sha256": left.get("sha256"), "bytes": left.get("bytes")})
     diagnostics = []
     for name in sorted(os.listdir(DIAGNOSTICS)):
         if not name.endswith(".rs"):
@@ -689,9 +731,10 @@ def mutation_test(reference, outdir, ui_count):
             right = compile_object(reference, mutated, opt, outdir, "mut-changed")
             object_rows.append({
                 "case": f"arith@o{opt}",
-                "caught": left["sha256"] != right["sha256"],
-                "base_sha256": left["sha256"],
-                "mutated_sha256": right["sha256"],
+                "caught": left["ok"] and right["ok"]
+                          and left["sha256"] != right["sha256"],
+                "base_sha256": left.get("sha256"),
+                "mutated_sha256": right.get("sha256"),
             })
         diag_case = os.path.join(DIAGNOSTICS, "type_mismatch.rs")
         shifted = os.path.join(work, "type_mismatch_shifted.rs")
@@ -752,20 +795,24 @@ def render_text(report):
         if data.get("error"):
             lines.append(f"{suite:8} unavailable: {data['error']}")
             continue
-        lines.append(f"{suite:8} {data['cases']} cases, {data['identical']} identical, "
+        lines.append(f"{suite:8} {data['cases']} cases ({data.get('available', data['cases'])} "
+                     f"compared), {data['identical']} identical, "
                      f"{data.get('differing', 0)} differing"
+                     + (f", {data['unavailable']} unavailable" if data.get("unavailable") else "")
                      + (f", {data['wall_s']} s, {data['download_bytes']} B downloaded"
                         if suite == "ui" else "")
                      + ("  [PASS]" if data["ok"] else "  [FAIL]"))
         for row in data.get("rows", []):
             if row.get("identical", True):
                 continue
+            prefix = "unavailable" if row.get("verdict") == "unavailable" else "differs"
             if row.get("difference"):
-                lines.append(f"    {row['case']}: {row['difference']}")
+                lines.append(f"    {row['case']}: {prefix} — {row['difference']}")
             elif row.get("diagnosis"):
-                lines.append(f"    {row['case']}: {row['diagnosis']}")
-            elif row.get("first_difference"):
-                lines.append(f"    {row['case']}: byte {row['first_difference']['offset']}"
+                lines.append(f"    {row['case']}: {prefix} — {row['diagnosis']}")
+            else:
+                lines.append(f"    {row['case']}: {prefix} — byte "
+                             f"{row['first_difference']['offset']}"
                              f" ({row['reference_bytes']} vs {row['candidate_bytes']} B)")
     null = report.get("null")
     if null:
@@ -856,7 +903,8 @@ def main(argv=None):
     for suite, data in report["suites"].items():
         if not data.get("ok"):
             reasons.append(f"{suite} suite "
-                           + (data.get("error") or f"{data.get('differing', 0)} differing case(s)"))
+                           + (data.get("error") or data.get("reason")
+                              or f"{data.get('differing', 0)} differing case(s)"))
     if "null" in report and not report["null"]["ok"]:
         reasons.append("the null test did not come back identical")
     if "mutate" in report and not report["mutation"]["ok"]:
