@@ -1554,10 +1554,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `atomic_cas_{u16,i16,u8}_alone` instantiate one width each and
     `atomic_u16_neighbour_untouched` holds 65535 and 7 in adjacent cells, so no row here
     can pass on a neighbour's zeros.
-  - **Every operation is `seq_cst`, whatever `Ordering` the program passes.** That is a
-    *strengthening* of the request, not a weakening, and it is unobservable on the single
-    thread these programs run. A weaker ordering this build has not measured is not
-    claimed.
+  - **Every operation is `seq_cst`, whatever `Ordering` the program passes.** The
+    `Ordering` argument is accepted and ignored **on purpose**: `seq_cst` is a legal
+    implementation of every request, so ignoring the argument can only ever strengthen, and
+    a strengthening is unobservable on the single thread these programs run. That is the
+    direction the omission is allowed to err in; a weaker ordering this build has not
+    measured is not claimed.
   - **`static K: AtomicU8 = AtomicU8::new(3)` is refused** as a non-constant initialiser,
     the same wall `AtomicUsize` has, because a `const fn new` over an inline cell is not
     a constant this build folds. That is the natural next unit for this family rather
