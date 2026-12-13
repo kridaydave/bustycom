@@ -15770,7 +15770,7 @@ self.is_place(base)
             return None;
         }
         let is_sequence = |ty: Ty, ours: &Self| {
-            matches!(ours.representative(ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::String)
+            matches!(ours.representative(ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::String | Ty::Vec { .. })
         };
         // A reference to a sequence is a sequence: rustc reads `len()` on
         // `&[T; N]`, `&[T]` and `&str` by dereferencing the receiver, and the length
