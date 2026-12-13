@@ -418,7 +418,6 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
                     Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
                     Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
-                    Rvalue::BTreeEntrySlot { entry, .. } => vec![entry],
                     Rvalue::BTreeSetInsert { elem, .. }
                     | Rvalue::BTreeSetContains { elem, .. }
                     | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
@@ -2739,9 +2738,6 @@ impl LlvmBackend {
                     }
                     Rvalue::BTreeOrInsert { entry, value } => {
                         emit_btree_or_insert(item, *dest, entry, value, &mut temps, &mut ir)?;
-                    }
-                    Rvalue::BTreeEntrySlot { entry, mutable } => {
-                        emit_btree_entry_slot(item, *dest, entry, *mutable, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeNext { map, index } => {
                         let _ = (map, index);
@@ -7625,44 +7621,6 @@ fn entry_block_and_key(
     Ok((format!("%{block}"), format!("%{key}")))
 }
 
-/// `occupied.into_mut()` / `occupied.get()`: the stored value's address, from the
-/// block and key the entry already carries. This is the tail of `or_insert`
-/// without the insert, which is why an occupied entry costs one lookup.
-fn emit_btree_entry_slot(
-    item: &CodegenItem<'_>,
-    dest: Local,
-    entry: &Operand,
-    _mutable: bool,
-    temps: &mut TempCounter,
-    ir: &mut String,
-) -> Result<(), String> {
-    let (entry_value, entry_ty) = value_of(item, entry, temps, ir)?;
-    let Ty::Adt(def) = entry_ty else {
-        return Err(format!("an entry slot over a `{}`", entry_ty.name()));
-    };
-    let from_builtin = item.builtin_row(def).map(|row| row.args.clone()).unwrap_or_default();
-    let params = if from_builtin.is_empty() {
-        item.instance_types(def).map(|args| args.to_vec()).unwrap_or_default()
-    } else {
-        from_builtin
-    };
-    let key_ty = match params.first().copied() {
-        Some(k) => k,
-        None => return Err("an entry instantiation with no key".to_owned()),
-    };
-    let (block, key_value) = entry_block_and_key(item, &entry_value, entry_ty, temps, ir)?;
-    let key_address = temps.slot(&item.llvm(key_ty));
-    ir.push_str(&format!(
-        "  store {} {key_value}, ptr %{key_address}, align {}\n",
-        item.llvm(key_ty),
-        align_of(item, key_ty)
-    ));
-    let at = temps.next();
-    ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef {block}, ptr noundef %{key_address})\n"));
-    ir.push_str(&format!("  store ptr %{at}, ptr %l{}\n", dest.0));
-    Ok(())
-}
-
 /// `e.or_insert(v)`: the stored value's address, inserted in sorted position
 /// when the key was absent.
 fn emit_btree_or_insert(
@@ -7704,12 +7662,13 @@ fn emit_btree_or_insert(
         item.llvm(value_ty),
         align_of(item, value_ty)
     ));
-    let old = temps.slot(&item.llvm(value_ty));
-    let replaced = temps.next();
+    // `or_insert` writes only when the key is absent: `busty_btree_insert` would
+    // replace the stored value, and an existing entry must keep the value it had.
+    let inserted = temps.next();
     ir.push_str(&format!(
-        "  %{replaced} = call i32 @busty_btree_insert(ptr noundef {block}, ptr noundef %{key_address}, ptr noundef %{value_address}, ptr noundef %{old})\n"
+        "  %{inserted} = call i32 @busty_btree_insert_absent(ptr noundef {block}, ptr noundef %{key_address}, ptr noundef %{value_address})\n"
     ));
-    let _ = replaced;
+    let _ = inserted;
     let at = temps.next();
     ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef {block}, ptr noundef %{key_address})\n"));
     ir.push_str(&format!("  store ptr %{at}, ptr %l{}\n", dest.0));

@@ -592,9 +592,6 @@ pub enum TExprKind {
     BTreeEntryNew { map: TPlace, map_ty: Ty, key: Box<TExpr>, entry: Ty },
     /// `e.or_insert(v)`: the stored value's address.
     BTreeOrInsert { entry: Box<TExpr>, value: Box<TExpr> },
-    /// `occupied.into_mut()` / `occupied.get()`: the stored value's address, read
-    /// out of the entry's own block-and-key payload without touching the table.
-    BTreeEntrySlot { entry: Box<TExpr>, mutable: bool },
     /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
     /// `next` is the running index local the loop owns.
     BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
@@ -1836,7 +1833,6 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(entry);
             shift_expr(value);
         }
-        TExprKind::BTreeEntrySlot { entry, .. } => shift_expr(entry),
         TExprKind::BTreeIter { map, .. } => shift_place(map),
         TExprKind::BTreeSetInsert { set, elem, .. } | TExprKind::BTreeSetContains { set, elem, .. } | TExprKind::BTreeSetRemove { set, elem, .. } => {
             shift_place(set);
@@ -21977,11 +21973,22 @@ self.is_place(base)
         if args.len() != 2 {
             return None;
         }
-        let kind = match self.store.def_name(template)? {
+        let name = self.store.def_name(template)?;
+        let kind = match name {
             "BTreeEntry" => "BTreeEntry",
-            "BTreeMapEntry" => "Entry",
-            "BTreeMapVacantEntry" => "VacantEntry",
-            "BTreeMapOccupiedEntry" => "OccupiedEntry",
+            // `std::collections` declares an `Entry<K, V>` of its own for
+            // `HashMap`; the tree's three are the ones in `btree_map`, and the
+            // module is what tells them apart.
+            "Entry" | "VacantEntry" | "OccupiedEntry" => {
+                if self.res.module_name(self.res.module_of(template)) != "std::collections::btree_map" {
+                    return None;
+                }
+                match name {
+                    "Entry" => "Entry",
+                    "VacantEntry" => "VacantEntry",
+                    _ => "OccupiedEntry",
+                }
+            }
             _ => return None,
         };
         Some((kind, template))
@@ -22004,25 +22011,27 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         match (kind, name) {
-            (_, "or_insert") => self.check_btree_entry_or_insert(receiver, key, value, name, args, span),
+            // `or_insert` writes through the entry's own block and key and then
+            // re-probes, so it is answerable on the enum and on the payload alike;
+            // the two variant structs have no `or_insert` in rustc, which is
+            // E0599 there and a refusal naming the method here.
+            ("Entry", "or_insert") | ("BTreeEntry", "or_insert") => self.check_btree_entry_or_insert(receiver, key, value, name, args, span),
             ("VacantEntry", "insert") => self.check_btree_vacant_insert(receiver, value, args, span),
+            // `into_mut`/`get` answer a slot read out of a `{ block, key }` pair,
+            // and that pair is not a borrow of the table: a `remove` between the
+            // `entry` and the read leaves the block without the key, and
+            // `busty_btree_get` answers NULL, which is a dereference of null
+            // rather than a diagnostic. rustc's E0499 refuses that program at
+            // checkout time because its entry *borrows* the map; this build's
+            // entry carries a copy of the block pointer, so the refusal has to
+            // be here, by name, until the entry can prove its slot.
             ("OccupiedEntry", "into_mut") | ("OccupiedEntry", "get") => {
-                if !args.is_empty() {
-                    self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
-                    return Err(());
-                }
-                let mutable = name == "into_mut";
-                let ty = match self.representative(value) {
-                    Ty::Adt(def) => Ty::Ref { def, mutable },
-                    other => match ElemTy::of(other) {
-                        Some(elem) => Ty::PrimRef { elem, mutable },
-                        None => {
-                            refusal(self.diags, span, &format!("an entry over a `{}` value", self.shown(other)));
-                            return Err(());
-                        }
-                    },
-                };
-                Ok(TExpr { ty, span, kind: TExprKind::BTreeEntrySlot { entry: Box::new(receiver), mutable } })
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a `btree_map::OccupiedEntry` method this build does not implement (`{name}`): the entry carries the table and the key rather than a borrow of the table, so a slot read through it after a `remove` would be a null dereference"),
+                );
+                Err(())
             }
             _ => {
                 refusal(self.diags, span, &format!("a `btree_map::{kind}` method this build does not implement (`{name}`)"));
@@ -22039,6 +22048,17 @@ self.is_place(base)
         if args.len() != 1 {
             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 1 argument but {} were supplied", args.len()));
             return Err(());
+        }
+        // `insert(self, value)` takes the entry by value, so the binding is
+        // consumed and a second `insert` on it is E0382 — the rule every
+        // by-value receiver here has.
+        match &receiver.kind {
+            TExprKind::Local(local) => self.move_out(*local, span)?,
+            TExprKind::Read { place } if !place.projections.is_empty() => {
+                refusal(self.diags, span, "an `insert` on a field (the entry would be copied out of a value that still owns it)");
+                return Err(());
+            }
+            _ => {}
         }
         let inserted = self.check_expr(&args[0], Some(value))?;
         let inserted = self.coerce(span, value, inserted)?;
@@ -26344,7 +26364,6 @@ impl Finalize<'_> {
                 self.expr(entry, false);
                 self.expr(value, false);
             }
-            TExprKind::BTreeEntrySlot { entry, .. } => self.expr(entry, false),
             TExprKind::BTreeIter { .. } => {}
             TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
                 self.expr(elem, false);

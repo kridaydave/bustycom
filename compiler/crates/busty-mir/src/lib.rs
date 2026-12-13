@@ -371,11 +371,6 @@ pub enum Rvalue {
     BTreeEntryNew { map: Place, key: Operand },
     /// `e.or_insert(v)`: the stored value's address.
     BTreeOrInsert { entry: Operand, value: Operand },
-    /// `occupied.into_mut()` / `occupied.get()`: the stored value's address, read
-    /// out of the entry's own block-and-key payload. The entry carries the table
-    /// and the key, so this is one lookup and no insert; `mutable` is the only
-    /// difference between the two answers.
-    BTreeEntrySlot { entry: Operand, mutable: bool },
     /// `m.iter()`'s running index: the `i`th entry in key order.
     BTreeNext { map: Operand, index: Local },
     /// `s.insert(v)`: 1 when the value was already in the table, which is the
@@ -533,7 +528,6 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
         Rvalue::BTreeClear(_) => Vec::new(),
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
-        Rvalue::BTreeEntrySlot { entry, .. } => vec![entry],
         Rvalue::BTreeNext { map, .. } => vec![map],
         Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. } => Vec::new(),
         Rvalue::CatchUnwind { callee, .. } => vec![callee],
@@ -2975,12 +2969,6 @@ impl Builder<'_> {
                 let value = self.lower_expr(value)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::BTreeOrInsert { entry, value });
-                Ok(Operand::Copy(dest))
-            }
-            TExprKind::BTreeEntrySlot { entry, mutable } => {
-                let entry = self.lower_expr(entry)?;
-                let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::BTreeEntrySlot { entry, mutable: *mutable });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::BTreeIter { map, map_ty, .. }
@@ -5704,7 +5692,6 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(entry));
                             read.extend(operand_local(value));
                         }
-                        Rvalue::BTreeEntrySlot { entry, .. } => read.extend(operand_local(entry)),
                         Rvalue::BTreeNext { map, index } => {
                             read.extend(operand_local(map));
                             read.push(*index);
