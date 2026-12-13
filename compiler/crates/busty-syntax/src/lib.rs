@@ -12293,6 +12293,16 @@ mod tests {
             assert!(held > 0, "{what}: the parse holds tokens and `token_bytes` counted none of them");
             drop_tokens(&mut parsed.items);
             assert_eq!(token_bytes(&parsed.items), 0, "{what}: `drop_tokens` left a token stream behind, so `token_bytes` and it disagree about a field");
+            // The instrument is one reading of the contract and the printed tree is
+            // the other: a field taught to neither would keep the parse's copy of the
+            // source with the instrument reporting nothing. These rows hold no body,
+            // so a stream that survives here is an item field and nothing else — a
+            // released one prints as `TokenStream []`, one line.
+            let printed = format!("{:#?}", parsed.items);
+            assert!(
+                !printed.contains("TokenStream [\n"),
+                "{what}: `drop_tokens` left a token stream behind that `token_bytes` does not count either"
+            );
         }
     }
 

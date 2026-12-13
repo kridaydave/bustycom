@@ -92,26 +92,21 @@ fn reading(frontend: &SynFrontend, path: &Path, text: &str, whole: bool) -> (Str
             let tokens: Vec<String> = file.items.iter().map(|item| item.tokens.to_string()).collect();
             busty_syntax::drop_tokens(&mut file.items);
             // Every shipped source is a case for the one contract `drop_tokens`
-            // and `token_bytes` share: a field that holds a token stream is
-            // counted by the instrument and released after expansion, and a field
-            // taught to neither would keep the parse's copy of the source resident
-            // and invisible. Two readings, because each misses what the other sees:
-            // the instrument, and the printed tree, where a released stream is
-            // `TokenStream []` and anything longer is a field still holding text.
+            // and `token_bytes` share: a field of the *item* tree that holds a
+            // token stream is counted by the instrument and released after
+            // expansion, so the two must agree once the release has run. A body
+            // is outside that contract on purpose — a macro invocation written in
+            // one keeps its tokens, stamped at the call site, for the phases that
+            // read them back — which is why this reading is the instrument and the
+            // tree's printed form is not: it cannot tell a released item field from
+            // a retained body.
             assert_eq!(
                 busty_syntax::token_bytes(&file.items),
                 0,
                 "{}: `drop_tokens` left a token stream that `token_bytes` counts",
                 path.display()
             );
-            let tree = format!("items {:#?}\nattrs {:?}\ntokens {tokens:?}", file.items, file.attrs);
-            assert!(
-                !tree.contains("TokenStream [\n"),
-                "{}: `drop_tokens` left a token stream behind that `token_bytes` counts too — a field \
-                 that holds one has to be taught to both",
-                path.display()
-            );
-            tree
+            format!("items {:#?}\nattrs {:?}\ntokens {tokens:?}", file.items, file.attrs)
         }
         None => "<refused>".to_owned(),
     };
