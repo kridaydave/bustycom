@@ -8349,10 +8349,19 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
 
 /// Whether a trait declaration promises `Sized` of its own `Self`: the one
 /// promise that makes a supertrait applied to `Self` by value well formed.
+///
+/// `Sized` is not the only name that keeps that promise: `Copy` has `Sized` as
+/// its own supertrait, so `trait UInt: Copy + Add<Output = Self>` is rustc-valid —
+/// `Add`'s implicit `Sized` is discharged by the `Copy` bound beside it. Reading
+/// the promise from the name alone refused that declaration while `Sized` written
+/// out was accepted, which is a difference rustc does not have.
 fn declared_sized(tree: &TraitTree) -> bool {
+    let promises = |name: &str| {
+        marker_bound(name) && matches!(marker_name(name), "Sized" | "Copy")
+    };
     tree.supertraits.iter().any(|bound| match bound {
-        BoundTree::Trait(name) => marker_bound(name) && marker_name(name) == "Sized",
-        BoundTree::Applied { name, .. } => marker_bound(name) && marker_name(name) == "Sized",
+        BoundTree::Trait(name) => promises(name),
+        BoundTree::Applied { name, .. } => promises(name),
         _ => false,
     })
 }
