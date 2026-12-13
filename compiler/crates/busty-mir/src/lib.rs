@@ -651,6 +651,10 @@ struct LoopTarget {
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        // An `Option` owns what its payload owns: `Some(rc)` releases the handle
+        // when the value goes, `None` releases nothing — the tag's business at
+        // the drop site.
+        Ty::Option { .. } => option_owns(store, ty),
         // A tuple owns whatever its elements own: `(String, u8)` releases its
         // first field at the end of the scope that holds it, in order.
         Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| {
@@ -1586,6 +1590,12 @@ impl Builder<'_> {
     /// when the receiver was not a place at all: `N { .. }.get()` materialises the
     /// value, and its glue belongs to the statement, not to the callee that only
     /// borrowed it.
+    /// Whether an expression names storage rather than a value this statement
+    /// built, which is what decides whether a use of it has to release it.
+    fn is_place_expr(&self, expr: &TExpr) -> bool {
+        matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. })
+    }
+
     fn receiver_place(&mut self, expr: &TExpr) -> Result<(Place, Option<Local>), ()> {
         match &expr.kind {
             TExprKind::Local(local) => Ok((Place { local: Local(*local), projections: Vec::new() }, None)),
@@ -1915,9 +1925,27 @@ impl Builder<'_> {
                 Ok(Operand::Unit)
             }
             TExprKind::OptionTag { value, negated } => {
-                let value = self.lower_expr(value)?;
+                // `w.upgrade().is_some()` reads the tag of a value this statement
+                // built. Everything but the tag is still here, and when the
+                // payload owns something — a counted handle is the case — that is
+                // the frame's to release once the tag has been read.
+                let ty = value.ty;
+                let is_place = self.is_place_expr(value);
+                let owned = !is_place && owns_something(self.store, ty);
+                // Reading a tag is a borrow of the value, not a move out of it: a
+                // binding whose option is asked `is_some` still owns its payload,
+                // and the end of its scope is still what releases it.
+                let value = match value.kind {
+                    TExprKind::Local(local) if is_place => Operand::Copy(Local(local)),
+                    _ => self.lower_expr(value)?,
+                };
                 let temp = self.temp(Ty::Bool);
                 self.assign(temp, Rvalue::OptionTag { value, negated: *negated });
+                if owned {
+                    let held = self.temp(ty);
+                    self.assign(held, Rvalue::Use(value));
+                    self.defer_temp_drop(held);
+                }
                 Ok(Operand::Copy(temp))
             }
             TExprKind::ForVec { var, vec, body } => self.lower_for_vec(*var, vec, body),

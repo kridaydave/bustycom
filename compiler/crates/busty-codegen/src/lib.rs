@@ -2006,6 +2006,27 @@ impl LlvmBackend {
             ir.push_str("  store i32 %busty_argc_in, ptr @busty_argc\n");
             ir.push_str("  store ptr %busty_argv_in, ptr @busty_argv\n");
         }
+        // A drop flag says whether the binding it guards still holds a value, and
+        // a frame can be entered by a path that never runs the store which sets
+        // it: the constructor shims (`Rc::new`, `Arc::new`) move their parameter
+        // into the intrinsic and never own it again, so nothing stores the flag
+        // and the epilogue read it from whatever the frame held. Half the answers
+        // that gives are a second free of a buffer the block already owns, so
+        // every flag starts at `false` — "this frame owns nothing yet" — and the
+        // stores that make it `true` are the ones a binding's own lowering emits.
+        let mut flags = std::collections::BTreeSet::new();
+        for entry in &item.mir.unwind {
+            if let Some(flag) = entry.flag {
+                flags.insert(flag.0);
+            }
+        }
+        for index in &flags {
+            if let Some(ty) = item.mir.locals.get(*index as usize) {
+                if item.llvm(*ty) == "i1" {
+                    ir.push_str(&format!("  store i1 false, ptr %l{index}\n"));
+                }
+            }
+        }
         // A vector, a string or an option local starts empty: no buffer, no length,
         // no capacity, and `None`. That is what makes a free of one that a path
         // never wrote a no-op rather than a free of whatever the slot held, which
@@ -4130,6 +4151,102 @@ fn allocation_count_offset(item: &CodegenItem<'_>, value: Ty) -> u64 {
     size_of(item, value).next_multiple_of(8)
 }
 
+/// How far into an `Rc`'s allocation the strong and weak counts sit: the strong
+/// count past the value at a multiple of eight, the weak count in the word after
+/// it. Two words, so a `Weak` outliving the last `Rc` keeps the block — and the
+/// value's own glue has already run by then.
+fn refcount_offsets(item: &CodegenItem<'_>, value: Ty) -> (u64, u64) {
+    let strong_at = allocation_count_offset(item, value);
+    (strong_at, strong_at + 8)
+}
+
+/// The instructions that take one count off a block, run the value's glue when
+/// the strong count reached zero, and free the block when the weak count did.
+///
+/// `pointer` is the address of the handle (the `Rc`/`Weak` struct's one word),
+/// not the block: a `Weak::new` holds null and releases nothing.
+fn emit_refcount_release(
+    item: &CodegenItem<'_>,
+    kind: busty_store::BuiltinKind,
+    value_ty: Ty,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (strong_at, weak_at) = refcount_offsets(item, value_ty);
+    let block = temps.next();
+    ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+    if kind == busty_store::BuiltinKind::Weak {
+        // A `Weak::new` block is null and owns no count.
+        let none = temps.label();
+        let dec = temps.label();
+        let done = temps.label();
+        let nil = temps.next();
+        ir.push_str(&format!("  %{nil} = icmp eq ptr %{block}, null\n"));
+        ir.push_str(&format!("  br i1 %{nil}, label %{none}, label %{dec}\n"));
+        ir.push_str(&format!("{dec}:\n"));
+        let slot = temps.next();
+        let previous = temps.next();
+        let next = temps.next();
+        let last = temps.next();
+        let freed = temps.label();
+        ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+        ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
+        ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
+        ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+        ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
+        ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{none}\n"));
+        ir.push_str(&format!("{freed}:\n"));
+        ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+        ir.push_str(&format!("  br label %{none}\n"));
+        ir.push_str(&format!("{none}:\n"));
+        ir.push_str(&format!("  br label %{done}\n"));
+        ir.push_str(&format!("{done}:\n"));
+        return Ok(());
+    }
+    let slot = temps.next();
+    let previous = temps.next();
+    let next = temps.next();
+    let last = temps.next();
+    let dropped = temps.label();
+    let done = temps.label();
+    ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+    ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
+    ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
+    ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+    ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
+    ir.push_str(&format!("  br i1 %{last}, label %{dropped}, label %{done}\n"));
+    ir.push_str(&format!("{dropped}:\n"));
+    // The value's own glue, at the block's address, once: the last strong
+    // handle is the owner, and rustc runs it here too. A buffer is freed by the
+    // statement that owns it rather than by glue, so an `Rc<String>` frees its
+    // text here for the same reason a `let` binding does.
+    if matches!(value_ty, Ty::Vec { .. } | Ty::String) {
+        let data = temps.next();
+        ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+        ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+    } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+        emit_drop(item, value_ty, format!("%{block}"), temps, ir)?;
+    }
+    // The implicit weak every strong handle owns.
+    let weak_slot = temps.next();
+    let weak_previous = temps.next();
+    let weak_next = temps.next();
+    let weak_last = temps.next();
+    let freed = temps.label();
+    ir.push_str(&format!("  %{weak_slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+    ir.push_str(&format!("  %{weak_previous} = load i64, ptr %{weak_slot}\n"));
+    ir.push_str(&format!("  %{weak_next} = sub i64 %{weak_previous}, 1\n"));
+    ir.push_str(&format!("  store i64 %{weak_next}, ptr %{weak_slot}, align 8\n"));
+    ir.push_str(&format!("  %{weak_last} = icmp eq i64 %{weak_previous}, 1\n"));
+    ir.push_str(&format!("  br i1 %{weak_last}, label %{freed}, label %{done}\n"));
+    ir.push_str(&format!("{freed}:\n"));
+    ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+    ir.push_str(&format!("  br label %{done}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
+}
+
 /// The last thing an `Arc`'s glue does: one count off its block, the value's own
 /// glue when that count was the last, and the block back to the allocator.
 ///
@@ -4475,6 +4592,235 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{same} = icmp eq ptr %{a}, %{b}\n"));
             store_result(ir, "i1", &format!("%{same}"));
         }
+        // An `Rc` is the same block shape as an `Arc` with a weak count beside the
+        // strong one: `{ value: T, strong: i64, weak: i64 }`. The counts are plain
+        // integers because an `Rc` is not `Sync`, and the value's own glue runs
+        // when the last strong handle goes (`emit_refcount_release`).
+        "__busty_rc_new" => {
+            let value_ty = param(0);
+            let (value, _) = argument(0, temps, ir)?;
+            let rc_ty = item.llvm(item.mir.ret);
+            let (strong_at, weak_at) = refcount_offsets(item, value_ty);
+            let bytes = (weak_at + 8).next_multiple_of(align_of(item, value_ty).max(8));
+            let block = temps.next();
+            let rc = temps.next();
+            ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
+            if let Some((text, align)) = sized_llvm(item, value_ty) {
+                ir.push_str(&format!("  store {text} {value}, ptr %{block}, align {align}\n"));
+            }
+            let strong = temps.next();
+            ir.push_str(&format!("  %{strong} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            ir.push_str(&format!("  store i64 1, ptr %{strong}, align 8\n"));
+            let weak = temps.next();
+            ir.push_str(&format!("  %{weak} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            ir.push_str(&format!("  store i64 1, ptr %{weak}, align 8\n"));
+            ir.push_str(&format!("  %{rc} = insertvalue {rc_ty} undef, ptr %{block}, 0\n"));
+            store_result(ir, &rc_ty, &format!("%{rc}"));
+        }
+        "__busty_rc_clone" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let rc_ty = item.llvm(item.mir.ret);
+            let (strong_at, _) = refcount_offsets(item, value_ty);
+            let block = temps.next();
+            let slot = temps.next();
+            let previous = temps.next();
+            let next = temps.next();
+            let rc = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
+            ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
+            ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            ir.push_str(&format!("  %{rc} = insertvalue {rc_ty} undef, ptr %{block}, 0\n"));
+            store_result(ir, &rc_ty, &format!("%{rc}"));
+        }
+        "__busty_rc_strong_count" | "__busty_weak_strong_count" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let (strong_at, _) = refcount_offsets(item, value_ty);
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            let count = temps.next();
+            ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            if name == "__busty_weak_strong_count" {
+                // A `Weak::new` holds no block and no count.
+                let zero = temps.label();
+                let load = temps.label();
+                let done = temps.label();
+                let nil = temps.next();
+                ir.push_str(&format!("  %{nil} = icmp eq ptr %{block}, null\n"));
+                ir.push_str(&format!("  br i1 %{nil}, label %{zero}, label %{load}\n"));
+                ir.push_str(&format!("{zero}:\n"));
+                ir.push_str(&format!("  store i64 0, ptr %l{}\n", dest.0));
+                ir.push_str(&format!("  br label %{done}\n"));
+                ir.push_str(&format!("{load}:\n"));
+                let value = temps.next();
+                ir.push_str(&format!("  %{value} = load i64, ptr %{count}\n"));
+                ir.push_str(&format!("  store i64 %{value}, ptr %l{}\n", dest.0));
+                ir.push_str(&format!("  br label %{done}\n"));
+                ir.push_str(&format!("{done}:\n"));
+            } else {
+                let value = temps.next();
+                ir.push_str(&format!("  %{value} = load i64, ptr %{count}\n"));
+                store_result(ir, "i64", &format!("%{value}"));
+            }
+        }
+        // `weak_count` is rustc's: the weak handles *besides* the implicit one
+        // every strong handle owns, and zero once no strong handle is left —
+        // `Rc::weak_count` and `Weak::weak_count` both report that.
+        "__busty_rc_weak_count" | "__busty_weak_weak_count" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let (strong_at, weak_at) = refcount_offsets(item, value_ty);
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            let zero = temps.next();
+            let count = temps.label();
+            let done = temps.label();
+            let nil = temps.next();
+            if name == "__busty_weak_weak_count" {
+                ir.push_str(&format!("  %{nil} = icmp eq ptr %{block}, null\n"));
+                ir.push_str(&format!("  br i1 %{nil}, label %{count}, label %{count}_live\n"));
+                ir.push_str(&format!("{count}_live:\n"));
+            }
+            let strong_slot = temps.next();
+            let strong = temps.next();
+            let weak_slot = temps.next();
+            let previous = temps.next();
+            let next = temps.next();
+            ir.push_str(&format!("  %{strong_slot} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            ir.push_str(&format!("  %{strong} = load i64, ptr %{strong_slot}\n"));
+            ir.push_str(&format!("  %{weak_slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            ir.push_str(&format!("  %{previous} = load i64, ptr %{weak_slot}\n"));
+            ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
+            ir.push_str(&format!("  %{zero} = icmp eq i64 %{strong}, 0\n"));
+            let selected = temps.next();
+            ir.push_str(&format!("  %{selected} = select i1 %{zero}, i64 0, i64 %{next}\n"));
+            ir.push_str(&format!("  store i64 %{selected}, ptr %l{}\n", dest.0));
+            if name == "__busty_weak_weak_count" {
+                ir.push_str(&format!("  br label %{done}\n"));
+                ir.push_str(&format!("{count}:\n"));
+                ir.push_str(&format!("  store i64 0, ptr %l{}\n", dest.0));
+                ir.push_str(&format!("  br label %{done}\n"));
+                ir.push_str(&format!("{done}:\n"));
+            }
+        }
+        "__busty_rc_downgrade" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let weak_ty = item.llvm(item.mir.ret);
+            let (_, weak_at) = refcount_offsets(item, value_ty);
+            let block = temps.next();
+            let slot = temps.next();
+            let previous = temps.next();
+            let next = temps.next();
+            let weak = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
+            ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
+            ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            ir.push_str(&format!("  %{weak} = insertvalue {weak_ty} undef, ptr %{block}, 0\n"));
+            store_result(ir, &weak_ty, &format!("%{weak}"));
+        }
+        "__busty_rc_ptr_eq" => {
+            let (left, _) = argument(0, temps, ir)?;
+            let (right, _) = argument(1, temps, ir)?;
+            let a = temps.next();
+            let b = temps.next();
+            let same = temps.next();
+            ir.push_str(&format!("  %{a} = load ptr, ptr {left}\n"));
+            ir.push_str(&format!("  %{b} = load ptr, ptr {right}\n"));
+            ir.push_str(&format!("  %{same} = icmp eq ptr %{a}, %{b}\n"));
+            store_result(ir, "i1", &format!("%{same}"));
+        }
+        "__busty_weak_new" => {
+            let weak_ty = item.llvm(item.mir.ret);
+            let weak = temps.next();
+            ir.push_str(&format!("  %{weak} = insertvalue {weak_ty} undef, ptr null, 0\n"));
+            store_result(ir, &weak_ty, &format!("%{weak}"));
+        }
+        // `Weak::upgrade`: `Some` only while some strong handle is alive, and the
+        // count it takes is the one the answer holds. A dead block (a null
+        // `Weak::new`) and a zero strong count are both `None`, which is rustc's
+        // answer — the block outlives the value, so the test is on the count and
+        // not on the allocation.
+        // `Weak::upgrade`: `Some` only while some strong handle is alive, and the
+        // count it takes is the one the answer holds. A dead block (a null
+        // `Weak::new`) and a zero strong count are both `None`, which is rustc's
+        // answer — the block outlives the value, so the test is on the count.
+        "__busty_weak_upgrade" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let (strong_at, _) = refcount_offsets(item, value_ty);
+            // `Option` reaches a body in either of the two shapes this build
+            // spells it in: the builtin `Ty::Option` (`{ i1, T }`, Some's tag 1)
+            // and the shipped enum's own layout. The answer is built against
+            // whichever the return type is, so the two cannot disagree.
+            enum Shape {
+                Builtin,
+                Adt { some: u32, none: u32, slot: u32 },
+            }
+            let (option_ty, payload_ty, shape) = match item.mir.ret {
+                Ty::Option { elem } => (item.llvm(item.mir.ret), elem.ty(), Shape::Builtin),
+                Ty::Adt(def) => {
+                    let Some(layout) = item.layout(def).cloned() else {
+                        return Err(format!("no layout for the `Option` `Weak::upgrade` returns ({def})"));
+                    };
+                    let some = layout.variants.iter().position(|variant| !variant.fields.is_empty()).unwrap_or(0) as u32;
+                    let none = layout.variants.iter().position(|variant| variant.fields.is_empty()).unwrap_or(1) as u32;
+                    let payload_ty = layout.variants[some as usize].fields.first().copied().unwrap_or(Ty::Unit);
+                    let Some(slot) = layout.llvm_index(some, 0) else {
+                        return Err("`Option` has no payload slot".to_owned());
+                    };
+                    (item.llvm(item.mir.ret), payload_ty, Shape::Adt { some, none, slot })
+                }
+                other => {
+                    return Err(format!("`Weak::upgrade` did not return an `Option`: {}", other.name()));
+                }
+            };
+            let member = member_llvm(item, payload_ty);
+            let (some_tag, none_tag, payload_slot) = match shape {
+                Shape::Builtin => ("i1 1".to_owned(), "i1 0".to_owned(), 1),
+                Shape::Adt { some, none, slot } => (format!("i32 {some}"), format!("i32 {none}"), slot),
+            };
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            let none = temps.label();
+            let check = temps.label();
+            let some_label = temps.label();
+            let done = temps.label();
+            let nil = temps.next();
+            ir.push_str(&format!("  %{nil} = icmp eq ptr %{block}, null\n"));
+            ir.push_str(&format!("  br i1 %{nil}, label %{none}, label %{check}\n"));
+            ir.push_str(&format!("{check}:\n"));
+            let count = temps.next();
+            let strong = temps.next();
+            let zero = temps.next();
+            ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            ir.push_str(&format!("  %{strong} = load i64, ptr %{count}\n"));
+            ir.push_str(&format!("  %{zero} = icmp eq i64 %{strong}, 0\n"));
+            ir.push_str(&format!("  br i1 %{zero}, label %{none}, label %{some_label}\n"));
+            ir.push_str(&format!("{some_label}:\n"));
+            let next = temps.next();
+            ir.push_str(&format!("  %{next} = add i64 %{strong}, 1\n"));
+            ir.push_str(&format!("  store i64 %{next}, ptr %{count}, align 8\n"));
+            let rc = temps.next();
+            ir.push_str(&format!("  %{rc} = insertvalue {member} undef, ptr %{block}, 0\n"));
+            let tagged = temps.next();
+            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} zeroinitializer, {some_tag}, 0\n"));
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = insertvalue {option_ty} %{tagged}, {member} %{rc}, {payload_slot}\n"));
+            ir.push_str(&format!("  store {option_ty} %{value}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{none}:\n"));
+            let empty = temps.next();
+            ir.push_str(&format!("  %{empty} = insertvalue {option_ty} zeroinitializer, {none_tag}, 0\n"));
+            ir.push_str(&format!("  store {option_ty} %{empty}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{done}:\n"));
+        }
         // `core::mem::drop`: the value was moved here and nothing else will release
         // it, so this is where its destructor runs. Every owner is the type's own
         // glue — a `Box`, an array, a struct or an enum with its own `Drop`, and an
@@ -4797,9 +5143,12 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_kind(def) == Some(busty_store::BuiltinKind::BTreeMap) {
                 return true;
             }
-            // An `Arc` owns the block its count lives in, so the end of the
-            // binding's scope is where the count comes off.
-            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
+            // A counted handle owns the block its count lives in, so the end of
+            // the binding's scope is where the count comes off.
+            if matches!(
+                item.builtin_kind(def),
+                Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
+            ) {
                 return true;
             }
             match item.layout(def) {
@@ -4850,9 +5199,12 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     }
     seen.push(def);
     // A counted handle frees its block from the glue itself, not from a field:
-    // `Arc` is the allocation this build owns, and its module must declare
-    // `free` even when its body never allocates.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
+    // `Rc`, `Weak` and `Arc` are the allocations this build owns, and their
+    // module must declare `free` even when its body never allocates.
+    if matches!(
+        item.builtin_kind(def),
+        Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
+    ) {
         return true;
     }
     let Some(layout) = item.layout(def) else { return false };
@@ -5001,6 +5353,13 @@ fn emit_adt_glue(
         let block = temps.next();
         ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
         ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+    }
+    // An `Rc` and a `Weak` are one counted handle: the block they name is the
+    // allocation, and the count that comes off here is the handle's.
+    if let Some(kind @ (busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)) = item.builtin_kind(def) {
+        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+        emit_refcount_release(item, kind, value_ty, pointer, temps, ir)?;
+        return Ok(());
     }
     // An `Arc` is one counted handle: the block it names is the allocation, and
     // the count that comes off here is the handle's.
