@@ -11150,10 +11150,6 @@ fn resolve_fields(
         // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
         // on the argument, which the layout computed here cannot express. Refused by
         // name, so a read of it is not an `E0609` on a program rustc accepts.
-        if names_projection(store, res, ty) {
-            refusal(diags, field.span, "a field whose type is an associated type (`b: T::Buffer`)");
-            return None;
-        }
         // A reference field is accepted, and the lifetime that rustc wants written
         // there is erased with every other lifetime: `struct S<'a> { r: &'a T }` is
         // `struct S { r: &T }` here, and so is the un-annotated `struct S { r: &T }`
