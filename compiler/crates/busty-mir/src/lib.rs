@@ -2694,7 +2694,7 @@ impl Builder<'_> {
             // `vec![1, 2][0]`: the base is a value, so it takes a temporary place for
             // the statement — the same slot `Len` materialises its receiver into — and
             // the read is the one an index of a place already is.
-            TExprKind::IndexTemporary { base, index } => {
+            TExprKind::IndexTemporary { base, index, deref } => {
                 let value = self.lower_expr(base)?;
                 let held = self.temp(base.ty);
                 self.assign(held, Rvalue::Use(value));
@@ -2714,11 +2714,11 @@ impl Builder<'_> {
                     self.temps.push(held);
                 }
                 let index = self.lower_expr(index)?;
+                // `(&[10, 20, 30])[1]`: the slot holds a reference, so the index
+                // walks the word it names and the element is read through it.
+                let projections = if *deref { vec![Projection::Deref] } else { Vec::new() };
                 let temp = self.temp(expr.ty);
-                self.assign(
-                    temp,
-                    Rvalue::Index { base: Place { local: held, projections: Vec::new() }, index },
-                );
+                self.assign(temp, Rvalue::Index { base: Place { local: held, projections }, index });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::IndexAssign { base, index, value } => {
