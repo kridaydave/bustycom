@@ -25015,6 +25015,14 @@ self.function_item_of(segments)
                     return self.check_index_of_temporary(base, index, span);
                 }
                 let (base, elem, sequence) = self.check_index_base(base, span)?;
+                // An element that is the body's own parameter is not an element the
+                // body can take by copy: rustc reads it by copy only where the
+                // parameter declares `Copy`, and refuses the rest with `E0507`
+                // against the vector's element. Answered here rather than left to
+                // the read below, which would copy a value whose size and owner it
+                // cannot know and report the mismatch as a type error naming the
+                // parameter the program never wrote.
+                let open_element = matches!(elem, ElemTy::Param(index) if !self.param_copies(index));
                 // An index reads *through* the sequence, so an element that owns
                 // an allocation is not this read's to take: rustc refuses it, with
                 // E0507 for a vector or a slice and E0508 for an array, and this
@@ -25027,7 +25035,7 @@ self.function_item_of(segments)
                 // rustc's `&v[0]`, and with an element that owns a buffer a copy
                 // would be two owners of one allocation. The flag is consumed so
                 // that one borrow is one site.
-                if self.owns_a_read_value(elem.ty()) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
+                if (self.owns_a_read_value(elem.ty()) || open_element) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
                     let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                     let Some(elem) = ElemTy::of(elem.ty()) else {
                         refusal(self.diags, span, "an element this build cannot address");
@@ -25039,7 +25047,31 @@ self.function_item_of(segments)
                         kind: TExprKind::IndexRef { base, index: Box::new(index), mutable: false },
                     });
                 }
-                if self.owns_a_read_value(elem.ty()) {
+                if let ElemTy::Param(binder) = elem {
+                    if self.place_base == 0 {
+                        if !self.param_copies(binder) {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!("cannot move out of index of `{}`", self.shown(self.fmt_subject(sequence))),
+                            );
+                            return Err(());
+                        }
+                        // The parameter declares `Copy`, so rustc reads the element
+                        // by copy and runs: a codegen path for an element read out
+                        // of a slot whose own type is a binder is what this build
+                        // does not have, so the shape is refused by name rather
+                        // than reported as a type error against a type the program
+                        // never wrote.
+                        refusal(
+                            self.diags,
+                            span,
+                            "reading an element whose type is the body's own parameter",
+                        );
+                        return Err(());
+                    }
+                }
+                if self.owns_a_read_value(elem.ty()) || open_element {
                     if self.place_base > 0 {
                         refusal(
                             self.diags,
@@ -25058,10 +25090,13 @@ self.function_item_of(segments)
                             span,
                             format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
                         ),
+                        // rustc names the sequence, not the reference to it:
+                        // `cannot move out of index of `Vec<T>``, and the pointee
+                        // is what a read through a `&Vec<T>` is indexing.
                         other => self.diags.error(
                             Code::MOVE_OUT_OF_REF,
                             span,
-                            format!("cannot move out of index of `{}`", self.shown(other)),
+                            format!("cannot move out of index of `{}`", self.shown(self.fmt_subject(other))),
                         ),
                     }
                     return Err(());
