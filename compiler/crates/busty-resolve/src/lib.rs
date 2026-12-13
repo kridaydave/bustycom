@@ -616,6 +616,8 @@ pub struct Builtins {
     /// without a value column.
     pub btreemap: Option<DefId>,
     pub btreeset: Option<DefId>,
+    /// `std::collections::LinkedList`.
+    pub linkedlist: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -644,7 +646,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 14] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 15] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -660,6 +662,7 @@ impl Builtins {
             (self.map_entry, BuiltinKind::MapEntry),
             (self.btreemap, BuiltinKind::BTreeMap),
             (self.btreeset, BuiltinKind::BTreeSet),
+            (self.linkedlist, BuiltinKind::LinkedList),
         ]
     }
 }
@@ -3956,11 +3959,15 @@ impl Resolution {
             // load and a store of that scalar, so dropping this case made every
             // `&mut T` generic item unusable for the type a program is most likely
             // to pass it.
-            Ty::ParamRef { index, mutable } => match args.get(index as usize).copied()? {
-                Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
-                Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
-                Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable }),
+            // `&U` at `U = String` or `U = Vec<u8>`: the reference is the `RefTo`
+            // row a written `&String` resolves to, which is what `register_impl`
+            // already builds for a `&self` receiver on a builtin. It used to answer
+            // `None` — the instantiation failed and the caller reported a definition
+            // that "is not a function or a type this build instantiates" about a
+            // call the program wrote correctly.
+            Ty::ParamRef { index, mutable } => {
+                let arg = args.get(index as usize).copied()?;
+                referenced(store, arg, mutable)
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a
@@ -8561,6 +8568,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let map_entry = lookup(res, &["std", "collections", "Entry"]);
     let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
     let btreeset = lookup(res, &["std", "collections", "BTreeSet"]);
+    let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -8583,6 +8591,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.map_entry = map_entry;
     res.builtins.btreemap = btreemap;
     res.builtins.btreeset = btreeset;
+    res.builtins.linkedlist = linkedlist;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
@@ -8608,6 +8617,15 @@ enum PendingItem<'a> {
 /// an `Adt`, `Ty::PrimRef`, `Ty::ParamRef`, `Ty::AssocRef`, `Ty::Slice`,
 /// `Ty::Str`, `Ty::Dyn`) and except a type still holding an inference variable,
 /// whose size nothing has settled.
+/// Whether this build can form a reference to `ty` at all. A `&U` parameter of a
+/// generic item is instantiated at `U = arg` only when this answers `true`: a
+/// `String`, a `Vec<T>` or a tuple is the `RefTo` row a written `&String` already
+/// resolves to, a number is its own `PrimRef`, and a `str` is the value this build
+/// already spells for it.
+fn referenced_shape(ty: Ty) -> bool {
+    matches!(ty, Ty::Adt(_) | Ty::App(_) | Ty::Param(_) | Ty::Str) || ElemTy::of(ty).is_some() || reference_pointee(ty)
+}
+
 fn reference_pointee(ty: Ty) -> bool {
     !matches!(
         ty,
@@ -8626,6 +8644,19 @@ fn reference_pointee(ty: Ty) -> bool {
             | Ty::Str
             | Ty::Dyn { .. }
     )
+}
+
+/// Whether this type is a container whose element is one of the enclosing item's
+/// parameters: `Vec<A>`, `Option<A>` or `[A; N]` written in an `impl<A>` header. The
+/// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
+/// such a self type cannot be keyed against a concrete receiver (see the refusal in
+/// [`register_impl`]).
+fn open_container_element(ty: Ty) -> bool {
+    match ty {
+        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        _ => false,
+    }
 }
 
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
@@ -11219,6 +11250,24 @@ fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span)
     res.item_path(store, module, &path, false, Namespace::Type, span).ok()
 }
 
+/// The type a `&U` parameter becomes at `U = arg`: the row a written reference to
+/// `arg` resolves to, or `None` for an argument this build has no reference to at
+/// all — a `&U` at such an argument cannot be instantiated rather than silently
+/// wrong.
+fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
+    Some(match arg {
+        Ty::Adt(def) => Ty::Ref { def, mutable },
+        Ty::App(id) => Ty::AppRef { app: id, mutable },
+        Ty::Param(index) => Ty::ParamRef { index, mutable },
+        Ty::Str => Ty::Str,
+        other => match ElemTy::of(other) {
+            Some(elem) => Ty::PrimRef { elem, mutable },
+            None if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
+            None => return None,
+        },
+    })
+}
+
 pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
     // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would
@@ -12824,6 +12873,18 @@ fn register_impl(
         }
         None => return,
     };
+    // `impl<A> Mk for Vec<A>`: a trait impl whose self type is a container naming
+    // the impl's own parameter as its element. A method is reached through the head
+    // of its self type, and a container has no template row to key an open shape
+    // against — the element is an `ElemTy`, which holds a parameter but no
+    // instantiation slot — so no call settles this block and every caller of it is
+    // told the method does not exist (`E0599`). Refused at the header, naming the
+    // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
+    // this build cannot answer.
+    if trait_def.is_some() && open_container_element(self_ty) {
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
+        return;
+    }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
     // the block's parameter scope so `K` is the impl's parameter. A trait that
     // takes none is `impl Show<u8> for X` — rustc's `E0107` — and a trait that
