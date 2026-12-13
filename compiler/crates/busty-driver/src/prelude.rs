@@ -521,6 +521,36 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        pub struct RwLock<T> {
+            value: T,
+        }
+
+        impl<T> RwLock<T> {
+            pub fn new(value: T) -> Self {
+                RwLock { value }
+            }
+
+            pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
+                __busty_rwlock_not_built()
+            }
+
+            pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
+                __busty_rwlock_not_built()
+            }
+        }
+
+        pub struct RwLockReadGuard<T> {
+            p: __ptr<T>,
+        }
+
+        pub struct RwLockWriteGuard<T> {
+            p: __ptr<T>,
+        }
+
+        fn __busty_rwlock_not_built<T>() -> T {
+            loop {}
+        }
+
         pub struct OnceLock<T> {
             p: __ptr<T>,
             ready: bool,
@@ -3172,6 +3202,25 @@ pub fn classify(
         ] {
             if let Some(def) = res.method(ref_cell, name).map(|method| method.def) {
                 not_built.push((def, "RefCell", name, why));
+            }
+        }
+    }
+    // `RwLock`'s two sides. The type is here so that an import of the name resolves
+    // — `serde_core`'s facade names it beside `Mutex` and never locks — and the two
+    // calls that would take the lock are refused with the method's own name. What is
+    // missing is not the atomic: this build emits `seq_cst` loads, stores and
+    // `atomicrmw` for the eight-byte widths. What is missing is anything to contend
+    // with (`std::thread` is a floor module with no items, and a foreign item is not
+    // an item this front end names) and anything to wait on (no futex), so a guard
+    // from either call would be a borrow taken while taking nothing.
+    let rwlock = spliced("sync").ok().flatten().map(|sync| item(Some(sync), "RwLock", true)).unwrap_or(0);
+    if rwlock != 0 {
+        for (name, why) in [
+            ("read", "a reader's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
+            ("write", "a writer's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
+        ] {
+            if let Some(def) = res.method(rwlock, name).map(|method| method.def) {
+                not_built.push((def, "RwLock", name, why));
             }
         }
     }
