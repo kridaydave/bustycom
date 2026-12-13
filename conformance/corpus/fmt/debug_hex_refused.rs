@@ -1,17 +1,17 @@
 // kind = "refuse"
 // code = "BUSTY002"
-// stdout = "1.5\ntrue\n'a'\n"
+// stdout = "'a'\n"
 // exit = 0
 //
-// `{:x?}` and `{:X?}` are `Debug` with the hex hint, not `LowerHex`/`UpperHex`: the
-// float, the `bool` and the `char` have no radix trait at all, and rustc 1.99 prints
-// each of these. This build refuses them as a spec it cannot print yet (`BUSTY002`),
-// which is the honest code for a valid program. The row exists because the checker's
-// trait table once answered `E0277` here — the code a build system reads as "your
-// program is invalid" — and no other case exercises a debug spec.
+// `{:x?}` on a `char`: the hex hint is `Debug` with a radix, and this build has no
+// `Debug` for a `char` at all — the refusal names that, which is the honest code for
+// a valid program. The row exists because the checker's trait table once answered
+// `E0277` here, the code a build system reads as "your program is invalid".
+//
+// The float and the `bool` that used to sit in this file now print byte-identically
+// to rustc (a radix is not a rendering for either, so `{:x?}` is their `Debug`), and
+// `conformance/corpus/fmt/debug_hex_hint.rs` pins them as a pass instead.
 // ---
 fn main() {
-    println!("{:x?}", 1.5f64);
-    println!("{:X?}", true);
     println!("{:x?}", 'a');
 }

@@ -6203,6 +6203,16 @@ self.is_place(base)
         }
         let mut made = made;
         let part = made.remove(0);
+        // `{:e}`/`{:E}` on an integer is `LowerExp`, which rustc implements for
+        // every integer and prints as `7e0`; the runtime's integer leaf has no
+        // exponent form, so a placeholder that asks for one is refused by name
+        // rather than printed as a plain decimal. `7` where rustc says `7e0` is a
+        // wrong value, and this shape was a refusal before the flags reached the
+        // leaves at all.
+        if spec.exp && matches!(&part, TFmtPart::Int { .. }) {
+            refusal(self.diags, span, "an exponent form on an integer (`{:e}`/`{:E}`)");
+            return Err(());
+        }
         let wrapped = match &part {
             TFmtPart::Int { .. }
             | TFmtPart::Bool(_)
