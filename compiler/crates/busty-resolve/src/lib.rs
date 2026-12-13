@@ -7402,6 +7402,23 @@ pub fn arch_intrinsic_message(name: &str) -> String {
 
 /// Whether `use <module>::<last>;` names one of the three collection types this
 /// build provides as builtins, in the module that really carries it.
+/// The builtin a written *type path* names, when the path is the one rustc's own
+/// module puts it in: `std::boxed::Box`, `alloc::boxed::Box` and the `Vec` sibling.
+/// [`builtin_type_import`] already answers the `use` spelling of the same names; a
+/// path is that name written at the point of use, and rustc resolves both.
+/// `memchr`'s `cow.rs` writes `alloc::boxed::Box<[u8]>` as a field.
+///
+/// `String` is absent on purpose: it takes no arguments, so a written path to it is
+/// resolved by a different site, and this rule would claim a spelling it does not
+/// answer.
+fn builtin_path_name(name: &str) -> Option<&'static str> {
+    match name {
+        "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => Some("Box"),
+        "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => Some("Vec"),
+        _ => None,
+    }
+}
+
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
     let module_name = res.module_name(module);
     match last {
@@ -12097,6 +12114,14 @@ fn ty_of(
                 }
             }
         }
+        // A builtin written as a path (`alloc::boxed::Box<u8>`, `std::vec::Vec<u8>`):
+        // the same name the `use` spelling binds, so it is read as the bare one and
+        // every arm below answers it exactly as it answers `Box<u8>`.
+        TySrc::App { name, args } if builtin_path_name(name).is_some() => {
+            let name = builtin_path_name(name).expect("guarded above").to_owned();
+            let rewritten = TySrc::App { name, args: args.clone() };
+            ty_of(store, res, module, &rewritten, scope, what, span, diags)
+        }
         // `Box<dyn Trait>`: a trait object that owns its value. The object's two
         // words are the allocation's address and its vtable, so a box of one is
         // the same value shape a `&dyn Trait` is and differs only in who releases
@@ -12133,6 +12158,14 @@ fn ty_of(
                     refusal(diags, span, BOX_OF_UNSIZED);
                     return None;
                 }
+            }
+            // A `Box` of a slice has the same shape of problem and no allocation to
+            // own: rustc's is data beside a length, and this build's `Box<T>` is one
+            // word. Laid out at 8 it would be a silently wrong shape rather than a
+            // wall, so it is refused where it is written.
+            if matches!(pointee, Ty::Slice { .. }) {
+                refusal(diags, span, BOX_OF_A_SLICE);
+                return None;
             }
             let pointee = match pointee {
                 // Monomorphisation substitutes a parameter in a signature; a
@@ -12910,6 +12943,11 @@ fn resolve_fields(
 /// annotation or `Box::new` (the checker). One string, because a wall is only a
 /// wall where every path meets the same one.
 pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
+
+/// What a `Box` of a slice is refused with. Same arithmetic as [`BOX_OF_UNSIZED`]:
+/// a boxed slice is `(ptr, len)` in rustc and one word here, and this build has no
+/// `into_boxed_slice` or unsizing coercion to make one.
+pub const BOX_OF_A_SLICE: &str = "a `Box` of a slice (`Box<[T]>`, two words — the data beside its length — where this build's `Box<T>` is one word and has no `into_boxed_slice` to build the other)";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
