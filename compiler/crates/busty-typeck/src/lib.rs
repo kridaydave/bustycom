@@ -4205,7 +4205,14 @@ impl<'a> Checker<'a> {
                     let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
                     let converts = match (self.representative(expected), pointee) {
                         (Ty::Str, Some(Ty::String)) => true,
-                        (Ty::Slice { elem: want, mutable: false }, Some(Ty::Vec { elem: got })) => want == got,
+                        // The slice's element is the callee's own open parameter in
+                        // `fn first<T>(s: &[T])` called as `first(&v)`, so the two
+                        // elements *unify* rather than comparing equal — and the
+                        // borrow keeps its own type either way, so `coerce` builds
+                        // the view from the vector's words.
+                        (Ty::Slice { elem: want, mutable: false }, Some(Ty::Vec { elem: got })) => {
+                            self.unify_elem(got, want).is_some()
+                        }
                         _ => false,
                     };
                     if converts {
@@ -9027,11 +9034,21 @@ self.is_place(base)
             // `MakeSlice` reads at runtime.
             (Ty::Slice { elem: want, mutable: want_mut }, Ty::RefTo { pointee, mutable: got_mut }) if !want_mut || got_mut => {
                 let pointee = self.representative(self.store.pointee_of(pointee).unwrap_or(Ty::Unit));
-                let len = match pointee {
-                    Ty::Array { elem: got, len } if got == want => len,
-                    Ty::Vec { elem } if elem == want => 0,
+                // The elements unify: the slice's is the callee's open parameter in
+                // the inferred `first(&v)`, and the vector's or the array's names
+                // what it stands for.
+                let (len, want) = match pointee {
+                    Ty::Array { elem: got, len } => match self.unify_elem(got, want) {
+                        Some(elem) => (len, elem),
+                        None => return Ok(found),
+                    },
+                    Ty::Vec { elem: got } => match self.unify_elem(got, want) {
+                        Some(elem) => (0, elem),
+                        None => return Ok(found),
+                    },
                     _ => return Ok(found),
                 };
+                let expected = Ty::Slice { elem: want, mutable: want_mut };
                 // A `TempRef` (a byte literal's slot): the slot only exists in
                 // MIR, so the conversion rides the `TempRef` itself, which MIR
                 // lowers to the slice when the value's type is one.
