@@ -2010,6 +2010,14 @@ impl Store {
         self.pointees.get(index as usize).copied()
     }
 
+    /// The row a pointee type already has, for a reader that names a
+    /// [`Ty::RefTo`] without being able to intern one: a phase after the checker
+    /// (MIR lowering) builds the reference a written `&String` already has rather
+    /// than a second row for the same pointee.
+    pub fn pointee_index(&self, ty: Ty) -> Option<u32> {
+        self.pointees.iter().position(|row| *row == ty).map(|index| index as u32)
+    }
+
     /// The index of a tuple type for [`Ty::Tuple`]: the element types in order,
     /// interned so one list is one type.
     pub fn intern_tuple(&mut self, elements: &[Ty]) -> u32 {

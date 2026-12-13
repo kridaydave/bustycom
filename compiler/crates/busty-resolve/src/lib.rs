@@ -12975,8 +12975,16 @@ fn register_impl(
                     (ReceiverKind::Ref, Ty::App(app)) => Ty::AppRef { app, mutable: false },
                     (ReceiverKind::MutRef, Ty::App(app)) => Ty::AppRef { app, mutable: true },
                     // `impl Trait for str`: `&self` is the `&str` view, which is the
-                    // value this build already has for it. `&mut str` stays refused.
+                    // value this build already has for it. `&mut str` stays refused:
+                    // no `&mut str` value is spellable here — a parameter of that type
+                    // is refused by name — so an impl whose receiver is one could
+                    // never be called, and the numbers below would give it a `&str`
+                    // that its body cannot write through.
                     (ReceiverKind::Ref, Ty::Str) => Ty::Str,
+                    (ReceiverKind::MutRef, Ty::Str) => {
+                        refusal(diags, f.name_span, "a `&mut str` receiver");
+                        return;
+                    }
                     // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
                     // a borrow of a number, a `bool`, a `char` or a tuple is the
                     // address of the value, which is what `&0` already is here
@@ -12987,12 +12995,19 @@ fn register_impl(
                             refusal(diags, f.name_span, "a `&self` receiver on a type the checker has not settled");
                             return;
                         }
+                        // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
+                        // borrow of a container is the `RefTo` row a written
+                        // `&String` already resolves to, so the receiver is the
+                        // type a parameter of that shape has.
+                        None if reference_pointee(other) => {
+                            Ty::RefTo { pointee: store.intern_pointee(other), mutable: false }
+                        }
                         None => {
                             refusal(
                                 diags,
                                 f.name_span,
                                 &format!(
-                                    "a `&self`/`&mut self` receiver on `{}` (this build has references only to a struct, an enum or a number)",
+                                    "a `&self`/`&mut self` receiver on `{}` (this build has references only to a struct, an enum, a number or a container)",
                                     res.ty_name(other)
                                 ),
                             );
@@ -13001,12 +13016,15 @@ fn register_impl(
                     },
                     (ReceiverKind::MutRef, other) => match ElemTy::of(other) {
                         Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: true },
+                        _ if reference_pointee(other) => {
+                            Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }
+                        }
                         _ => {
                             refusal(
                                 diags,
                                 f.name_span,
                                 &format!(
-                                    "a `&mut self` receiver on `{}` (this build has references only to a struct, an enum or a number)",
+                                    "a `&mut self` receiver on `{}` (this build has references only to a struct, an enum, a number or a container)",
                                     res.ty_name(other)
                                 ),
                             );
