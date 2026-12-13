@@ -24432,6 +24432,25 @@ fn report_unmet_bound(
     params: &[busty_resolve::GenericParam],
 ) {
     let arg_name = res.ty_name(arg);
+    // A higher-ranked bound the erased obligation answers and the binder does not:
+    // `T: for<'a> Tr<'a>` against a type whose only impl names one lifetime. rustc
+    // refuses this with an uncoded `implementation of `Tr` is not general enough`,
+    // because the answer is a late-bound region and there is none here to infer —
+    // so it is refused by name, naming the lifetime the impl wrote and the binder
+    // the use asked for.
+    if let Some(lifetime) = res.higher_ranked_breaks(arg, bound) {
+        if res.bound_holds_in(arg, bound, bound_args, subst) {
+            let name = res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params);
+            refusal(
+                diags,
+                span,
+                &format!(
+                    "a higher-ranked bound whose type is implemented for one lifetime only (`for<'_> {arg_name}: {name}` against an impl that names `{lifetime}`)"
+                ),
+            );
+            return;
+        }
+    }
     let generic = || {
         format!(
             "the trait bound `{arg_name}: {}` is not satisfied",
