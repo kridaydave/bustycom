@@ -44,7 +44,12 @@ impl NativeBackend {
 
 /// Emit one object from IR text. Exported for tests / driver reuse.
 pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
-    let mut module = parse_module(module_text)?;
+    build_object_from_module(parse_module(module_text)?)
+}
+
+/// Emit one object from an already-parsed module: the shape a direct emitter
+/// hands the lowerer, so no IR text has to be written and read back.
+pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
     // Move (not clone) the named-type table into the layouts: nothing
     // below reads `module.named` again.
     let layouts = Layouts { named: std::mem::take(&mut module.named) };
