@@ -5625,10 +5625,13 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     ) {
         return true;
     }
-    // A `Mutex` frees its cell from the glue itself and the value's glue runs in
-    // it: the pointer field is an address this module has to give back, so the
-    // module declares `free` even when its body never allocates.
-    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+    // A `Mutex` and a `OnceLock` free their cell from the glue itself and the
+    // value's glue runs in it: the pointer field is an address this module has to
+    // give back, so the module declares `free` even when its body never allocates.
+    if matches!(
+        item.builtin_kind(def),
+        Some(busty_store::BuiltinKind::Mutex | busty_store::BuiltinKind::OnceLock)
+    ) {
         return true;
     }
     let Some(layout) = item.layout(def) else { return false };
@@ -6219,6 +6222,9 @@ enum BuiltinRelease {
     Counted { arc: bool },
     /// One block holding the value at offset 0, freed after the value's glue.
     Cell,
+    /// The same block, allocated on the first write rather than at construction, so
+    /// a value that was never written holds null and there is nothing to release.
+    CellIfSet,
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
@@ -6237,10 +6243,9 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
         BuiltinKind::Mutex => BuiltinRelease::Cell,
-        // A `OnceLock` cell is null until `set`, so its release is conditional and
-        // is not the `Cell` arm above. Until it has one, the kind answers `Nothing`
-        // and the test below holds the disagreement in the open.
-        BuiltinKind::OnceLock => BuiltinRelease::Nothing,
+        // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
+        // allocates nothing, so the release must ask before it frees.
+        BuiltinKind::OnceLock => BuiltinRelease::CellIfSet,
     }
 }
 
@@ -6348,6 +6353,34 @@ fn emit_adt_glue(
             let cell = temps.next();
             ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
             ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
+            return Ok(());
+        }
+        // A `OnceLock`'s cell is allocated by the first `set` and not by `new`, so
+        // a value nobody wrote holds null and the release has to ask. Everything
+        // past the read is the `Cell` arm above: the value's glue at the cell, then
+        // the cell back, then the word cleared — which is also what makes the
+        // release idempotent for a slot that ran twice.
+        BuiltinRelease::CellIfSet => {
+            let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            let absent = temps.next();
+            let held = temps.label();
+            let done = temps.label();
+            ir.push_str(&format!("  %{absent} = icmp eq ptr %{block}, null\n"));
+            ir.push_str(&format!("  br i1 %{absent}, label %{done}, label %{held}\n{held}:\n"));
+            if matches!(value_ty, Ty::String) {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+                ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+                emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+            }
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            let cell = temps.next();
+            ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
             return Ok(());
         }
     }
@@ -11184,11 +11217,7 @@ mod builtin_release_tests {
     /// The list can only shrink: an entry whose two answers have agreed — because the
     /// release landed — fails the test until it is removed, which is the floor's
     /// `refused_exempt` rule applied to a register.
-    const KNOWN_UNRELEASED: &[(BuiltinKind, &str)] = &[(
-        BuiltinKind::OnceLock,
-        "`OnceLock<String>` leaks its element: a `OnceLock::new()` cell is null until \
-         `set`, so its release is conditional and is not the `Mutex` arm",
-    )];
+    const KNOWN_UNRELEASED: &[(BuiltinKind, &str)] = &[];
 
     /// Every kind that owns storage names the arm that gives it back, and every kind
     /// that does not answers `Nothing`. The two answers are written in two crates —
