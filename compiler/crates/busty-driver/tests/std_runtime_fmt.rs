@@ -87,6 +87,7 @@ typedef struct {
 } busty_spec;
 
 const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, const busty_spec *spec);
+const char *busty_fmt_i64_spec(int64_t value, size_t *out_len, const busty_spec *spec);
 
 static void print_hex(const char *text, size_t len) {
     for (size_t i = 0; i < len; i++) {
@@ -213,6 +214,24 @@ int main(int argc, char **argv) {
             size_t len = encode(code, text);
             quoted(argv[i], text, len);
         }
+        return 0;
+    }
+    if (strcmp(argv[1], "intexp") == 0) {
+        /* An integer in exponent form at an arbitrary precision: the shape whose
+         * mantissa is `precision + 1` digits, so the leaf has to size its blocks
+         * from the spec rather than from a u64's twenty digits. */
+        if (argc < 4) {
+            fprintf(stderr, "usage: driver intexp <precision> <value> [upper]\n");
+            return 2;
+        }
+        busty_spec spec = {-1, (int32_t)strtol(argv[2], NULL, 10), ' ', 0, 0, 0, 0, 10,
+                           argc > 4 ? atoi(argv[4]) : 0, 1, 0, 64};
+        size_t n = 0;
+        const char *out = busty_fmt_i64_spec((int64_t)strtoll(argv[3], NULL, 10), &n, &spec);
+        printf("%s\t", argv[2]);
+        fwrite(out, 1, n, stdout);
+        printf("\n");
+        free((void *)out);
         return 0;
     }
     fprintf(stderr, "unknown mode %s\n", argv[1]);
@@ -362,4 +381,55 @@ fn rustc_reference(points: &[String]) -> String {
     let ran = Command::new(&binary).output().expect("the reference runs");
     assert!(ran.status.success(), "the reference failed to run");
     String::from_utf8_lossy(&ran.stdout).trim().to_owned()
+}
+
+/// An integer in exponent form sizes its mantissa from the precision, not from a
+/// `u64`'s twenty digits.
+///
+/// This is the guard the class needs, not one instance of it. A corpus case
+/// proves the block is big enough at the precisions that case happens to write;
+/// this drives `busty_fmt_i64_spec` itself, in the C file the driver ships,
+/// compiled with the flags the driver compiles it with (`-O2 -D_FORTIFY_SOURCE=3`).
+/// On the tree before the fix it names the failure rather than showing it: the
+/// checked `snprintf` aborts at `{:.22e}` with `*** buffer overflow detected ***`
+/// and the test fails with `signal: 6 (SIGABRT)` — where a corpus case at a
+/// different precision would have printed a plausible wrong number and passed
+/// whatever the case did not write.
+///
+/// The expected bytes are rustc's own: this test binary's `format!` is the
+/// reference, so no table is written down by hand. The spread is every boundary
+/// the old blocks had — 21 (the last precision whose body fit), 22 (the abort),
+/// 23 and 24 (the digit block's own size), 40, 100, 1000, 4096 and 65535 (the
+/// `u16::MAX` a format string caps a precision at) — crossed with values that
+/// take the rounding and carry branches (`99` and `950` carry, `i64::MIN` takes
+/// the full twenty digits, `0` keeps one).
+#[test]
+fn an_integer_exponent_spec_sizes_its_mantissa_from_the_precision() {
+    let binary = build("intexp");
+    for precision in [0usize, 1, 5, 16, 17, 20, 21, 22, 23, 24, 40, 100, 1000, 4096, 65535] {
+        for value in [0i64, 1, 7, 15, 25, 99, 950, 999, 12345, -1, -12345, i64::MIN, i64::MAX] {
+            let ran = Command::new(&binary)
+                .args(["intexp", &precision.to_string(), &value.to_string()])
+                .output()
+                .expect("the driver runs");
+            assert!(
+                ran.status.success(),
+                "`{{:.{precision}e}}` of {value} aborted the leaf ({}): {}",
+                ran.status,
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            let rendered = String::from_utf8_lossy(&ran.stdout);
+            let shown = rendered.strip_prefix(&format!("{precision}\t")).unwrap_or(&rendered);
+            assert_eq!(shown.trim_end(), format!("{value:.precision$e}"), "`{{:.{precision}e}}` of {value}");
+        }
+    }
+    // The uppercase flag changes the exponent's letter and nothing else.
+    let ran = Command::new(&binary)
+        .args(["intexp", "40", "12345", "1"])
+        .output()
+        .expect("the driver runs");
+    assert!(ran.status.success(), "the uppercase leaf aborted: {}", String::from_utf8_lossy(&ran.stderr));
+    let rendered = String::from_utf8_lossy(&ran.stdout);
+    let shown = rendered.strip_prefix("40\t").unwrap_or(&rendered);
+    assert_eq!(shown.trim_end(), format!("{:.40E}", 12345i64));
 }
