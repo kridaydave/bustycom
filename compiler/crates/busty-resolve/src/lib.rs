@@ -2432,6 +2432,26 @@ impl Resolution {
                 Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
                 None => ty,
             },
+            // A vector's, a slice's and an array's element substitutes like an
+            // option's payload: `fn take<T>(v: Vec<T>)`, `fn first<T>(s: &[T])`
+            // and `fn span<T>(a: [T; N])` each name one, so the element goes
+            // through the declared-type substitution and the container is rebuilt
+            // at the argument's element. Without these arms the parameter reached
+            // the call still open and a legal program was `E0308` against
+            // `Vec<{type parameter}>` — a wall wearing a type error's code, naming
+            // a type the program never wrote.
+            Ty::Vec { elem } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Vec { elem }).unwrap_or(ty),
+                None => ty,
+            },
+            Ty::Slice { elem, mutable } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Slice { elem, mutable }).unwrap_or(ty),
+                None => ty,
+            },
+            Ty::Array { elem, len } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
+                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Array { elem, len }).unwrap_or(ty),
+                None => ty,
+            },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -4027,8 +4047,8 @@ impl Resolution {
             // An option substitutes its payload: `Option<Self::Item>` under
             // an instantiation is the option of the binding, and a binding
             // that is a reference makes it the `OptRef` shape (`&OsStr` has
-            // no element type). Other containers' elements are not
-            // substituted here; no signature names one yet.
+            // no element type). A vector's, a slice's and an array's elements are
+            // substituted by the arms below.
             Ty::Option { elem } => {
                 let inner = self.subst_ty(store, elem.ty(), args)?;
                 match inner {
@@ -4037,6 +4057,37 @@ impl Resolution {
                     Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
                     other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
                 }
+            }
+            // A container whose element is a parameter: `fn take<T>(v: Vec<T>)`,
+            // `fn first<T>(s: &[T])` and `fn span<T>(a: [T; 3])` all name one, so
+            // the element substitutes like any other parameter position and the
+            // container is rebuilt at the argument's element. Without this a call
+            // to any of them was `E0308` against a type the program never wrote —
+            // `expected `Vec<{type parameter}>, found `Vec<u8>`` — which is a wall
+            // wearing a type error's code.
+            Ty::Vec { elem: ElemTy::Param(index) } => {
+                let arg = self.subst_ty(store, Ty::Param(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Vec { elem })
+            }
+            Ty::Vec { elem: ElemTy::Assoc(index) } => {
+                let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Vec { elem })
+            }
+            Ty::Slice { elem: ElemTy::Param(index), mutable } => {
+                let arg = self.subst_ty(store, Ty::Param(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Slice { elem, mutable })
+            }
+            Ty::Slice { elem: ElemTy::Assoc(index), mutable } => {
+                let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Slice { elem, mutable })
+            }
+            Ty::Array { elem: ElemTy::Param(index), len } => {
+                let arg = self.subst_ty(store, Ty::Param(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Array { elem, len })
+            }
+            Ty::Array { elem: ElemTy::Assoc(index), len } => {
+                let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
+                ElemTy::of(arg).map(|elem| Ty::Array { elem, len })
             }
             // `Option<__ptr<T>>` is an `OptRef` whose pointee is the parameter:
             // instantiating the item substitutes the argument into the pointee
