@@ -229,6 +229,14 @@ pub struct LocalDecl {
     /// struct or an enum moves — a number, a `bool` and a reference are `Copy` —
     /// and an assignment puts a new value back.
     pub moved: bool,
+    /// The fields moved out of this binding without the whole of it going: one
+    /// path per move, in the order the moves were made, with the span the move was
+    /// written at — an expression is walked more than once while a call is settled,
+    /// and the span is what tells a second visit from a second move. A binding with
+    /// any of them is *partially* moved, so rustc's E0382 refuses a second use of a
+    /// path that overlaps one and of the binding as a whole, while a sibling field
+    /// stays readable.
+    pub moved_paths: Vec<(Vec<TProjection>, Span)>,
     /// Whether this binding definitely holds a value here. A parameter and a
     /// `let x = …` are initialized where they are declared; a `let x;` is not,
     /// and a read before an assignment on every path that reaches it is rustc's
@@ -244,6 +252,14 @@ pub struct LocalDecl {
     /// so its type is the first assignment's. Reading it before that is E0381 and
     /// leaving the body without it is E0282.
     pub untyped: bool,
+}
+
+/// One binding's move state, as a branch or a loop join compares it: whether the
+/// whole of it went, and the fields that left without it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct MoveMarks {
+    moved: bool,
+    paths: Vec<(Vec<TProjection>, Span)>,
 }
 
 /// A checked block: its statements, its tail value, and the type it has.
@@ -328,6 +344,12 @@ pub enum TExprKind {
     Local(LocalId),
     /// A place read through at least one projection (`p.x`, `self.inner.n`).
     Read { place: TPlace },
+    /// A value *moved* out of a place rather than read out of it: the field of a
+    /// binding whose type owns a heap value, taken by value (`self.bytes` in a
+    /// function that consumes `self`). The copy goes to the new owner and the slot
+    /// it came from is cut, so the glue that releases the parent later finds
+    /// nothing there.
+    Move { place: TPlace },
     /// `(a, b, c)`: a tuple value built from its elements in order. It is an
     /// aggregate with no tag, exactly as a struct is, and codegen builds it with
     /// one `insertvalue` per element.
@@ -1294,7 +1316,7 @@ fn shift_block(block: &mut TBlock) {
 fn shift_expr(expr: &mut TExpr) {
     match &mut expr.kind {
         TExprKind::Local(local) => shift_local(local),
-        TExprKind::Read { place } | TExprKind::Borrow { place, .. } => shift_place(place),
+        TExprKind::Read { place } | TExprKind::Move { place } | TExprKind::Borrow { place, .. } => shift_place(place),
         TExprKind::Assign { place, value } => {
             shift_place(place);
             shift_expr(value);
@@ -2041,7 +2063,7 @@ struct LoopInfo {
     /// The move flags on every path that leaves through `break`, OR'd together:
     /// a `break` continues at the code after the loop, so a value it moved is
     /// still moved there — unlike a `return`, whose moves leave with the frame.
-    break_flags: Option<Vec<bool>>,
+    break_flags: Option<Vec<MoveMarks>>,
     /// The initialization state on every path that leaves through `break`,
     /// AND'd together: a binding initialized on the way out of one `break` and
     /// not another's is not initialized after the loop.
@@ -3907,6 +3929,7 @@ impl<'a> Checker<'a> {
                 span,
                 scope: 0,
                 moved: false,
+                moved_paths: Vec::new(),
                 init: true,
                 assigned: true,
                 untyped: false,
@@ -3990,6 +4013,7 @@ impl<'a> Checker<'a> {
                 self.param_reads.push((local, span));
             }
         }
+        let partially_moved = !self.locals[local as usize].moved_paths.is_empty();
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
@@ -4043,6 +4067,14 @@ impl<'a> Checker<'a> {
             self.diags.error(Code::USE_OF_MOVED, span, format!("borrow of moved value: `{name}`"));
             return Err(());
         }
+        // A binding some path moved a field out of is only *partly* gone: what is
+        // left is not a value rustc will hand over as a whole, and the parent's
+        // drop is what releases the fields the move did not take.
+        if partially_moved && self.locals[local as usize].moved {
+            let name = self.locals[local as usize].name.clone();
+            self.diags.error(Code::USE_OF_MOVED, span, format!("use of partially moved value: `{name}`"));
+            return Err(());
+        }
         Ok(())
     }
 
@@ -4074,6 +4106,70 @@ impl<'a> Checker<'a> {
             self.diags.error(Code::USE_OF_MOVED, span, format!("borrow of moved value: `{name}`"));
             return Err(());
         }
+        Ok(())
+    }
+
+    /// Which way a use of this place meets what was already moved out of the
+    /// binding it starts at: `Some(true)` when the place is the moved field or
+    /// lies inside it, `Some(false)` when the place holds the moved field and is
+    /// only partly gone, `None` when the two are disjoint. A sibling field is
+    /// disjoint, which is what keeps `let a = self.bytes; self.other` legal.
+    fn moved_overlap(&self, place: &TPlace, at: Span) -> Option<bool> {
+        let decl = self.locals.get(place.local as usize)?;
+        let mut answer = None;
+        for (path, moved_at) in &decl.moved_paths {
+            // One source occurrence is walked more than once while a call's
+            // receiver or an argument is settled; the second visit is the same
+            // move, not a use after it.
+            if *moved_at == at {
+                continue;
+            }
+            let inside = path.len() <= place.projections.len() && place.projections[..path.len()] == path[..];
+            let holds = place.projections.len() < path.len() && path[..place.projections.len()] == place.projections[..];
+            if inside {
+                return Some(true);
+            }
+            if holds {
+                answer = Some(false);
+            }
+        }
+        answer
+    }
+
+    /// Refuse a use of a place that meets a value already moved out of it, with
+    /// rustc's two words for the two shapes: a place whose value is gone is a use
+    /// of a moved value, and a place whose *part* is gone is only partly moved.
+    fn use_place_moved(&mut self, place: &TPlace, text: &str, verb: &str, span: Span) -> Result<(), ()> {
+        match self.moved_overlap(place, span) {
+            Some(true) => {
+                self.diags.error(Code::USE_OF_MOVED, span, format!("{verb} of moved value: `{text}`"));
+                Err(())
+            }
+            Some(false) => {
+                let name = self.locals[place.local as usize].name.clone();
+                self.diags.error(Code::USE_OF_MOVED, span, format!("use of partially moved value: `{name}`"));
+                Err(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Record that a field left its binding: the parent keeps everything the move
+    /// did not take, and the path is what the parent's drop has to step over.
+    /// One source occurrence is checked more than once — a probe reads the
+    /// receiver to learn its type — and the second visit is the same move, not a
+    /// second one: the span is what tells the two apart.
+    fn note_field_move(&mut self, place: &TPlace, text: &str, span: Span) -> Result<(), ()> {
+        if self.locals[place.local as usize]
+            .moved_paths
+            .iter()
+            .any(|(path, at)| *path == place.projections && *at == span)
+        {
+            return Ok(());
+        }
+        self.use_place_moved(place, text, "use", span)?;
+        let decl = &mut self.locals[place.local as usize];
+        decl.moved_paths.push((place.projections.clone(), span));
         Ok(())
     }
 
@@ -4662,9 +4758,14 @@ self.is_place(base)
     /// rustc's "use of moved value … in a previous iteration of this loop". Only a
     /// local declared before the loop can be carried across the back edge — one
     /// declared inside the body is fresh each time round.
-    fn moved_across_back_edge(&mut self, before: &[bool], span: Span) -> Result<(), ()> {
+    fn moved_across_back_edge(&mut self, before: &[MoveMarks], span: Span) -> Result<(), ()> {
         for (index, local) in self.locals.iter().enumerate().take(before.len()) {
-            if local.moved && !before[index] {
+            let was = &before[index];
+            let fresh = local
+                .moved_paths
+                .iter()
+                .any(|(path, at)| !was.paths.iter().any(|(seen, seen_at)| seen == path && seen_at == at));
+            if (local.moved && !was.moved) || fresh {
                 let name = local.name.clone();
                 self.diags.error(
                     Code::USE_OF_MOVED,
@@ -4677,13 +4778,17 @@ self.is_place(base)
         Ok(())
     }
 
-    fn move_flags(&self) -> Vec<bool> {
-        self.locals.iter().map(|local| local.moved).collect()
+    fn move_flags(&self) -> Vec<MoveMarks> {
+        self.locals
+            .iter()
+            .map(|local| MoveMarks { moved: local.moved, paths: local.moved_paths.clone() })
+            .collect()
     }
 
-    fn restore_move_flags(&mut self, flags: &[bool]) {
-        for (local, moved) in self.locals.iter_mut().zip(flags) {
-            local.moved = *moved;
+    fn restore_move_flags(&mut self, flags: &[MoveMarks]) {
+        for (local, marks) in self.locals.iter_mut().zip(flags) {
+            local.moved = marks.moved;
+            local.moved_paths = marks.paths.clone();
         }
     }
 
@@ -4722,10 +4827,16 @@ self.is_place(base)
 
     /// The flags after one branch, merged into what the other branch left: a value
     /// moved on either path is moved after the join, and a value moved on neither
-    /// is not.
-    fn merge_move_flags(&mut self, flags: &[bool]) {
-        for (local, moved) in self.locals.iter_mut().zip(flags) {
-            local.moved = local.moved || *moved;
+    /// is not. A field moved on one path and read on the other fails the same way:
+    /// after the join it is moved, which is rustc's rule for a move in a branch.
+    fn merge_move_flags(&mut self, flags: &[MoveMarks]) {
+        for (local, marks) in self.locals.iter_mut().zip(flags) {
+            local.moved = local.moved || marks.moved;
+            for mark in &marks.paths {
+                if !local.moved_paths.iter().any(|(path, at)| (path, at) == (&mark.0, &mark.1)) {
+                    local.moved_paths.push(mark.clone());
+                }
+            }
         }
     }
 
@@ -4967,6 +5078,7 @@ self.is_place(base)
                         span: stmt.span,
                         scope: *self.scopes.last().unwrap_or(&0),
                         moved: false,
+                        moved_paths: Vec::new(),
                         init: false,
                         assigned: false,
                         untyped,
@@ -5003,6 +5115,7 @@ self.is_place(base)
                     span: stmt.span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    moved_paths: Vec::new(),
                     init: true,
                     assigned: true,
                     untyped: false,
@@ -5096,6 +5209,7 @@ self.is_place(base)
                     span: stmt.span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    moved_paths: Vec::new(),
                     init: true,
                     assigned: true,
                     untyped: false,
@@ -6156,16 +6270,17 @@ self.is_place(base)
     /// place one side read as a value is put back the way it was: `x == 2` does
     /// not move `x`, which is what rustc's `==` does. What the operand's own
     /// subexpressions moved stands, because those are reads rustc makes too.
-    fn restore_read_operands(&mut self, operands: [&TExpr; 2], saved: Option<&[bool]>) {
+    fn restore_read_operands(&mut self, operands: [&TExpr; 2], saved: Option<&[MoveMarks]>) {
         let Some(saved) = saved else { return };
         for operand in operands {
             let local = match &operand.kind {
-                TExprKind::Read { place } | TExprKind::Borrow { place, .. } => place.local,
+                TExprKind::Read { place } | TExprKind::Move { place } | TExprKind::Borrow { place, .. } => place.local,
                 TExprKind::Local(local) => *local,
                 _ => continue,
             };
-            if let Some(flag) = saved.get(local as usize) {
-                self.locals[local as usize].moved = *flag;
+            if let Some(marks) = saved.get(local as usize) {
+                self.locals[local as usize].moved = marks.moved;
+                self.locals[local as usize].moved_paths = marks.paths.clone();
             }
         }
     }
@@ -6784,6 +6899,7 @@ self.is_place(base)
                     span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    moved_paths: Vec::new(),
                     init: true,
                     assigned: true,
                     untyped: false,
@@ -13191,6 +13307,7 @@ self.is_place(base)
                     span,
                     scope,
                     moved: false,
+                    moved_paths: Vec::new(),
                     init: true,
                     assigned: true,
                     untyped: false,
@@ -13207,6 +13324,7 @@ self.is_place(base)
                     span,
                     scope,
                     moved: false,
+                    moved_paths: Vec::new(),
                     init: true,
                     assigned: true,
                     untyped: false,
@@ -15379,6 +15497,7 @@ self.is_place(base)
             span,
             scope,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,
@@ -15817,6 +15936,7 @@ self.is_place(base)
             span,
             scope: 0,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,
@@ -15848,6 +15968,7 @@ self.is_place(base)
                 span: param.span,
                 scope,
                 moved: false,
+                moved_paths: Vec::new(),
                 init: true,
                 assigned: true,
                 untyped: false,
@@ -16170,9 +16291,132 @@ self.is_place(base)
 
     /// Whether a value read as a copy would leave two owners of one allocation:
     /// the aggregates whose glue releases something, and the two builtin heap
-    /// values whose buffer a field of them would be a second owner of.
+    /// values whose buffer a field of them would be a second owner of. An
+    /// `Option` and an array own what their payload owns, and rustc moves a
+    /// field of either for the same reason.
     fn owns_a_read_value(&self, ty: Ty) -> bool {
-        matches!(self.representative(ty), Ty::String | Ty::Vec { .. }) || self.owns_a_droppable(ty)
+        match self.representative(ty) {
+            Ty::String | Ty::Vec { .. } => true,
+            Ty::Option { elem } => self.owns_a_read_value(elem.ty()),
+            Ty::Array { elem, .. } => self.owns_a_read_value(elem.ty()),
+            other => self.owns_a_droppable(other),
+        }
+    }
+
+    /// Whether a value of this type can be *cut* out of the place that holds it:
+    /// the copy becomes the new owner and the slot it came from is zeroed, so
+    /// whatever glue runs over that place afterwards releases nothing through it.
+    ///
+    /// A vector's and a string's glue frees the buffer its three words name, and
+    /// a null buffer is a `free` of nothing; an `Option`'s reads its tag before
+    /// anything else, and a false tag says the payload is not there whatever the
+    /// payload is. An aggregate of those is its fields' answer. It is **not**
+    /// cuttable when the zeroes would leave a pointer the glue walks anyway — an
+    /// owned trait object's table, a counted handle's block, a map's — or when the
+    /// glue would run a user `Drop::drop` that reads fields this cut took with it.
+    fn cut_from_place(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Vec { .. } | Ty::String | Ty::Option { .. } => true,
+            Ty::Array { elem, len } => len == 0 || self.cut_from_place(elem.ty()),
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
+                Some(elements) => elements.iter().all(|element| self.cut_from_place(*element)),
+                None => false,
+            },
+            Ty::Adt(def) => self.adt_cut_from_place(def),
+            _ => false,
+        }
+    }
+
+    fn adt_cut_from_place(&self, def: DefId) -> bool {
+        if self.res.drop_method(Ty::Adt(def)).is_some() {
+            return false;
+        }
+        // A counted handle's glue follows the word the handle holds, which the
+        // zeroes would leave following a null block. A map's table lives behind a runtime
+        // the glue calls into, which the zeroes would hand an empty table.
+        if matches!(
+            self.res.builtin_kind(def),
+            Some((
+                busty_store::BuiltinKind::Arc
+                    | busty_store::BuiltinKind::Rc
+                    | busty_store::BuiltinKind::Weak
+                    | busty_store::BuiltinKind::HashMap
+                    | busty_store::BuiltinKind::BTreeMap
+                    | busty_store::BuiltinKind::BTreeSet
+                    | busty_store::BuiltinKind::MapEntry,
+                _
+            ))
+        ) {
+            return false;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        layout
+            .variants
+            .iter()
+            .all(|variant| variant.fields.iter().all(|field| self.cut_from_place(*field)))
+    }
+
+    /// The reference or shared handle a place is reached *through*, if any: a
+    /// `Deref` step whose holder borrows rather than owns. It is rustc's E0507 —
+    /// a move out of what a reference only borrows — and three derefs are not one
+    /// of them: a box owns its pointee and hands the value over, a raw pointer is
+    /// the `unsafe` block's own promise, and a closure's environment holds the
+    /// capture the closure was built with.
+    fn place_behind_ref(&self, place: &TPlace) -> Option<Ty> {
+        let mut ty = self.locals.get(place.local as usize)?.ty;
+        for projection in &place.projections {
+            let holder = self.representative(ty);
+            if matches!(projection, TProjection::Deref) {
+                match holder {
+                    Ty::Box(_) | Ty::RawPtr { .. } | Ty::Ptr(_) => {}
+                    other => return Some(other),
+                }
+            }
+            ty = self.project_type(ty, projection.clone())?;
+        }
+        None
+    }
+
+    /// Whether a place is reached through a closure's environment, where this
+    /// build has no per-capture move state: the call takes the environment by
+    /// address, so a field moved out of one is still the environment's to release
+    /// and the buffer would be freed twice.
+    fn place_through_env(&self, place: &TPlace) -> bool {
+        let Some(mut ty) = self.locals.get(place.local as usize).map(|local| local.ty) else { return false };
+        for projection in &place.projections {
+            if matches!(projection, TProjection::Deref) && matches!(self.representative(ty), Ty::Ptr(_)) {
+                return true;
+            }
+            match self.project_type(ty, projection.clone()) {
+                Some(next) => ty = next,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The type a place is a field of that implements `Drop`, if any: the reason
+    /// rustc refuses the move with E0509, because the destructor runs on a value
+    /// with a hole in it and cannot know the hole is there.
+    fn parent_with_drop(&self, place: &TPlace) -> Option<DefId> {
+        let mut ty = self.locals.get(place.local as usize)?.ty;
+        for projection in &place.projections {
+            if matches!(projection, TProjection::Deref) {
+                // The pointee of a box is not a hole in the box: releasing the
+                // box is `free`, and the glue that walks it runs on the address
+                // the box holds.
+                if !matches!(self.representative(ty), Ty::RawPtr { .. }) {
+                    return None;
+                }
+            }
+            if let Ty::Adt(def) = self.representative(ty) {
+                if self.res.drop_method(Ty::Adt(def)).is_some() {
+                    return Some(def);
+                }
+            }
+            ty = self.project_type(ty, projection.clone())?;
+        }
+        None
     }
 
     fn adt_owns_a_droppable(&self, def: DefId) -> bool {
@@ -16189,7 +16433,7 @@ self.is_place(base)
         layout
             .variants
             .iter()
-            .any(|variant| variant.fields.iter().any(|field| self.owns_a_droppable(*field)))
+            .any(|variant| variant.fields.iter().any(|field| self.owns_a_read_value(*field)))
     }
 
     fn is_copy_ty(&self, ty: Ty) -> bool {
@@ -16664,6 +16908,7 @@ self.is_place(base)
             span: item_span,
             scope,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,
@@ -16810,6 +17055,12 @@ self.is_place(base)
                 }
                 let (llvm, ty) = self.field_of(base_ty, field, *field_span)?;
                 place.projections.push(TProjection::Field(llvm));
+                // A field a move already took is gone from the place it came out
+                // of: a borrow of it, a read of it and a method called on it all
+                // meet the move here, which is the last point every place use
+                // passes through.
+                let text = field_text(base, field);
+                self.use_place_moved(&place, &text, "use", expr.span)?;
                 Ok((place, ty))
             }
             }
@@ -17320,6 +17571,7 @@ self.is_place(base)
             span,
             scope: *self.scopes.last().unwrap_or(&0),
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,
@@ -17362,7 +17614,7 @@ self.is_place(base)
         // occurrences are counted per arm and the join starts from where the
         // scrutinee left off.
         let before_reads = self.param_reads.clone();
-        let mut arm_moves: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
+        let mut arm_moves: Vec<Vec<MoveMarks>> = Vec::with_capacity(arms.len());
         let mut arm_inits: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
         for arm in arms {
             self.restore_move_flags(&before_arms);
@@ -17764,6 +18016,7 @@ self.is_place(base)
                     span: *span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    moved_paths: Vec::new(),
                     init: true,
                     assigned: true,
                     untyped: false,
@@ -17879,6 +18132,7 @@ self.is_place(base)
                                     span: *path_span,
                                     scope: *self.scopes.last().unwrap_or(&0),
                                     moved: false,
+                                    moved_paths: Vec::new(),
                                     init: true,
                                     assigned: true,
                                     untyped: false,
@@ -17894,6 +18148,7 @@ self.is_place(base)
                                     span: *span,
                                     scope: *self.scopes.last().unwrap_or(&0),
                                     moved: false,
+                                    moved_paths: Vec::new(),
                                     init: true,
                                     assigned: true,
                                     untyped: false,
@@ -17935,6 +18190,7 @@ self.is_place(base)
                                         span: *path_span,
                                         scope: *self.scopes.last().unwrap_or(&0),
                                         moved: false,
+                                        moved_paths: Vec::new(),
                                         init: true,
                                         assigned: true,
                                         untyped: false,
@@ -17953,6 +18209,7 @@ self.is_place(base)
                                                 span: *tuple_span,
                                                 scope: *self.scopes.last().unwrap_or(&0),
                                                 moved: false,
+                                                moved_paths: Vec::new(),
                                                 init: true,
                                                 assigned: true,
                                                 untyped: false,
@@ -17968,6 +18225,7 @@ self.is_place(base)
                                                 span: *span,
                                                 scope: *self.scopes.last().unwrap_or(&0),
                                                 moved: false,
+                                                moved_paths: Vec::new(),
                                                 init: true,
                                                 assigned: true,
                                                 untyped: false,
@@ -18217,6 +18475,7 @@ self.is_place(base)
                                 span: *span,
                                 scope: *self.scopes.last().unwrap_or(&0),
                                 moved: false,
+                                moved_paths: Vec::new(),
                                 init: true,
                                 assigned: true,
                                 untyped: false,
@@ -18329,6 +18588,7 @@ self.is_place(base)
                                 span: *span,
                                 scope: *self.scopes.last().unwrap_or(&0),
                                 moved: false,
+                                moved_paths: Vec::new(),
                                 init: true,
                                 assigned: true,
                                 untyped: false,
@@ -18407,6 +18667,7 @@ self.is_place(base)
                                 span: *span,
                                 scope: *self.scopes.last().unwrap_or(&0),
                                 moved: false,
+                                moved_paths: Vec::new(),
                                 init: true,
                                 assigned: true,
                                 untyped: false,
@@ -18517,6 +18778,7 @@ self.is_place(base)
                                 span: *span,
                                 scope: *self.scopes.last().unwrap_or(&0),
                                 moved: false,
+                                moved_paths: Vec::new(),
                                 init: true,
                                 assigned: true,
                                 untyped: false,
@@ -20961,19 +21223,58 @@ self.function_item_of(segments)
                     let (place, ty) = self.check_place(expr)?;
                     // Reading a field whose type owns something is a *partial
                     // move* in rustc: the parent's glue must not release it a
-                    // second time. This build copies a field out of a place and
-                    // has no per-field move state, so the one case where the copy
-                    // would be released twice is refused by name rather than
-                    // lowered into a double free.
-                    if !place.projections.is_empty() && self.owns_a_droppable(ty) {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!("moving a field out of a struct (`{}`)", field_text(base, field)),
-                        );
-                        return Err(());
+                    // second time. The read takes the value, and the slot it came
+                    // from is cut — zeroed — so the glue that walks the parent
+                    // later finds nothing there to release. A value whose glue
+                    // would still follow a pointer the zeroes leave null, or run
+                    // a destructor that reads those fields, is refused by name
+                    // rather than cut.
+                    if !place.projections.is_empty() && self.owns_a_read_value(ty) {
+                        let written = field_text(base, field);
+                        if self.place_through_env(&place) {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("moving a field out of a value a closure captured (`{written}`)"),
+                            );
+                            return Err(());
+                        }
+                        if let Some(behind) = self.place_behind_ref(&place) {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!(
+                                    "cannot move out of `{written}` which is behind a `{}`: the value is borrowed, \
+                                     and a move would take it from an owner that still holds it",
+                                    self.shown(behind)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        if let Some(parent) = self.parent_with_drop(&place) {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_DROP,
+                                span,
+                                format!(
+                                    "cannot move out of type `{}`, which implements the `Drop` trait",
+                                    self.shown(Ty::Adt(parent))
+                                ),
+                            );
+                            return Err(());
+                        }
+                        if !self.cut_from_place(ty) {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("moving a field out of a struct (`{written}`)"),
+                            );
+                            return Err(());
+                        }
+                        self.note_field_move(&place, &written, span)?;
+                        (ty, TExprKind::Move { place })
+                    } else {
+                        (ty, TExprKind::Read { place })
                     }
-                    (ty, TExprKind::Read { place })
                 } else {
                     // A field of a temporary: rustc allows `P { x: 1 }.x`, so the
                     // base's value is read once and the field out of that.
@@ -21981,9 +22282,18 @@ self.function_item_of(segments)
                             let local = place.local;
                             let decl = &mut self.locals[local as usize];
                             decl.moved = false;
+                            decl.moved_paths.clear();
                             decl.init = true;
                             decl.assigned = true;
                             self.param_reads.retain(|(seen, _)| *seen != local);
+                        } else {
+                            // A field write puts a value back into a slot a move
+                            // emptied, which rustc allows: the field is a value of
+                            // its own again from here on.
+                            let filled = place.projections.clone();
+                            if let Some(decl) = self.locals.get_mut(place.local as usize) {
+                                decl.moved_paths.retain(|(path, _)| *path != filled);
+                            }
                         }
                         (Ty::Unit, TExprKind::Assign { place, value: Box::new(value) })
                     }
@@ -22192,7 +22502,12 @@ self.function_item_of(segments)
                         match &mut info.break_flags {
                             Some(seen) => {
                                 for (seen, now) in seen.iter_mut().zip(&flags) {
-                                    *seen = *seen || *now;
+                                    seen.moved = seen.moved || now.moved;
+                                    for mark in &now.paths {
+                                        if !seen.paths.iter().any(|(path, at)| (path, at) == (&mark.0, &mark.1)) {
+                                            seen.paths.push(mark.clone());
+                                        }
+                                    }
                                 }
                             }
                             None => info.break_flags = Some(flags),
@@ -23340,7 +23655,7 @@ impl Finalize<'_> {
             }
             TExprKind::Break => {}
             TExprKind::Continue => {}
-            TExprKind::Bool(_) | TExprKind::Local(_) => {}
+            TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Move { .. } => {}
             TExprKind::Str(_) | TExprKind::Unit => {}
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.

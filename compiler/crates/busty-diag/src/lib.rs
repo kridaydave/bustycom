@@ -375,6 +375,9 @@ impl Code {
     pub const TYPE_ANNOTATIONS_NEEDED: Code = Code("E0282");
     /// A by-value use of something reached through a reference.
     pub const MOVE_OUT_OF_REF: Code = Code("E0507");
+    /// A field moved out of a type that implements `Drop`: rustc refuses it
+    /// because the destructor would run on a value with a hole in it.
+    pub const MOVE_OUT_OF_DROP: Code = Code("E0509");
     /// The left side of an `=` that is not an assignable place.
     pub const NOT_ASSIGNABLE: Code = Code("E0070");
     /// A struct field of reference type with no lifetime parameter.

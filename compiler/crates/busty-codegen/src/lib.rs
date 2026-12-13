@@ -361,6 +361,7 @@ impl<'a> CodegenItem<'a> {
                     | Statement::ReleaseVec { .. }
                     | Statement::MoveVec { .. }
                     | Statement::Drop(_)
+                    | Statement::Inert(_)
                     | Statement::FreeBox(_) => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
@@ -1538,7 +1539,11 @@ impl LlvmBackend {
                         continue;
                     }
                     Statement::MoveVec { .. } => continue,
-                    Statement::Store { .. } | Statement::Drop(_) | Statement::FreeBox(_) | Statement::StoreIndex { .. } => continue,
+                    Statement::Store { .. }
+                    | Statement::Drop(_)
+                    | Statement::Inert(_)
+                    | Statement::FreeBox(_)
+                    | Statement::StoreIndex { .. } => continue,
                 };
                 if matches!(
                     rvalue,
@@ -2272,6 +2277,20 @@ impl LlvmBackend {
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
                         }
+                        continue;
+                    }
+                    // A slot a move emptied: zeroes are the value that owns
+                    // nothing, so whatever glue walks this place later — the
+                    // parent's at the end of the scope, or the frame's as a panic
+                    // unwinds through it — finds a null buffer, a false tag or a
+                    // null box and releases nothing.
+                    Statement::Inert(place) => {
+                        let root = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                        if item.llvm(root) == "void" {
+                            continue;
+                        }
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
                         continue;
                     }
                     // The value's glue, read from the place's address: a box frees
@@ -3972,7 +3991,10 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_place(place, site, &mut uses);
                     note_operand(value, site, &mut uses);
                 }
-                Statement::Drop(place) | Statement::FreeBox(place) | Statement::ReleaseVec { base: place } => {
+                Statement::Drop(place)
+                | Statement::Inert(place)
+                | Statement::FreeBox(place)
+                | Statement::ReleaseVec { base: place } => {
                     note_place(place, site, &mut uses);
                 }
                 Statement::Clear { base: place, from } | Statement::DropVec { base: place, from } => {
