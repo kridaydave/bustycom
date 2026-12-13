@@ -19208,10 +19208,10 @@ self.is_place(base)
     /// `c.borrow_mut()`, so that is what the diagnostic has to say rather than the
     /// intrinsic the declaration's body calls. The registrar fills the table.
     fn refused_call(&mut self, def: DefId, span: Span) -> bool {
-        let Some((_, name, why)) = self.store.not_built.iter().find(|(row, ..)| *row == def).copied() else {
+        let Some((_, owner, name, why)) = self.store.not_built.iter().find(|(row, ..)| *row == def).copied() else {
             return false;
         };
-        refusal(self.diags, span, &format!("a call to `RefCell::{name}` ({why})"));
+        refusal(self.diags, span, &format!("a call to `{owner}::{name}` ({why})"));
         true
     }
 
