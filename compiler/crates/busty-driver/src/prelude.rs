@@ -2937,6 +2937,35 @@ fn names_module(body: &str, module: &str) -> bool {
     })
 }
 
+/// Which of the `alloc` crate's re-exported modules this crate names something from.
+///
+/// `alloc::sync`, `alloc::collections` and `alloc::ffi` are each a `pub use` of the
+/// `std` module's own items and nothing else, so each re-export and the `std`
+/// fragment it names have to be spliced together or neither: a `pub use` of a module
+/// the demand rule elided is an import no program wrote, and resolution refuses it.
+/// The names scanned are the ones those re-exports list, which are also the names the
+/// `std` fragments are kept by — a crate that writes `use alloc::sync::Arc;` names
+/// `Arc`, and `Arc` is what keeps `std::sync`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AllocModules {
+    pub sync: bool,
+    pub collections: bool,
+    pub ffi: bool,
+}
+
+pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    let any = |names: &[&str]| names.iter().any(|name| words.contains(name));
+    AllocModules {
+        sync: any(&["Arc"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque"]),
+        ffi: any(&["CString"]),
+    }
+}
+
 /// Whether the crate reaches `Rc` or `Weak` by any spelling. One scan answers for
 /// both halves of the `std::rc` surface: the `"rc"` fragment and the floor's
 /// `alloc::rc` re-export that names it, which must be spliced together or not at
