@@ -2575,7 +2575,13 @@ impl SynFrontend {
         let shell;
         let (item, anchored) = match piece.body {
             Some((open, _)) => {
-                shell = format!("{}}}", &text[..(open - piece.lo + 1) as usize]);
+                // `open` is the byte after the module's `{`, so the header this
+                // shell needs ends *at* it. Reaching one byte further was harmless
+                // for a body that begins with whitespace and fatal for one that is
+                // empty, where that byte is the module's own `}`: the prelude's
+                // `pub mod usize {}` produced `pub mod usize {}}`, `syn` refused
+                // the shell, and every compile fell back to a whole-file parse.
+                shell = format!("{}}}", &text[..(open - piece.lo) as usize]);
                 (syn::parse_str::<syn::Item>(&shell).ok()?, shell.as_str())
             }
             None => (syn::parse_str::<syn::Item>(text).ok()?, text),
