@@ -1117,28 +1117,39 @@ impl Builder<'_> {
                     self.append_lit(formatter, "Some(");
                     // An `OptRef` is `{ i1, ptr }`: its payload is the address of
                     // the element, so the slot that receives it is a reference's
-                    // and the value printed is read through it. Storing the
+                    // and the value printed is the one it names. Storing the
                     // address into an element-sized slot sized the *read* by the
                     // element, so `{:?}` of an `Option<&u8>` was an eight-byte
                     // store into one byte (a hard `BUSTY001`) and `{:?}` of an
                     // `Option<&i64>` passed only because the element happened to be
                     // pointer-wide.
-                    let (payload_ty, read_through) = match value.ty {
+                    let (payload_ty, borrowed) = match value.ty {
                         Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
                         Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
                         _ => (elem.ty(), false),
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
-                    let payload = match read_through {
-                        true => {
-                            let read = self.temp(elem.ty());
-                            self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
-                            read
+                    match (borrowed, elem) {
+                        // A struct's Debug is a `fmt` call that borrows the value,
+                        // and the payload *is* the address that names it, so the
+                        // reference is the argument: nothing is copied, and a
+                        // struct holding heap memory is formatted where it lives.
+                        (true, ElemTy::Adt(def)) => {
+                            self.write_adt_debug(formatter, Operand::Copy(payload), *def)?
                         }
-                        false => payload,
-                    };
-                    self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
+                        _ => {
+                            let payload = match borrowed {
+                                true => {
+                                    let read = self.temp(elem.ty());
+                                    self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                                    read
+                                }
+                                false => payload,
+                            };
+                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty())?;
+                        }
+                    }
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(none_bb);
@@ -1422,6 +1433,23 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// A struct's own Debug at a `{:?}` this build lowers itself: rustc's
+    /// `Debug::fmt` takes `&self`, so the reference handed in is the argument —
+    /// the struct is formatted where it lives rather than through a copy of it.
+    fn write_adt_debug(&mut self, formatter: Operand, reference: Operand, def: DefId) -> Result<(), ()> {
+        let Some(debug) = self.res.builtins.debug else { return Err(()) };
+        let Some((callee, _)) = self.res.impl_method(Ty::Adt(def), debug, "fmt") else { return Err(()) };
+        let ret = self
+            .res
+            .trait_of(debug)
+            .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+            .map(|method| method.ret)
+            .unwrap_or(Ty::Unit);
+        let result = self.temp(ret);
+        self.assign(result, Rvalue::Call { callee: Callee::Func(callee), args: vec![reference, formatter] });
+        Ok(())
+    }
+
     fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
@@ -1453,6 +1481,17 @@ impl Builder<'_> {
             Ty::Unit => {
                 let lit = self.lit_operand("()");
                 self.intrinsic(Intrinsic::Append, vec![formatter, lit]);
+            }
+            // A struct payload by value: its Debug is a `fmt` call that borrows
+            // the value, so the operand gets a local and the reference names
+            // that. The copy is read-only here — it is never handed to a drop,
+            // so a struct that owns heap memory still prints the buffer it
+            // shares with the value it came from.
+            Ty::Adt(def) => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                let reference = self.borrow_adt(Operand::Copy(held), ty)?;
+                self.write_adt_debug(formatter, reference, def)?;
             }
             Ty::Tuple(index) => {
                 // A tuple payload's Debug: `(a, b, c)` with each element read
