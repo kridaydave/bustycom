@@ -316,10 +316,13 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                              "compiler peak, and a gate that clears because it measured "
                              "nothing is worse than no check"] + skipped}
 
+    reference = (((payload or {}).get("rustc") or {}).get("vV") or "").splitlines()
+    reference = reference[0].strip() if reference else "an unrecorded rustc"
     out_rows = []
     for row in priced:
         own = row["own_ratio"]
         name = row.get("input")
+        row["_reference"] = reference
         verdict = "pass"
         rule = "exempt" if name in exempt else "unread"
         low, high = _spread(own)
@@ -394,6 +397,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                 rule = "straddles the bar, paired, and the difference is inside the floor"
         out_rows.append({"input": name, "own": own.get("value"),
                          "tree": (row.get("ratio") or {}).get("value"),
+                         "rustc": reference,
                          "own_mb": {"rustc": _mb(_own_kb(row, "rustc")),
                                     "bustc": _mb(_own_kb(row, "bustc"))},
                          "tree_mb": {"rustc": _mb(((row.get("arms") or {}).get("rustc") or {})
@@ -599,10 +603,12 @@ def main(argv=None):
              "reps": (payload or {}).get("reps"), "warmup": (payload or {}).get("warmup")}
     if args.text:
         for row in verdict["rows"]:
-            print("%-16s own %6s  tree %6s  %s  [%s]%s"
+            print("%-16s own %6s  tree %6s  %-24s %s  [%s]%s"
                   % (row["input"],
                      "—" if row["own"] is None else "%.2fx" % row["own"],
                      "—" if row["tree"] is None else "%.2fx" % row["tree"],
+                     "%s / %.1f MB" % ((row.get("rustc") or "rustc").split("(")[0].strip(),
+                                       (row.get("own_mb") or {}).get("rustc") or 0.0),
                      row["verdict"], row.get("rule") or "unread",
                      " (exempt: %s)" % row["exempt"] if row["exempt"] else ""))
         for row in verdict["rows"]:

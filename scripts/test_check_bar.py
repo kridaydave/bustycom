@@ -317,6 +317,15 @@ class TheSpreadDecides(unittest.TestCase):
             self.assertEqual(verdict["rows"][0]["rule"], expected,
                              "%r fired, not %r" % (verdict["rows"][0]["rule"], expected))
 
+
+    def test_the_row_line_names_the_reference_compiler_beside_the_ratio(self):
+        # rustc 1.96.1 at ~84 MB and rustc 1.99.0 at ~116 MB give the same tree two
+        # different ratios; a row has to say which one it was taken against.
+        verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
+        message = " ".join(verdict["problems"])
+        self.assertIn("against rustc 1.96.1", message)
+        self.assertEqual(verdict["rows"][0]["rustc"], "rustc 1.96.1 (31fca3adb 2026-06-26)")
+
     def test_the_row_line_prints_the_spread_beside_the_ratio(self):
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
         message = " ".join(verdict["problems"])
