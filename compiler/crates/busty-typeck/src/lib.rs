@@ -17700,31 +17700,54 @@ self.is_place(base)
         None
     }
 
-    /// Whether a value of this type owns an allocation, so that a copy of it — an
-    /// index read, a field read, a destructuring read — would leave two owners of
-    /// one buffer. It is the one recursive predicate every caller shares, and it
-    /// **recurses through containers rather than listing the ones it knows**: every
-    /// container variant this build grows (`Box`, `Vec`, `Option`, an aggregate
-    /// field, an array, a tuple) is otherwise a silent leak until somebody
-    /// remembers its arm, which is how `(Vec<u8>, i64)` came to be copied out of a
-    /// struct and freed twice.
-    fn owns_a_read_value(&self, ty: Ty) -> bool {
+    /// Whether a copy of a value read out of this type would leave two owners of one
+    /// allocation: a heap buffer of its own (`String`, `Vec`, `Box`, an owning
+    /// object, a map), or an aggregate, option, array or tuple with one anywhere
+    /// inside it.
+    ///
+    /// One recursion over `Ty` and not a list of the container variants this build
+    /// happens to have: `*x` through a `&Option<W>` or a `&(String, i64)` was
+    /// copied out of the borrow because the predicate enumerated two containers, and
+    /// rustc refuses both with E0507. Every leak of this shape in this repository has
+    /// come from a predicate that had to be remembered.
+    fn holds_buffer(&self, ty: Ty) -> bool {
         match self.representative(ty) {
-            // The two builtin heap values release their buffer through the
-            // runtime, which is why a glue-shaped question missed them.
-            Ty::String | Ty::Vec { .. } => true,
-            // A box owns its allocation; an object that owns its value releases it
-            // through slot 0 of its own table.
-            Ty::Box(_) | Ty::Dyn { owned: true, .. } => true,
-            Ty::Option { elem } => self.owns_a_read_value(elem.ty()),
-            Ty::Array { elem, .. } => self.owns_a_read_value(elem.ty()),
+            // The two builtin heap values release their buffer through the runtime,
+            // which is why a glue-shaped question missed them.
+            Ty::String | Ty::Vec { .. } | Ty::Box(_) => true,
+            Ty::Dyn { owned: true, .. } => true,
+            // A borrowed view owns nothing, and an unsized tail names no size.
+            Ty::Slice { .. } | Ty::Str | Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RawPtr { .. } => false,
+            Ty::RefTo { .. } | Ty::OptRef { .. } | Ty::ParamRef { .. } | Ty::AppRef { .. } | Ty::AssocRef { .. } => false,
+            Ty::Option { elem } | Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => self.holds_buffer(elem.ty()),
             Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
-                Some(elements) => elements.iter().any(|element| self.owns_a_read_value(*element)),
+                Some(elements) => elements.iter().any(|element| self.holds_buffer(*element)),
                 None => false,
             },
-            Ty::Adt(def) => self.adt_owns_a_read_value(def),
+            Ty::Adt(def) => self.adt_holds_buffer(def),
             _ => false,
         }
+    }
+
+    /// A struct or enum holds a buffer when it has a drop of its own (its `drop`
+    /// reads one), when it is a map (its table lives behind a field, so a layout
+    /// walk alone would call it inert), or when any field of any variant does.
+    fn adt_holds_buffer(&self, def: DefId) -> bool {
+        if self.res.drop_method(Ty::Adt(def)).is_some() {
+            return true;
+        }
+        if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
+            return true;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        layout.variants.iter().any(|variant| variant.fields.iter().any(|field| self.holds_buffer(*field)))
+    }
+
+    /// The name every caller uses for [`Self::holds_buffer`] — the index read, the
+    /// field read, the destructuring read and the star through a reference all ask
+    /// this one question, so there is one answer to keep right.
+    fn owns_a_read_value(&self, ty: Ty) -> bool {
+        self.holds_buffer(ty)
     }
 
     /// Whether a value of this type can be *cut* out of the place that holds it:
@@ -17848,23 +17871,6 @@ self.is_place(base)
         None
     }
 
-    fn adt_owns_a_read_value(&self, def: DefId) -> bool {
-        if self.res.drop_method(Ty::Adt(def)).is_some() {
-            return true;
-        }
-        // A map owns the block its table lives in, and its only field is a
-        // pointer, so a layout walk alone would call it inert: a `let m = c.words;`
-        // out of a struct that holds one would copy the block and free it twice.
-        if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
-            return true;
-        }
-        let Some(layout) = self.res.layout(def) else { return false };
-        layout
-            .variants
-            .iter()
-            .any(|variant| variant.fields.iter().any(|field| self.owns_a_read_value(*field)))
-    }
-
     fn is_copy_ty(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             // A box owns an allocation: a copy would free it twice. An object that
@@ -17972,6 +17978,11 @@ self.is_place(base)
             // A thin raw pointer dereferences to its element: `&mut *buf_ptr`
             // over a `*mut [MaybeUninit<u8>; N]` cast is the array's place.
             Ty::RawPtr { elem, .. } => Ok((false, elem.ty())),
+            // `&(u64, u64)` is the `PrimRef` row, because a tuple is an element
+            // type here: the star's place is the tuple itself, which is what lets a
+            // read of it be refused as a move when it holds a buffer rather than
+            // reported as a type that cannot be dereferenced at all.
+            Ty::PrimRef { elem, .. } => Ok((false, elem.ty())),
             Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
                 Some(target) => Ok((false, target)),
                 None => {
@@ -22065,7 +22076,12 @@ self.is_place(base)
     /// walk's question — a `&T` to a struct, a `Box`, or a user `Deref`.
     fn deref_scalar_pointee(&mut self, ty: Ty, span: Span) -> Result<Option<Ty>, ()> {
         Ok(match self.representative(ty) {
-            Ty::PrimRef { elem, .. } => Some(elem.ty()),
+            // A reference to a number, a `bool`, a `char` or a small copyable tuple
+            // is a scalar read. A reference to a value that holds a buffer — `&(String,
+            // i64)` is a `PrimRef` too, because a tuple is an element type here — is
+            // not: the copy would give the caller a second owner of one allocation, and
+            // the place walk below refuses it with rustc's E0507.
+            Ty::PrimRef { elem, .. } if !self.holds_buffer(elem.ty()) => Some(elem.ty()),
             Ty::RawPtr { elem, .. } => {
                 self.require_unsafe(span, "a raw-pointer dereference")?;
                 Some(elem.ty())
@@ -24155,9 +24171,15 @@ self.function_item_of(segments)
                     // `owns_a_read_value`'s question), so the two owners a copy
                     // would create are caught here, with the sentence a struct
                     // behind a reference already gets.
-                    let starred_borrow = self
-                        .place_type_before_last_deref(&place)
-                        .is_some_and(|held| matches!(self.representative(held), Ty::RefTo { .. }));
+                    let starred_borrow = self.place_type_before_last_deref(&place).is_some_and(|held| {
+                        matches!(
+                            self.representative(held),
+                            // `&Vec<u8>`, `&String`, `&Option<T>` are the `RefTo` row; `&(String, i64)`
+                            // is the `PrimRef` one, because a tuple is an element type here — both are a
+                            // borrow, and neither may hand its buffer to a second owner.
+                            Ty::RefTo { .. } | Ty::PrimRef { .. } | Ty::Ref { .. }
+                        )
+                    });
                     if starred_borrow && self.owns_a_read_value(ty) {
                         refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
                         return Err(());
