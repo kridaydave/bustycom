@@ -19873,6 +19873,15 @@ self.function_item_of(segments)
             ExprKind::Cast(payload) => {
                 let CastExpr { value, ty: to_src } = &**payload;
 {
+                // A float literal with no suffix takes its type from the cast, so
+                // `1e39 as f32` is judged at the literal — rustc refuses it as out
+                // of range, while `1e39f64 as f32` is an explicit `f64` that the
+                // cast saturates to infinity and is accepted. The suffix is what
+                // tells them apart, and only the literal path can see it.
+                let unsuffixed_float = match &value.kind {
+                    ExprKind::Float { value, suffix: None } => Some(*value),
+                    _ => None,
+                };
                 let value = self.check_expr(value, None)?;
                 // A literal cast has no other evidence for its own type, so it
                 // settles on rustc's fallback before the conversion is judged.
@@ -19888,6 +19897,13 @@ self.function_item_of(segments)
                     other => other,
                 };
                 let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
+                if let (Ty::Float(FloatTy::F32), Some(written)) = (to, unsuffixed_float) {
+                    if written.is_finite() && (written as f32).is_infinite() {
+                        let message = format!("literal out of range for `f32`: {written}");
+                        self.diags.error(Code::LITERAL_OUT_OF_RANGE, value.span, message);
+                        return Err(());
+                    }
+                }
                 if !castable(from, to) {
                     // rustc names these two with E0606 rather than E0605: a cast
                     // that has no primitive target at all is E0605.
@@ -22961,14 +22977,22 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Float(value) => {
-                // `1e400` is an infinity, which no `f32`/`f64` holds: rustc's
-                // `overflowing_literals` refuses it, and without this the module
-                // reached `llc`, which refused the constant instead.
-                if !value.is_finite() {
-                    let Ty::Float(float) = expr.ty else {
-                        self.ok = false;
-                        return;
-                    };
+                // The range is the *type's*, not the literal's. `1e400` is an
+                // infinity no float holds, and `1e300` is a perfectly finite `f64`
+                // that narrows to one in an `f32` slot — rustc's
+                // `overflowing_literals` refuses both rather than keep the
+                // infinity, so a program it rejects cannot compile here into a
+                // plausible-looking value. Underflow is not this: rustc rounds
+                // `1e-300` to zero and says nothing, and so does this.
+                let Ty::Float(float) = expr.ty else {
+                    self.ok = false;
+                    return;
+                };
+                let out_of_range = match float {
+                    FloatTy::F32 => !value.is_finite() || (*value as f32).is_infinite(),
+                    FloatTy::F64 => !value.is_finite(),
+                };
+                if out_of_range {
                     let message = format!("literal out of range for `{}`: {value}", float.name());
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
