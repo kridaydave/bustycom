@@ -258,6 +258,11 @@ pub enum Rvalue {
     /// `Box::new(value)`: one allocation sized for the value, holding a copy of
     /// it. The result is the address, which is what a [`Ty::Box`] local holds.
     Heap(Operand),
+    /// `Box::from(&[T])`: one allocation holding a copy of the slice's bytes, and
+    /// the pair a [`Ty::BoxSlice`] local holds — its address beside its length.
+    /// The block is sized `len * size_of::<T>()` at run time, so the length being
+    /// copied is a word of the value rather than a constant of the type.
+    BoxSliceFrom(Operand),
     /// A trait object: the value's one word — a reference's address, or the
     /// address a box holds — beside the address of `vtable`. The result is the
     /// two words a [`Ty::Dyn`] local holds.
@@ -499,7 +504,9 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::Binary(_, left, right) => vec![left, right],
         Rvalue::Call { args, .. } => args.iter().collect(),
         Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
-        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) | Rvalue::Deref(operand) => vec![operand],
+        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) | Rvalue::Deref(operand) | Rvalue::BoxSliceFrom(operand) => {
+            vec![operand]
+        }
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -826,7 +833,7 @@ struct LoopTarget {
 /// store's because a tuple has no def to look its elements up by.
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
         // An `Option` owns what its payload owns: `Some(rc)` releases the handle
         // when the value goes, `None` releases nothing — the tag's business at
         // the drop site.
@@ -3235,6 +3242,14 @@ impl Builder<'_> {
                 self.emit(Statement::FreeBox(box_place));
                 // The box is released here, so the scope end must not drop it.
                 self.set_flag(Local(box_local as u32), false);
+                Ok(Operand::Copy(temp))
+            }
+            // `Box::from(&[T])`: one block holding a copy of the borrowed slice's
+            // elements, and the pair — address beside count — that owns it.
+            TExprKind::BoxSliceFrom(inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::BoxSliceFrom(value));
                 Ok(Operand::Copy(temp))
             }
             // `Box::new(value)`: one allocation holding a copy of the value, and
@@ -5713,9 +5728,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Aggregate { fields, .. } => {
                             read.extend(fields.iter().filter_map(operand_local))
                         }
-                        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) | Rvalue::MakeDyn { value: operand, .. } => {
-                            read.extend(operand_local(operand))
-                        }
+                        Rvalue::ClosureFnPtr(operand)
+                        | Rvalue::Heap(operand)
+                        | Rvalue::BoxSliceFrom(operand)
+                        | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
