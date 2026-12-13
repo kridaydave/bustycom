@@ -1901,6 +1901,16 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
+        /// writes is this build's `String` copy — which is what a `String` already
+        /// is, one owned buffer.
+        impl ToOwned for String {
+            type Owned = String;
+            fn to_owned(&self) -> String {
+                self.clone()
+            }
+        }
+
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
