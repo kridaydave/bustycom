@@ -452,11 +452,15 @@ class TheRowHasToNameItsProvenance(unittest.TestCase):
 
 
 class TheDroppedRepsAreSaid(unittest.TestCase):
-    def test_a_row_says_how_many_reps_it_dropped(self):
+    def test_a_row_says_which_band_it_used_and_what_fell_outside(self):
         row = _row(own=9.4, own_range=(9.3, 9.5))
-        row["arms"]["rustc"]["process_rss_dropped_reps"] = 2
+        row["arms"]["rustc"].update({"process_rss_kb": [82700, 82600, 80000, 79600],
+                                     "process_rss_dropped_reps": 2,
+                                     "process_rss_excluded": [80000, 79600]})
         message = " ".join(check_bar.judge(_payload([row]))["problems"] or [""])
-        self.assertIn("dropped", message.lower(), "a dropped rep has to be visible on the row")
+        self.assertIn("two scaled MADs of the best", message)
+        self.assertIn("excluded 2 of 4", message)
+        self.assertIn("78.1 MB", message, "the excluded peaks are reported, not deleted")
 
 
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):

@@ -165,17 +165,28 @@ def _row_line(row):
 
 
 def _reps_phrase(row, own):
-    """How many reps the ratio was paired over, and how many were dropped as unobserved.
+    """How many reps the ratio was paired over, and what the band excluded, in words.
 
-    A rep whose page peak never reached the kernel's water mark did not see the peak, and
-    is left out rather than lowering the low edge. The phrase says so, because "8 reps"
-    and "10 reps, 2 dropped" are different claims about the same measurement.
+    A rep counts when its page peak is within two scaled MADs of that arm's best: the
+    sampler cannot promise it landed on the top of a trajectory, and a fixed threshold
+    against the kernel's water mark excluded six reps in ten on a CI runner against two on
+    a quiet host -- an instrument choosing the sample. The excluded peaks are printed, not
+    deleted, because "six reps read 2-3 MB below the water mark" is a fact about that
+    kernel that someone will want later.
     """
     arms = row.get("arms") or {}
-    dropped = max(int((arms.get(arm) or {}).get("process_rss_dropped_reps") or 0)
-                  for arm in ("rustc", "bustc")) + 0
     reps = own.get("paired_reps") or (arms.get("bustc") or {}).get("reps") or "?"
-    return "%s reps (%d dropped as unobserved)" % (reps, dropped) if dropped else "%s reps" % reps
+    excluded = []
+    for arm in ("rustc", "bustc"):
+        facts = arms.get(arm) or {}
+        dropped = int(facts.get("process_rss_dropped_reps") or 0)
+        if dropped:
+            peaks = ", ".join("%.1f MB" % (p / 1024.0) for p in (facts.get("process_rss_excluded") or []))
+            excluded.append("%s excluded %d of %s within two scaled MADs of the best (%s)"
+                            % (arm, dropped, len(facts.get("process_rss_kb") or []) or "?", peaks))
+    if not excluded:
+        return "%s reps, all within two scaled MADs of the best" % reps
+    return "%s reps; %s" % (reps, "; ".join(excluded))
 
 
 def _basis_gap(row):

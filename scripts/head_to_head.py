@@ -511,15 +511,9 @@ def _run_arm(compiler, entry, index, out_dir, timeout):
         "process_peak_kb": hwm if hwm else rec.get("maxrss_kb"),
         "process_hwm_kb": hwm,
         # The page-table resident peak: `smaps_rollup`'s Rss at its highest, which is
-        # the basis the bar is judged on. `process_hwm_kb` rides beside it. A peak is
-        # only "observed" when it reached the kernel's water mark for that rep: a poller
-        # that missed the top reads a few MB low, and a ratio built from a missed peak is
-        # a number about the poller (measured on CI, 2 reps in 10 missed rustc by 4.5 MB
-        # and moved the row's low edge from 10.2 to 9.58).
+        # the basis the bar is judged on. `process_hwm_kb` rides beside it.
         "process_rss_kb": rec.get("process_rss_peak_kb"),
-        "process_rss_observed": bool(
-            rec.get("process_rss_peak_kb") and rec.get("process_hwm_kb")
-            and rec["process_rss_peak_kb"] >= 0.98 * rec["process_hwm_kb"]),
+        "process_rss_hwm_kb": rec.get("process_hwm_kb"),
         "process_rss_detail": rec.get("process_rss_detail"),
         "process_rss_classes": rec.get("process_rss_classes"),
         "process_maxrss_kb": rec.get("maxrss_kb"),
@@ -618,13 +612,7 @@ def _arm_summary(runs):
         # Both the child's own peak and the parent-inclusive `ru_maxrss`, so a
         # reader can see which one the row is and how big the harness was.
         "process_rss_kb": [r.get("process_rss_kb") for r in kept],
-        # A rep whose page peak never reached the water mark did not observe the peak,
-        # and is left out of the series the ratio is paired over rather than dragging a
-        # low edge into it. How many were kept is on the row.
-        "process_rss_observed": [r.get("process_rss_kb") for r in kept
-                                 if r.get("process_rss_observed")],
-        "process_rss_observed_reps": len([r for r in kept if r.get("process_rss_observed")]),
-        "process_rss_dropped_reps": len([r for r in kept if not r.get("process_rss_observed")]),
+        **_observed_band([r.get("process_rss_kb") for r in kept]),
         "process_rss_median_kb": _median([r.get("process_rss_kb") for r in kept]),
         # The class split of the rep whose page peak is the median one, so the classes
         # describe the same rep the median does rather than a different one.
@@ -1021,6 +1009,31 @@ def _measured_rungs(rows):
             continue
         kept.append(row)
     return sorted(kept, key=lambda r: r["lines"])
+
+
+def _observed_band(peaks):
+    """The reps that saw the peak, and the ones that did not, against that arm's own spread.
+
+    A sampler cannot promise it landed on the top of a trajectory. Testing a rep against
+    the kernel's water mark asks a question whose answer differs by host -- on a CI
+    runner the reference's page peak sits 2-3 MB under its own `VmHWM`, which dropped 6
+    reps in 10, while a quiet host drops 2 -- and a threshold that drops different
+    fractions on different hosts is an instrument choosing the sample. So a rep counts
+    when its page peak is within **two scaled MADs of that arm's best rep**, measured
+    against that arm's own spread; the rest are reported, in kB, rather than deleted.
+    """
+    peaks = [v for v in peaks if v]
+    if not peaks:
+        return {"process_rss_observed": [], "process_rss_excluded": [],
+                "process_rss_observed_reps": 0, "process_rss_dropped_reps": 0}
+    best = max(peaks)
+    band = 2 * _mad_scaled(peaks)
+    observed = [p for p in peaks if p >= best - band]
+    return {"process_rss_observed": observed,
+            "process_rss_excluded": [p for p in peaks if p < best - band],
+            "process_rss_observed_reps": len(observed),
+            "process_rss_dropped_reps": len(peaks) - len(observed),
+            "process_rss_band_kb": round(band, 1)}
 
 
 def _classes_at_median(kept):
