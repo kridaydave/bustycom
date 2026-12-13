@@ -17063,6 +17063,18 @@ self.is_place(base)
         match self.representative(ty) {
             Ty::Ref { def, .. } => Ok((false, Ty::Adt(def))),
             Ty::AppRef { app, .. } => Ok((false, Ty::App(app))),
+            // `*x` through a `&String`/`&Vec<T>`/`&Option<T>`: the reference this
+            // build spells a written `&Container` with, whose pointee is the
+            // container itself. The projection is the one MIR already carries for
+            // it — `TProjection::Deref` over a `RefTo` names this same type — so
+            // the star is a read of the caller's value and not a copy of the word.
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(target) => Ok((false, target)),
+                None => {
+                    refusal(self.diags, span, "a dereference of an address this build has no type for");
+                    Err(())
+                }
+            },
             // A thin raw pointer dereferences to its element: `&mut *buf_ptr`
             // over a `*mut [MaybeUninit<u8>; N]` cast is the array's place.
             Ty::RawPtr { elem, .. } => Ok((false, elem.ty())),
@@ -21603,6 +21615,16 @@ self.function_item_of(segments)
                     // `*r = v` through a `&mut Struct`: the same store a field
                     // write is, one projection further in.
                     Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+                    // `*x = v` through a `&mut String`/`&mut Vec<T>`/`&mut
+                    // Option<T>`: the store replaces the caller's three words, so
+                    // the star names the container the reference points at.
+                    Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee) {
+                        Some(target) => (target, mutable),
+                        None => {
+                            refusal(self.diags, span, "a write through a reference this build has no type for");
+                            return Err(());
+                        }
+                    },
                     other => {
                         // A user `Deref` with no `DerefMut` (or a place that is not a
                         // binding, so the `DerefMut` write above did not take it): the
@@ -23009,6 +23031,20 @@ self.function_item_of(segments)
                 }
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
+                    // A container read whole out of a borrow — `let w = *x;` where
+                    // `x: &Vec<u8>` — is rustc's E0507: the borrower still owns the
+                    // buffer, so the value cannot move. `is_copy_ty` answers
+                    // "copyable" for a container (its buffer is
+                    // `owns_a_read_value`'s question), so the two owners a copy
+                    // would create are caught here, with the sentence a struct
+                    // behind a reference already gets.
+                    let starred_borrow = self
+                        .place_type_before_last_deref(&place)
+                        .is_some_and(|held| matches!(self.representative(held), Ty::RefTo { .. }));
+                    if starred_borrow && self.owns_a_read_value(ty) {
+                        refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                        return Err(());
+                    }
                     // A read through a shared handle copies the word the pointer
                     // holds, which is what `*arc` on a `Copy` payload is. A payload
                     // that owns an allocation is a move in rustc — E0507, because
