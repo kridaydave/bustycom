@@ -465,6 +465,11 @@ pub enum Intrinsic {
     BTreeSetRemove,
     /// `BTreeSet::clear()`: the table keeps its buffer and forgets its length.
     BTreeClear,
+    /// `busty_fmt_char_debug`: a `char`'s quoted, escaped `Debug`, through the
+    /// formatter — the shape a payload writes (`Some('a')`, `['a', '\n']`), where
+    /// there is no placeholder to carry a spec record. Appended last so no
+    /// existing id moves.
+    WriteCharDebug,
 }
 
 impl Intrinsic {

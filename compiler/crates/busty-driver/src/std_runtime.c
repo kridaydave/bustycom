@@ -1061,16 +1061,9 @@ const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, co
     return busty_spec_pad("", 0, text, shown, busty_utf8_len(text, shown), spec, 0, 0, out_len);
 }
 
-/* A `char` at the placeholder's flags: its UTF-8 bytes through the string leaf,
- * which is where rustc's own `Display for char` lands — `pad` measures the
- * scalar's encoded bytes in characters, so a width pads around it, a precision
- * truncates it (`{:.0}` of a `char` is the empty string) and a fill character
- * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
- * is only this call's. */
-const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
-    char text[4];
+/* The scalar's own UTF-8 bytes, and how many there were. */
+static size_t busty_scalar_utf8(uint32_t scalar, char *text) {
     size_t len = 0;
-    uint32_t scalar = (uint32_t)code;
     if (scalar < 0x80) {
         text[len++] = (char)scalar;
     } else if (scalar < 0x800) {
@@ -1086,6 +1079,74 @@ const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec 
         text[len++] = (char)(0x80 | ((scalar >> 6) & 0x3F));
         text[len++] = (char)(0x80 | (scalar & 0x3F));
     }
+    return len;
+}
+
+/* `{:?}` of a `char`: the scalar quoted, with rustc's `Debug for char` escapes.
+ * That set is the string leaf's with one character swapped — `\'` is escaped here
+ * and `"` is not, the mirror image of a string's `Debug`, and the defect a
+ * shared leaf would introduce. Neither pads: rustc writes the quotes and the
+ * escapes itself, so `{:5?}` of `'a'` is `'a'` whatever the spec says.
+ *
+ * The room is the two quotes and the ten bytes of the longest escape,
+ * `\u{10ffff}` — sized from the escape set rather than from an ASCII intuition,
+ * which is the mistake that cost a P0 in this file. */
+const char *busty_fmt_char_debug(int32_t code, size_t *out_len) {
+    char *out = (char *)busty_std_alloc(2 + 10);
+    size_t at = 0;
+    uint32_t scalar = (uint32_t)code;
+    out[at++] = '\'';
+    if (scalar == 0x09) {
+        out[at++] = '\\';
+        out[at++] = 't';
+    } else if (scalar == 0x0A) {
+        out[at++] = '\\';
+        out[at++] = 'n';
+    } else if (scalar == 0x0D) {
+        out[at++] = '\\';
+        out[at++] = 'r';
+    } else if (scalar == 0x5C) {
+        out[at++] = '\\';
+        out[at++] = '\\';
+    } else if (scalar == 0x27) {
+        out[at++] = '\\';
+        out[at++] = '\'';
+    } else if (scalar == 0x22) {
+        /* The escape table carries `"` because the string leaf escapes it; a
+         * character's `Debug` prints it, which is why the two cannot share one
+         * writer and this branch exists. */
+        out[at++] = '"';
+    } else if (scalar == 0) {
+        out[at++] = '\\';
+        out[at++] = '0';
+    } else if (busty_escaped(scalar)) {
+        out[at++] = '\\';
+        out[at++] = 'u';
+        out[at++] = '{';
+        at += busty_write_hex(out + at, scalar);
+        out[at++] = '}';
+    } else {
+        at += busty_scalar_utf8(scalar, out + at);
+    }
+    out[at++] = '\'';
+    *out_len = at;
+    return out;
+}
+
+/* A `char` at the placeholder's flags: its UTF-8 bytes through the string leaf,
+ * which is where rustc's own `Display for char` lands — `pad` measures the
+ * scalar's encoded bytes in characters, so a width pads around it, a precision
+ * truncates it (`{:.0}` of a `char` is the empty string) and a fill character
+ * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
+ * is only this call's. The record's `debug` word sends it to the quoted form
+ * instead, which is a leaf rather than an impl because this build has no
+ * `Debug for char`. */
+const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
+    if (spec->debug) {
+        return busty_fmt_char_debug(code, out_len);
+    }
+    char text[4];
+    size_t len = busty_scalar_utf8((uint32_t)code, text);
     return busty_fmt_str_spec(text, len, out_len, spec);
 }
 

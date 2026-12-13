@@ -789,7 +789,9 @@ pub enum TFmtPart {
     Spec { spec: FmtSpec, inner: Box<TFmtPart> },
     /// A `char` at a placeholder's flags: its UTF-8 bytes through the string leaf,
     /// which is where rustc's `Display for char` lands. The value is the scalar
-    /// itself, so the spec never needs the impl's cooperation.
+    /// itself, so the spec never needs the impl's cooperation. The record's
+    /// `debug` word sends the same leaf to the quoted, escaped form rustc's
+    /// `Debug for char` writes, and that form ignores every other flag.
     Char { expr: Box<TExpr>, spec: FmtSpec },
 }
 
@@ -6261,6 +6263,14 @@ self.is_place(base)
         }
         let mut made = made;
         let part = made.remove(0);
+        // `Debug for char` pads nothing: rustc writes the quotes and the escapes
+        // and hands the formatter nothing to pad, so `{:5?}` and `{:.1?}` of `'a'`
+        // are `'a'`. The spec is dropped here rather than refused, which is the
+        // difference between ignoring a flag rustc ignores and printing a value
+        // it would not.
+        if matches!(&part, TFmtPart::Char { .. }) {
+            return Ok(vec![part]);
+        }
         let wrapped = match &part {
             TFmtPart::Int { .. }
             | TFmtPart::Bool(_)
@@ -6558,6 +6568,14 @@ self.is_place(base)
                     return Err(());
                 }
             }
+        }
+        // `{:?}` of a `char`: rustc's `Debug for char` writes the quotes and the
+        // escapes itself, so there is no impl to reach — the leaf is asked
+        // directly, and the record's `debug` word is what tells it. The escapes
+        // are the string leaf's with `\'` and `\"` swapped, which is the one place
+        // the two must not share a writer.
+        Ty::Char if debug => {
+            TFmtPart::Char { expr: Box::new(arg), spec: FmtSpec { debug: true, ..FmtSpec::default() } }
         }
         // An applied type (`Wrap<i64>` still open at the format) formats
         // through its template's impl exactly as the instance def does: the

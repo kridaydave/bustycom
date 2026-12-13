@@ -1308,6 +1308,9 @@ impl Builder<'_> {
                 self.intrinsic(which, vec![formatter, operand]);
             }
             Ty::Float(_) => self.intrinsic(Intrinsic::WriteFloatDebug, vec![formatter, operand]),
+            // A `char` payload is the scalar's own quoted form, which rustc's
+            // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
+            Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A `&[u8]` payload prints as the list rustc prints, through the same
             // loop a slice's own Debug uses.

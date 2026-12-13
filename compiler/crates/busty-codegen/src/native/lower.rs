@@ -2516,6 +2516,7 @@ const RUNTIME_LEAVES: &[&str] = &[
     // placeholder's flags, which the module's own helper appends and frees.
     "busty_fmt_i64_spec", "busty_fmt_u64_spec", "busty_fmt_f32_spec",
     "busty_fmt_f64_spec", "busty_fmt_bool_spec", "busty_fmt_char_spec",
+    "busty_fmt_char_debug",
 ];
 
 fn is_libc_name(name: &str) -> bool {
