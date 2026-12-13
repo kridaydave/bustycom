@@ -247,7 +247,10 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
   alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
   `crates/busty-driver/src/pipeline.rs`), so `alloc::vec`, `alloc::string`,
-  `alloc::boxed` and `alloc::alloc` resolve from the crate root and from any module.
+  `alloc::boxed`, `alloc::rc` and `alloc::alloc` resolve from the crate root and
+  from any module. `alloc::rc` is a re-export of `std::rc`, so `use
+  alloc::rc::Rc;` and `use std::rc::Rc;` are one item and a handle cloned through
+  one spelling is the handle dropped through the other (`items/alloc_rc_path`).
   `Vec`, `String` and `Box` are builtins of this compiler rather than
   declarations, so `use alloc::vec::Vec;` binds a name the prelude already
   provides and the three keep the shapes `p32_vec` pins. `alloc::alloc` is real:

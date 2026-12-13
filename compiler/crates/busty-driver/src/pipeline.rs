@@ -1799,6 +1799,16 @@ pub mod __busty_alloc_crate {
 
     pub mod boxed {}
 
+    /// `alloc::rc`: `Rc` and `Weak`, re-exported from `std::rc` where this build
+    /// models them, so `use alloc::rc::Rc;` names the item `use std::rc::Rc;`
+    /// names. A re-export and not a second model, the shape `alloc::vec` and
+    /// `alloc::string` already use: a copy would be a different type under a
+    /// different path, and a handle cloned through one spelling would not be the
+    /// handle dropped through the other.
+    pub mod rc {
+        pub use crate::std::rc::{Rc, Weak};
+    }
+
     /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
     /// is where this build declares it. heck's wrappers write through it.
     pub mod fmt {
