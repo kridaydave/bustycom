@@ -970,9 +970,15 @@ pub mod std {
         /// answer is an `Option<T>` and an `Option` of a type parameter is not a
         /// type this build can name in a declaration.
         ///
-        /// `insert`, `append` and `split_off` refuse by name: they answer with a
-        /// value this build cannot match rustc on, and a refusal says so where an
-        /// invented answer would not. The rest of rustc's surface is absent and
+        /// An element's destructor runs: a node owns its value, so `clear` and the
+        /// end of a binding both drain the list through a pop per node and release
+        /// the value out of it — a `String`, a `Box`, a struct holding either, and a
+        /// struct with its own `impl Drop` are one path, because whether a value
+        /// needs releasing is the emitter's question and not a list of types here.
+        ///
+        /// `insert`, `append` and `split_off` refuse by name — each names its own
+        /// method — rather than answering with a value this build cannot match rustc
+        /// on. The rest of rustc's surface is absent and
         /// named here so the absence is a decision rather than an oversight:
         /// `front`, `back`, `front_mut`, `back_mut` (`this build cannot spell a
         /// return type that borrows a type parameter` — the wall `Rc::get_mut`
@@ -1015,15 +1021,15 @@ pub mod std {
             }
 
             pub fn insert(&mut self, index: usize, value: T) {
-                __busty_list_not_built()
+                __busty_list_insert_not_built()
             }
 
             pub fn append(&mut self, other: &mut LinkedList<T>) {
-                __busty_list_not_built()
+                __busty_list_append_not_built()
             }
 
             pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
-                __busty_list_not_built()
+                __busty_list_split_off_not_built()
             }
 
         }
@@ -1044,7 +1050,15 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_list_not_built<T>() -> T {
+        fn __busty_list_insert_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_list_append_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_list_split_off_not_built<T>() -> T {
             loop {}
         }
 
@@ -3024,6 +3038,35 @@ fn names_module(body: &str, module: &str) -> bool {
         let after = &body[at + module.len()..];
         before.ends_with("::") && after.starts_with("::")
     })
+}
+
+/// Which of the `alloc` crate's re-exported modules this crate names something from.
+///
+/// `alloc::sync`, `alloc::collections` and `alloc::ffi` are each a `pub use` of the
+/// `std` module's own items and nothing else, so each re-export and the `std`
+/// fragment it names have to be spliced together or neither: a `pub use` of a module
+/// the demand rule elided is an import no program wrote, and resolution refuses it.
+/// The names scanned are the ones those re-exports list, which are also the names the
+/// `std` fragments are kept by — a crate that writes `use alloc::sync::Arc;` names
+/// `Arc`, and `Arc` is what keeps `std::sync`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AllocModules {
+    pub sync: bool,
+    pub collections: bool,
+    pub ffi: bool,
+}
+
+pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    let any = |names: &[&str]| names.iter().any(|name| words.contains(name));
+    AllocModules {
+        sync: any(&["Arc"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque"]),
+        ffi: any(&["CString"]),
+    }
 }
 
 /// Whether the crate reaches `Rc` or `Weak` by any spelling. One scan answers for

@@ -363,6 +363,7 @@ impl<'a> CodegenItem<'a> {
                     | Statement::ReleaseVec { .. }
                     | Statement::MoveVec { .. }
                     | Statement::Drop(_)
+                    | Statement::Inert(_)
                     | Statement::FreeBox(_) => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
@@ -428,6 +429,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::MakeSlice { .. }
                     | Rvalue::MakeStr(_)
                     | Rvalue::StrLit { .. }
+                    | Rvalue::BytesLit { .. }
                     | Rvalue::VecNew { .. }
                     | Rvalue::Capacity(_)
                     | Rvalue::Pop(_)
@@ -441,6 +443,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BTreeClear(_)
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
+                    | Rvalue::ListClear { .. }
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -565,6 +568,17 @@ impl<'a> CodegenItem<'a> {
         }
         for member in layout.members() {
             self.collect_adts_into(member, order, seen);
+        }
+        // A `LinkedList`'s element is not one of its members — the value is three
+        // words (head, tail, len) — but it is a type this module names all the same:
+        // the slot a pop or a drain releases through is an `alloca` of it, and the
+        // element's glue is defined here beside the list's. A module that skipped it
+        // assembles under the native encoder, which needs only the width, and is
+        // rejected by clang as an `alloca` of a type the module never defines.
+        if self.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
+            if let Some(elem) = self.builtin_row(def).and_then(|row| row.args.first().copied()) {
+                self.collect_adts_into(elem, order, seen);
+            }
         }
         order.push(def);
     }
@@ -1428,11 +1442,22 @@ impl LlvmBackend {
         }
 
 
-        for (i, text) in item.mir.literals.iter().enumerate() {
-            let escaped = escape_c_string(text);
+        // Each literal is one read-only array, labelled by its content. The name is
+        // the same in every module that holds those bytes, and `linkonce_odr` lets
+        // the link keep one of them, which is what makes a `static` — materialised
+        // in each body that reads it — have one address. Two entries this module
+        // emits identically are written once.
+        let mut written = std::collections::HashSet::new();
+        for literal in &item.mir.literals {
+            let label = literal.label();
+            if !written.insert(label.clone()) {
+                continue;
+            }
+            let bytes: Vec<u8> = literal.emitted().collect();
+            let escaped = escape_c_bytes(&bytes);
             ir.push_str(&format!(
-                "@.str.{i} = private unnamed_addr constant [{} x i8] c\"{escaped}\"\n",
-                text.len() + 1
+                "@{label} = linkonce_odr unnamed_addr constant [{} x i8] c\"{escaped}\"\n",
+                bytes.len()
             ));
         }
         if !item.mir.literals.is_empty() {
@@ -1471,7 +1496,12 @@ impl LlvmBackend {
             block
                 .statements
                 .iter()
-                .any(|s| matches!(s, Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. })))
+                .any(|s| {
+                    matches!(
+                        s,
+                        Statement::Assign(_, Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. })
+                    )
+                })
         });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
@@ -1553,7 +1583,11 @@ impl LlvmBackend {
                         continue;
                     }
                     Statement::MoveVec { .. } => continue,
-                    Statement::Store { .. } | Statement::Drop(_) | Statement::FreeBox(_) | Statement::StoreIndex { .. } => continue,
+                    Statement::Store { .. }
+                    | Statement::Drop(_)
+                    | Statement::Inert(_)
+                    | Statement::FreeBox(_)
+                    | Statement::StoreIndex { .. } => continue,
                 };
                 if matches!(
                     rvalue,
@@ -1824,6 +1858,25 @@ impl LlvmBackend {
             for def in adts.iter().copied() {
                 if !defs.contains(&def) && needs_glue(item, Ty::Adt(def)) {
                     defs.push(def);
+                }
+            }
+            // A list drains its nodes by releasing each element out of the slot it
+            // was popped into, so the element's own glue is this module's even when
+            // the body never names the element: `LinkedList<H>` names `H` only
+            // through the list's argument. The walk is a worklist because the
+            // element can be a list itself.
+            let mut at = 0;
+            while at < defs.len() {
+                let def = defs[at];
+                at += 1;
+                if item.builtin_kind(def) != Some(busty_store::BuiltinKind::LinkedList) {
+                    continue;
+                }
+                let Some(elem) = item.builtin_row(def).and_then(|row| row.args.first().copied()) else { continue };
+                if let Ty::Adt(inner) = elem {
+                    if !defs.contains(&inner) && needs_glue(item, elem) {
+                        defs.push(inner);
+                    }
                 }
             }
             // A vtable's dropper runs the concrete type's glue, so the type a table
@@ -2303,6 +2356,20 @@ impl LlvmBackend {
                         }
                         continue;
                     }
+                    // A slot a move emptied: zeroes are the value that owns
+                    // nothing, so whatever glue walks this place later — the
+                    // parent's at the end of the scope, or the frame's as a panic
+                    // unwinds through it — finds a null buffer, a false tag or a
+                    // null box and releases nothing.
+                    Statement::Inert(place) => {
+                        let root = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                        if item.llvm(root) == "void" {
+                            continue;
+                        }
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
+                        continue;
+                    }
                     // The value's glue, read from the place's address: a box frees
                     // its allocation, and owned fields are released through it.
                     Statement::Drop(place) => {
@@ -2674,6 +2741,12 @@ impl LlvmBackend {
                     Rvalue::ListPop { list: list_place, elem, from_front } => {
                         list::emit_pop(item, list_place, *elem, *from_front, *dest, &mut temps, &mut ir)?;
                     }
+                    // `list.clear()`: the caller's own module empties the list, so
+                    // the element's destructor is a call this body can make.
+                    Rvalue::ListClear { list: list_place, elem } => {
+                        let (address, _) = place_address(item, list_place, &mut temps, &mut ir)?;
+                        list::emit_drain(item, &address, *elem, &mut temps, &mut ir, &mut glues)?;
+                    }
                     Rvalue::BTreeSetInsert { set, elem } => {
                         btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
                     }
@@ -2973,13 +3046,25 @@ impl LlvmBackend {
                     Rvalue::StrLit { index, len } => {
                         let with_data = temps.next();
                         ir.push_str(&format!(
-                            "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr @.str.{index}, 0\n"
+                            "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr {}, 0\n",
+                            literal_label(item, *index)?
                         ));
                         let done = temps.next();
                         ir.push_str(&format!(
                             "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"
                         ));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                    }
+                    // A byte literal's bytes are read-only data, and the value is
+                    // where they start: the pair a `&[u8]` is, or the address
+                    // alone for a thin `&[u8; N]`.
+                    Rvalue::BytesLit { index, len } => {
+                        let label = literal_label(item, *index)?;
+                        if item.llvm(dest_ty) == "ptr" {
+                            ir.push_str(&format!("  store ptr {label}, ptr %l{}\n", dest.0));
+                        } else {
+                            ir.push_str(&format!("  store {{ ptr, i64 }} {{ ptr {label}, i64 {len} }}, ptr %l{}\n", dest.0));
+                        }
                     }
                     Rvalue::SliceDataPtr(value) => {
                         let (data, _, _) = sequence_parts_of_value(item, value, &mut temps, &mut ir)?;
@@ -3360,7 +3445,8 @@ impl LlvmBackend {
                                 let errors = temps.next();
                                 let written = temps.next();
                                 ir.push_str(&format!(
-                                    "  %{message} = getelementptr inbounds i8, ptr @.str.{index}, i64 0\n"
+                                    "  %{message} = getelementptr inbounds i8, ptr {}, i64 0\n",
+                                    literal_label(item, *index)?
                                 ));
                                 ir.push_str(&format!("  %{errors} = load ptr, ptr @stderr\n"));
                                 ir.push_str(&format!(
@@ -3390,7 +3476,7 @@ impl LlvmBackend {
                                     });
                                 }
                                 if let Callee::Println(index) = callee {
-                                    pointer = Some(format!("@.str.{index}"));
+                                    pointer = Some(literal_label(item, *index)?);
                                 }
                                 let pointer = pointer.unwrap_or_default();
                                 let mut all = vec![format!("ptr noundef {pointer}")];
@@ -3797,6 +3883,13 @@ impl LlvmBackend {
                                             "  call void @busty_fmt_write_char_spec(ptr {f}, i32 {value}, ptr {spec})\n"
                                         ));
                                     }
+                                    Intrinsic::WriteCharDebug => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_char_debug(ptr {f}, i32 {value})\n"
+                                        ));
+                                    }
                                     Intrinsic::WriteBoolSpec => {
                                         let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
@@ -4015,7 +4108,10 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_place(place, site, &mut uses);
                     note_operand(value, site, &mut uses);
                 }
-                Statement::Drop(place) | Statement::FreeBox(place) | Statement::ReleaseVec { base: place } => {
+                Statement::Drop(place)
+                | Statement::Inert(place)
+                | Statement::FreeBox(place)
+                | Statement::ReleaseVec { base: place } => {
                     note_place(place, site, &mut uses);
                 }
                 Statement::Clear { base: place, from } | Statement::DropVec { base: place, from } => {
@@ -5480,7 +5576,7 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 
 /// Whether a value of this type owns anything a drop has to release: a box, or a
 /// struct or enum with a `Drop` impl or a field that has one.
-fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
         // An object that owns its value is released through the vtable's own drop
@@ -5536,6 +5632,13 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
                 item.builtin_kind(def),
                 Some(busty_store::BuiltinKind::Arc | busty_store::BuiltinKind::Rc | busty_store::BuiltinKind::Weak)
             ) {
+                return true;
+            }
+            // A `Mutex` owns the cell its value lives in and whatever that value
+            // owns. Its one declared field is the cell's address, which the layout
+            // walk below reads as inert, so without this arm a locked value — its
+            // text, its buffer, the cell itself — leaks whole at every drop.
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
                 return true;
             }
             match item.layout(def) {
@@ -5594,6 +5697,12 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     ) {
         return true;
     }
+    // A `Mutex` frees its cell from the glue itself and the value's glue runs in
+    // it: the pointer field is an address this module has to give back, so the
+    // module declares `free` even when its body never allocates.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+        return true;
+    }
     let Some(layout) = item.layout(def) else { return false };
     for variant in &layout.variants {
         for field in &variant.fields {
@@ -5613,7 +5722,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
 
 /// Run a value's drop glue, given a pointer to it. A type with no glue emits
 /// nothing, so a `Drop` statement is always safe to lower.
-fn emit_drop(
+pub(crate) fn emit_drop(
     item: &CodegenItem<'_>,
     ty: Ty,
     pointer: String,
@@ -6202,7 +6311,7 @@ fn emit_adt_glue(
     // A list's glue frees its nodes, and only its nodes: the three words are the
     // program's own value, and `clear` empties them.
     if item.builtin_kind(def) == Some(busty_store::BuiltinKind::LinkedList) {
-        list::emit_glue(item, def, pointer, ir);
+        list::emit_glue(item, def, pointer, temps, ir, glues)?;
     }
     // A deque's glue gives the ring back. The elements are bytes the ring owns,
     // and the checker admits only elements that own nothing, so the block is the
@@ -6224,6 +6333,38 @@ fn emit_adt_glue(
     if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Arc) {
         let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
         emit_arc_release(item, value_ty, pointer, temps, ir, glues, plan)?;
+        return Ok(());
+    }
+    // A `Mutex` is one pointer to a cell `Mutex::new` allocated and the value it
+    // put in it. The pointer is inert to the field walk below, which is the whole
+    // of the leak: the cell and everything the value owns outlive the program that
+    // dropped it. The value's own glue runs at the cell's address first, then the
+    // cell goes back — the order and the shape a `Box` release already takes, so a
+    // panicking destructor still leaves the cell to the caller.
+    if item.builtin_kind(def) == Some(busty_store::BuiltinKind::Mutex) {
+        let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
+        let block = temps.next();
+        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        // A `String` payload is a buffer and nothing else, so its release is one
+        // `free` of the word the cell starts with — the same arm the counted
+        // handle's release carries, and the same reason: there is no binding to
+        // free it at and the cell itself holds no glue of its own.
+        if matches!(value_ty, Ty::String) {
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{block}\n"));
+            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+        } else if needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
+            emit_drop(item, value_ty, format!("%{block}"), temps, ir, glues)?;
+        }
+        ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+        // The cell's word is emptied once the block is gone, so a second release of
+        // this slot frees a null — the same empty handle a guard-less lock has —
+        // rather than a block somebody else now owns. The address is taken as a
+        // byte cursor: what is cleared is this one word, not the header the value
+        // used to sit in.
+        let cell = temps.next();
+        ir.push_str(&format!("  %{cell} = getelementptr i8, ptr {pointer}, i64 0\n"));
+        ir.push_str(&format!("  store ptr null, ptr %{cell}\n"));
         return Ok(());
     }
     if layout.is_zst() {
@@ -7588,7 +7729,7 @@ fn sequence_parts_of_value(
     match operand {
         Operand::Str(index) => {
             let literal = item.mir.literals.get(*index as usize).ok_or("a string literal with no bytes")?;
-            Ok((format!("@.str.{index}"), literal.len().to_string(), Ty::Str))
+            Ok((literal_label(item, *index)?, literal.bytes.len().to_string(), Ty::Str))
         }
         // The words are the place's, and so is the type the caller checks: the
         // element type a slice's parts also report is not what a `&str` is.
@@ -7840,6 +7981,14 @@ pub(crate) fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty
     }
 }
 
+/// The label a body's literal `index` is emitted under: `@` and a digest of its
+/// bytes, which is what makes two bodies naming the same literal name the same
+/// global.
+pub(crate) fn literal_label(item: &CodegenItem<'_>, index: u32) -> Result<String, String> {
+    let literal = item.mir.literals.get(index as usize).ok_or_else(|| format!("a literal {index}, which is not in the table"))?;
+    Ok(format!("@{}", literal.label()))
+}
+
 /// One operand as an SSA value: a constant, or a load of the local it names.
 pub(crate) fn value_of(
     item: &CodegenItem<'_>,
@@ -7856,7 +8005,7 @@ pub(crate) fn value_of(
         // LLVM takes the pair as an operand as it stands.
         Operand::Str(index) => {
             let text = item.mir.literals.get(*index as usize).ok_or_else(|| format!("a string literal {index}, which is not in the table"))?;
-            Ok((format!("{{ ptr @.str.{index}, i64 {} }}", text.len()), Ty::Str))
+            Ok((format!("{{ ptr {}, i64 {} }}", literal_label(item, *index)?, text.bytes.len()), Ty::Str))
         }
         // A function item is its own address: taking it needs no load and no
         // copy, which is why `let f = helper;` has nothing to move.
@@ -9644,6 +9793,10 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("declare ptr @busty_fmt_char_spec(i32, ptr, ptr)\n");
         out.push_str(FMT_WRITE_CHAR_SPEC);
     }
+    if has(Intrinsic::WriteCharDebug) {
+        out.push_str("declare ptr @busty_fmt_char_debug(i32, ptr)\n");
+        out.push_str(FMT_WRITE_CHAR_DEBUG);
+    }
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
         // One `busty_spec` record for `{:?}` of a string: no width, no precision,
         // a space fill, radix ten and `debug` set, the rest zero. Twelve
@@ -10279,6 +10432,17 @@ entry:
 }
 "#;
 
+const FMT_WRITE_CHAR_DEBUG: &str = r#"define internal void @busty_fmt_write_char_debug(ptr %f, i32 %c) {
+entry:
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_char_debug(i32 %c, ptr %outlen)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
 const FMT_WRITE_BOOL_SPEC: &str = r#"define internal void @busty_fmt_write_bool_spec(ptr %f, i1 %v, ptr %spec) {
 entry:
   %iv = zext i1 %v to i32
@@ -10558,6 +10722,8 @@ tail:
 
 /// One string as an LLVM `c"..."` body: bytes only, so a literal with a quote, a
 /// backslash or a non-ASCII character is escaped instead of ending the constant.
+/// The terminator is part of the body, because a message printed with `%s` reads
+/// to it.
 fn escape_c_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 1);
     for byte in text.as_bytes() {
@@ -10851,7 +11017,7 @@ mod tests {
             locals: vec![Ty::Unit],
             params: 0,
             blocks: Vec::new(),
-            literals: vec!["hello\n".to_owned()],
+            literals: vec![busty_mir::Literal::text("hello\n")],
             unwind: Vec::new(),
         };
         let mut block = BasicBlock::default();
@@ -10870,7 +11036,13 @@ mod tests {
         let mir = hello_mir();
         let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
-        assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
+        // The label is a function of the bytes — `hello\n` and its terminator —
+        // so it is the same name in every module that holds them.
+        let label = busty_mir::Literal::text("hello\n").label();
+        assert!(
+            text.contains(&format!("@{label} = linkonce_odr unnamed_addr constant [7 x i8] c\"hello\\0A\\00\"")),
+            "{text}"
+        );
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
         assert!(text.contains("define i32 @main(i32 noundef %busty_argc_in, ptr noundef %busty_argv_in)"), "{text}");
         assert!(text.contains("ret i32 0"), "{text}");

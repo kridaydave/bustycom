@@ -63,6 +63,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::WriteBoolSpec
         | Intrinsic::WriteFloatSpec
         | Intrinsic::WriteCharSpec
+        | Intrinsic::WriteCharDebug
         | Intrinsic::WritePtr
         | Intrinsic::Exit => &[],
         // The C std runtime's entry points: declared where the caller declares
@@ -230,6 +231,7 @@ pub fn emit(
         | Intrinsic::WriteBoolSpec
         | Intrinsic::WriteFloatSpec
         | Intrinsic::WriteCharSpec
+        | Intrinsic::WriteCharDebug
         | Intrinsic::WritePtr
         | Intrinsic::Exit => Err(format!("{intrinsic:?}, which is a `core::fmt` leaf and not a kernel call")),
         Intrinsic::StrFromUtf8Unchecked => Err(format!("{intrinsic:?}, which MIR lowers to `MakeStr` and never calls")),
@@ -1768,10 +1770,11 @@ fn words(
             let text = item.mir.literals.get(*index as usize).ok_or_else(|| format!("a string literal {index}, which is not in the table"))?;
             let data = temps.next();
             ir.push_str(&format!(
-                "  %{data} = extractvalue {{ ptr, i64 }} {{ ptr @.str.{index}, i64 {} }}, 0\n",
-                text.len()
+                "  %{data} = extractvalue {{ ptr, i64 }} {{ ptr {}, i64 {} }}, 0\n",
+                super::literal_label(item, *index)?,
+                text.bytes.len()
             ));
-            Ok((format!("%{data}"), text.len().to_string()))
+            Ok((format!("%{data}"), text.bytes.len().to_string()))
         }
         Operand::Copy(local) => {
             let pointer = temps.next();

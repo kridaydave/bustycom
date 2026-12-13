@@ -306,6 +306,9 @@ impl Code {
     pub const IMPL_NOT_UNSAFE: Code = Code("E0199");
     /// An `impl` that writes a method its trait does not declare.
     pub const METHOD_NOT_MEMBER: Code = Code("E0407");
+    /// A method whose parameter list is not the trait's, by count: rustc's
+    /// "method `a` has 2 parameters but the declaration in trait `T::a` has 1".
+    pub const METHOD_PARAM_COUNT: Code = Code("E0050");
     /// An `impl` that binds a `type` item its trait does not declare.
     pub const ASSOC_TYPE_NOT_MEMBER: Code = Code("E0437");
     /// An `impl` that defines a `const` item its trait does not declare.
@@ -316,6 +319,10 @@ impl Code {
     pub const IMPLEMENTED_METHOD_TYPE: Code = Code("E0053");
     /// One associated constant declared twice in one `impl` block.
     pub const DUPLICATE_ASSOC_CONST: Code = Code("E0201");
+    /// Two members of one `impl` block sharing a name across item kinds — `type A`
+    /// beside `fn A`, or a `const` beside a `type`. rustc's E0201, the code its
+    /// duplicate-definitions family carries.
+    pub const DUPLICATE_MEMBER: Code = Code("E0201");
     /// A `Self::A` or `T::A` naming an associated type that no trait in the self
     /// type's bounds declares.
     pub const ASSOC_TYPE_NOT_FOUND: Code = Code("E0220");
@@ -380,6 +387,16 @@ impl Code {
     pub const TYPE_ANNOTATIONS_NEEDED: Code = Code("E0282");
     /// A by-value use of something reached through a reference.
     pub const MOVE_OUT_OF_REF: Code = Code("E0507");
+    /// A field moved out of a type that implements `Drop`: rustc refuses it
+    /// because the destructor would run on a value with a hole in it.
+    pub const MOVE_OUT_OF_DROP: Code = Code("E0509");
+    /// A value moved while a borrow of the place that holds it is live: the
+    /// borrow promises the storage stays where it is, and a move empties it.
+    pub const MOVE_WHILE_BORROWED: Code = Code("E0505");
+    /// An element moved out of an array: rustc's `E0508`, "cannot move out of
+    /// type `[T; N]`, a non-copy array" — an array is not indexed into by value,
+    /// so the element is copied by an index read and the array still owns it.
+    pub const MOVE_OUT_OF_ARRAY: Code = Code("E0508");
     /// The left side of an `=` that is not an assignable place.
     pub const NOT_ASSIGNABLE: Code = Code("E0070");
     /// A struct field of reference type with no lifetime parameter.
