@@ -251,6 +251,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/slice_return_without_source`) or a `&mut` one through a `&self` receiver
   (`refusals/slice_mutable_return_from_shared`).
 
+  A `&mut` view that outlives its borrow is the same erasure seen from the other
+  side: `let view = store.as_bytes_mut(); view[0] = 9; store.bytes[0] = 9;` runs here
+  and prints `9 9`, where rustc refuses the second write as `E0506` — and the shape
+  is not the slice's, because `fn b(&mut self) -> &mut i64` over a plain field does
+  the same. Nothing here tracks a live borrow, so a write beside one is not refused;
+  that is the borrow checker's unit, not this one's.
+
 - **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
   alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
   `crates/busty-driver/src/pipeline.rs`), so `alloc::vec`, `alloc::string`,
