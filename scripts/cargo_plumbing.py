@@ -118,9 +118,17 @@ def scenario_dependency(work):
         os.path.join(work, "dep", "Cargo.toml"),
         manifest("dep"),
     )
+    # A module the dependent reaches *through*, and a type written in one and
+    # re-exported at the root: the two shapes a real crate's surface is mostly
+    # made of, and the two a metadata image has to carry by name rather than by
+    # module.
     write(
         os.path.join(work, "dep", "src", "lib.rs"),
         "pub struct Point {\n    pub x: i64,\n    pub y: i64,\n}\n\n"
+        "pub mod geo {\n    pub struct Pair {\n        pub a: i64,\n        pub b: i64,\n    }\n\n"
+        "    pub fn make(a: i64, b: i64) -> Pair {\n        Pair { a, b }\n    }\n\n"
+        "    pub fn span(p: Pair) -> i64 {\n        p.b - p.a\n    }\n}\n\n"
+        "pub use geo::Pair;\n\n"
         "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
         "pub fn origin() -> Point {\n    Point { x: 3, y: 4 }\n}\n\n"
         "pub fn sum(p: Point) -> i64 {\n    p.x + p.y\n}\n\n"
@@ -132,11 +140,16 @@ def scenario_dependency(work):
     )
     write(
         os.path.join(work, "app", "src", "main.rs"),
+        "use dep::Pair;\n\n"
         "fn main() {\n"
         "    println!(\"{}\", dep::add(2, 3));\n"
         "    let p = dep::origin();\n"
         "    println!(\"{}\", dep::sum(p));\n"
         "    println!(\"{}\", dep::greet());\n"
+        "    let q: Pair = dep::geo::make(1, 4);\n"
+        "    println!(\"{}\", dep::geo::span(q));\n"
+        "    let r = Pair { a: 10, b: 20 };\n"
+        "    println!(\"{} {}\", r.a, r.b);\n"
         "}\n",
     )
     return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
@@ -310,7 +323,14 @@ DOC_LIB = (
     "/// A space-separated compile failure.\n"
     "/// ```rust compile_fail\n/// let x: i64 = \"not an integer\";\n/// ```\n\n"
     "/// A space-separated ignore.\n"
-    "/// ```rust ignore\n/// assert!(false);\n/// ```\n"
+    "/// ```rust ignore\n/// assert!(false);\n/// ```\n\n"
+    # rustc permits inner attributes at the start of a function body, so a fence
+    # that opens with one is a fence rustdoc runs. The wrapper this stage wraps it in
+    # is that body, so the attribute has to be taken at block scope; a stage that
+    # cannot parse it reports rustdoc's passing snippet as a failure.
+    "/// An inner attribute at the start of the wrapper's block.\n"
+    "/// ```\n/// #![allow(unused_variables)]\n/// let unread = 1;\n/// ```\n\n"
+
     "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
     "#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n"
     "        assert_eq!(super::add(1, 1), 2);\n    }\n}\n"
@@ -474,7 +494,7 @@ def refuses(stdout, stderr, marker):
     return marker in stdout or marker in stderr
 SCENARIOS = [
     # name, builder, portable (comparable under rustc), expected marker in stdout
-    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n"),
+    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n3\n10 20\n"),
     # Cargo hands a *library* target its dependency's `.rmeta`, not the `.rlib`;
     # only a graph this deep shows whether the link line follows that shape.
     ("transitive", scenario_transitive, True, "12\n"),

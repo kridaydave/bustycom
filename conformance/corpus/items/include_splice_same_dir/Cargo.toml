@@ -1,0 +1,10 @@
+[package]
+name = "include_splice_same_dir"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_splice_same_dir"
+path = "src/main.rs"
+
+[workspace]

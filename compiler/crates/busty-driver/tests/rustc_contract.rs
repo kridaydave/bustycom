@@ -898,6 +898,58 @@ fn include_bytes_carries_a_high_byte_at_the_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `include_bytes!` and `b"…"` as *constant initialisers*: a `&[u8]` static, a
+/// `&[u8; N]` static and a `const`, over a blob whose first byte is a NUL and
+/// whose last is `0xff`. A reference-valued constant is read-only data, not a
+/// slot in the body that read it, so the bytes have to reach the array form; a
+/// C-string table would truncate at the leading NUL and a `String` table could not
+/// hold `0xff` at all. The printed values are what rustc prints for the same file,
+/// and the address line is the one a per-body slot gets wrong: two bodies reading
+/// one static must see one address.
+#[test]
+fn include_bytes_initialises_a_static_and_a_const() {
+    let dir = scratch("include-bytes-rodata");
+    let blob: [u8; 6] = [0x00, 0xff, 0x2a, 0x41, 0x80, 0x7f];
+    std::fs::write(dir.join("icon.bin"), blob).expect("the blob");
+    std::fs::write(
+        dir.join("bi.rs"),
+        "static ICON: &[u8] = include_bytes!(\"icon.bin\");\n\
+         static FIXED: &[u8; 6] = include_bytes!(\"icon.bin\");\n\
+         static MARK: &[u8; 3] = b\"abc\";\n\
+         const HEAD: &[u8] = include_bytes!(\"icon.bin\");\n\
+         \n\
+         fn first() -> usize {\n\
+         \x20   ICON.as_ptr() as usize\n\
+         }\n\
+         \n\
+         fn second() -> usize {\n\
+         \x20   ICON.as_ptr() as usize\n\
+         }\n\
+         \n\
+         fn main() {\n\
+         \x20   println!(\"{} {} {} {}\", ICON.len(), FIXED.len(), HEAD.len(), MARK.len());\n\
+         \x20   println!(\"{} {} {} {} {} {}\", ICON[0], ICON[1], ICON[2], ICON[5], FIXED[4], HEAD[3]);\n\
+         \x20   println!(\"{} {} {}\", MARK[0], MARK[1], MARK[2]);\n\
+         \x20   println!(\"{}\", (first() == second()) as i32);\n\
+         }\n",
+    )
+    .expect("a source file");
+    let out = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "bi", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "bi"])
+        .arg("bi.rs")
+        .output()
+        .expect("bustc runs");
+    assert_eq!(out.status.code(), Some(0), "bustc builds it: {}", String::from_utf8_lossy(&out.stderr));
+    let ran = Command::new(dir.join("bi")).output().expect("the produced binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "6 6 6 3\n0 255 42 127 128 65\n97 98 99\n1\n",
+        "the constant's bytes are exact and its address is one address"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `include_str!` refuses a file that is not valid UTF-8 by name: the bytes
 /// `hello` then `0xff 0xfe`. `conformance/corpus/macros/include_str_non_utf8/` pins
 /// the same refusal through cargo, and a corpus case can only say "both refused" —
@@ -920,5 +972,142 @@ fn include_str_refuses_non_utf8() {
     assert!(text.contains("BUSTY002"), "refused by name (BUSTY002): {text}");
     assert!(text.contains("bad.txt"), "the refusal names the file it read: {text}");
     assert!(text.contains("not valid UTF-8"), "the reason names the encoding: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--emit` kinds this build does not write are refused by name, exit 1, and
+/// write nothing: an artifact a build asked for and did not get is worse than a
+/// build that stops. The four kinds rustc plans and this compiler does not are
+/// each asked for alone and inside a comma-joined set — the set is where a
+/// refusal that named the whole spec instead of the offending kind hid.
+#[test]
+fn emit_kinds_this_build_does_not_produce_are_refused_by_name() {
+    let dir = scratch("emit-kinds");
+    let source = dir.join("e.rs");
+    std::fs::write(&source, "fn main() {\n    println!(\"ok\");\n}\n").expect("a source file");
+    let asked = [
+        ("--emit=asm", "asm"),
+        ("--emit=llvm-ir", "llvm-ir"),
+        ("--emit=llvm-bc", "llvm-bc"),
+        ("--emit=link,llvm-ir", "llvm-ir"),
+        ("--emit=", ""),
+    ];
+    for (index, (flag, kind)) in asked.iter().enumerate() {
+        let out_dir = dir.join(format!("case-{index}"));
+        std::fs::create_dir_all(&out_dir).expect("a per-case scratch directory");
+        let out = Command::new(bustc())
+            .args(["--crate-name", "e", "--edition=2024", "--crate-type", "bin", flag])
+            .args(["--error-format=json", "--out-dir"])
+            .arg(&out_dir)
+            .arg(&source)
+            .output()
+            .expect("bustc runs");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{flag} exits 1: {text}");
+        assert!(text.contains("\"code\":{\"code\":\"BUSTY002\""), "{flag}: refused by code: {text}");
+        let named = if kind.is_empty() {
+            "unknown emit kind: ``".to_owned()
+        } else {
+            format!("`--emit={kind}`")
+        };
+        assert!(text.contains(&named), "{flag} names the kind it cannot produce: {text}");
+        let wrote: Vec<String> = std::fs::read_dir(&out_dir)
+            .expect("the scratch directory reads")
+            .map(|entry| entry.expect("a directory entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(wrote.is_empty(), "{flag} wrote {wrote:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A call's result is unified with the caller's expectation **before** its arguments
+/// are checked, which is rustc's order and the only one that settles a parameter the
+/// arguments cannot name.
+///
+/// Measured on rustc 1.99: `let s: String = id("x".into())` builds, because the
+/// `String` on the left reaches `id`'s `T` and so reaches the argument. Reading the
+/// arguments first checks `"x".into()` against an open variable and refuses it with
+/// E0599 — a refusal of a program rustc builds. The mismatch a *wrong* expectation
+/// makes is still rustc's E0308 at the binding.
+#[test]
+fn a_callers_expectation_settles_the_callee_parameter() {
+    let dir = scratch("into-hint");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build(
+        "identity",
+        "fn id<T>(value: T) -> T {\n    value\n}\n\nfn main() {\n    let text: String = id(\"x\".into());\n    println!(\"[{}]\", text);\n}\n",
+    );
+    assert_eq!(code, Some(0), "rustc builds `id(\"x\".into())` at a `String`: {text}");
+    let ran = Command::new(dir.join("identity")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "[x]\n");
+
+    // The same through a bounded parameter, a struct field, an `Option` payload and a
+    // `Result` payload: one rule, five positions.
+    let (code, text) = build(
+        "positions",
+        "fn wide<T: From<u8>>(value: T) -> T {\n    value\n}\n\nstruct Wrap {\n    value: u16,\n}\n\nfn main() {\n    let n: u16 = wide(1u8.into());\n    let w = Wrap { value: 1u8.into() };\n    let o: Option<u16> = Some(1u8.into());\n    let r: Result<(), String> = Err(\"bad\".into());\n    println!(\"{} {} {} {}\", n, w.value, o.is_some(), r.is_err());\n}\n",
+    );
+    assert_eq!(code, Some(0), "every position settles from its own expectation: {text}");
+    let ran = Command::new(dir.join("positions")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "1 1 true true\n");
+
+    // A wrong expectation is still reported where the program wrote it.
+    let (code, text) = build("mismatch", "fn id<T>(value: T) -> T {\n    value\n}\n\nfn main() {\n    let text: String = id(1u8);\n    println!(\"{}\", text);\n}\n");
+    assert_eq!(code, Some(1), "a `u8` where a `String` is expected is refused: {text}");
+    assert!(text.contains("E0308"), "with rustc's code: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A function body may open with inner attributes. rustc takes them at the start of
+/// a body (and of a statement-position block) and refuses one anywhere else, so the
+/// attribute is read there and reported — not silently dropped, and not a parse
+/// failure: a doc fence that opens with `#![allow(unused_variables)]` is a fence
+/// rustdoc runs, and the wrapper it runs in is exactly this body.
+#[test]
+fn a_body_inner_attribute_builds_and_any_other_place_is_still_refused() {
+    let dir = scratch("block-attr");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (code, text) = build("body_attr", "fn main() {\n    #![allow(unused_variables)]\n    let unread = 1;\n    println!(\"{}\", unread);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this: {text}");
+    assert!(
+        text.contains("the `#![allow]` in a block is accepted and not emitted"),
+        "the attribute is reported rather than dropped: {text}"
+    );
+
+    // Not at the start of a body: rustc's "an inner attribute is not permitted in
+    // this context", which this build leaves to the parser.
+    let (code, text) = build("late_attr", "fn main() {\n    let x = 1;\n    #![allow(unused_variables)]\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(1), "a misplaced attribute is refused: {text}");
+
+    // An attribute that decides what the code means is refused by name: at block
+    // scope rustc's `#![cfg(..)]` removes the enclosing item, and a build that
+    // accepted it would compile a function the program does not have.
+    let (code, text) = build("cfg_attr", "fn main() {\n    #![cfg(feature = \"x\")]\n    println!(\"hi\");\n}\n");
+    assert_eq!(code, Some(1), "a meaning-deciding attribute is refused: {text}");
+    assert!(text.contains("the `#![cfg]` in a block is not implemented"), "{text}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

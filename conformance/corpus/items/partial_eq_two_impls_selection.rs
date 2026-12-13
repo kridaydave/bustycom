@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "true\nfalse\ntrue\n"
+// stdout = "true\nfalse\ntrue\nfalse\ntrue\n"
 // exit = 0
 //
 // One type, two `PartialEq` impls: the derived `PartialEq<Self>` and the argued
@@ -13,6 +13,11 @@
 // `Mask`'s byte out of a zero-sized `&Flag`: a program that ran and segfaulted
 // rather than refusing. And an argued impl beside a derived one is not a coherence
 // conflict, so the pair must compile at all.
+//
+// The last two lines are the shape that answered a wrong `bool` while the prelude's
+// operator traits were given an `Rhs` parameter: an inequality and then an equality
+// over the same two operands, in format arguments, must print the answers a bound
+// comparison prints.
 // ---
 #[derive(Copy, Clone, PartialEq)]
 struct Flag;
@@ -32,5 +37,7 @@ fn main() {
     let f = Flag;
     println!("{}", f == Flag);
     println!("{}", f == Mask { bits: 2 });
+    println!("{}", f == Mask { bits: 1 });
+    println!("{}", f != Mask { bits: 1 });
     println!("{}", f == Mask { bits: 1 });
 }

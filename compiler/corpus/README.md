@@ -241,9 +241,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   on it, so `struct Holder { node: &N }` — rustc's `E0106` — compiles here too, and
   the field is a pointer this build stores and reads. Mutability is not a lifetime
   and is not erased: `&` and `&mut` stay different types, so a write through a `&`
-  is `E0594` here as it is in rustc, and a function that returns a reference is still
-  refused by name (`refusals/ref_return.rs`) because the referent it would hand back
-  may be a local.
+  is `E0594` here as it is in rustc, and a function that returns a reference is
+  accepted only when a `&` parameter or the receiver can supply it — `Deref`'s
+  `fn deref(&self) -> &Target`, `fn id<T>(x: &T) -> &T`, and the slice form of the
+  same rule, `fn as_bytes(&self) -> &[u8]`, which is one pair where a `&str` is
+  (`items/slice_return_views`). A slice return whose source is a local is refused by
+  name at the body's tail (`refusals/slice_view_of_local`,
+  `refusals/slice_view_of_temporary`), and so is one with no source at all
+  (`refusals/slice_return_without_source`) or a `&mut` one through a `&self` receiver
+  (`refusals/slice_mutable_return_from_shared`).
+
+  A `&mut` view that outlives its borrow is the same erasure seen from the other
+  side: `let view = store.as_bytes_mut(); view[0] = 9; store.bytes[0] = 9;` runs here
+  and prints `9 9`, where rustc refuses the second write as `E0506` — and the shape
+  is not the slice's, because `fn b(&mut self) -> &mut i64` over a plain field does
+  the same. Nothing here tracks a live borrow, so a write beside one is not refused;
+  that is the borrow checker's unit, not this one's.
 
 - **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
   alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
@@ -844,11 +857,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
   belongs one element per line. Within the bound codegen's cost does not grow with
   the length: the array is filled element by element into its stack slot, a repeat in
-  a loop. A `&[T]` is a field only where a reference is not: a slice field is
-  still refused by name (`E0106`), because a slice is a fat pointer this build has
-  no storage for — the lifetime a field would also need is erased (`p53_lifetimes`),
-  the length is what this layer does not keep. A slice as a *return* type is refused
-  with the other reference returns.
+  a loop. A `&[T]` is a field the same way a `&str` is: the two words `{ptr, i64}`
+  are `size_of`'s 16 for a slice already, the length is the second word a place
+  reads, and the lifetime is erased with every other one (`p53_lifetimes`), so
+  `struct S<'a> { r: &'a [u8] }` stores and reads its slice like any other field —
+  `memchr`'s `enum Imp<'a> { Borrowed(&'a [u8]) }` is the shape, and
+  `conformance/corpus/slice/field_slice.rs` pins the length surviving a store into
+  a struct, an enum and an array, a write through a `&mut [u8]` field, and a
+  subslice read back out. A slice as a *return* type is still refused with the
+  other reference returns.
 - **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
   struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
   `E0594` here. A scalar element has no `&T` type in this build, so its binding is
@@ -1086,7 +1103,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   under `BUSTY002` rather than resolved wrongly: importing an enum variant by name
   (`use E::V`), `pub(in path)`, `#[path]` on a `mod`
   (which moves the file the module is read from), an item of `core`/`std` the floor
-  has not built yet (`use core::mem::MaybeUninit;`, refused with the full path), an
+  has not built yet (`use core::mem::MaybeUninit;`, refused with the full path — and
+  when the floor refuses a name whose *cause* this build can state, the sentence
+  carries that clause, as `core::borrow::Borrow` does at its import and at an `impl`
+  header: `NOT_BUILT_REASONS` in `busty-resolve` is a `(path, why)` table that can
+  only add to a refusal the floor already makes, and each row is pinned by a case
+  whose `phrase` is the clause), an
   attribute this build cannot honour (`#[no_mangle]`, `#[repr(packed)]`,
   `#[global_allocator]`, and every name nobody classified), and a macro path that
   starts with `::` (`::println!("x")`, which rustc answers with `E0433` because it

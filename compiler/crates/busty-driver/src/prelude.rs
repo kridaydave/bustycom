@@ -521,6 +521,36 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        pub struct RwLock<T> {
+            value: T,
+        }
+
+        impl<T> RwLock<T> {
+            pub fn new(value: T) -> Self {
+                RwLock { value }
+            }
+
+            pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
+                __busty_rwlock_not_built()
+            }
+
+            pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
+                __busty_rwlock_not_built()
+            }
+        }
+
+        pub struct RwLockReadGuard<T> {
+            p: __ptr<T>,
+        }
+
+        pub struct RwLockWriteGuard<T> {
+            p: __ptr<T>,
+        }
+
+        fn __busty_rwlock_not_built<T>() -> T {
+            loop {}
+        }
+
         pub struct OnceLock<T> {
             p: __ptr<T>,
             ready: bool,
@@ -940,9 +970,15 @@ pub mod std {
         /// answer is an `Option<T>` and an `Option` of a type parameter is not a
         /// type this build can name in a declaration.
         ///
-        /// `insert`, `append` and `split_off` refuse by name: they answer with a
-        /// value this build cannot match rustc on, and a refusal says so where an
-        /// invented answer would not. The rest of rustc's surface is absent and
+        /// An element's destructor runs: a node owns its value, so `clear` and the
+        /// end of a binding both drain the list through a pop per node and release
+        /// the value out of it — a `String`, a `Box`, a struct holding either, and a
+        /// struct with its own `impl Drop` are one path, because whether a value
+        /// needs releasing is the emitter's question and not a list of types here.
+        ///
+        /// `insert`, `append` and `split_off` refuse by name — each names its own
+        /// method — rather than answering with a value this build cannot match rustc
+        /// on. The rest of rustc's surface is absent and
         /// named here so the absence is a decision rather than an oversight:
         /// `front`, `back`, `front_mut`, `back_mut` (`this build cannot spell a
         /// return type that borrows a type parameter` — the wall `Rc::get_mut`
@@ -985,15 +1021,15 @@ pub mod std {
             }
 
             pub fn insert(&mut self, index: usize, value: T) {
-                __busty_list_not_built()
+                __busty_list_insert_not_built()
             }
 
             pub fn append(&mut self, other: &mut LinkedList<T>) {
-                __busty_list_not_built()
+                __busty_list_append_not_built()
             }
 
             pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
-                __busty_list_not_built()
+                __busty_list_split_off_not_built()
             }
 
         }
@@ -1014,7 +1050,15 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_list_not_built<T>() -> T {
+        fn __busty_list_insert_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_list_append_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_list_split_off_not_built<T>() -> T {
             loop {}
         }
 
@@ -1081,6 +1125,9 @@ pub mod std {
         /// reaches it. The trait is declared once, in `alloc::borrow`, so
         /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
         pub use crate::__busty_alloc_crate::borrow::ToOwned;
+        /// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
+        /// `ToOwned` above has: declared in `alloc::borrow`, reached here.
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
     /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
@@ -1661,14 +1708,6 @@ pub mod std {
             pub fn to_str(&self) -> Option<&str> {
                 Some(self.s.as_str())
             }
-
-            /// The OS string these bytes spell. Not rustc's API: it is how
-            /// `std::path` hands a segment across, because a field is private to
-            /// the module that declares it and rustc's path code lives in the same
-            /// crate as its `OsString`.
-            pub fn from_string(value: String) -> OsString {
-                OsString { s: value }
-            }
         }
 
         impl OsStr {
@@ -1833,9 +1872,11 @@ pub mod std {
         /// a loop constructing them proves rather than asserts.
         ///
         /// Two surfaces are the checker's rather than this text's: `as_bytes`
-        /// and `to_bytes` answer `&[u8]`, and a slice return is refused at
-        /// registration (`busty_typeck`'s `check_method_call` reads the two off
-        /// the field place, as it already does `OsStr::as_encoded_bytes`). The
+        /// and `to_bytes` answer `&[u8]` and are read by `busty_typeck`'s
+        /// `check_method_call` off the field place, as it already does
+        /// `OsStr::as_encoded_bytes` — the return type is a signature this front
+        /// end accepts now, but the body is not: no signature here views a
+        /// `Vec<u8>` field as a slice. The
         /// methods below that need a type this build cannot hand out — a `&CStr`,
         /// a `CString` rebuilt from a raw pointer — are declared and refused by
         /// name at the call site. `into_boxed_c_str` cannot be declared at all:
@@ -2011,11 +2052,19 @@ pub mod std {
         ///
         /// **The divergence, the same one `std::ffi` carries.** rustc's `Path` is
         /// unsized and `&Path` borrows someone else's bytes; here `Path` is a
-        /// sized value holding its own, so `Path::new` copies and `parent` /
-        /// `file_name` / `extension` answer values instead of borrows. Every
-        /// answer below is rustc's for a UTF-8 path — the corpus compares the two
-        /// compilers' output on a table of edge cases — and what changes is
-        /// ownership, not text.
+        /// sized value holding its own, so `Path::new` copies and `parent` answers
+        /// a value instead of a borrow. Every answer below is rustc's for a UTF-8
+        /// path — the corpus compares the two compilers' output on a table of edge
+        /// cases — and what changes is ownership, not text.
+        ///
+        /// `file_name`, `extension` and `file_stem` are rustc's *borrows*:
+        /// `Option<&str>` here, a view into this path's own text, answering
+        /// `Option<&OsStr>` there. A name borrowed from the receiver is what lets
+        /// `path.file_name().and_then(|s| s.to_str())` hand a `&str` back to the
+        /// caller; the copy this build answered with was a value the statement
+        /// dropped, so the view read a released block. `&str` is this build's
+        /// spelling of a borrowed OS name, the same divergence `DirEntry::file_name`
+        /// already carries.
         pub struct Path {
             s: String,
         }
@@ -2044,22 +2093,48 @@ pub mod std {
                 }
             }
 
-            pub fn file_name(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// rustc's `Option<&OsStr>`, borrowed from this path: the text of the
+            /// last component, or nothing for `..`, `.` and `/`, whose last
+            /// component is not a file name.
+            pub fn file_name(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => Some(OsString::from_string(segment(self.s.as_str(), part.start, part.end))),
+                        true => Some(text_between(text, part.start, part.end)),
                         false => None,
                     },
                     None => None,
                 }
             }
 
-            pub fn extension(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// rustc's `Option<&OsStr>`, borrowed: the text after the last `.` of
+            /// the file name, nothing when there is no `.` or the only one is the
+            /// name's first byte (`.hidden`), and nothing when the name is empty
+            /// after the dot (`a.`) — which answers `Some("")`, as rustc does.
+            pub fn extension(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => match dot_in(self.s.as_str(), part.start, part.end) {
-                            Some(dot) => Some(OsString::from_string(segment(self.s.as_str(), dot + 1, part.end))),
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, dot + 1, part.end)),
                             None => None,
+                        },
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            /// rustc's `Option<&OsStr>`, borrowed: the file name without its
+            /// extension, and the whole name when `extension` answers nothing —
+            /// `.hidden` is its own stem.
+            pub fn file_stem(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
+                    Some(part) => match part.kind == 0 {
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, part.start, dot)),
+                            None => Some(text_between(text, part.start, part.end)),
                         },
                         false => None,
                     },
@@ -2116,22 +2191,41 @@ pub mod std {
                 }
             }
 
-            pub fn file_name(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// See [`Path::file_name`]: the same view, borrowed from this buffer.
+            pub fn file_name(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => Some(OsString::from_string(segment(self.s.as_str(), part.start, part.end))),
+                        true => Some(text_between(text, part.start, part.end)),
                         false => None,
                     },
                     None => None,
                 }
             }
 
-            pub fn extension(&self) -> Option<OsString> {
-                match last_component(self.s.as_str()) {
+            /// See [`Path::extension`]: the same view, borrowed from this buffer.
+            pub fn extension(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
                     Some(part) => match part.kind == 0 {
-                        true => match dot_in(self.s.as_str(), part.start, part.end) {
-                            Some(dot) => Some(OsString::from_string(segment(self.s.as_str(), dot + 1, part.end))),
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, dot + 1, part.end)),
                             None => None,
+                        },
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            /// See [`Path::file_stem`]: the same view, borrowed from this buffer.
+            pub fn file_stem(&self) -> Option<&str> {
+                let text = self.s.as_str();
+                match last_component(text) {
+                    Some(part) => match part.kind == 0 {
+                        true => match dot_in(text, part.start, part.end) {
+                            Some(dot) => Some(text_between(text, part.start, dot)),
+                            None => Some(text_between(text, part.start, part.end)),
                         },
                         false => None,
                     },
@@ -2246,6 +2340,18 @@ pub mod std {
             match crate::std::str::from_utf8(&bytes[start..end]) {
                 Ok(view) => String::from(view),
                 Err(_) => String::new(),
+            }
+        }
+
+        /// The text `text[start..end]` itself, borrowed from `text`: the view
+        /// `Path::file_name` and its two siblings answer. `from_utf8` hands back
+        /// the slice's own pointer and length, so this points into `text`'s buffer
+        /// and copies nothing — which is what makes the answer outlive the call.
+        fn text_between(text: &str, start: usize, end: usize) -> &str {
+            let bytes = text.as_bytes();
+            match crate::std::str::from_utf8(&bytes[start..end]) {
+                Ok(view) => view,
+                Err(_) => "",
             }
         }
 
@@ -2389,6 +2495,43 @@ pub mod std {
 
         fn __busty_path_is_file(path: &str) -> bool {
             loop {}
+        }
+    }
+
+"#),
+    // os
+    ("os", r#"    /// `std::os`: the platform's own surface.
+    ///
+    /// What is here is `unix`'s `OsStrExt`, and it is the one method a slice
+    /// return has a source for: `fn as_bytes(&self) -> &[u8]` views the receiver,
+    /// which is the shape registration accepts and the body's tail proves — the
+    /// `OsStr` this build carries is a `String`, and `as_encoded_bytes` is
+    /// already the byte view of it (`clap_lex` writes its own `OsStrExt` over the
+    /// same view). `OsStringExt`, `std::os::windows` and the raw-handle surfaces
+    /// are absent: each needs a type this build does not have.
+    pub mod os {
+        pub mod unix {
+            pub mod ffi {
+                use crate::std::ffi::OsStr;
+
+                /// `std::os::unix::ffi::OsStrExt`: an `OsStr` read as the bytes it
+                /// is. rustc's parameter is `&self` and its answer a `&[u8]`; both
+                /// are the shapes this build now registers, so the declaration is
+                /// source rather than a plate of the checker's by-name rules.
+                pub trait OsStrExt {
+                    fn as_bytes(&self) -> &[u8];
+                }
+
+                impl OsStrExt for OsStr {
+                    fn as_bytes(&self) -> &[u8] {
+                        self.as_encoded_bytes()
+                    }
+                }
+            }
+
+            /// rustc re-exports the trait one module up, and a crate writes
+            /// either path.
+            pub use crate::std::os::unix::ffi::OsStrExt;
         }
     }
 
@@ -2786,9 +2929,9 @@ pub mod time {
 
 ];
 
-/// Every module a crate may reach without needing: the nine `std` modules this
+/// Every module a crate may reach without needing: the ten `std` modules this
 /// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 11] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time", "rc"];
+pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -2935,6 +3078,35 @@ fn names_module(body: &str, module: &str) -> bool {
         let after = &body[at + module.len()..];
         before.ends_with("::") && after.starts_with("::")
     })
+}
+
+/// Which of the `alloc` crate's re-exported modules this crate names something from.
+///
+/// `alloc::sync`, `alloc::collections` and `alloc::ffi` are each a `pub use` of the
+/// `std` module's own items and nothing else, so each re-export and the `std`
+/// fragment it names have to be spliced together or neither: a `pub use` of a module
+/// the demand rule elided is an import no program wrote, and resolution refuses it.
+/// The names scanned are the ones those re-exports list, which are also the names the
+/// `std` fragments are kept by — a crate that writes `use alloc::sync::Arc;` names
+/// `Arc`, and `Arc` is what keeps `std::sync`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AllocModules {
+    pub sync: bool,
+    pub collections: bool,
+    pub ffi: bool,
+}
+
+pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    let any = |names: &[&str]| names.iter().any(|name| words.contains(name));
+    AllocModules {
+        sync: any(&["Arc"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque"]),
+        ffi: any(&["CString"]),
+    }
 }
 
 /// Whether the crate reaches `Rc` or `Weak` by any spelling. One scan answers for
@@ -3163,8 +3335,8 @@ pub fn classify(
     let os_str = item(ffi_mod, "OsStr", true);
     let cstring = item(ffi_mod, "CString", true);
     // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
-    // it as a slice of `c_char` behind a reference, and a slice field is `E0106` in
-    // this build, so the declaration cannot say it and the driver says it instead:
+    // it as a slice of `c_char` behind a reference, which is a body this build has
+    // no declaration for, so the driver says it instead:
     // a reference to it is then the wide pointer rustc's is.
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
@@ -3202,6 +3374,25 @@ pub fn classify(
         ] {
             if let Some(def) = res.method(ref_cell, name).map(|method| method.def) {
                 not_built.push((def, "RefCell", name, why));
+            }
+        }
+    }
+    // `RwLock`'s two sides. The type is here so that an import of the name resolves
+    // — `serde_core`'s facade names it beside `Mutex` and never locks — and the two
+    // calls that would take the lock are refused with the method's own name. What is
+    // missing is not the atomic: this build emits `seq_cst` loads, stores and
+    // `atomicrmw` for the eight-byte widths. What is missing is anything to contend
+    // with (`std::thread` is a floor module with no items, and a foreign item is not
+    // an item this front end names) and anything to wait on (no futex), so a guard
+    // from either call would be a borrow taken while taking nothing.
+    let rwlock = spliced("sync").ok().flatten().map(|sync| item(Some(sync), "RwLock", true)).unwrap_or(0);
+    if rwlock != 0 {
+        for (name, why) in [
+            ("read", "a reader's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
+            ("write", "a writer's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
+        ] {
+            if let Some(def) = res.method(rwlock, name).map(|method| method.def) {
+                not_built.push((def, "RwLock", name, why));
             }
         }
     }
@@ -3412,8 +3603,8 @@ pub fn classify(
     };
     store.bytes_view = bytes_view;
     // `core::ffi::CStr` is the one type in this build whose body has no size.
-    // rustc spells it as a slice of `c_char` behind a reference and a slice field
-    // is `E0106` here, so the declaration cannot say it and the driver says it:
+    // rustc spells it as a slice of `c_char` behind a reference, which is a body
+    // this build has no declaration for, so the driver says it:
     // a reference to it is then the wide pointer rustc's is, and its own size
     // queries are refused rather than answered.
     if let Some(layout) = res.layouts.get_mut(cstr) {
