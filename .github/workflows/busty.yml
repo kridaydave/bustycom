@@ -4,9 +4,12 @@ on:
   push:
     branches: [master]
   pull_request:
-    # `labeled` and `unlabeled` are the point: the memory job reads the `heavy`
-    # label, and without these types a label added to an already-pushed head
-    # started no run at all — the full ladder was reachable by dispatch only.
+    # `labeled` and `unlabeled` are the point: `heavy` is the one label that buys a
+    # runner's worth of measurement, and without these types a label added to an
+    # already-pushed head started no run at all. It means one thing, in both places
+    # that read it: the whole memory ladder (`TIERS`, below) and a deeper bar sweep
+    # (`HEAD_TIERS`, `PORTABLE_RUNGS`, `REPS`, `WARMUP`). A label that reached only
+    # one of them would buy a full ladder the sweep did not measure, or the reverse.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
     # The merge queue's event: a queued entry is checked on a synthesized
@@ -390,7 +393,22 @@ jobs:
           workspaces: compiler -> target
           ir-assembler: false
           cache-targets: false
+      - name: Note whether this runner already carries LLVM 23
+        id: llvm
+        shell: bash
+        run: |
+          # The image ships LLVM 18 today, so this installs every run. It is asked
+          # rather than assumed because the one day the image carries 23, this lane
+          # should install nothing and touch no network at all.
+          have="$(llvm-config --version 2>/dev/null || true)"
+          echo "before this job: llvm-config --version = ${have:-none}"
+          case "$have" in
+            23.*) echo "present=yes" >> "$GITHUB_OUTPUT" ;;
+            *) echo "present=no" >> "$GITHUB_OUTPUT" ;;
+          esac
+
       - name: Install LLVM 23 development headers
+        if: steps.llvm.outputs.present != 'yes'
         # `llvm-sys 231` builds only against LLVM 23 and the hosted image ships
         # LLVM 18, so this installs the release from LLVM's own apt repository.
         # `llvm-toolchain-noble-23` is the 23.x release branch for `noble` and
@@ -478,9 +496,62 @@ jobs:
           fi
           echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev
+          # `apt-get update` with no scope reads every source the image carries, and an
+          # unrelated third-party repository is enough to take this whole lane down:
+          # `packages.microsoft.com/ubuntu/24.04/prod` answered 403 and killed
+          # `in-process (helper)` on #473 before a line of this repository was read. So
+          # the update reads the LLVM list and the distribution's own lists — the
+          # packages `llvm-23-dev` depends on live there — and nothing else the image
+          # carries.
+          #
+          # A directory of copies, not one concatenated file: this image's distro lists
+          # are deb822 (`ubuntu.sources`) and LLVM's is one-line, and apt reads the
+          # format off the file it is parsing. Concatenating them makes apt refuse the
+          # list outright — `E: Type 'Types:' is not known on line 1` — which the retry
+          # loop below then reported as three attempts in which the mirror never
+          # answered. That was this step's own first head, so each file keeps its name
+          # and its format.
+          scope="$RUNNER_TEMP/apt-scope"
+          rm -rf "$scope"
+          mkdir -p "$scope"
+          for f in /etc/apt/sources.list.d/llvm-23.list /etc/apt/sources.list \
+                   /etc/apt/sources.list.d/*ubuntu*; do
+            if [ -f "$f" ]; then cp "$f" "$scope/$(basename "$f")"; fi
+          done
+          empty="$RUNNER_TEMP/apt-scope-empty.list"
+          : > "$empty"
+          echo "apt scope: $(cd "$scope" && ls | tr '\n' ' ')— llvm-23 plus this distribution's, and nothing else the image carries"
+          scoped() {
+            sudo apt-get "$@" -o Dir::Etc::sourcelist="$empty" -o Dir::Etc::sourceparts="$scope" \
+              -o Acquire::Retries=3
+          }
+          # Three attempts each, because the mirror is a third party: the failover is
+          # about the network, and the message when it is exhausted says so by name so
+          # nobody reads a mirror outage as a defect in the change being gated.
+          attempts=3
+          attempt=1
+          while [ "$attempt" -le "$attempts" ]; do
+            echo "attempt $attempt/$attempts: apt-get update, scoped"
+            scoped update -q && break
+            attempt=$((attempt + 1))
+            sleep $((attempt * 5))
+          done
+          if [ "$attempt" -gt "$attempts" ]; then
+            echo "::error::apt-get update over the scoped lists (llvm-23 plus this distribution's) failed after $attempts attempts; the errors above say what answered. If they name apt.llvm.org, this is the MIRROR, not your change: nothing in the repository can make a third party answer, and a re-run is the fix."
+            exit 1
+          fi
+          attempt=1
+          while [ "$attempt" -le "$attempts" ]; do
+            echo "attempt $attempt/$attempts: apt-get install llvm-23-dev"
+            scoped install -y --no-install-recommends \
+              llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev && break
+            attempt=$((attempt + 1))
+            sleep $((attempt * 5))
+          done
+          if [ "$attempt" -gt "$attempts" ]; then
+            echo "::error::llvm-23-dev could not be installed from https://apt.llvm.org/noble/ after $attempts attempts. This is the MIRROR, not your change; the update log above says what it answered."
+            exit 1
+          fi
           # `llvm-sys 231` looks for `llvm-config` on `PATH`, and the package
           # installs `llvm-config-23`, so the 23 binary is what the name resolves to.
           sudo ln -sfn /usr/lib/llvm-23/bin/llvm-config /usr/local/bin/llvm-config
@@ -1272,10 +1343,11 @@ jobs:
       # permissions replaces the whole set rather than adding to it.
       actions: read
     env:
-      # A pull request measures `tier:10k` and nothing above it; the nightly
-      # schedule and a dispatch climb every rung. The bar is judged on
-      # `bin:hello`, the portable rungs, `tier:10k` and `bin:workload`, so no
-      # merge is blocked by a rung a branch did not climb.
+      # A pull request measures `tier:10k` and nothing above it unless it carries
+      # `heavy`, which asks for the whole ladder; the nightly schedule and a
+      # dispatch climb every rung. The bar is judged on `bin:hello`, the portable
+      # rungs, `tier:10k` and `bin:workload`, so no merge is blocked by a rung a
+      # branch did not climb.
       #
       # A push measures nothing here: this job does not run on one (see `if`), so
       # master's row comes from the nightly schedule, which holds a concurrency
@@ -1290,8 +1362,10 @@ jobs:
       # A merge-queue entry is the third case, and it takes the pull request's
       # ladder: `memory` is a required check, so the queue cannot be served without
       # it, and an empty `TIERS` here would put the 11-30 minute nightly climb in
-      # front of every batch instead of the two rungs a merge is judged on.
-      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '10k' || '') }}
+      # front of every batch instead of the two rungs a merge is judged on. A queue
+      # entry carries no labels either, so `heavy` cannot apply to it -- the label
+      # names a person's decision about one pull request, not a batch's.
+      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy'))) && '10k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
@@ -2203,3 +2277,79 @@ jobs:
             echo ""
             echo "This push measured no ratio. Master's row comes from the nightly ladder; the last completed one measured $row."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  refuse-freshness:
+    # A `refuse` row is a claim about the build that is on master *now*: "this
+    # surface is not implemented, and the sentence both arms emit is what a build
+    # system reads". A train this fast can falsify that claim between writing the
+    # row and merging it, and the gate only notices once the landing has already
+    # turned master red. Twice today:
+    #
+    #   #456 added `corpus/crate/std_ffi_cstring.rs` as a `BUSTY002` refusal while
+    #   #459 landed the `CString` model (1d59e04c against 5a81886c);
+    #
+    #   #422 added `corpus/fmt/char_width_refused.rs` as a `BUSTY002` refusal while
+    #   #418 landed the character leaf's own width (20a0de8c against 5ecf12ae).
+    #
+    # Both rows were already false on the merge ref they were about to land onto.
+    # So: the rows this head adds or changes, run with **master's own binary** — the
+    # pull request's binary cannot see a concurrent landing, which is the whole
+    # point — and red here, on the pull request, instead of red on the tree later.
+    #
+    # This is a *pull-request-time* check and nothing more. It selects at most the
+    # handful of rows a head touches, it does not run the corpus, and it does not
+    # touch the floor or the scoreboard: `scripts/conformance.py --gate` is still
+    # the gate, and a row nobody declared is still the gate's business.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    # The build is the only slow part and it only happens when a `refuse` row is in
+    # the diff. Generous, because a cold compiler build on a shared runner is not a
+    # measurement and must not be a flake.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Which `refuse` rows does this head add or change
+        id: rows
+        run: |
+          set -o pipefail
+          git fetch -q origin master
+          base=$(git merge-base HEAD origin/master)
+          rows=$(git diff --name-only --diff-filter=d "$base"...HEAD -- conformance/corpus \
+                 | while read -r f; do
+                     [ -n "$f" ] && [ -f "$f" ] || continue
+                     if awk '/^\/\/ ---/ { exit } /^\/\/ kind = "refuse"$/ { found = 1 } END { exit !found }' "$f"; then
+                       echo "$f"
+                     fi
+                   done | paste -sd, -)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "rows=$rows" >> "$GITHUB_OUTPUT"
+          if [ -z "$rows" ]; then
+            echo "::notice::refuse freshness: this head adds or changes no \`refuse\` row, so there is no claim about master's build to check."
+          else
+            echo "::notice::refuse freshness: checking $rows against master's own compiler (base ${base:0:8})."
+          fi
+
+      - name: Build master's own compiler
+        if: steps.rows.outputs.rows != ''
+        # Built from a worktree of `origin/master` into this checkout's target
+        # directory, so the answer is about the tree that is on master and not about
+        # the branch that is asking.
+        run: |
+          git worktree add ../master-tree origin/master
+          (
+            cd ../master-tree/compiler
+            CARGO_TARGET_DIR="$GITHUB_WORKSPACE/compiler/target" \
+              cargo build --release -p busty-driver --bin bustc
+          )
+
+      - name: Fail if master already builds a refusal this head declares
+        if: steps.rows.outputs.rows != ''
+        run: |
+          set -o pipefail
+          ./scripts/refuse_freshness.py \
+            --master-bustc "$GITHUB_WORKSPACE/compiler/target/release/bustc" \
+            --base "${{ steps.rows.outputs.base }}" --text 2>&1 | tee refuse-freshness.txt
+          cat refuse-freshness.txt >> "$GITHUB_STEP_SUMMARY"

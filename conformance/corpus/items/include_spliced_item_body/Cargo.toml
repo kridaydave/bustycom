@@ -1,0 +1,10 @@
+[package]
+name = "include_spliced_item_body"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_spliced_item_body"
+path = "src/main.rs"
+
+[workspace]
