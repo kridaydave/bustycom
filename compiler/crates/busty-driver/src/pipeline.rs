@@ -1096,6 +1096,16 @@ pub mod core {
             pub value: T,
         }
 
+        /// rustc's `Saturating<T>` is a tuple struct over its integer: a crate
+        /// constructs it as `Saturating(v)` and reads the value back through `.0`,
+        /// which is the whole surface `serde_core` reaches (`impl<T: Serialize>
+        /// Serialize for Saturating<T>` reads `self.0`). The arithmetic that
+        /// saturates — `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Not`, the bitwise ops —
+        /// is **not** declared: a crate that writes `a + b` meets the ordinary
+        /// `E0277 no implementation for Saturating<u8>: Add` rather than a
+        /// wrapping add that quietly answers the wrong number.
+        pub struct Saturating<T>(pub T);
+
         #[derive(Copy, Clone)]
         pub struct NonZeroU64 {
             value: u64,
@@ -5234,6 +5244,10 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             // Nor for an associated type or a parameter: a declaration that names
             // one in an option is a template, and templates are not spelled here.
             ElemTy::Assoc(_) | ElemTy::Param(_) => None,
+            // A container element is its row in the store's table, which this
+            // writer does not hold: a signature that names one is kept out of the
+            // image rather than written down wrong.
+            ElemTy::Vec(_) => None,
         }
     };
     match ty {

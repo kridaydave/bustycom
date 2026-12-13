@@ -1579,7 +1579,7 @@ pub mod std {
     /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
     /// are one type rather than two that happen to share a shape.
     pub mod num {
-        pub use crate::core::num::{NonZeroU64, NonZeroUsize, Wrapping};
+        pub use crate::core::num::{NonZeroU64, NonZeroUsize, Saturating, Wrapping};
     }
 
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
