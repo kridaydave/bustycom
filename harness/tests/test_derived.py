@@ -921,22 +921,29 @@ class WriterWorkflowTest(unittest.TestCase):
         os.makedirs(os.path.join(tree, "scripts"), exist_ok=True)
         stub = os.path.join(tree, "scripts", "derive_publish.py")
         with open(stub, "w", encoding="utf-8") as f:
+            # The help is 200 KB with the flag on its first line: a `grep -q` reading that
+            # pipeline exits at the match and leaves the producer in a dead pipe, which is
+            # the shape that reads as "no flag" under `bash -e -o pipefail`.
             f.write("import os, sys\n"
                     "argv = ' '.join(sys.argv[1:])\n"
                     "if '--help' in sys.argv:\n"
                     "    print('options: --write --verdict' if os.environ['SUPPORTS'] == '1'"
                     " else 'options: --write --summary')\n"
+                    "    print('x' * 200000)\n"
                     "    sys.exit(0)\n"
                     "open(os.environ['ARGV_OUT'], 'a').write(argv + '\\n')\n")
         out = os.path.join(tree, "argv.txt")
         env = dict(os.environ, GH_TOKEN="x", BUILT="self", VERDICT="cancelled",
                    GITHUB_STEP_SUMMARY=os.path.join(tree, "summary.md"),
                    ARGV_OUT=out, SUPPORTS=supports)
-        code = subprocess.run(["bash", "-e", "-c", body], cwd=tree, env=env,
+        # `-o pipefail` is the strict shell: it is what `shell: bash` means on this
+        # platform, and the probe must not depend on the producer surviving a closed pipe.
+        code = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", body], cwd=tree, env=env,
                               capture_output=True, text=True)
         self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
         with open(out, encoding="utf-8") as f:
-            return f.read().strip().splitlines()[-1]
+            argv = f.read().strip().splitlines()[-1]
+        return argv, code.stdout + code.stderr
 
     def test_a_tree_that_predates_the_provenance_flags_still_lands(self):
         """A cancelled tree can be older than the workflow that measures it. The first
@@ -944,12 +951,21 @@ class WriterWorkflowTest(unittest.TestCase):
         after it had already measured, which is a lost measurement for a flag name."""
         tree = tempfile.mkdtemp(prefix="derive-probe-")
         try:
-            argv = self.landing_script(tree, supports="0")
+            argv, output = self.landing_script(tree, supports="0")
             self.assertNotIn("--built", argv, "an older script was handed a flag it refuses: %s" % argv)
             self.assertIn("--summary", argv)
-            argv = self.landing_script(tree, supports="1")
+            # The one thing the probe cannot cure, said out loud: the old script writes the
+            # old body, which claims the numbers came from this run's own artifact.
+            self.assertIn("::warning::", output,
+                          "an old tree landed without provenance but said nothing about it")
+            self.assertIn("the build is 'self' and the selftest verdict is 'cancelled'", output,
+                          "the warning does not say what was true instead: %s" % output[-400:])
+
+            argv, output = self.landing_script(tree, supports="1")
             self.assertIn("--built self --verdict cancelled", argv,
                           "a script that accepts the provenance was not given it: %s" % argv)
+            self.assertNotIn("::warning::", output,
+                             "a tree that reported its provenance was warned about anyway")
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 

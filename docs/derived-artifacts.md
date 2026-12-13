@@ -125,10 +125,14 @@ the two paths can also say the gate accepted the tree.
 A consequence of measuring shas: the workflow is the default branch's copy, and the
 scripts are the measured tree's. A cancelled tree can therefore be older than the file
 that measures it, and a flag added to `derive_publish.py` since is one that tree's copy
-refuses. The landing step asks the script what it accepts (`--help | grep -- --verdict`)
-and lands without the provenance rather than losing a measurement to an argument name —
-the first real writer run after the provenance flags were added died on exactly
-`unrecognized arguments: --built self --verdict cancelled`, having already measured.
+refuses. The landing step reads the script's `--help` and matches it with a shell `case`
+(no pipe: under `-o pipefail` a `grep -q` that exits at the match makes the pipeline read
+as a failure, which would land a measurement without its provenance), then lands without
+the provenance rather than losing a measurement to an argument name — the first real
+writer run after the provenance flags were added died on exactly
+`unrecognized arguments: --built self --verdict cancelled`, having already measured. An
+old tree's body still says the numbers came from its own run's artifact, so that path
+also emits a `::warning` naming the build and the verdict it actually had.
 
 **The tree the writer is handed is its input, not its claim.** A landing may add a corpus
 case and nothing else, so until the writer runs, master holds a corpus one over its floor
