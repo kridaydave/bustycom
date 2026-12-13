@@ -358,6 +358,111 @@ fn dash_o_names_the_object_and_the_dep_info() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--emit=obj -o` names one object for the crate, and this compiler's objects
+/// are one per item: every item has to reach that one file. It used to write
+/// each item's object to the same path, so the file carried only the last
+/// item's symbols and a link of it was missing every other item's code.
+///
+/// The comparison is the symbol sets, not the bytes: the compilers mangle
+/// differently, and rustc monomorphises `std` into the object where this build
+/// links an archive, so the two files can never be equal. What both must do is
+/// answer with a symbol for each item of the source, and the object must link.
+#[test]
+fn dash_o_over_a_multi_item_crate_holds_every_item_like_rustc() {
+    let dir = scratch("dash-o-many");
+    let source = "fn alpha() -> u64 { 1 }\n\
+                  fn beta() -> u64 { 2 }\n\
+                  fn gamma() -> u64 { 3 }\n\n\
+                  fn main() {\n    let sum = alpha() + beta() + gamma();\n    let _ = sum;\n}\n";
+    std::fs::write(dir.join("m.rs"), source).expect("a source file");
+
+    // rustc's answer to the same command: one object, an item in it each.
+    let rustc_object = Command::new("rustc")
+        .current_dir(&dir)
+        .args(["--crate-name", "m", "--edition=2024", "--emit=obj", "-o", "rustc.o", "m.rs"])
+        .output()
+        .expect("rustc runs");
+    assert_eq!(
+        rustc_object.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&rustc_object.stderr)
+    );
+    let rustc_symbols = defined_functions(&dir.join("rustc.o"));
+    for item in ["alpha", "beta", "gamma"] {
+        assert!(
+            rustc_symbols.iter().any(|sym| sym.contains(item)),
+            "rustc's one object has no `{item}`: {rustc_symbols:?}"
+        );
+    }
+
+    let merged = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "m", "--edition=2024", "--emit=obj", "-o", "named.o", "m.rs"])
+        .output()
+        .expect("bustc runs");
+    assert_eq!(merged.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&merged.stderr));
+    let named = dir.join("named.o");
+    assert!(named.is_file(), "`-o named.o` wrote no such object");
+
+    // One defined function per item beside the entry point. Before the merge the
+    // same command left exactly one, the last item's — the defect this pins.
+    let symbols = defined_functions(&named);
+    assert_eq!(
+        symbols.iter().filter(|sym| sym.as_str() == "main").count(),
+        1,
+        "the entry point is in the one object: {symbols:?}"
+    );
+    assert_eq!(
+        symbols.iter().filter(|sym| sym.starts_with("busty_m_")).count(),
+        3,
+        "one defined function per item beside `main`: {symbols:?}"
+    );
+
+    // The object is whole: every call `main` makes resolves inside it.
+    let exe = dir.join("prog");
+    let linked = Command::new("cc").current_dir(&dir).arg("named.o").arg("-o").arg(&exe).arg("-lm").output();
+    let linked = linked.expect("cc runs");
+    assert!(
+        linked.status.success(),
+        "the merged object does not link: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    assert_eq!(Command::new(&exe).status().expect("the program runs").code(), Some(0));
+
+    // The per-item objects it was merged from are scratch, not artifacts.
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .expect("the scratch directory lists")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".busty-one-object-"))
+        .collect();
+    assert!(leftovers.is_empty(), "the merge left its inputs behind: {leftovers:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The defined functions of an object, by `nm`, which is how a reader checks what
+/// a compiler put in one. `T` is `.text`, `t` is a local one.
+fn defined_functions(object: &Path) -> Vec<String> {
+    let output = Command::new("nm").arg("--defined-only").arg(object).output().expect("nm runs");
+    assert!(output.status.success(), "nm refused {}: {}", object.display(), String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            // `nm` prints `<value> <kind> <name>`; a name of `.text` is the
+            // section symbol, which is a place rather than a function.
+            let mut fields = line.split_whitespace();
+            let _value = fields.next()?;
+            match fields.next()? {
+                "T" | "t" => fields.next().map(str::to_owned),
+                _ => None,
+            }
+        })
+        .filter(|name| !name.starts_with('.'))
+        .collect()
+}
+
 /// Two functions of one name is rustc's `E0428`, and the body lists it among the
 /// refusals this build names: nothing tested the claim until the round-7 review
 /// went looking for the code.
