@@ -6899,7 +6899,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
     // its arguments the way a declared trait's bound does.
-    let param = |pname: &str| GenericParam {
+    let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
         bounds: Vec::new(),
         markers: Vec::new(),
@@ -6910,12 +6910,18 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         subject: Vec::new(),
         is_const: false,
         const_ty: None,
-        default: None,
+        default,
         span: Span::DUMMY,
     };
-    let mut params = vec![param("Self")];
+    let mut params = vec![param("Self", None)];
     if matches!(name, "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut") {
-        params.push(param("U"));
+        params.push(param("U", None));
+    }
+    // rustc's `trait PartialEq<Rhs = Self>` and `PartialOrd<Rhs = Self>`: the
+    // comparison is generic in its right-hand side, so `impl PartialEq<u32> for S`
+    // and `impl PartialEq<u64> for S` are two impls rather than one written twice.
+    if matches!(name, "PartialEq" | "PartialOrd") {
+        params.push(param("Rhs", Some(Ty::Param(0))));
     }
     res.generics.push(def, params);
     def
@@ -6941,6 +6947,7 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
     };
     let self_ty = Ty::Param(0);
     let self_ref = Ty::ParamRef { index: 0, mutable: false };
+    let rhs_ref = Ty::ParamRef { index: 1, mutable: false };
     let arg_ty = Ty::Param(1);
     let shaped = |mname: &str| method(mname, Some(ReceiverKind::Ref), vec![Ty::ParamRef { index: 0, mutable: true }], Ty::Unit);
     match name {
@@ -6948,10 +6955,13 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
         // `ne` is rustc's provided method and no impl here writes it: the row
         // declares only what an impl must write (`eq`), exactly the required
         // set below, or every shim `impl PartialEq` disagrees with its trait.
-        "PartialEq" => vec![method("eq", Some(ReceiverKind::Ref), vec![self_ref], Ty::Bool)],
+        // `eq(&self, other: &Rhs)`: the right-hand side is the trait's own
+        // parameter, not `Self`, which is what makes `impl PartialEq<u8> for S`'s
+        // `fn eq(&self, other: &u8)` the signature its header promises.
+        "PartialEq" => vec![method("eq", Some(ReceiverKind::Ref), vec![rhs_ref], Ty::Bool)],
         "PartialOrd" => ["lt", "le", "gt", "ge"]
             .iter()
-            .map(|mname| method(mname, Some(ReceiverKind::Ref), vec![self_ref], Ty::Bool))
+            .map(|mname| method(mname, Some(ReceiverKind::Ref), vec![rhs_ref], Ty::Bool))
             .collect(),
         "Ord" => {
             let ordering = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
