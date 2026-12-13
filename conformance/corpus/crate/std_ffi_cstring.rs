@@ -1,19 +1,36 @@
 // kind = "pass"
-// stdout = "3\n"
+// stdout = "3\n5\n2\ntrue\n"
 // exit = 0
 //
-// `std::ffi::CString` was a `refuse` case — an allocation wrapper whose `new` copies
-// bytes behind a trailing NUL — and the item exists now, so the claim moves with it.
-// This program keeps what the refusal was about: the construction that owns the
-// buffer. The pointer half (`as_ptr`, and the destructor behind the free) is still
-// not expressible, and a case that read it would still be a refusal; this one does
-// not, and rustc's `3` is the answer either compiler gives.
+// `std::ffi::CString` was a `refuse` case — "`std::ffi` ships as a module and
+// `CString` is not built in it" — and #459 modelled it as the allocation wrapper
+// it is: a byte buffer behind a trailing NUL, with a destructor. The claim moves
+// with the item, so this row is a `pass` now and every line is rustc's byte for
+// byte.
 //
-// The `stdout` and `exit` lines are what rustc does with this program.
+// What the program pins is the wrapper rather than the plumbng: `new` accepts a
+// string with no interior NUL and `as_bytes` reads the payload back at its real
+// length (3), not at the buffer's, which is the one byte longer; `into_bytes`
+// hands the payload out as an owned `Vec<u8>` (5) without the NUL; a second
+// `new` and a drop in the same scope (2) release their blocks; and `new` on a
+// string with an interior NUL answers `Err` (true) rather than truncating at the
+// NUL, which is the behaviour a model that copies bytes can get wrong silently.
+//
+// Not pinned here because the build does not have them yet: `to_str` (E0599) and
+// raw-pointer methods such as `is_null` on `as_ptr`'s result. Both refuse by name
+// rather than answering wrongly.
 // ---
 use std::ffi::CString;
 
 fn main() {
     let owned = CString::new("abc").unwrap();
-    println!("{}", 3);
+    println!("{}", owned.as_bytes().len());
+
+    let moved = CString::new("hello").unwrap().into_bytes();
+    println!("{}", moved.len());
+
+    let freed = CString::new("xy").unwrap();
+    println!("{}", freed.as_bytes().len());
+
+    println!("{}", CString::new("a\0b").is_err());
 }
