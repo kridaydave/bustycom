@@ -8741,6 +8741,19 @@ impl BuiltinExpansion {
                         *failed = true;
                         return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
                     }
+                    // Expression-position `include!`: rustc's textual splice where a
+                    // value is wanted — `let x = include!("n.rs");`, `f(include!("n.rs"))`,
+                    // a `const`'s initialiser. The file holds one expression and its
+                    // tree stands where the invocation is.
+                    if path[0] == "include" {
+                        return match self.expression_include(tokens, expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        };
+                    }
                 }
                 // The builtin `println!` takes expressions, and an expression it
                 // takes may be another macro call: `println!("{}", seven!())`.
@@ -9084,18 +9097,12 @@ impl BuiltinExpansion {
         out
     }
 
-    /// Splice a statement-position `include!`: read the file beside the invoking
-    /// file, parse its text as a block, and hand back the block's statements. Its
-    /// items reach the enclosing block as [`StmtForm::Item`] (the driver hoists
-    /// them), and a `macro_rules!` it writes is registered for the statements after
-    /// the splice. `None` is a refusal, already reported.
-    fn statement_include(
-        &mut self,
-        tokens: &TokenStream,
-        at: Span,
-        diags: &mut Diags,
-        depth: usize,
-    ) -> Option<Vec<StmtTree>> {
+    /// The file a body-position `include!` names, and its text: the path folded
+    /// the same way an item-level splice folds it, resolved beside the file the
+    /// invocation is written in. A file that includes itself, or two that include
+    /// each other, would read and parse without end, so the crate's
+    /// [`INCLUDE_LIMIT`] is spent here too. `None` is a refusal, already reported.
+    fn include_text(&mut self, tokens: &TokenStream, at: Span, diags: &mut Diags) -> Option<(String, std::path::PathBuf, String)> {
         let path = match fold_value(tokens) {
             LiteralMacro::Value(path) => path,
             LiteralMacro::Missing(variable) => {
@@ -9118,6 +9125,17 @@ impl BuiltinExpansion {
                 return None;
             }
         };
+        if self.included >= INCLUDE_LIMIT {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                at,
+                format!(
+                    "this crate reached {INCLUDE_LIMIT} `include!`s and `include!(\"{path}\")` asked for one more: refusing rather than splicing without a bound, which is what a file that includes itself would do"
+                ),
+            );
+            return None;
+        }
+        self.included += 1;
         let dir = self.span_dir(at);
         let resolved = match resolve_include(&path, dir) {
             Ok(resolved) => resolved,
@@ -9137,6 +9155,22 @@ impl BuiltinExpansion {
                 return None;
             }
         };
+        Some((path, resolved, text))
+    }
+
+    /// Splice a statement-position `include!`: read the file beside the invoking
+    /// file, parse its text as a block, and hand back the block's statements. Its
+    /// items reach the enclosing block as [`StmtForm::Item`] (the driver hoists
+    /// them), and a `macro_rules!` it writes is registered for the statements after
+    /// the splice. `None` is a refusal, already reported.
+    fn statement_include(
+        &mut self,
+        tokens: &TokenStream,
+        at: Span,
+        diags: &mut Diags,
+        depth: usize,
+    ) -> Option<Vec<StmtTree>> {
+        let (path, resolved, text) = self.include_text(tokens, at, diags)?;
         // rustc parses an `include!` in statement position as an **expression**:
         // the file must hold exactly one expression (no trailing semicolon), and a
         // `let`, an item or a second expression is refused there ("include macro
@@ -9166,6 +9200,36 @@ impl BuiltinExpansion {
             return None;
         }
         Some(vec![StmtTree { span: at, form: StmtForm::Expr(expanded) }])
+    }
+
+    /// Splice an expression-position `include!`: the file holds one expression and
+    /// its tree stands where the invocation is written, so `let x = include!("n.rs");`
+    /// and `f(include!("n.rs"))` read the file at build time as rustc does.
+    /// Statement position reaches [`Self::statement_include`] instead, through the
+    /// statement walk. `None` is a refusal, already reported.
+    fn expression_include(&mut self, tokens: &TokenStream, at: Span, diags: &mut Diags, depth: usize) -> Option<ExprTree> {
+        let (path, resolved, text) = self.include_text(tokens, at, diags)?;
+        let parsed = match syn::parse_str::<syn::Expr>(&text) {
+            Ok(expr) => expr,
+            Err(_) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    at,
+                    format!(
+                        "`include!(\"{path}\")` reads {}, and rustc requires a single expression in that file (include macro expected single expression in source)",
+                        resolved.display()
+                    ),
+                );
+                return None;
+            }
+        };
+        let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+        let mut failed = false;
+        let expanded = self.with_splice_dir(included_dir(&resolved), |engine| engine.expr(&tree, diags, &mut failed, depth + 1));
+        match failed {
+            true => None,
+            false => Some(expanded),
+        }
     }
 
     fn expand_statements(
@@ -10073,6 +10137,7 @@ fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
 fn included_dir(path: &std::path::Path) -> &std::path::Path {
     path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."))
 }
+
 
 #[cfg(feature = "syn-frontend")]
 fn resolve_include(path: &str, dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {

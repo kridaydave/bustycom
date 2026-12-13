@@ -6492,6 +6492,18 @@ fn sequence_parts(
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), Ty::Int(busty_store::IntTy::U8)))
         }
+        // `&[T; N]`: a pointer to the array, so the value at that address is the
+        // array and its length is the type's. This is the receiver
+        // `include_bytes!("…").len()` has — a byte string literal is a reference
+        // to its bytes — and rustc reads the length through the deref.
+        Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+            Some(Ty::Array { elem, len }) => {
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                Ok((format!("%{data}"), len.to_string(), elem.ty()))
+            }
+            _ => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", ty.name())),
+        },
         other => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", other.name())),
     }
 }

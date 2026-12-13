@@ -1,0 +1,10 @@
+[package]
+name = "include_str_beside_spliced"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "include_str_beside_spliced"
+path = "src/main.rs"
+
+[workspace]

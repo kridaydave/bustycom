@@ -14208,7 +14208,21 @@ self.is_place(base)
         if !matches!(name, "len" | "is_empty") {
             return None;
         }
-        if !matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::String) {
+        let is_sequence = |ty: Ty, ours: &Self| {
+            matches!(ours.representative(ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::String)
+        };
+        // A reference to a sequence is a sequence: rustc reads `len()` on
+        // `&[T; N]`, `&[T]` and `&str` by dereferencing the receiver, and the length
+        // is the one thing that needs no deref to exist — an array's is its type and
+        // a slice's is the fat pointer's second word. A byte string literal is
+        // exactly this receiver (`b"…"`, and the `include_bytes!` that folds to
+        // one), so `include_bytes!("x").len()` is the length of the file.
+        let receiver_ty = self.representative(receiver_expr.ty);
+        let subject = match receiver_ty {
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            _ => None,
+        };
+        if !is_sequence(receiver_ty, self) && !subject.is_some_and(|pointee| is_sequence(pointee, self)) {
             return None;
         }
         let at = receiver_expr.span;
@@ -24004,6 +24018,14 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         TExprKind::VecNew { .. } => None,
         TExprKind::VecLit { .. } => Some("a `vec!`"),
         TExprKind::VecPush { .. } | TExprKind::Capacity(_) | TExprKind::VecPop(_) => Some("a `Vec`"),
+        // A byte string — `b"…"`, and the `include_bytes!` that folds to one — is a
+        // reference to an array this build builds in the frame. A constant has to
+        // name storage that outlives every frame, and this build has no read-only
+        // array to name, so the refusal says which shape it is rather than calling
+        // a byte string "not a constant".
+        TExprKind::TempRef { value, .. } if matches!(value.ty, Ty::Array { .. }) => {
+            Some("a reference to an array this build builds in the frame, which a constant cannot name")
+        }
         _ => Some("an expression that is not a constant"),
     }
 }
