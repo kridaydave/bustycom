@@ -1128,7 +1128,7 @@ def _scaling_lines(payload):
         lines += ["", "**scaling**: %s" % s["refused"]]
         return lines
     lines += ["", "#### ratio against size (one shape, language narrowed to what bustc compiles)", "",
-              "| lines | ratio | claimable | rustc peak | bustc peak | bustc's own peak | "
+              "| lines | ratio | claimable | rustc tree | bustc tree | bustc's own peak | "
               "children bustc/rustc | peak phase | arenas, share of peak |",
               "|---:|---:|---|---:|---:|---:|---|---|---:|"]
     for row in s["series"]:
@@ -1210,13 +1210,36 @@ def render(payload):
                     noise.get("level"),
                     "true" if noise.get("can_claim_differences") else "false",
                     payload.get("reps"), payload.get("warmup")))
+    # A ratio is a claim against a binary and a reference. The block said neither, so
+    # the same tree read two different numbers on two hosts with nothing in the table to
+    # say which compiler produced each -- the md5 is the identity every report quotes,
+    # and the rustc version is what an own ratio is a multiple of.
+    bustc_arm = payload.get("bustc") or {}
+    if bustc_arm.get("md5") or bustc_arm.get("path"):
+        lines.append("")
+        lines.append("bustc `%s` at %s; reference %s."
+                     % (bustc_arm.get("md5") or "-", bustc_arm.get("path") or "-",
+                        ((payload.get("rustc") or {}).get("vV") or "an unrecorded rustc")
+                        .splitlines()[0].strip() if (payload.get("rustc") or {}).get("vV")
+                        else "an unrecorded rustc"))
     lines.append("")
-    lines.append("| input | lines | rustc peak | bustc peak | ratio (own) | range | "
-                 "tree ratio | status |")
-    lines.append("|---|---:|---:|---:|---:|---|---:|---|")
+    # The cells a reader judges must be the quantity the ratio beside them was taken
+    # from. This header used to say `rustc peak | bustc peak` while both cells carried
+    # the whole-tree median, so an own ratio sat beside two tree numbers and a bystander
+    # deciding whether a row straddled the bar read a range that did not bracket the
+    # figure next to it. Both bases are printed now, each under its own name.
+    lines.append("| input | lines | rustc own | bustc own | ratio (own) | spread of paired ratios | "
+                 "tree ratio | tree rustc, bustc | status |")
+    lines.append("|---|---:|---:|---:|---:|---|---:|---:|---|")
     for row in rows:
-        rr = row["arms"]["rustc"].get("median_mb")
-        bb = None if row["arms"]["bustc"].get("partial") else row["arms"]["bustc"].get("median_mb")
+        own_basis = row.get("own_ratio") is not None
+        rustc_arm, bustc_arm = row["arms"]["rustc"], row["arms"]["bustc"]
+        partial = bustc_arm.get("partial")
+        rr = rustc_arm.get("process_median_mb") if own_basis else rustc_arm.get("median_mb")
+        bb = None if partial else (bustc_arm.get("process_median_mb") if own_basis
+                                   else bustc_arm.get("median_mb"))
+        rt = rustc_arm.get("median_mb")
+        bt = None if partial else bustc_arm.get("median_mb")
         ratio = (row.get("own_ratio") or row.get("ratio") or {}).get("value")
         rng = (row.get("own_ratio") or row.get("ratio") or {}).get("range")
         tree = (row.get("ratio") or {}).get("value")
@@ -1226,13 +1249,15 @@ def render(payload):
             status = status[:100] + "..." if len(status) > 100 else status
         elif ratio is None:
             status = "unmeasured"
-        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s |"
+        tree_cells = "%s, %s" % ("-" if not rt else "%.1f MB" % rt, "-" if not bt else "%.1f MB" % bt)
+        lines.append("| %s | %d | %s | %s | %s | %s | %s | %s | %s |"
                      % (row["input"], row["lines"],
                         "-" if not rr else "%.1f MB" % rr,
                         "-" if not bb else "%.1f MB" % bb,
                         "-" if not ratio else "%.2fx" % ratio,
                         "-" if not rng else "%.2f-%.2f" % tuple(rng),
                         "-" if not tree else "%.2fx" % tree,
+                        tree_cells,
                         status))
     lines.extend(_scaling_lines(payload))
     lines.append("")

@@ -410,6 +410,59 @@ class ScalingFromMeasuredRungs(unittest.TestCase):
         self.assertIn("whole tree (10 ms sample)", text)
 
 
+class TheRenderedRow(unittest.TestCase):
+    """The cells beside a ratio are the quantity that ratio was taken from.
+
+    The header said `rustc peak | bustc peak` and both cells carried the whole-tree
+    median, so an own ratio sat beside two tree numbers: on 13 Dec a reader deciding
+    whether `own 9.93x` straddled the bar saw tree peaks 1.5x the own ones, and the
+    row's spread appeared not to bracket the value beside it.
+    """
+
+    def _payload(self):
+        row = {"input": "bin:hello", "lines": 3, "status": "measured",
+               "arms": {"rustc": {"median_mb": 120.0, "process_median_mb": 84.4},
+                        "bustc": {"median_mb": 17.0, "process_median_mb": 7.1}},
+               "own_ratio": {"value": 11.88, "range": [11.7, 12.0], "claimable": True,
+                             "resolved": True},
+               "ratio": {"value": 7.04, "claimable": True, "resolved": True}}
+        return {"rows": [row], "summary": h2h.summary_of([row])}
+
+    def test_an_own_ratio_is_printed_beside_the_own_peaks(self):
+        text = h2h.render(self._payload())
+        line = [row for row in text.splitlines() if row.startswith("| bin:hello")][0]
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        self.assertEqual(cells[2], "84.4 MB", "the rustc cell is the tree median, not its own peak")
+        self.assertEqual(cells[3], "7.1 MB", "the bustc cell is the tree median, not its own peak")
+        self.assertEqual(cells[4], "11.88x")
+        self.assertEqual(cells[5], "11.70-12.00", "the spread has to bracket the ratio beside it")
+        self.assertEqual(cells[6], "7.04x")
+        self.assertEqual(cells[7], "120.0 MB, 17.0 MB", "the tree basis is dropped instead of renamed")
+
+    def test_the_block_names_the_binary_it_measured_and_its_reference(self):
+        """A ratio is a claim against a binary, and the block used to name neither.
+
+        Two hosts read the same tree differently (7.1 MB against 8.6 MB on `hello`), and
+        nothing in the table said which compiler produced which row. The md5 is the
+        identity every crew report quotes; the rustc line is what the ratio is a
+        multiple of.
+        """
+        payload = self._payload()
+        payload["bustc"] = {"path": "/tmp/bustc", "md5": "443bca104c8176a9a53c309457b829ad"}
+        payload["rustc"] = {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}
+        text = h2h.render(payload)
+        self.assertIn("bustc `443bca104c8176a9a53c309457b829ad` at /tmp/bustc", text)
+        self.assertIn("reference rustc 1.96.1 (31fca3adb 2026-06-26)", text)
+
+    def test_the_header_names_the_basis_each_cell_carries(self):
+        header = [row for row in h2h.render(self._payload()).splitlines()
+                  if row.startswith("| input")][0]
+        self.assertIn("rustc own", header)
+        self.assertIn("bustc own", header)
+        self.assertIn("spread of paired ratios", header)
+        self.assertIn("tree rustc, bustc", header)
+
+
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):
         with open(LANES) as f:
