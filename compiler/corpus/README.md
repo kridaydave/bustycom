@@ -1481,6 +1481,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   `use core::result::Result;` bind the prelude's own `Result` rather than a second
   type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
   crosses the spellings in one program to hold it.
+  Three names a crate re-exports are **refused on purpose**, each with a case:
+  `core::num::Saturating` (its whole usable surface is operator impls on its
+  instantiations, and neither shape std uses is expressible here: a concrete
+  `impl Add for W<u8>` is `E0369` under bustc, a bound `T: Add<Output = T>` is
+  `E0405`, and the one unbound impl that does dispatch prints `4` where rustc
+  prints `255` — a saturating add that wraps), `std::ffi::CString`
+  (an allocation wrapper whose buffer, address and destructor this build has none of:
+  `Vec::as_ptr` and `ptr::null_mut` are both absent), and `std::sync::RwLock` (a
+  read/write lock with no locking to do, refused rather than shipped as the shape of
+  one). `std::hash::BuildHasher` is *modelled*, and to make that honest `Hasher`'s
+  member set was aligned to rustc's: `write_bool` and `write_str` are `Fnv`'s own
+  methods now, because a hasher implementing them failed rustc's `E0407` and no crate
+  could write a hasher that compiled under both.
   `core::option::Option` was the last name to join them and joined by the same
   `pub use`: until `Option` was one type (#336) the builtin tag-and-payload and the
   declared enum sat side by side, so importing the name bound a type a `Some(..)`
