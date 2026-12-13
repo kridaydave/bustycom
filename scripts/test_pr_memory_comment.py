@@ -134,6 +134,15 @@ class Rendering(unittest.TestCase):
         self.assertIn("inside the floor", body)
         self.assertNotIn("1.02x", body)
 
+    def test_two_link_path_rungs_are_spoken_of_in_the_plural(self):
+        body = self.render(_payload([
+            _row("bin:hello", kind="bin", label="hello", crate_type="bin", children=True),
+            _row("bin:workload", kind="bin", label="workload", crate_type="bin",
+                 children=True)]))
+        self.assertIn("The link-path rungs,", body)
+        self.assertNotIn("The link-path rung,", body)
+        self.assertIn("| `workload` |", body)
+
     def test_a_bin_rung_says_it_carries_the_linker(self):
         body = self.render(_payload([
             _row("bin:hello", kind="bin", label="hello", crate_type="bin", children=True,
