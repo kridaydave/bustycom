@@ -3960,6 +3960,15 @@ impl<'a> Checker<'a> {
                         return Ok(self.representative(ty));
                     }
                 }
+                // A `&mut str` where a `&str` is wanted: the same two words and
+                // only the mutability word changes, which is rustc's reborrow —
+                // `let q: &str = r` on a `&mut str` binding, and `fn show(x: &str)`
+                // called with one. The value keeps its own type here so `coerce`
+                // retypes it through the text view; unifying the two would make the
+                // reborrow a property of the check rather than of the position.
+                if matches!(self.representative(ty), Ty::StrMut) && matches!(self.representative(expected), Ty::Str) {
+                    return Ok(self.representative(ty));
+                }
                 // A borrow of a container where the position wants the view it
                 // derefs to (`f(&s)` for `fn f(x: &str)`, `f(&v)` for
                 // `fn f(x: &[T])`): the reference keeps its own type here so
@@ -8757,8 +8766,6 @@ self.is_place(base)
                     _ => Ok(found),
                 }
             }
-            // A `&mut str` where a `&str` is wanted: the same two words, read only.
-            (Ty::Str, Ty::StrMut) => Ok(TExpr { ty: Ty::Str, ..found }),
             // A `&str` is the same two words a `&[u8]` slice is, so it passes where
             // a slice of bytes is wanted: `core::fmt`'s own `write_str` takes the
             // bytes, and a literal is source's way of writing them.
@@ -9016,6 +9023,10 @@ self.is_place(base)
         };
         match self.representative(found.ty) {
             Ty::Str => Some(found),
+            // A `&mut str` read as a `&str`: the same two words and only the
+            // mutability word changes, which is rustc's reborrow — `fn show(x:
+            // &str)` takes a `&mut str` borrow and a `let q: &str = r` holds one.
+            Ty::StrMut => Some(TExpr { ty: Ty::Str, ..found }),
             Ty::String => match place_of(&found) {
                 Some(place) => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
                 None => Some(TExpr {
