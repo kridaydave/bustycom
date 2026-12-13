@@ -1,14 +1,13 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "6\n"
 // exit = 0
-// code = "BUSTY002"
 //
-// A container whose only walk is its own `impl IntoIterator`: rustc's prelude puts
-// the trait in scope, so the loop desugars to the container's `into_iter` and steps
-// the iterator it answers. This build declares `IntoIterator` without the prelude's
-// scope, so that call does not resolve — refused by name here, where the loop would
-// otherwise report the container is not an iterator, which is not what is missing.
+// The same loop as `for_user_into_iterator.rs` with the trait imported: rustc's
+// prelude already puts `IntoIterator` in scope, so a `use` of it changes nothing,
+// and this build resolves the shipped trait both ways and prints the same `6`.
 // ---
+use core::iter::IntoIterator;
+
 struct Countdown {
     n: u32,
 }

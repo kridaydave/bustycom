@@ -2511,6 +2511,17 @@ impl Resolution {
             if declared.prelude {
                 return true;
             }
+            // A trait the *floor* declares under a prelude name — `core::iter::`'s
+            // `Iterator` and `IntoIterator`, `core::convert`'s `AsRef` — is rustc's
+            // prelude entry, which every module has with no `use`: the declaration is
+            // the shipped one, so `bag.into_iter()` resolves where `Vec::into_iter`
+            // does, and a `for` loop over a container with its own `impl
+            // IntoIterator` desugars to that call. A crate that declares its *own*
+            // `trait IntoIterator` is a different def outside the floor and is not in
+            // scope until it is imported, exactly as before.
+            if prelude_trait_name(&declared.name) && self.is_floor(self.module_of(trait_def)) {
+                return true;
+            }
         }
         let mut module = self.modules.get(from);
         while let Some(row) = module {
