@@ -243,8 +243,30 @@ jobs:
           BUILT: ${{ steps.artifact.outcome == 'success' && 'artifact' || 'self' }}
           VERDICT: ${{ steps.source.outputs.verdict }}
         run: |
+          # This workflow file comes from the default branch at trigger time; the scripts
+          # come from the sha being measured, and a tree cut before a flag existed refuses
+          # it. That is not a reason to throw a measurement away -- the first real writer
+          # run after the flags were added measured a cancelled tree and died here on
+          # `unrecognized arguments: --built self --verdict cancelled` -- so ask the script
+          # what it accepts and drop the provenance when it is older than the question.
+          # The probe reads the help into a variable and matches it with `case`: no pipe.
+          # Under `bash -e -o pipefail` a `grep -q` that exits at the match leaves the
+          # producer writing into a dead pipe, which reads as a failed pipeline -- this
+          # repository has paid for that twice already (`tar -tf | grep -q`, runs 48181911981
+          # and 48193480027) -- and here it would land a measurement without its provenance.
+          help="$(python3 scripts/derive_publish.py --help 2>&1 || true)"
+          provenance=()
+          case "$help" in
+            *--verdict*) provenance=(--built "$BUILT" --verdict "$VERDICT") ;;
+            *)
+              echo "this tree's derive_publish.py predates --built/--verdict: landing without provenance"
+              # The one thing the fix cannot cure: an old script writes the old body, which
+              # says the numbers came from this run's own artifact. Say what is true beside it.
+              echo "::warning::this tree's derive_publish.py cannot report provenance, so the pull request body it opens still says the numbers came from its run's artifact, while the build is '$BUILT' and the selftest verdict is '$VERDICT'"
+              ;;
+          esac
           python3 scripts/derive_publish.py --write write.json --corpus corpus.json --floors floors.json \
-            --built "$BUILT" --verdict "$VERDICT" --summary "$GITHUB_STEP_SUMMARY"
+            "${provenance[@]}" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize
         if: always()

@@ -775,6 +775,10 @@ pub enum TFmtPart {
     /// own `fmt` writes the bytes is dropped, because rustc's user impls and
     /// derives pad only when their body asks and this build's leaves match that.
     Spec { spec: FmtSpec, inner: Box<TFmtPart> },
+    /// A `char` at a placeholder's flags: its UTF-8 bytes through the string leaf,
+    /// which is where rustc's `Display for char` lands. The value is the scalar
+    /// itself, so the spec never needs the impl's cooperation.
+    Char { expr: Box<TExpr>, spec: FmtSpec },
 }
 
 /// The integer methods this build lowers, named rather than carried as text so a
@@ -796,6 +800,7 @@ pub enum IntMethod {
     SaturatingMul,
     TrailingZeros,
     LeadingZeros,
+    CountOnes,
     Ilog10,
     Abs,
     UnsignedAbs,
@@ -875,6 +880,7 @@ impl IntMethod {
             "abs" => IntMethod::Abs,
             "unsigned_abs" => IntMethod::UnsignedAbs,
             "leading_zeros" => IntMethod::LeadingZeros,
+            "count_ones" => IntMethod::CountOnes,
             "rotate_left" => IntMethod::RotateLeft,
             "rotate_right" => IntMethod::RotateRight,
             "max" => IntMethod::Max,
@@ -923,6 +929,7 @@ impl IntMethod {
         match self {
             IntMethod::TrailingZeros
             | IntMethod::LeadingZeros
+            | IntMethod::CountOnes
             | IntMethod::Ilog10
             | IntMethod::Abs
             | IntMethod::UnsignedAbs
@@ -1346,6 +1353,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
                     | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
+                    TFmtPart::Char { expr, .. } => shift_expr(expr),
                     TFmtPart::Spec { inner, .. } => match &mut **inner {
                         TFmtPart::Int { expr, .. }
                         | TFmtPart::Bool(expr)
@@ -4109,13 +4117,7 @@ impl<'a> Checker<'a> {
         let Some((arg, bound, bound_args)) = found else {
             return true;
         };
-        let trait_name = self.res.bound_name(bound, &bound_args, &params);
-        let arg_name = self.res.ty_name(arg);
-        self.diags.error(
-            Code::TRAIT_NOT_IMPLEMENTED,
-            span,
-            format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
-        );
+        report_unmet_bound(self.res, self.diags, span, arg, bound, &bound_args, args, &params);
         false
     }
 
@@ -6233,16 +6235,6 @@ self.is_place(base)
         }
         let mut made = made;
         let part = made.remove(0);
-        // `{:e}`/`{:E}` on an integer is `LowerExp`, which rustc implements for
-        // every integer and prints as `7e0`; the runtime's integer leaf has no
-        // exponent form, so a placeholder that asks for one is refused by name
-        // rather than printed as a plain decimal. `7` where rustc says `7e0` is a
-        // wrong value, and this shape was a refusal before the flags reached the
-        // leaves at all.
-        if spec.exp && matches!(&part, TFmtPart::Int { .. }) {
-            refusal(self.diags, span, "an exponent form on an integer (`{:e}`/`{:E}`)");
-            return Err(());
-        }
         let wrapped = match &part {
             TFmtPart::Int { .. }
             | TFmtPart::Bool(_)
@@ -6250,13 +6242,16 @@ self.is_place(base)
             | TFmtPart::Str(_)
             | TFmtPart::StrDebug(_)
             | TFmtPart::OwnedStr { .. } => TFmtPart::Spec { spec: *spec, inner: Box::new(part) },
+            // A `char` displays through the floor's `impl Display for char`, which
+            // pads the scalar's UTF-8 through the formatter — so its flags reach a
+            // leaf of its own, and the impl is not consulted.
+            TFmtPart::Call { expr, .. } | TFmtPart::Dyn { expr, .. }
+                if matches!(self.representative(ty), Ty::Char) =>
+            {
+                TFmtPart::Char { expr: expr.clone(), spec: *spec }
+            }
             TFmtPart::Call { .. } | TFmtPart::Dyn { .. } => {
-                let asked = match (spec.width, spec.precision) {
-                    (-1, -1) => "a fill, alignment or sign on a `char` or on a type's own `fmt`",
-                    _ if matches!(self.representative(ty), Ty::Char) => "a width or precision on a `char`",
-                    _ => "a width or precision on a type's own `Display`/`Debug` impl",
-                };
-                refusal(self.diags, span, asked);
+                refusal(self.diags, span, "a width or precision on a type's own `Display`/`Debug` impl");
                 return Err(());
             }
             _ => {
@@ -11761,7 +11756,7 @@ self.is_place(base)
                     let arg = written.next();
                     let arg2 = written.next();
                     let ty = match op {
-                        IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::Ilog10 => Ty::Int(IntTy::U32),
+                        IntMethod::TrailingZeros | IntMethod::LeadingZeros | IntMethod::CountOnes | IntMethod::Ilog10 => Ty::Int(IntTy::U32),
                         IntMethod::UnsignedAbs => Ty::Int(int.unsigned()),
                         IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
                             Ty::Array { elem: ElemTy::Int(IntTy::U8), len: (int.bits() / 8) as u64 }
@@ -22529,13 +22524,7 @@ impl Finalize<'_> {
                 if !self.res.bound_holds_in(*arg, bound, bound_args, &args)
                     && bound_really_broken(self.res, self.store, *arg, bound)
                 {
-                    let trait_name = self.res.bound_name(bound, bound_args, &params);
-                    let arg_name = self.res.ty_name(*arg);
-                    self.diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        span,
-                        format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
-                    );
+                    report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
                     self.ok = false;
                 }
             }
@@ -23554,6 +23543,7 @@ impl Finalize<'_> {
                             *ret = self.concrete(*ret, span);
                             self.expr(arg, false);
                         }
+                        TFmtPart::Char { expr, .. } => self.expr(expr, false),
                         TFmtPart::Spec { inner, .. } => match &mut **inner {
                             TFmtPart::Int { expr, .. }
                             | TFmtPart::Bool(expr)
@@ -23995,6 +23985,45 @@ mod tests {
         assert_eq!(trait_name(FmtKind::UpperExp), "UpperExp");
         assert_eq!(trait_name(FmtKind::Octal), "Octal");
     }
+}
+
+/// One unmet bound, as the diagnostic rustc's `E0277` carries: the trait
+/// declaration's own `#[diagnostic::on_unimplemented(…)]` text when it wrote one,
+/// and the generic sentence when it did not.
+///
+/// The three parts travel together — rustc puts `message` where this puts it,
+/// `label` under the span, and each `note` below the message — because a
+/// declaration that wrote `{Self}` and got only its message printed would be
+/// given two thirds of what it asked for, silently. `subst` is what the
+/// instantiation gave the item's parameters, which is how a placeholder naming one
+/// of them is spelled.
+fn report_unmet_bound(
+    res: &busty_resolve::Resolution,
+    diags: &mut Diags,
+    span: Span,
+    arg: Ty,
+    bound: DefId,
+    bound_args: &[Ty],
+    subst: &[Ty],
+    params: &[busty_resolve::GenericParam],
+) {
+    let arg_name = res.ty_name(arg);
+    let generic = || {
+        format!(
+            "the trait bound `{arg_name}: {}` is not satisfied",
+            res.bound_name(bound, bound_args, params)
+        )
+    };
+    let Some(text) = res.unimplemented_text(bound, &arg_name, bound_args, subst) else {
+        diags.error(Code::TRAIT_NOT_IMPLEMENTED, span, generic());
+        return;
+    };
+    let mut diag = busty_diag::Diagnostic::error(Code::TRAIT_NOT_IMPLEMENTED, span, text.message.unwrap_or_else(generic));
+    if let (Some(label), Some(primary)) = (text.label, diag.labels.first_mut()) {
+        primary.message = label;
+    }
+    diag.notes = text.notes;
+    diags.push(diag);
 }
 
 /// Whether a bound `broken_bounds` reported is really broken. `Copy` is answered
