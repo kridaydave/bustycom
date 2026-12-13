@@ -1034,6 +1034,333 @@ fn item_rows_are_named_the_way_rustdoc_names_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fence's leading `#![…]` lines are the *crate's* attributes: rustdoc hoists
+/// them above the program it generates, so `#![allow(unused_variables)]` at the top
+/// of a fence applies to the wrapper and is not a statement the parser has to read.
+/// Measured on rustdoc 1.99: the fence runs and reports `ok`. An inner attribute
+/// *after* a statement is rustc's error in both stages — rustdoc says "an inner
+/// attribute is not permitted in this context" and this build's parser says the
+/// attribute's brackets are unexpected, one sentence apart on the same refusal.
+#[test]
+fn a_crate_attribute_at_the_top_of_a_fence_is_hoisted() {
+    let dir = scratch("doctest-inner-attribute");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(
+        dir.join("a.rs"),
+        "/// ```\n\
+         /// #![allow(unused_variables)]\n\
+         /// fn ignored(v: i64, w: i64) -> i64 { v }\n\
+         /// assert_eq!(ignored(1, 2), 1);\n\
+         /// ```\n\
+         pub fn leading() {}\n\
+         \n\
+         /// ```\n\
+         /// let x = 1;\n\
+         /// #![allow(unused_variables)]\n\
+         /// assert_eq!(x, 1);\n\
+         /// ```\n\
+         pub fn trailing() {}\n",
+    )
+    .expect("the crate");
+    let (code, stdout, stderr) = run(&[
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        dir.join("a.rs").as_os_str(),
+        "--test-run-directory".as_ref(),
+        dir.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1), "the trailing attribute is a refusal, so the stage fails:\n{stdout}{stderr}");
+    assert!(stdout.contains(" - leading (line 1) ... ok"), "a hoisted crate attribute leaves the fence passing:\n{stdout}");
+    assert!(stdout.contains(" - trailing (line 8) ... FAILED"), "and one written after a statement is refused:\n{stdout}");
+    assert!(stdout.contains("test result: FAILED. 1 passed; 1 failed"), "the summary counts both:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Compile one dependency exactly as cargo does, and answer the archive a
+/// dependent is handed.
+fn compile_dependency(dir: &std::path::Path, source: &str) -> PathBuf {
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(dir.join("dep.rs"), source).expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    out.join("libdep.rlib")
+}
+
+/// Compile a dependent against that archive, answering its exit status and
+/// diagnostics.
+fn compile_dependent(dir: &std::path::Path, source: &str) -> (Option<i32>, String) {
+    std::fs::write(dir.join("app.rs"), source).expect("the dependent");
+    let extern_arg = format!("dep={}", dir.join("out").join("libdep.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        dir.join("out").as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    (code, stderr)
+}
+
+/// The shapes `serde` reaches `serde_core` through: a module, a type written in
+/// one and re-exported at the root, and a trait named in an import. All three
+/// cross the image, and the program runs with the values rustc gives it.
+#[test]
+fn a_dependency_publishes_its_modules_types_and_traits() {
+    let dir = scratch("surface");
+    compile_dependency(
+        &dir,
+        "pub mod ser {\n\
+             pub struct Token { pub text: i64 }\n\
+             pub fn make(n: i64) -> Token { Token { text: n } }\n\
+         }\n\
+         pub use ser::Token;\n\
+         pub trait Named {\n\
+             fn name(&self) -> &'static str;\n\
+         }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::Token;\n\
+         use dep::ser::make;\n\
+         fn main() {\n\
+             let t: Token = make(5);\n\
+             println!(\"{}\", t.text);\n\
+             let u = dep::Token { text: 7 };\n\
+             println!(\"{}\", u.text);\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "a module, a re-exported type and a trait cross the image:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A macro a dependency exports is not an item an image carries, and the refusal
+/// names the macro rather than leaving "unresolved import" — which would claim the
+/// crate does not export a name rustc resolves.
+#[test]
+fn a_macro_from_a_dependency_is_refused_by_name() {
+    let dir = scratch("macro");
+    compile_dependency(
+        &dir,
+        "#[macro_export]\nmacro_rules! twice {\n    ($e:expr) => { $e * 2 };\n}\n",
+    );
+    let (code, stderr) = compile_dependent(&dir, "use dep::twice;\nfn main() { println!(\"{}\", twice!(3)); }\n");
+    assert_ne!(code, Some(0), "a macro cannot cross the image:\n{stderr}");
+    assert!(
+        stderr.contains("`twice` is a macro `dep` exports"),
+        "the refusal names the macro and the crate that exports it:\n{stderr}"
+    );
+    assert!(!stderr.contains("unresolved import"), "and not the name-does-not-exist answer:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A public function whose signature the image cannot spell is a name the
+/// dependency *does* export: a dependent that calls it is told the shape, not that
+/// the function does not exist.
+#[test]
+fn an_item_the_image_withholds_is_refused_by_its_shape() {
+    let dir = scratch("withheld");
+    compile_dependency(&dir, "pub fn pair() -> (i64, i64) { (1, 2) }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{:?}\", dep::pair()); }\n");
+    assert_ne!(code, Some(0), "a tuple return is not a shape the image spells:\n{stderr}");
+    assert!(
+        stderr.contains("`dep` exports `pair`, which is of a shape this build's metadata image has no spelling for"),
+        "the refusal names the function, the crate and the shape:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A call to a method of a trait the dependency declares: the impl the call would
+/// run is that crate's own, so the refusal names the trait instead of claiming no
+/// method of that name exists.
+#[test]
+fn a_trait_method_of_a_dependency_is_refused_by_name() {
+    let dir = scratch("trait-method");
+    compile_dependency(
+        &dir,
+        "pub struct Point { pub x: i64 }\n\
+         pub trait Named {\n\
+             fn name(&self) -> &'static str;\n\
+         }\n\
+         impl Named for Point {\n\
+             fn name(&self) -> &'static str { \"point\" }\n\
+         }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::{Named, Point};\nfn main() { let p = Point { x: 1 }; println!(\"{}\", p.name()); }\n",
+    );
+    assert_ne!(code, Some(0), "the impl is not in the image:\n{stderr}");
+    assert!(
+        stderr.contains("a call to `name`, a method of the trait `Named` that `dep` declares and implements"),
+        "the refusal names the method, the trait and the crate:\n{stderr}"
+    );
+    assert!(!stderr.contains("no method named"), "and not rustc's E0599, which would be false:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `pub static` is a *place*, not a value: the image has no record that could
+/// hand a dependent another crate's storage. It is withheld by name, so the call
+/// site is told the shape instead of reading as a name that does not exist.
+#[test]
+fn a_static_from_a_dependency_is_refused_by_name() {
+    let dir = scratch("static");
+    compile_dependency(&dir, "pub static LEVEL: i64 = 5;\npub fn ok() -> i64 { 1 }\n");
+    for source in [
+        "use dep::LEVEL;\nfn main() { let _ = LEVEL; }\n",
+        "fn main() { let x = dep::LEVEL; let _ = x; }\n",
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_ne!(code, Some(0), "a static cannot cross the image:\n{stderr}");
+        assert!(
+            stderr.contains("`dep` exports `LEVEL`, which is a `static`"),
+            "the refusal names the static and the crate ({source:?}):\n{stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name the dependency does not export at all stays rustc's error, and names the
+/// item that is missing rather than the module the path starts with.
+#[test]
+fn a_missing_name_under_a_dependency_names_the_item() {
+    let dir = scratch("missing-name");
+    compile_dependency(&dir, "pub fn ok() -> i64 { 1 }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let x = dep::NOPE; let _ = x; }\n");
+    assert_ne!(code, Some(0), "the name does not exist:\n{stderr}");
+    assert!(
+        stderr.contains("cannot find value `NOPE` in crate `dep`"),
+        "the message names the missing item, as rustc does:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `pub use` is the only public path an item inside a private module has: the
+/// image publishes it *under that path*, because a re-export record pointing at a
+/// path the image does not carry hands a dependent a name that resolves to nothing.
+#[test]
+fn a_reexport_out_of_a_private_module_carries_its_item() {
+    let dir = scratch("reexport-private");
+    compile_dependency(
+        &dir,
+        "mod internal {\n\
+             pub fn hidden() -> i64 { 11 }\n\
+             pub struct Hidden { pub v: i64 }\n\
+             pub const DEEP: i64 = 13;\n\
+         }\n\
+         pub use internal::{hidden, Hidden, DEEP};\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() {\n\
+             println!(\"{}\", dep::hidden());\n\
+             println!(\"{}\", dep::Hidden { v: 3 }.v);\n\
+             println!(\"{}\", dep::DEEP);\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "a re-exported function, type and constant are the item's public path:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "11\n3\n13\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A module a `pub use` reached through a private module is not a module the image
+/// publishes: refused by name, rather than left as a path that resolves to nothing.
+#[test]
+fn a_module_reexported_through_a_private_module_is_refused_by_name() {
+    let dir = scratch("module-private");
+    compile_dependency(
+        &dir,
+        "mod internal {\n    pub mod sub {\n        pub fn deep() -> i64 { 17 }\n    }\n}\npub use internal::sub;\n",
+    );
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::sub::deep()); }\n");
+    assert_ne!(code, Some(0), "the module is not in the image:\n{stderr}");
+    assert!(
+        stderr.contains("`dep` exports `sub`, which is a module a `pub use` re-exported out of a private module"),
+        "the refusal names the module and the shape:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `u128` in a public signature is one the reader resolves: it was written by the
+/// writer and refused by the reader, and that refusal failed the **whole image**, so
+/// one unrelated item made the crate unusable.
+#[test]
+fn a_128_bit_integer_crosses_the_image() {
+    let dir = scratch("u128");
+    compile_dependency(&dir, "pub fn ok() -> i64 { 1 }\npub fn big(x: u128) -> i64 { x as i64 }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::ok()); println!(\"{}\", dep::big(7)); }\n");
+    assert_eq!(code, Some(0), "a u128 signature does not fail the image:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `pub use` of **another crate's** item is a public name this crate exports and
+/// no image of this crate can publish — the declaration lives in the other crate.
+/// It is withheld by name, because dropping it left a dependent with `E0432` for a
+/// name rustc resolves.
+#[test]
+fn a_reexport_of_another_crates_item_is_refused_by_name() {
+    let dir = scratch("reexport-foreign");
+    compile_dependency(&dir, "pub struct Thing { pub v: i64 }\npub fn make(n: i64) -> Thing { Thing { v: n } }\n");
+    // A second crate that re-exports the first one's items, built against the same
+    // archive the dependent is handed.
+    std::fs::write(dir.join("mid.rs"), "pub use dep::{make, Thing};\n").expect("the middle crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "mid".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        dir.join("out").as_os_str(),
+        "--extern".as_ref(),
+        format!("dep={}", dir.join("out").join("libdep.rlib").display()).as_ref(),
+        dir.join("mid.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the middle crate compiles:\n{stderr}");
+    for source in [
+        "use mid::make;\nfn main() { let _ = make(4); }\n",
+        "fn main() { let t: mid::Thing = mid::make(4); let _ = t.v; }\n",
+    ] {
+        std::fs::write(dir.join("app.rs"), source).expect("the dependent");
+        let (code, _, stderr) = run(&[
+            "--crate-name".as_ref(),
+            "app".as_ref(),
+            "--edition=2024".as_ref(),
+            "--out-dir".as_ref(),
+            dir.join("out").as_os_str(),
+            "--extern".as_ref(),
+            format!("mid={}", dir.join("out").join("libmid.rlib").display()).as_ref(),
+            dir.join("app.rs").as_os_str(),
+        ]);
+        assert_ne!(code, Some(0), "another crate's item is not carried under this one's name:\n{stderr}");
+        assert!(
+            stderr.contains("which is an item another crate declares and this one re-exports"),
+            "the refusal names the shape ({source:?}):\n{stderr}"
+        );
+        assert!(!stderr.contains("unresolved import"), "and not a name that does not exist:\n{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `main` that returns a `Result`: rustc ends such a program through
 /// `impl<E: Debug> Termination for Result<(), E>` — the body runs, and an `Err`
 /// is printed as `Error: {e:?}` on stderr with status 1. Both arms are pinned
