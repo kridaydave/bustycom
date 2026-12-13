@@ -905,6 +905,54 @@ class WriterWorkflowTest(unittest.TestCase):
         self.assertNotIn("busty-build-${{ github.run_id }}", text,
                       "the writer is looking for its own run's artifact, which does not exist")
 
+    def landing_script(self, tree, supports):
+        """Run the landing step's shell against a stub, and return the argv it passed on.
+
+        The step is the one place the workflow talks to code from a *different* commit:
+        the workflow file is the default branch at trigger time, the script is the sha
+        being measured. A stub answers `--help` with or without `--verdict`, which is
+        exactly the difference between a tree that knows the flag and one that does not.
+        """
+        block = self.section(self.read("derive.yml"), "      - name: Land the derived files",
+                             "      - name: Summarize")
+        body = block.split("run: |", 1)[1]
+        body = "\n".join(line[10:] if line.startswith(" " * 10) else line
+                         for line in body.splitlines())
+        os.makedirs(os.path.join(tree, "scripts"), exist_ok=True)
+        stub = os.path.join(tree, "scripts", "derive_publish.py")
+        with open(stub, "w", encoding="utf-8") as f:
+            f.write("import os, sys\n"
+                    "argv = ' '.join(sys.argv[1:])\n"
+                    "if '--help' in sys.argv:\n"
+                    "    print('options: --write --verdict' if os.environ['SUPPORTS'] == '1'"
+                    " else 'options: --write --summary')\n"
+                    "    sys.exit(0)\n"
+                    "open(os.environ['ARGV_OUT'], 'a').write(argv + '\\n')\n")
+        out = os.path.join(tree, "argv.txt")
+        env = dict(os.environ, GH_TOKEN="x", BUILT="self", VERDICT="cancelled",
+                   GITHUB_STEP_SUMMARY=os.path.join(tree, "summary.md"),
+                   ARGV_OUT=out, SUPPORTS=supports)
+        code = subprocess.run(["bash", "-e", "-c", body], cwd=tree, env=env,
+                              capture_output=True, text=True)
+        self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
+        with open(out, encoding="utf-8") as f:
+            return f.read().strip().splitlines()[-1]
+
+    def test_a_tree_that_predates_the_provenance_flags_still_lands(self):
+        """A cancelled tree can be older than the workflow that measures it. The first
+        real writer run died on `unrecognized arguments: --built self --verdict cancelled`
+        after it had already measured, which is a lost measurement for a flag name."""
+        tree = tempfile.mkdtemp(prefix="derive-probe-")
+        try:
+            argv = self.landing_script(tree, supports="0")
+            self.assertNotIn("--built", argv, "an older script was handed a flag it refuses: %s" % argv)
+            self.assertIn("--summary", argv)
+            argv = self.landing_script(tree, supports="1")
+            self.assertIn("--built self --verdict cancelled", argv,
+                          "a script that accepts the provenance was not given it: %s" % argv)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
+
     def test_the_repository_has_exactly_one_writer(self):
         busty = self.read("busty.yml")
         self.assertNotIn("\n  derive:\n", busty, "the main workflow still defines a writer")

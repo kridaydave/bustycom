@@ -243,8 +243,20 @@ jobs:
           BUILT: ${{ steps.artifact.outcome == 'success' && 'artifact' || 'self' }}
           VERDICT: ${{ steps.source.outputs.verdict }}
         run: |
+          # This workflow file comes from the default branch at trigger time; the scripts
+          # come from the sha being measured, and a tree cut before a flag existed refuses
+          # it. That is not a reason to throw a measurement away -- the first real writer
+          # run after the flags were added measured a cancelled tree and died here on
+          # `unrecognized arguments: --built self --verdict cancelled` -- so ask the script
+          # what it accepts and drop the provenance when it is older than the question.
+          provenance=()
+          if python3 scripts/derive_publish.py --help 2>/dev/null | grep -q -- '--verdict'; then
+            provenance=(--built "$BUILT" --verdict "$VERDICT")
+          else
+            echo "this tree's derive_publish.py predates --built/--verdict: landing without provenance"
+          fi
           python3 scripts/derive_publish.py --write write.json --corpus corpus.json --floors floors.json \
-            --built "$BUILT" --verdict "$VERDICT" --summary "$GITHUB_STEP_SUMMARY"
+            "${provenance[@]}" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize
         if: always()

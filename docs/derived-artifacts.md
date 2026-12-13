@@ -122,6 +122,14 @@ body that says *no `selftest` verdict came with this measurement*, and the job s
 names the path on its first line. The numbers are a measurement either way; only one of
 the two paths can also say the gate accepted the tree.
 
+A consequence of measuring shas: the workflow is the default branch's copy, and the
+scripts are the measured tree's. A cancelled tree can therefore be older than the file
+that measures it, and a flag added to `derive_publish.py` since is one that tree's copy
+refuses. The landing step asks the script what it accepts (`--help | grep -- --verdict`)
+and lands without the provenance rather than losing a measurement to an argument name —
+the first real writer run after the provenance flags were added died on exactly
+`unrecognized arguments: --built self --verdict cancelled`, having already measured.
+
 **The tree the writer is handed is its input, not its claim.** A landing may add a corpus
 case and nothing else, so until the writer runs, master holds a corpus one over its floor
 and a page one row behind its corpus. Those are the two files the writer's own first steps
