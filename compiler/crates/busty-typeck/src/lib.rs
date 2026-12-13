@@ -9771,8 +9771,14 @@ self.is_place(base)
     /// A `-> &str` body is a different view (`Ty::Str` is a text type here, not a
     /// slice of bytes) and keeps whatever it did before.
     fn coerce_return(&mut self, span: Span, want: Ty, value: TExpr) -> Result<TExpr, ()> {
-        let view = matches!(self.representative(value.ty), Ty::RefTo { .. })
-            && matches!(self.representative(want), Ty::Slice { .. });
+        // A body answering `&str` from a `String`, a `&String` or a `&OsString`
+        // is the same view the call-argument path builds: one thin reference to
+        // the text's two words, read through the reference. Answering the value
+        // unchanged handed the caller a thin pointer where a fat one was wanted —
+        // the print wrote a length the pointer's own bytes happened to hold.
+        let view = matches!(self.representative(want), Ty::Str)
+            || (matches!(self.representative(value.ty), Ty::RefTo { .. })
+                && matches!(self.representative(want), Ty::Slice { .. }));
         match view {
             true => self.coerce(span, want, value),
             false => Ok(value),
@@ -25524,7 +25530,12 @@ self.function_item_of(segments)
                         return Err(());
                     }
                     let ty = variant_def.fields[index].ty;
-                    slots[index] = Some(self.check_expr(init, Some(ty))?);
+                    // A field initialiser coerces to the field's type, as rustc's
+                    // does: `W { n: &s }` at `n: &str` is the text view of `s`,
+                    // and answering the `&String` unchanged wrote a thin pointer
+                    // into a field whose readers take two words.
+                    let value = self.check_expr(init, Some(ty))?;
+                    slots[index] = Some(self.coerce(*field_span, ty, value)?);
                 }
                 let mut checked = Vec::with_capacity(slots.len());
                 for (index, slot) in slots.into_iter().enumerate() {
