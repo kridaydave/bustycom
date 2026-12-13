@@ -500,12 +500,120 @@ static const char *busty_spec_digits(uint64_t magnitude, const busty_spec *spec,
     return at;
 }
 
+/* A whole number in exponent form: the significant digits of `magnitude`, kept
+ * to `precision` fraction digits and rounded half-to-even into the exponent, then
+ * `e` and the decimal exponent with no sign and no leading zeros (`1.234e3`,
+ * `7e0`, `1e2` for `{:.0e}` of 99). rustc implements `LowerExp` for every integer
+ * width through one routine, and this is its rule: `{:.0e}` of 15 is `2e1` and of
+ * 25 is `2e1` — the tie goes to the even digit — while a carry out of `99` turns
+ * the digits into `1` and raises the exponent, it does not widen the mantissa.
+ *
+ * A radix other than ten never reaches here: `{:x}` and `{:e}` cannot be written
+ * together, and radix is ten for every exponent form rustc spells. */
+static const char *busty_spec_integer_exp(uint64_t magnitude, int negative, const busty_spec *spec, size_t *out_len) {
+    char digits[24];
+    size_t ndigits = 0;
+    if (magnitude == 0) {
+        digits[ndigits++] = '0';
+    } else {
+        char reversed[24];
+        size_t n = 0;
+        uint64_t m = magnitude;
+        while (m != 0) {
+            reversed[n++] = (char)('0' + (int)(m % 10));
+            m /= 10;
+        }
+        for (size_t i = 0; i < n; i++) {
+            digits[i] = reversed[n - 1 - i];
+        }
+        ndigits = n;
+    }
+    int exp10 = (int)ndigits - 1;
+    int precision = spec->precision;
+    if (precision >= 0) {
+        size_t keep = (size_t)precision + 1;
+        if (ndigits > keep) {
+            char next = digits[keep];
+            int rest = 0;
+            for (size_t i = keep + 1; i < ndigits; i++) {
+                if (digits[i] != '0') {
+                    rest = 1;
+                    break;
+                }
+            }
+            int round_up = 0;
+            if (next > '5') {
+                round_up = 1;
+            } else if (next == '5') {
+                round_up = rest || (((digits[keep - 1] - '0') % 2) != 0);
+            }
+            ndigits = keep;
+            if (round_up) {
+                size_t i = keep;
+                int carried = 1;
+                while (i > 0) {
+                    i--;
+                    if (digits[i] == '9') {
+                        digits[i] = '0';
+                    } else {
+                        digits[i]++;
+                        carried = 0;
+                        break;
+                    }
+                }
+                if (carried) {
+                    /* The mantissa's leading digit carried: one more power of ten,
+                     * and the last kept digit falls off — `{:.0e}` of 99 is `1e2`. */
+                    for (size_t j = keep - 1; j > 0; j--) {
+                        digits[j] = digits[j - 1];
+                    }
+                    digits[0] = '1';
+                    exp10 += 1;
+                }
+            }
+        } else {
+            while (ndigits < keep) {
+                digits[ndigits++] = '0';
+            }
+        }
+    } else {
+        /* No precision: the shortest mantissa. rustc prints 10 as `1e1` and 1230
+         * as `1.23e3`, so a trailing zero is not a significant digit; `0` keeps
+         * its one digit and reads `0e0`. */
+        while (ndigits > 1 && digits[ndigits - 1] == '0') {
+            ndigits--;
+        }
+    }
+    char body[40];
+    size_t at = 0;
+    body[at++] = digits[0];
+    if (ndigits > 1) {
+        body[at++] = '.';
+        for (size_t i = 1; i < ndigits; i++) {
+            body[at++] = digits[i];
+        }
+    }
+    body[at++] = spec->upper ? 'E' : 'e';
+    at += (size_t)snprintf(body + at, 16, "%d", exp10);
+    char prefix[2];
+    size_t prefix_len = 0;
+    if (negative) {
+        prefix[prefix_len++] = '-';
+    } else if (spec->sign == 1) {
+        prefix[prefix_len++] = '+';
+    }
+    return busty_spec_pad(prefix, prefix_len, body, at, prefix_len + at, spec, 1, 1, out_len);
+}
+
 /* A whole number at the placeholder's flags: `magnitude` with `negative` its
  * sign. A radix other than ten is printed as an unsigned value — rustc's
  * `LowerHex` on a signed integer writes the type's two's complement — so a
  * caller passing one passes `negative` clear and the value already read at the
  * type's own width. */
 static const char *busty_spec_integer(uint64_t magnitude, int negative, const busty_spec *spec, size_t *out_len) {
+    if (spec->exp && (spec->radix == 0 || spec->radix == 10)) {
+        return busty_spec_integer_exp(magnitude, negative, spec, out_len);
+    }
     char digits[72];
     size_t ndigits = 0;
     const char *body = busty_spec_digits(magnitude, spec, digits, &ndigits);
@@ -939,6 +1047,34 @@ const char *busty_fmt_str_spec(const char *text, size_t len, size_t *out_len, co
     }
     size_t shown = spec->precision >= 0 ? busty_utf8_at(text, len, (size_t)spec->precision) : len;
     return busty_spec_pad("", 0, text, shown, busty_utf8_len(text, shown), spec, 0, 0, out_len);
+}
+
+/* A `char` at the placeholder's flags: its UTF-8 bytes through the string leaf,
+ * which is where rustc's own `Display for char` lands — `pad` measures the
+ * scalar's encoded bytes in characters, so a width pads around it, a precision
+ * truncates it (`{:.0}` of a `char` is the empty string) and a fill character
+ * surrounds it. The leaf copies the bytes before it answers, so the stack buffer
+ * is only this call's. */
+const char *busty_fmt_char_spec(int32_t code, size_t *out_len, const busty_spec *spec) {
+    char text[4];
+    size_t len = 0;
+    uint32_t scalar = (uint32_t)code;
+    if (scalar < 0x80) {
+        text[len++] = (char)scalar;
+    } else if (scalar < 0x800) {
+        text[len++] = (char)(0xC0 | (scalar >> 6));
+        text[len++] = (char)(0x80 | (scalar & 0x3F));
+    } else if (scalar < 0x10000) {
+        text[len++] = (char)(0xE0 | (scalar >> 12));
+        text[len++] = (char)(0x80 | ((scalar >> 6) & 0x3F));
+        text[len++] = (char)(0x80 | (scalar & 0x3F));
+    } else {
+        text[len++] = (char)(0xF0 | (scalar >> 18));
+        text[len++] = (char)(0x80 | ((scalar >> 12) & 0x3F));
+        text[len++] = (char)(0x80 | ((scalar >> 6) & 0x3F));
+        text[len++] = (char)(0x80 | (scalar & 0x3F));
+    }
+    return busty_fmt_str_spec(text, len, out_len, spec);
 }
 
 /* A `bool` at the placeholder's flags: the same two words a string writes, so a

@@ -775,6 +775,10 @@ pub enum TFmtPart {
     /// own `fmt` writes the bytes is dropped, because rustc's user impls and
     /// derives pad only when their body asks and this build's leaves match that.
     Spec { spec: FmtSpec, inner: Box<TFmtPart> },
+    /// A `char` at a placeholder's flags: its UTF-8 bytes through the string leaf,
+    /// which is where rustc's `Display for char` lands. The value is the scalar
+    /// itself, so the spec never needs the impl's cooperation.
+    Char { expr: Box<TExpr>, spec: FmtSpec },
 }
 
 /// The integer methods this build lowers, named rather than carried as text so a
@@ -1346,6 +1350,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
                     | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
+                    TFmtPart::Char { expr, .. } => shift_expr(expr),
                     TFmtPart::Spec { inner, .. } => match &mut **inner {
                         TFmtPart::Int { expr, .. }
                         | TFmtPart::Bool(expr)
@@ -6233,16 +6238,6 @@ self.is_place(base)
         }
         let mut made = made;
         let part = made.remove(0);
-        // `{:e}`/`{:E}` on an integer is `LowerExp`, which rustc implements for
-        // every integer and prints as `7e0`; the runtime's integer leaf has no
-        // exponent form, so a placeholder that asks for one is refused by name
-        // rather than printed as a plain decimal. `7` where rustc says `7e0` is a
-        // wrong value, and this shape was a refusal before the flags reached the
-        // leaves at all.
-        if spec.exp && matches!(&part, TFmtPart::Int { .. }) {
-            refusal(self.diags, span, "an exponent form on an integer (`{:e}`/`{:E}`)");
-            return Err(());
-        }
         let wrapped = match &part {
             TFmtPart::Int { .. }
             | TFmtPart::Bool(_)
@@ -6250,13 +6245,16 @@ self.is_place(base)
             | TFmtPart::Str(_)
             | TFmtPart::StrDebug(_)
             | TFmtPart::OwnedStr { .. } => TFmtPart::Spec { spec: *spec, inner: Box::new(part) },
+            // A `char` displays through the floor's `impl Display for char`, which
+            // pads the scalar's UTF-8 through the formatter — so its flags reach a
+            // leaf of its own, and the impl is not consulted.
+            TFmtPart::Call { expr, .. } | TFmtPart::Dyn { expr, .. }
+                if matches!(self.representative(ty), Ty::Char) =>
+            {
+                TFmtPart::Char { expr: expr.clone(), spec: *spec }
+            }
             TFmtPart::Call { .. } | TFmtPart::Dyn { .. } => {
-                let asked = match (spec.width, spec.precision) {
-                    (-1, -1) => "a fill, alignment or sign on a `char` or on a type's own `fmt`",
-                    _ if matches!(self.representative(ty), Ty::Char) => "a width or precision on a `char`",
-                    _ => "a width or precision on a type's own `Display`/`Debug` impl",
-                };
-                refusal(self.diags, span, asked);
+                refusal(self.diags, span, "a width or precision on a type's own `Display`/`Debug` impl");
                 return Err(());
             }
             _ => {
@@ -23554,6 +23552,7 @@ impl Finalize<'_> {
                             *ret = self.concrete(*ret, span);
                             self.expr(arg, false);
                         }
+                        TFmtPart::Char { expr, .. } => self.expr(expr, false),
                         TFmtPart::Spec { inner, .. } => match &mut **inner {
                             TFmtPart::Int { expr, .. }
                             | TFmtPart::Bool(expr)
