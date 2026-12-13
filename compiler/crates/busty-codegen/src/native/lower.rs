@@ -2575,6 +2575,7 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
         }
         Callee::Sym(name) if name.contains(".with.overflow.") => { return lower_overflow(ctx,dest,name,args); }
         Callee::Sym(name) if name.starts_with("llvm.cttz.") || name.starts_with("llvm.ctlz.") => { return lower_ctz(ctx,dest,name,args); }
+        Callee::Sym(name) if name.starts_with("llvm.ctpop.") => { return lower_ctpop(ctx,dest,args); }
         Callee::Sym(name) if name.starts_with("llvm.") => {
             return Err(format!("unsupported llvm intrinsic {name}"));
         }
@@ -2936,6 +2937,66 @@ fn lower_overflow128_full(ctx: &mut FnCtx, dest: Option<&str>, name: &str, args:
         ctx.mov_to_reg(R11, RSI);
         ctx.asm.mov_mem_r8(Mem::BaseDisp(RBP,doff+16), R11);
     }
+    Ok(())
+}
+
+/// The population count, in the same shape as the two zero counts beside it.
+///
+/// `popcnt` is an SSE4.2 instruction, so emitting it unconditionally would be a
+/// wrong answer on a machine that lacks it; this is the portable carry-save
+/// arithmetic instead — five masked-add stages over the whole width, no branch,
+/// no table and no CPU feature to detect. The mask stages are the standard
+/// 64-bit ones (0x55…, 0x33…, 0x0F…); the final mask trims the per-byte sums at
+/// 0x7F, which is the most a byte of a 64-bit input can contribute.
+fn lower_ctpop(ctx: &mut FnCtx, dest: Option<&str>, args: &[(Ty,Operand)]) -> Result<(),String> {
+    let ty = args[0].0.clone();
+    let bits = ty.bits();
+    // One register's worth of the five stages. `t` and `u` are scratch.
+    let popcount = |asm: &mut crate::native::x64::Asm, v: u32, t: u32, u: u32| {
+        asm.mov_r64_r64(t, v);
+        asm.shr_r64_imm(t, 1);
+        asm.mov_r64_imm64(u, 0x5555_5555_5555_5555);
+        asm.and_r64_r64(t, u);
+        asm.sub_r64_r64(v, t);
+        asm.mov_r64_imm64(u, 0x3333_3333_3333_3333);
+        asm.mov_r64_r64(t, v);
+        asm.and_r64_r64(t, u);
+        asm.shr_r64_imm(v, 2);
+        asm.and_r64_r64(v, u);
+        asm.add_r64_r64(v, t);
+        asm.mov_r64_r64(t, v);
+        asm.shr_r64_imm(t, 4);
+        asm.add_r64_r64(v, t);
+        asm.mov_r64_imm64(u, 0x0F0F_0F0F_0F0F_0F0F);
+        asm.and_r64_r64(v, u);
+        asm.mov_r64_r64(t, v);
+        asm.shr_r64_imm(t, 8);
+        asm.add_r64_r64(v, t);
+        asm.mov_r64_r64(t, v);
+        asm.shr_r64_imm(t, 16);
+        asm.add_r64_r64(v, t);
+        asm.mov_r64_r64(t, v);
+        asm.shr_r64_imm(t, 32);
+        asm.add_r64_r64(v, t);
+        asm.and_r64_imm32(v, 0x7F);
+    };
+    if matches!(ty, Ty::I128) {
+        load128_pair(ctx, &args[0].1);
+        // The two halves are counted separately and summed: the stages above are
+        // 64-bit, and a 128-bit value is two of them in this backend.
+        popcount(&mut ctx.asm, RAX, R8, R9);
+        popcount(&mut ctx.asm, RDX, R8, R9);
+        ctx.asm.add_r64_r64(RAX, RDX);
+        ctx.asm.xor_r64_r64(RDX, RDX);
+        if let Some(d) = dest { store128_pair(ctx, d); }
+        return Ok(());
+    }
+    ctx.load_val(&args[0].1, &ty);
+    // A narrow receiver is widened into the register, and a signed one sign-extends:
+    // `(-1i8).count_ones()` is 8, so the width's mask decides what is counted.
+    if bits < 64 { ctx.asm.and_r64_imm32(RAX, if bits >= 32 { -1 } else { (1i32 << bits) - 1 }); }
+    popcount(&mut ctx.asm, RAX, R8, R9);
+    if let Some(d) = dest { ctx.store_rax_to_slot(d, &ty); }
     Ok(())
 }
 
