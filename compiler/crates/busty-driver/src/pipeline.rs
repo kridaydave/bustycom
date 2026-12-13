@@ -6897,7 +6897,10 @@ mod tests {
     fn crate_rows(s: &Session) -> (u32, u32, u32) {
         let preludes = s.preludes();
         let owner_of = |def: DefId| s.store.defs.get(def as usize).map(|row| row.file);
-        let of_prelude = |file: busty_span::FileId| preludes.contains(&file);
+        // A row with no source file is one the compiler synthesised rather than
+        // one this crate wrote — the trait a `core::ops` path names before the
+        // module declares it — so it is the preludes' rows, not the crate's.
+        let of_prelude = |file: busty_span::FileId| file == busty_span::FileId::DUMMY || preludes.contains(&file);
         let defs = s.store.defs.iter().filter(|row| !of_prelude(row.file)).count() as u32;
         let hir = s.store.hir.iter().filter(|row| !of_prelude(row.span.file)).count() as u32;
         let bodies = s.store.bodies.iter().filter(|body| !owner_of(body.owner).is_some_and(of_prelude)).count() as u32;

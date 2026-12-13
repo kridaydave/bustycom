@@ -593,6 +593,18 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        // The word is the block's address and the value is that block's first
+        // field, so the target of the dereference is the pointer's own pointee.
+        // `T` is sized here: this build has no `?Sized` relaxation to write, so
+        // `Arc<str>` and `Arc<[u8]>` are types it cannot name.
+        impl<T> core::ops::Deref for Arc<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
         impl<T> Arc<T> {
             pub fn new(value: T) -> Self {
                 __busty_arc_new(value)
