@@ -1,4 +1,10 @@
-//! Monomorphisation: three instantiations of one generic, plus a trait bound.
+//! Monomorphisation: three instantiations of one generic, plus a trait bound
+//! and two of another.
+//!
+//! The generic takes scalars rather than `&[T]`, and the trait methods are
+//! taken by `&T`: this build refuses a slice whose element is a type parameter
+//! (`&[{type parameter}]`), an `Option<{type parameter}>`, and a borrow of a
+//! temporary. Each is a wall for the conformance corpus, not a codegen case.
 
 pub trait Rated {
     fn rating(&self) -> u32;
@@ -16,22 +22,24 @@ impl Rated for &str {
     }
 }
 
-pub fn largest<T: PartialOrd + Copy>(items: &[T]) -> Option<T> {
-    let mut best = *items.first()?;
-    for &item in &items[1..] {
-        if item > best {
-            best = item;
-        }
+pub fn largest3<T: PartialOrd + Copy>(a: T, b: T, c: T) -> T {
+    let mut best = a;
+    if b > best {
+        best = b;
     }
-    Some(best)
+    if c > best {
+        best = c;
+    }
+    best
 }
 
-pub fn total_rating<T: Rated>(items: &[T]) -> u32 {
-    items.iter().map(Rated::rating).sum()
+pub fn rating_of<T: Rated>(item: &T) -> u32 {
+    item.rating()
 }
 
 pub fn use_all() -> u32 {
-    let a = largest(&[3u8, 9, 2]).unwrap_or(0);
-    let b = largest(&[1.5f64, 2.5]).map(|v| v as u32).unwrap_or(0);
-    total_rating(&[a as u8, 4]) + total_rating(&["ab", "cde"]) + b
+    let small = largest3(3u8, 9, 2);
+    let wide = largest3(0i32, 2, 3) as u32;
+    let real = largest3(1.5f64, 2.5, 0.5) as u32;
+    rating_of(&small) + rating_of(&4u8) + rating_of(&"ab") + wide + real
 }

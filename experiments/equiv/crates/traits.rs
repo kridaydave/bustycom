@@ -27,20 +27,23 @@ impl Shape for Circle {
     }
 }
 
-pub fn describe(shapes: &[&dyn Shape]) -> (f64, usize) {
+fn fold(total: &mut f64, named: &mut usize, shape: &dyn Shape) {
+    *total += shape.area();
+    if !shape.name().is_empty() {
+        *named += 1;
+    }
+}
+
+pub fn describe(first: &dyn Shape, second: &dyn Shape) -> (f64, usize) {
     let mut total = 0.0;
     let mut named = 0;
-    for shape in shapes {
-        total += shape.area();
-        if !shape.name().is_empty() {
-            named += 1;
-        }
-    }
+    fold(&mut total, &mut named, first);
+    fold(&mut total, &mut named, second);
     (total, named)
 }
 
 pub fn run() -> (f64, usize) {
     let square = Square(2.0);
     let circle = Circle(1.0);
-    describe(&[&square, &circle])
+    describe(&square, &circle)
 }
