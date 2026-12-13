@@ -1151,8 +1151,17 @@ pub struct Resolution {
     pub infinite: Option<DefId>,
     /// An instantiation whose field is a projection over a parameter that its
     /// arguments left bound to nothing: the template has no size there, and the
-    /// layout is refused by name rather than laid out as zero bytes.
+    /// layout is refused by name rather than laid out at the width an unsettled
+    /// projection reads as.
     pub stuck_projection: Option<DefId>,
+    /// Instantiations built while reading declarations, before the impls that
+    /// bind their projections exist: their fields are substituted again once the
+    /// bindings are in, and the layouts follow from that answer.
+    pub pending_layouts: Vec<(DefId, DefId, Vec<Ty>)>,
+    /// Whether the impls that bind associated types have been read. A projection
+    /// that is still open before this point may yet be bound; after it, an
+    /// instantiation that still carries one is one nothing binds.
+    pub impls_read: bool,
     /// The standard library items this build implements itself, by the path the
     /// prelude declares them at.
     pub builtin: Builtins,
@@ -4084,13 +4093,23 @@ impl Resolution {
                 // template stays declared and the instantiation is refused where
                 // it was asked for.
                 let settled_args = args.iter().all(|arg| self.is_closed(*arg));
-                if settled_args && variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, self, field.ty))) {
+                let stuck = settled_args && variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, self, field.ty)));
+                // A field or a signature that names a closed instantiation is
+                // resolved in the declaration pass, before the impls that bind the
+                // projection are read: the instantiation is built now and its
+                // fields are substituted again once the bindings exist. A layout
+                // would be a guess until then, so none is pushed for it.
+                if stuck && self.impls_read {
                     self.stuck_projection = Some(template);
                     return None;
                 }
                 let def = store.add_def(DefRow { sig: 0, ..row });
                 let adt = AdtDef { variants, ..adt };
-                self.layouts.push(def, layout_from_adt(&adt));
+                if stuck {
+                    self.pending_layouts.push((def, template, args.to_vec()));
+                } else {
+                    self.layouts.push(def, layout_from_adt(&adt));
+                }
                 self.adts.push(def, adt);
                 def
             }
@@ -7190,6 +7209,8 @@ pub fn register(
         building: Vec::new(),
         infinite: None,
         stuck_projection: None,
+        pending_layouts: Vec::new(),
+        impls_read: false,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         ambiguous: Vec::new(),
@@ -7776,6 +7797,53 @@ pub fn register(
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
     // a `Copy` check, the zero-sized-use check and the backend lay one out.
+    // The impls that bind associated types are read, so an instantiation built
+    // while the declarations were being read can be substituted again: a field
+    // that named `T::Buffer` while `T` stood for `u8` now names what the impl
+    // bound it to. A projection that survives this is one nothing binds, and it is
+    // refused by name rather than sized at the width of an open type.
+    res.impls_read = true;
+    for (clone, template, args) in std::mem::take(&mut res.pending_layouts) {
+        let Some(adt) = res.adt(template).cloned() else { continue };
+        let mut variants = Vec::with_capacity(adt.variants.len());
+        for variant in &adt.variants {
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            for field in &variant.fields {
+                match res.subst_ty(store, field.ty, &args) {
+                    Some(ty) => fields.push(FieldDef { ty, ..field.clone() }),
+                    None => {
+                        diags.error(
+                            Code::UNSUPPORTED,
+                            field.span,
+                            format!(
+                                "an instantiation of `{}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than read an open type as its width",
+                                adt.name
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            }
+            variants.push(VariantDef { fields, ..variant.clone() });
+        }
+        let repaired = AdtDef { variants, ..adt };
+        if repaired.variants.iter().any(|variant| variant.fields.iter().any(|field| names_projection(store, &res, field.ty))) {
+            diags.error(
+                Code::UNSUPPORTED,
+                Span::DUMMY,
+                format!(
+                    "an instantiation of `{}` whose field is an associated type nothing binds: no impl in scope settles the projection, and this build refuses rather than read an open type as its width",
+                    repaired.name
+                ),
+            );
+            continue;
+        }
+        if let Some(row) = res.adts.get_mut(clone) {
+            *row = repaired.clone();
+        }
+        res.layouts.push(clone, layout_from_adt(&repaired));
+    }
+
     compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
@@ -10870,7 +10938,7 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
             Code::UNSUPPORTED,
             span,
             format!(
-                "an instantiation of `{name}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than size it at zero"
+                "an instantiation of `{name}` whose field is an associated type nothing binds: its layout is only known once the projection is settled, and this build refuses rather than read an open type as its width"
             ),
         );
         return;
