@@ -6416,9 +6416,42 @@ self.is_place(base)
         // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
         // view is read against, and equality of the integers, `bool` and `char`
         // is equality of their bytes. `byte_comparable` is what admitted the pair,
-        // so an element whose bytes are not the element, and every ordering, keeps
-        // rustc's `E0277` — this arm answers `==` and `!=` only.
+        // so an element whose bytes are not the element keeps rustc's `E0277`.
+        // An ordering is the same walk with the answer read as a sign — rustc's
+        // `Ord for [A]` is lexicographic, which is `memcmp` over the shorter run
+        // and then the length — and it is answered only for the elements whose
+        // bytes are their order (`byte_ordered`): a `-1i8` is the byte `255`, so
+        // that element's slices are refused by name rather than compared wrongly.
         if matches!((left_ty, right_ty), (Ty::Slice { .. }, Ty::Slice { .. })) {
+            if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                let ordered = match (left_ty, right_ty) {
+                    (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => a == b && byte_ordered(a),
+                    _ => false,
+                };
+                if ordered {
+                    let order = TExpr {
+                        ty: Ty::Int(IntTy::I64),
+                        span,
+                        kind: TExprKind::Intrinsic {
+                            id: busty_resolve::Intrinsic::StrCmp,
+                            receiver: None,
+                            args: vec![left.value(left_ty, span), right.value(right_ty, span)],
+                        },
+                    };
+                    let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
+                    return Some(Ok((Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))));
+                }
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an ordering on a slice whose element orders by value and not by its bytes (`{} < {}`)",
+                        self.shown(left_ty),
+                        self.shown(right_ty)
+                    ),
+                );
+                return Some(Err(()));
+            }
             return match op {
                 BinOp::Eq | BinOp::Ne => {
                     let operand = left_ty;
@@ -23708,6 +23741,18 @@ self.function_item_of(segments)
 /// this build would have to call, so those elements keep rustc's `E0277`.
 fn byte_comparable(elem: ElemTy) -> bool {
     matches!(elem, ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char | ElemTy::Bytes)
+}
+
+/// Whether a slice element is *ordered* correctly by the unsigned byte order a
+/// `memcmp` reports: `u8`, and `bool`, whose bytes are `0` and `1`. Every other
+/// element `byte_comparable` admits is excluded here, because equality reads a
+/// value's bytes and ordering reads its bytes as a number: an `i8`'s `-1` is the
+/// byte `255`, and a two- or four-byte element's bytes are little-endian, so
+/// `[256u16]` and `[1u16]` compare the wrong way round and a `char` compares by
+/// its low byte first. Those orderings are refused by name rather than answered
+/// wrongly.
+fn byte_ordered(elem: ElemTy) -> bool {
+    matches!(elem, ElemTy::Int(IntTy::U8) | ElemTy::Bool)
 }
 
 /// Whether a type is a reference: one of the shapes `&T` / `&mut T` resolves to.

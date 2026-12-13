@@ -1081,6 +1081,9 @@ pub mod std {
         /// reaches it. The trait is declared once, in `alloc::borrow`, so
         /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
         pub use crate::__busty_alloc_crate::borrow::ToOwned;
+        /// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
+        /// `ToOwned` above has: declared in `alloc::borrow`, reached here.
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
     /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
@@ -2395,6 +2398,43 @@ pub mod std {
     }
 
 "#),
+    // os
+    ("os", r#"    /// `std::os`: the platform's own surface.
+    ///
+    /// What is here is `unix`'s `OsStrExt`, and it is the one method a slice
+    /// return has a source for: `fn as_bytes(&self) -> &[u8]` views the receiver,
+    /// which is the shape registration accepts and the body's tail proves — the
+    /// `OsStr` this build carries is a `String`, and `as_encoded_bytes` is
+    /// already the byte view of it (`clap_lex` writes its own `OsStrExt` over the
+    /// same view). `OsStringExt`, `std::os::windows` and the raw-handle surfaces
+    /// are absent: each needs a type this build does not have.
+    pub mod os {
+        pub mod unix {
+            pub mod ffi {
+                use crate::std::ffi::OsStr;
+
+                /// `std::os::unix::ffi::OsStrExt`: an `OsStr` read as the bytes it
+                /// is. rustc's parameter is `&self` and its answer a `&[u8]`; both
+                /// are the shapes this build now registers, so the declaration is
+                /// source rather than a plate of the checker's by-name rules.
+                pub trait OsStrExt {
+                    fn as_bytes(&self) -> &[u8];
+                }
+
+                impl OsStrExt for OsStr {
+                    fn as_bytes(&self) -> &[u8] {
+                        self.as_encoded_bytes()
+                    }
+                }
+            }
+
+            /// rustc re-exports the trait one module up, and a crate writes
+            /// either path.
+            pub use crate::std::os::unix::ffi::OsStrExt;
+        }
+    }
+
+"#),
     // always
     ("", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
@@ -2788,9 +2828,9 @@ pub mod time {
 
 ];
 
-/// Every module a crate may reach without needing: the nine `std` modules this
+/// Every module a crate may reach without needing: the ten `std` modules this
 /// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 11] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "process", "time", "rc"];
+pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
