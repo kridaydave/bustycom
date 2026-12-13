@@ -901,6 +901,14 @@ impl Builder<'_> {
                 TFmtPart::Spec { spec, inner } => {
                     self.lower_spec_part(formatter, spec, inner, &mut pending)?;
                 }
+                TFmtPart::Char { expr, spec } => {
+                    let value = self.lower_expr(expr)?;
+                    let mut args = vec![formatter, value];
+                    for word in spec.record(0) {
+                        args.push(Operand::Int(i128::from(word), Ty::Int(IntTy::I32)));
+                    }
+                    self.intrinsic(Intrinsic::WriteCharSpec, args);
+                }
                 TFmtPart::Lit(text) => {
                     let index = self.mir.literals.len() as u32;
                     self.mir.literals.push(text.clone());

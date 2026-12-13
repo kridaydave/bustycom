@@ -721,11 +721,16 @@ because they are runtime behaviour this layer deliberately does not implement:
   against rustc. The flags stop at the leaf, and every other shape is refused by
   name (`BUSTY002`) rather than printed unpadded: rustc pads *through* a value's
   own `fmt`, so `{:>3?}` of `Some(1)` is `Some(  1)` and `{:>8?}` of a derived
-  struct pads its field, and this build cannot carry a spec into an impl. A
-  `char` is refused for the same reason (`refusals/char_width.rs`): rustc's
-  `Display for char` pads the scalar through the formatter. `{:?}` of a `&str` or
-  a `String` accepts a width and ignores it, which is what rustc does — its `Debug`
-  for text writes its own quotes and never pads.
+  struct pads its field, and this build cannot carry a spec into an impl. A `char`
+  is not one of those: rustc's `Display for char` pads the scalar through the
+  formatter, so a spec'd `char` reaches the string leaf and prints
+  (`src/bin/char_spec.rs`, which retired `refusals/char_width.rs`). `{:?}` of a
+  `&str` or a `String` accepts a width and ignores it, which is what rustc does —
+  its `Debug` for text writes its own quotes and never pads — and `{:e}`/`{:E}` on
+  an integer prints the digits in exponent form with rustc's shortest mantissa and
+  half-to-even rounding, while a spec on a 128-bit integer stays a refusal
+  (`refusals/int128_spec.rs`), because the leaves read an `i64`/`u64` and
+  truncating the value would be a wrong answer.
 - **A `const fn` body is compiled, not checked for const-callability.** The
   qualifier no longer refuses at all: a `const fn` body is checked and codegen'd
   like any other function's, and what `const` decides is where that body can be

@@ -234,4 +234,4 @@ refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
 guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
-char_width.rs	BUSTY002	a width or precision on a `char`
+int128_spec.rs	BUSTY002	a width or precision on a 128-bit integer

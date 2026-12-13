@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "ff FF 0xff 0x000000ff\n101 0b101 10 0o10\nffffffff ff 0xffffffffffffff01\n      42|42      |   42   |-0000005\n+7 -7 +1.00 ****42\n3.14     3.14| 0003.142     1.2346e3\n2 4 1.2345e3\n       abc|abc       |ab\n  true|tr     hi|ff\n   42|0x002a|  42   |\n7:ff\n1.5 0\n"
+// stdout = "ff FF 0xff 0x000000ff\n101 0b101 10 0o10\nffffffff ff 0xffffffffffffff01\n      42|42      |   42   |-0000005\n+7 -7 +1.00 ****42\n3.14     3.14| 0003.142     1.2346e3\n2 4 1.2345e3\n       abc|abc       |ab\n  true|tr     hi|ff\n   42|0x002a|  42   |\n7:ff\n1.5 0\n7e0 7E0 7.00e0 1e3    1.234e3 0001.23e3\n1.23e3 -9.223372036854775808e18 1.8446744073709551615e19\n[    a] [a    ] [  a  ] [**a**] [] [    é]\n"
 // exit = 0
 //
 // The placeholder's flags, on each value kind this build's runtime has a leaf
@@ -34,4 +34,7 @@ fn main() {
     println!("{v:>5}|{v:#06x}|{v:^7}|");
     println!("{}", Pair(7, 255));
     println!("{:?} {}", 1.5f64, 0u8);
+    println!("{:e} {:E} {:.2e} {:.0e} {:>10e} {:09.2e}", 7i64, 7u8, 7, 950, 1234, 1234);
+    println!("{:e} {:e} {:e}", 1230, i64::MIN, u64::MAX);
+    println!("[{:>5}] [{:<5}] [{:^5}] [{:*^5}] [{:.0}] [{:>5}]", 'a', 'a', 'a', 'a', 'a', 'é');
 }

@@ -3726,6 +3726,14 @@ impl LlvmBackend {
                                             item.llvm(sty)
                                         ));
                                     }
+                                    Intrinsic::WriteCharSpec => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let spec = spec_record(&args[2..], 0, &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_char_spec(ptr {f}, i32 {value}, ptr {spec})\n"
+                                        ));
+                                    }
                                     Intrinsic::WriteBoolSpec => {
                                         let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
@@ -9530,6 +9538,10 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
         out.push_str("declare ptr @busty_fmt_bool_spec(i32, ptr, ptr)\n");
         out.push_str(FMT_WRITE_BOOL_SPEC);
     }
+    if has(Intrinsic::WriteCharSpec) {
+        out.push_str("declare ptr @busty_fmt_char_spec(i32, ptr, ptr)\n");
+        out.push_str(FMT_WRITE_CHAR_SPEC);
+    }
     if has(Intrinsic::WriteStrDebug) || has(Intrinsic::WriteStringDebug) || has(Intrinsic::WriteStrSpec) {
         // One `busty_spec` record for `{:?}` of a string: no width, no precision,
         // a space fill, radix ten and `debug` set, the rest zero. Twelve
@@ -10147,6 +10159,17 @@ entry:
   %len = extractvalue { ptr, i64 } %s, 1
   %outlen = alloca i64
   %text = call ptr @busty_fmt_str_spec(ptr %data, i64 %len, ptr %outlen, ptr %spec)
+  %n = load i64, ptr %outlen
+  call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
+  call void @free(ptr %text)
+  ret void
+}
+"#;
+
+const FMT_WRITE_CHAR_SPEC: &str = r#"define internal void @busty_fmt_write_char_spec(ptr %f, i32 %c, ptr %spec) {
+entry:
+  %outlen = alloca i64
+  %text = call ptr @busty_fmt_char_spec(i32 %c, ptr %outlen, ptr %spec)
   %n = load i64, ptr %outlen
   call void @busty_fmt_append_raw(ptr %f, ptr %text, i64 %n)
   call void @free(ptr %text)
