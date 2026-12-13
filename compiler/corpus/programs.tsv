@@ -167,3 +167,4 @@ p_ref_mut_string	a `&mut String` borrowed with no expected type, passed to a `&m
 p_ref_container_for_loop	a `for` loop over `&Vec<T>`, walking the vector's slice
 generic_ref_builtin	`&U` at `String`, `Vec<u8>` and a struct by turbofish — a reference to a builtin argument
 p_system_time_shape	`SystemTime`'s shape with no clock reading: its width, `UNIX_EPOCH` at zero, five seconds added and read back, and both directions of a distance
+p42_into_through_generic	the caller's expectation settling a call's own generic parameter — `id("x".into())`, a bounded `T: From<u8>`, a struct field, a `Result` payload and an `Option` payload, each converted at the type the position names

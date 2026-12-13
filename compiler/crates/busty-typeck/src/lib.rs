@@ -8118,7 +8118,7 @@ self.is_place(base)
                     return Ok(rw);
                 }
                 self.require_unsafe_callee(def, span)?;
-                let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+                let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
                 let ty = self.call_answer(def, shape.ret);
                 return Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
@@ -8237,7 +8237,7 @@ self.is_place(base)
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
         };
-        let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+        let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
         // `where F: Feed<Item = i64>` asks what the argument's associated type is.
         // The argument's own type is settled here even when the instantiation's
         // parameter is not yet, so the binding is judged against what the call
@@ -8396,8 +8396,9 @@ self.is_place(base)
         written: &[TySrc],
         args: &[ExprTree],
         span: Span,
+        hint: Option<Ty>,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
-        let settled = self.bind_generics_inner(sig, def, written, args, span)?;
+        let settled = self.bind_generics_inner(sig, def, written, args, span, hint)?;
         // A bound that pins an associated type to another parameter
         // (`I: IntoIterator<Item = T>`, the nested-`impl Trait` shape) is
         // settled by the argument itself: the impl's binding for the
@@ -8533,6 +8534,7 @@ self.is_place(base)
         written: &[TySrc],
         args: &[ExprTree],
         span: Span,
+        hint: Option<Ty>,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
         let params = self.res.params(def).to_vec();
         if !written.is_empty() {
@@ -8605,6 +8607,23 @@ self.is_place(base)
                 _ => None,
             };
             hints.push(hint);
+        }
+        // rustc unifies a call's result with the caller's expectation *before* the
+        // arguments are checked, and that is what settles a parameter the arguments
+        // cannot: in `let s: String = id("x".into())` the `String` reaches `id`'s `T`
+        // and so reaches the argument, where reading the arguments first checks it
+        // against an open variable and refuses the `into` with E0599 for a program
+        // rustc builds. Measured on `id("x".into())` and `g::<T: From<u8>>(1u8.into())`.
+        // A mismatch is not reported from here: the call's own `expect` reports it
+        // against the type the program wrote.
+        if let Some(expected) = hint {
+            if self.unify(shape.ret, expected).is_some() {
+                let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+                for (slot, param) in shape.params.iter_mut().zip(sig.params.iter()) {
+                    *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
+                }
+                shape.ret = self.res.subst_shape(&mut *self.store, sig.ret, &settled_now);
+            }
         }
         let checked = self.check_args(&shape, args, span, &hints, Some(def))?;
         // The arguments are what settle the call's own parameters, so the answer is
@@ -22754,6 +22773,9 @@ self.function_item_of(segments)
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
             ExprKind::VecLit { elements, repeat } => self.check_vec_lit(elements, repeat.as_deref(), expected, span)?,
             ExprKind::Repeat { value, len, len_span } => {
+                // A length written as `Self::N` is the enclosing item's own
+                // constant, which the folder cannot know from the path alone.
+                let saved_len_self = std::mem::replace(&mut self.res.len_self_ty, self.self_ty);
                 let count = match &len.kind {
                     ExprKind::Int { value: count, suffix: None } => count.get(),
                     // `[v; Self::N]`, `[v; Prim::N]`, `[v; I::N]`: a length the
@@ -22829,6 +22851,7 @@ self.function_item_of(segments)
                         }
                     },
                 };
+                self.res.len_self_ty = saved_len_self;
                 if count < 0 {
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());
