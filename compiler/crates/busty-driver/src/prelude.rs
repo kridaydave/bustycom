@@ -1693,9 +1693,11 @@ pub mod std {
         /// a loop constructing them proves rather than asserts.
         ///
         /// Two surfaces are the checker's rather than this text's: `as_bytes`
-        /// and `to_bytes` answer `&[u8]`, and a slice return is refused at
-        /// registration (`busty_typeck`'s `check_method_call` reads the two off
-        /// the field place, as it already does `OsStr::as_encoded_bytes`). The
+        /// and `to_bytes` answer `&[u8]` and are read by `busty_typeck`'s
+        /// `check_method_call` off the field place, as it already does
+        /// `OsStr::as_encoded_bytes` — the return type is a signature this front
+        /// end accepts now, but the body is not: no signature here views a
+        /// `Vec<u8>` field as a slice. The
         /// methods below that need a type this build cannot hand out — a `&CStr`,
         /// a `CString` rebuilt from a raw pointer — are declared and refused by
         /// name at the call site. `into_boxed_c_str` cannot be declared at all:
