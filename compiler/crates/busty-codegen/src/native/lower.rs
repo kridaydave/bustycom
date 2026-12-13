@@ -182,16 +182,25 @@ pub fn align_up(x: u64, a: u64) -> u64 { if a<=1 {x} else { (x + a - 1) / a * a 
 /// unconverted line keep their relative order inside a block.
 pub struct ModuleBuilder {
     module: Module,
+    /// Every symbol this module has taken, and which table took it.
+    taken: FxHashMap<String, Taken>,
     cur: Option<Define>,
     label: String,
     instrs: Vec<Instr>,
     dirty: bool,
+}
+/// Which table a name reached first: a `declare` or a `define`.
+#[derive(Clone, Copy)]
+enum Taken { Declared, Defined }
+impl Taken {
+    fn verb(self) -> &'static str { match self { Taken::Declared => "declares", Taken::Defined => "defines" } }
 }
 impl Default for ModuleBuilder { fn default() -> Self { Self::new() } }
 impl ModuleBuilder {
     pub fn new() -> Self {
         Self {
             module: Module { named: FxHashMap::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() },
+            taken: FxHashMap::default(),
             cur: None,
             label: "entry".to_string(),
             instrs: Vec::new(),
@@ -202,7 +211,7 @@ impl ModuleBuilder {
     pub fn line(&mut self, raw: &str) -> Result<(), String> {
         let line = raw.trim_ascii();
         if self.cur.is_some() {
-            if line == "}" { self.close_define(); return Ok(()); }
+            if line == "}" { self.close_define()?; return Ok(()); }
             if line.is_empty() || line.starts_with(';') { return Ok(()); }
             if line.ends_with(':') && !line.contains(' ') {
                 self.end_block();
@@ -229,7 +238,9 @@ impl ModuleBuilder {
             return Ok(());
         }
         if line.starts_with("declare ") {
-            self.module.declares.push(parse_declare(line)?);
+            let declare = parse_declare(line)?;
+            self.take(&declare.name, Taken::Declared)?;
+            self.module.declares.push(declare);
             return Ok(());
         }
         if line.starts_with("define ") {
@@ -257,19 +268,41 @@ impl ModuleBuilder {
             if let Some(d) = self.cur.as_mut() { d.blocks.push(Block { label, instrs }); }
         }
     }
-    fn close_define(&mut self) {
+    fn close_define(&mut self) -> Result<(), String> {
         let instrs = std::mem::take(&mut self.instrs);
         let label = std::mem::take(&mut self.label);
         if let Some(mut d) = self.cur.take() {
             d.blocks.push(Block { label, instrs });
+            self.take(&d.name, Taken::Defined)?;
             self.module.defines.push(d);
         }
         self.dirty = false;
+        Ok(())
+    }
+    /// One name, one entry: the redefinition `clang` refuses.
+    ///
+    /// `clang` answers a module that carries a symbol twice — two `define`s of it,
+    /// a `define` of a name already declared, or a `declare` of one already defined
+    /// — with `error: invalid redefinition of function 'x'`. This reader recorded
+    /// both and carried on, which is worse than dropping one: `defines_sig` took the
+    /// last signature while every body was lowered in order, so the object held the
+    /// symbol twice and a call bound to whichever body the linker's resolution order
+    /// picked — a green build, a green run, and a body the IR never named. Taking the
+    /// name is the moment the entry lands and the header is in hand, so the check is
+    /// here rather than a second pass over the module at `finish`.
+    fn take(&mut self, name: &str, as_: Taken) -> Result<(), String> {
+        match self.taken.insert(name.to_owned(), as_) {
+            None => Ok(()),
+            Some(first) => Err(format!(
+                "invalid redefinition of function '@{name}': the module already {} it",
+                first.verb()
+            )),
+        }
     }
     /// The module as built. An unterminated define is closed rather than refused,
     /// which is what the line reader did when the text ran out inside one.
     pub fn finish(mut self) -> Result<Module, String> {
-        if self.cur.is_some() { self.close_define(); }
+        if self.cur.is_some() { self.close_define()?; }
         Ok(self.module)
     }
 }
@@ -3162,6 +3195,66 @@ fn lower_shift128(ctx: &mut FnCtx, dest: &str, op: &str, a: &Operand, b: &Operan
     ctx.asm.label(&ldone);
     store128_pair(ctx,dest);
     Ok(())
+}
+
+#[cfg(test)]
+mod redefinition_tests {
+    use super::parse_module;
+
+    /// `clang -c` answers each of these modules with `error: invalid redefinition of
+    /// function 'x'`. This reader accepted all of them and emitted the symbol twice
+    /// (BUST-245), so each shape is pinned: a later refactor that goes back to
+    /// recording both entries reddens one of these.
+    fn refuses(text: &str, already: &str) {
+        let err = parse_module(text).err().unwrap_or_else(|| panic!("the module parsed: {text}"));
+        assert!(err.contains("invalid redefinition of function '@x'"), "{err}");
+        assert!(err.contains(already), "{err}");
+    }
+
+    #[test]
+    fn a_second_define_of_a_name_is_refused() {
+        refuses(
+            "define internal void @x(ptr %f) {\nentry:\n  ret void\n}\n\
+             define internal void @x(ptr %f) {\nentry:\n  ret void\n}\n",
+            "already defines it",
+        );
+    }
+    /// The shape that bit the format runtime: a `declare` hoisted above the block
+    /// that defines the same leaf.
+    #[test]
+    fn a_define_of_a_declared_name_is_refused() {
+        refuses(
+            "declare ptr @x(ptr)\n\
+             define internal ptr @x(ptr %f) {\nentry:\n  ret ptr %f\n}\n",
+            "already declares it",
+        );
+    }
+    /// The reverse order, which nothing emits today and nothing may quietly accept.
+    #[test]
+    fn a_declare_of_a_defined_name_is_refused() {
+        refuses(
+            "define internal void @x(ptr %f) {\nentry:\n  ret void\n}\n\
+             declare void @x(ptr)\n",
+            "already defines it",
+        );
+    }
+    #[test]
+    fn a_second_declare_of_a_name_is_refused() {
+        refuses("declare ptr @x(ptr)\ndeclare ptr @x(ptr)\n", "already declares it");
+    }
+    /// The check is on the name, not on the shape or the order: distinct names
+    /// keep both an undeclared define and a declared-and-defined neighbour.
+    #[test]
+    fn distinct_names_keep_their_entries() {
+        let module = parse_module(
+            "declare ptr @a(ptr)\n\
+             define internal ptr @b(ptr %f) {\nentry:\n  ret ptr %f\n}\n\
+             define internal ptr @a_impl(ptr %f) {\nentry:\n  ret ptr %f\n}\n",
+        )
+        .expect("distinct names assemble");
+        assert_eq!(module.declares.len(), 1);
+        assert_eq!(module.defines.len(), 2);
+    }
 }
 
 #[cfg(test)]
