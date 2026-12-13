@@ -106,6 +106,34 @@ runs:
         fi
         clang --version | head -1
 
+    - name: Install rustup itself when the box has none
+      # The reason this lane was reverted: a job on the worker died at step one with
+      # `rustup: command not found`, because every step below assumes rustup exists. A
+      # self-hosted box is not an image — it is a machine somebody set up for something
+      # else, and "the toolchain is not there yet" is a state, not a fault.
+      #
+      # So: install the bootstrap when rustup is absent, and treat a rustup whose
+      # `cargo` shim points at nothing as absent too (a `~/.cargo/bin` restored from
+      # another machine leaves exactly that, and `rustup` then exits non-zero rather
+      # than working). Nothing is installed when the box already answers, so a warm
+      # worker pays one `--version` for this step.
+      shell: bash
+      run: |
+        if command -v rustup >/dev/null 2>&1 && rustup --version >/dev/null 2>&1; then
+          echo "rustup present: $(rustup --version | head -1)"
+          exit 0
+        fi
+        echo "no working rustup on this runner; installing the bootstrap"
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+        # `--no-modify-path` because writing to a shell rc is not how a later step in
+        # this job learns anything: the path goes on `GITHUB_PATH`, which applies to
+        # every step after this one in this job and nothing outside it.
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.cargo/bin:$PATH"
+        command -v rustup >/dev/null || { echo '::error::rustup is still absent after installing it'; exit 2; }
+        rustup --version | head -1
+
     - name: Install the pinned release if the cache did not carry it
       shell: bash
       run: |

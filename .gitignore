@@ -32,6 +32,9 @@ conformance-shard-*.log
 
 # a bare `bustc file.rs` writes its binary here
 busty_out
+# the `string_as_bytes` corpus program writes a relative file, so it lands in whichever
+# directory the run had as its cwd
+string_as_bytes_out.txt
 # compiler scratch: a build that writes its metadata beside the crate
 *.rmeta
 

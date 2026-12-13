@@ -1,13 +1,16 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "100\n"
 // exit = 0
 //
-// The compound-assignment spelling of the case beside it, where `E` implements
-// `BitOrAssign`. The syntax layer lowers a compound assignment to a read of the
-// place, the plain operator and a write back, so the checker sees the plain
-// operator and cannot tell the two spellings apart; a subject that implements only
-// the compound trait is asked of that trait, and the refusal says which it found.
+// `E` implements `BitOrAssign` and nothing else, and the compound bit-or is that
+// trait's method: rustc prints 100, which is what the impl writes, and a build that
+// lowered the compound form to `BitOr` could not compile this at all. The row was a
+// `refuse` until the compound assignment was lowered to the trait's method; the
+// promotion is in place, on the same path.
+//
+// The impl ignores `rhs` on purpose: a lowering that passed the operand by value
+// would still print 100, but one that passed the wrong operand would read a value
+// the impl never wrote.
 // ---
 use core::ops::BitOrAssign;
 

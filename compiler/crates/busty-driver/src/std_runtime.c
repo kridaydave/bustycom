@@ -1683,6 +1683,34 @@ int busty_btree_insert(void *mp, const void *key, const void *value, void *old) 
     return 0;
 }
 
+/* `entry(k).or_insert(v)`: 1 when the value went in, 0 when the key was already
+ * there. `insert` above replaces a stored value, which is what `BTreeMap::insert`
+ * promises and what `or_insert` must not do — an existing entry keeps the value it
+ * had.
+ *
+ * The key is *not* released on the present path, unlike `insert`'s: the caller
+ * re-probes with it immediately after this returns (`busty_btree_get`), so
+ * releasing it here would hand the lookup a freed buffer. A text key therefore
+ * costs one unreleased copy when the entry already existed, which is a leak this
+ * build accepts rather than a read of freed memory. */
+int busty_btree_insert_absent(void *mp, const void *key, const void *value) {
+    busty_btree *m = (busty_btree *)mp;
+    int found = 0;
+    size_t at = busty_btree_at(m, key, &found);
+    if (found) {
+        return 0;
+    }
+    busty_btree_grow(m, m->len + 1);
+    memmove(m->keys + (at + 1) * m->ksize, m->keys + at * m->ksize, (m->len - at) * m->ksize);
+    memcpy(m->keys + at * m->ksize, key, m->ksize);
+    if (m->vsize != 0) {
+        memmove(m->vals + (at + 1) * m->vsize, m->vals + at * m->vsize, (m->len - at) * m->vsize);
+        memcpy(m->vals + at * m->vsize, value, m->vsize);
+    }
+    m->len++;
+    return 1;
+}
+
 /* The value's address for `key`, or NULL. */
 void *busty_btree_get(void *mp, const void *key) {
     busty_btree *m = (busty_btree *)mp;

@@ -1,0 +1,67 @@
+name: keep-artifact
+description: >-
+  Keep a diagnostic artifact, and let a stalled upload be a warning rather than a red job.
+
+inputs:
+  name:
+    description: Artifact name, as the lane would have passed it to `upload-artifact`.
+    required: true
+  path:
+    description: What to keep.
+    required: true
+  retention-days:
+    description: How long to keep it.
+    required: false
+    default: '30'
+  why:
+    description: One clause naming what stays readable without it, after "the verdict is not affected:".
+    required: false
+    default: this job gated on its own steps, and they had already run and printed their numbers above
+
+runs:
+  using: composite
+  steps:
+    - name: Keep it
+      id: first
+      uses: actions/upload-artifact@v4
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.retention-days }}
+        # A retry writes over a partial attempt rather than beside it, so a consumer that
+        # looks the artifact up by name finds one artifact and not two.
+        overwrite: true
+
+    - name: Keep it again, because a stalled upload is a network fact and not a verdict
+      id: second
+      if: steps.first.outcome != 'success'
+      uses: actions/upload-artifact@v4
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: true
+
+    - name: Say whether it was kept
+      # `continue-on-error` keeps the job green; it does not keep the job quiet. A run whose
+      # artifact is missing has to say so where a reader of the run looks first, or the next
+      # person to need the numbers finds an empty artifacts list and no explanation.
+      shell: bash
+      run: |
+        name='${{ inputs.name }}'
+        first='${{ steps.first.outcome }}'
+        second='${{ steps.second.outcome }}'
+        if [ "$second" = "success" ]; then
+          echo "artifact ${name}: kept on the second attempt (the first ended ${first})"
+          echo "- \`${name}\` kept on the second attempt; the first stalled." >> "$GITHUB_STEP_SUMMARY"
+        elif [ "$first" = "success" ]; then
+          echo "artifact ${name}: kept"
+        else
+          echo "::warning::artifact ${name} was not kept: both upload attempts failed (${first}, ${second}). The verdict is not affected: ${{ inputs.why }}."
+          {
+            echo "- **\`${name}\` was not retained**: both upload attempts failed."
+            echo "  The verdict is not affected: ${{ inputs.why }}."
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi

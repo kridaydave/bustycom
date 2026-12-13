@@ -710,8 +710,13 @@ pub mod core {
             pub fn flush(&mut self) {
                 loop {}
             }
-            pub fn write_str(&mut self, s: &str) {
-                loop {}
+            /// rustc's `Formatter::write_str` answers `fmt::Result`, and every
+            /// `Display`/`Debug` body in the ecosystem ends with it. It is source
+            /// rather than a leaf for that reason: the append is the leaf, and the
+            /// `Ok` is what a body hands back.
+            pub fn write_str(&mut self, s: &str) -> Result {
+                self.append(s.as_bytes());
+                Result::Ok(())
             }
             pub fn write_int(&mut self, v: i64) {
                 loop {}
@@ -1090,6 +1095,16 @@ pub mod core {
         pub struct Wrapping<T> {
             pub value: T,
         }
+
+        /// rustc's `Saturating<T>` is a tuple struct over its integer: a crate
+        /// constructs it as `Saturating(v)` and reads the value back through `.0`,
+        /// which is the whole surface `serde_core` reaches (`impl<T: Serialize>
+        /// Serialize for Saturating<T>` reads `self.0`). The arithmetic that
+        /// saturates — `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Not`, the bitwise ops —
+        /// is **not** declared: a crate that writes `a + b` meets the ordinary
+        /// `E0277 no implementation for Saturating<u8>: Add` rather than a
+        /// wrapping add that quietly answers the wrong number.
+        pub struct Saturating<T>(pub T);
 
         #[derive(Copy, Clone)]
         pub struct NonZeroU64 {
@@ -1913,11 +1928,14 @@ const ALLOC_CRATE_COLLECTIONS: &str = r#"
         /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
         /// serde_json imports the path itself — `use alloc::collections::{btree_map,
         /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
-        /// the module reachable. `btree_map::Entry` and the iterators are still not
-        /// built, so a program naming one is refused by name rather than answered
-        /// with a type that is not the one it asked for.
+        /// the module reachable. `Entry` and its two payloads are the std module's
+        /// declarations, re-exported rather than declared again: one enum is the
+        /// tag `busty-codegen` writes for `.entry()` however the program spells the
+        /// path, and serde_json spells it here (`Entry as EntryImpl`, `src/map.rs:289`).
+        /// The iterators are still not built, so a program naming one is refused by
+        /// name rather than answered with a type that is not the one it asked for.
         pub mod btree_map {
-            pub use crate::std::collections::btree_map::BTreeEntry;
+            pub use crate::std::collections::btree_map::{BTreeEntry, Entry, OccupiedEntry, VacantEntry};
         }
     }
 
@@ -5226,6 +5244,10 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             // Nor for an associated type or a parameter: a declaration that names
             // one in an option is a template, and templates are not spelled here.
             ElemTy::Assoc(_) | ElemTy::Param(_) => None,
+            // A container element is its row in the store's table, which this
+            // writer does not hold: a signature that names one is kept out of the
+            // image rather than written down wrong.
+            ElemTy::Vec(_) => None,
         }
     };
     match ty {
@@ -5817,7 +5839,11 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
-                // def row carries its span, and registration reads the tree.
+                // def row carries its span, and registration reads the tree. A
+                // method the declaration *did* give a body is an item like any
+                // other — a def of its own and a body the item pass checks per
+                // instantiation, exactly as a generic function's — because an
+                // impl may leave it out and the call then runs this body.
                 let name = s.store.intern_str(&tree.name);
                 let def = s.store.add_def(DefRow {
                     span_lo: item.span.lo,
@@ -5828,6 +5854,36 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+                for method in &mut tree.methods {
+                    if !method.has_default {
+                        continue;
+                    }
+                    let name = s.store.intern_str(&method.f.name);
+                    let method_def = s.store.add_def(DefRow {
+                        span_lo: method.f.name_span.lo,
+                        file: method.f.name_span.file,
+                        name,
+                        kind: def_kind::METHOD,
+                        sig: sig_bits(&method.f),
+                        parent: def,
+                    });
+                    s.store.push_hir(HirNode { kind: hir_kind::FN_ITEM, span: item.span, def: method_def });
+                    let mut params = Vec::with_capacity(method.f.params.len() + 1);
+                    if method.f.receiver.is_some() {
+                        params.push(ParamName {
+                            name: "self".to_owned(),
+                            mutable: true,
+                            span: method.f.receiver.map(|receiver| receiver.span).unwrap_or(item.span),
+                        });
+                    }
+                    params.extend(method.f.params.iter().map(|param| ParamName {
+                        name: param.name.clone(),
+                        mutable: param.mutable,
+                        span: param.span,
+                    }));
+                    let scope = item.scope.clone();
+                    lower_body(s, method_def, &mut method.f, params, scope);
+                }
             }
             ItemData::Impl(tree) => {
                 // One row for the block, then one def and one body per method:

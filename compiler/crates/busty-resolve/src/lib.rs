@@ -359,6 +359,17 @@ pub struct Method {
     pub def: DefId,
     pub receiver: Option<ReceiverKind>,
     pub sig: FnSig,
+    /// Set on the row a trait's *provided* method gets on an impl that does not
+    /// override it: the arguments the declaration's body is instantiated with, in
+    /// the impl's own parameter scope — the implementing type first, then the
+    /// arguments the impl header wrote. The row's `def` is the declaration's body,
+    /// whose parameters are the trait's with `Self` at position 0, so a call
+    /// substitutes these into it exactly as a generic function's call substitutes
+    /// its arguments.
+    ///
+    /// `None` on every other row: an impl's own method is one body, and a
+    /// declaration's row without a body is read for its signature alone.
+    pub provided: Option<Box<[Ty]>>,
 }
 
 /// The generic parameters a method is checked with: the impl's, which a candidate
@@ -415,7 +426,9 @@ pub struct ProjRow {
 
 /// One method a `trait` declares. Its own signature is a template with `Self` as
 /// [`Ty::Param`] 0 and is read for arity, receiver kind and diagnostics; the body
-/// a call runs is the impl's own method, whose signature is concrete.
+/// a call runs is the impl's own method, whose signature is concrete — or, for a
+/// method the declaration gave a body, this method's own body, instantiated at
+/// the implementing type.
 #[derive(Clone, Debug)]
 pub struct TraitMethod {
     pub name: String,
@@ -426,6 +439,15 @@ pub struct TraitMethod {
     /// own: `trait Hash { fn hash<H: Hasher>(&self, state: &mut H); }` is one
     /// parameter at position 1, and an impl settles it at each call.
     pub own_params: Vec<GenericParam>,
+    /// The def the declaration's own body was lowered to, when it wrote one.
+    ///
+    /// A method with a body is *provided*: an impl may leave it out and the
+    /// call then runs this body with `Self` bound to the implementing type, and
+    /// an impl that writes it overrides that. The body is a template like a
+    /// generic function's — its parameters are the trait's, `Self` first — so the
+    /// same per-instantiation monomorphisation compiles it once per implementing
+    /// type.
+    pub default: Option<DefId>,
     pub span: Span,
 }
 
@@ -1240,6 +1262,12 @@ pub struct Resolution {
     /// Every method and associated function, inherent and through a trait.
     pub methods: Methods,
     pub traits: Vec<TraitDef>,
+    /// The body a `trait` declaration wrote for a provided method, by the def
+    /// lowering wrote for it, mapped to the trait it belongs to. A def here is a
+    /// *template*: its parameters are the trait's with `Self` first, and a call on
+    /// an impl that does not override the method instantiates it at the
+    /// implementing type.
+    pub provided_bodies: HashMap<DefId, DefId>,
     pub impls: Vec<ImplHeader>,
     /// Where each impl sits in `impls`, by the trait it implements: the query
     /// `ty: Trait` reads only the impls of that trait, where it used to match
@@ -1845,6 +1873,15 @@ impl Resolution {
 
     /// How a diagnostic names a type: a primitive's own spelling, or the ADT's
     /// declared name.
+    /// An element under this module's spelling: a container element is the
+    /// store's row and keeps the placeholder `ElemTy::name` gives it.
+    fn ty_name_in(&self, elem: ElemTy) -> String {
+        match elem.inline_ty() {
+            Some(ty) => self.ty_name(ty),
+            None => elem.name(),
+        }
+    }
+
     pub fn ty_name(&self, ty: Ty) -> String {
         match ty {
             Ty::Adt(def) => self.adt_name(def).unwrap_or("{struct}").to_owned(),
@@ -1868,12 +1905,12 @@ impl Resolution {
             // so a diagnostic that ends at a field's type reads `[MaybeUninit<u8>; 40]`
             // rather than `[{struct}; 40]`: `Ty::name` renders an element it cannot
             // see into as `{struct}`, and a store is not needed for the ones here.
-            Ty::Array { elem, len } => format!("[{}; {len}]", self.ty_name(elem.ty())),
-            Ty::Slice { elem, mutable: false } => format!("&[{}]", self.ty_name(elem.ty())),
-            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_name(elem.ty())),
-            Ty::Vec { elem } => format!("Vec<{}>", self.ty_name(elem.ty())),
-            Ty::Option { elem } => format!("Option<{}>", self.ty_name(elem.ty())),
-            Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_name(elem.ty())),
+            Ty::Array { elem, len } => format!("[{}; {len}]", self.ty_name_in(elem)),
+            Ty::Slice { elem, mutable: false } => format!("&[{}]", self.ty_name_in(elem)),
+            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", self.ty_name_in(elem)),
+            Ty::Vec { elem } => format!("Vec<{}>", self.ty_name_in(elem)),
+            Ty::Option { elem } => format!("Option<{}>", self.ty_name_in(elem)),
+            Ty::BoxSlice { elem } => format!("Box<[{}]>", self.ty_name_in(elem)),
             // An instantiation is named by its template and its arguments —
             // `MaybeUninit<u8>`, not `{struct}` — because the type is the whole of
             // what a diagnostic like `field `bytes` has type `[MaybeUninit<u8>; 40]`
@@ -2298,8 +2335,11 @@ impl Resolution {
     /// out rather than answered with the wrong type.
     fn builtin_iter_item(&self, ty: Ty) -> Option<Ty> {
         match ty {
-            Ty::Vec { elem } => Some(elem.ty()),
-            Ty::Array { elem, .. } => Some(elem.ty()),
+            // A container element's own type is the store's row, so this answers
+            // only the inline ones: a `Vec<Vec<T>>` yields no item the projection
+            // can name here, which is a refusal and never a wrong type.
+            Ty::Vec { elem } => elem.inline_ty(),
+            Ty::Array { elem, .. } => elem.inline_ty(),
             _ => None,
         }
     }
@@ -2367,8 +2407,8 @@ impl Resolution {
                 Some(elements) => elements.iter().all(|member| self.copy_holds(store, *member)),
                 None => true,
             },
-            Ty::Array { elem, .. } => self.copy_holds(store, elem.ty()),
-            Ty::Option { elem } => self.copy_holds(store, elem.ty()),
+            Ty::Array { elem, .. } => self.copy_holds(store, elem.ty(store)),
+            Ty::Option { elem } => self.copy_holds(store, elem.ty(store)),
             _ => true,
         }
     }
@@ -2419,6 +2459,17 @@ impl Resolution {
     /// whose parameter rows keep the bounds the instantiation dropped.
     pub fn instantiation_of(&self, def: DefId) -> Option<DefId> {
         self.instantiated_from.get(&def).copied()
+    }
+
+    /// Record a def's generic parameters. A def that declares none gets no row:
+    /// the table is read through [`Resolution::params`], which answers `&[]` for an
+    /// absent row, and an empty row per non-generic def was 98.8% of the rows on a
+    /// 100k-line crate — 19,550 of 19,785 — at 32 bytes in the row vector and a
+    /// hash entry each, for a list nothing could ever read differently.
+    pub fn push_params(&mut self, def: DefId, params: Vec<GenericParam>) {
+        if !params.is_empty() {
+            self.generics.push(def, params);
+        }
     }
 
     pub fn params(&self, def: DefId) -> &[GenericParam] {
@@ -2712,7 +2763,7 @@ impl Resolution {
             // instantiation selects (`Option<Counter::Item>` is `Option<u32>`),
             // which is what the empty-argument return below would have skipped.
             Ty::Option { elem } => {
-                let inner = self.subst_shape(store, elem.ty(), args);
+                let inner = self.subst_shape(store, elem.ty(store), args);
                 let resolved = match inner {
                     Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
                     Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
@@ -2724,7 +2775,7 @@ impl Resolution {
                     // reason #353 exists), so an `Option<Wrap<T>>` return stayed
                     // `{type parameter}` and every read of its field refused.
                     // Falling through lets that arm finish the job.
-                    other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
+                    other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
                 };
                 if let Some(resolved) = resolved {
                     return resolved;
@@ -2767,8 +2818,8 @@ impl Resolution {
             // through `subst_ty` — the substitution `instantiate` uses for a
             // declared type — and a payload with no element shape (an option of an
             // option) is left as it stands rather than guessed at.
-            Ty::Option { elem } => match self.subst_ty(store, elem.ty(), args) {
-                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
+            Ty::Option { elem } => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
                 None => ty,
             },
             // A vector's, a slice's and an array's element substitutes like an
@@ -2779,16 +2830,16 @@ impl Resolution {
             // the call still open and a legal program was `E0308` against
             // `Vec<{type parameter}>` — a wall wearing a type error's code, naming
             // a type the program never wrote.
-            Ty::Vec { elem } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
-                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Vec { elem }).unwrap_or(ty),
+            Ty::Vec { elem } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Vec { elem }).unwrap_or(ty),
                 None => ty,
             },
-            Ty::Slice { elem, mutable } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
-                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Slice { elem, mutable }).unwrap_or(ty),
+            Ty::Slice { elem, mutable } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Slice { elem, mutable }).unwrap_or(ty),
                 None => ty,
             },
-            Ty::Array { elem, len } if elem.is_open() => match self.subst_ty(store, elem.ty(), args) {
-                Some(mapped) => ElemTy::of(mapped).map(|elem| Ty::Array { elem, len }).unwrap_or(ty),
+            Ty::Array { elem, len } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Array { elem, len }).unwrap_or(ty),
                 None => ty,
             },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
@@ -2822,7 +2873,7 @@ impl Resolution {
                     true => Ty::StrMut,
                     false => Ty::Str,
                 },
-                Some(other) => match ElemTy::of(other) {
+                Some(other) => match ElemTy::of(store, other) {
                     // A closed element — a number, a `bool`, a `char` — is the
                     // reference a written `&i32` resolves to, and an element
                     // inference has not settled is the same reference left **open**
@@ -2834,7 +2885,7 @@ impl Resolution {
                     // A `String` is a three-word value, not a scalar the borrow
                     // points at word by word: `&T` at `T = String` is the `RefTo`
                     // row below, the same one a written `&String` resolves to.
-                    Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+                    Some(elem) if !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
                     // `&T` at `T = Vec<u8>` or `T = String`: a reference to a
                     // container this build names but which has no reference variant
                     // of its own, which is exactly the `RefTo` row a written
@@ -2884,16 +2935,14 @@ impl Resolution {
             // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
             // the one-word shape over `Config` — and over `i32`, `&str` and every
             // other element a pointee can be, not only a declared struct.
-            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match args.get(index as usize).copied() {
-                Some(Ty::Adt(def)) => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-                Some(Ty::Param(index)) => Ty::OptRef { elem: ElemTy::Param(index), mutable },
-                Some(Ty::Assoc(id)) => Ty::OptRef { elem: ElemTy::Assoc(id), mutable },
-                Some(other) => match ElemTy::of(other) {
-                    Some(elem) => Ty::OptRef { elem, mutable },
-                    None => ty,
-                },
-                None => ty,
-            },
+            Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.subst_elem(store, elem, args), mutable },
+            // A reference whose pointee is an *element* carries a parameter the
+            // same way a container does: `&(T, u8)` is `PrimRef` over
+            // `ElemTy::Tuple`, and a tuple element is a row of `Ty` that can name a
+            // parameter even though the element itself is not an open one —
+            // `is_open` asks whether the element *is* a variable, not whether one
+            // sits inside it. `&Wrap<T>` is the same shape over an instance.
+            Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.subst_elem(store, elem, args), mutable },
             // The address a standard library smart pointer holds: the pointee is
             // the type argument, so `OnceLock<Config>`'s `get` returns an address of
             // `Config` once it is checked at that instantiation. A `Box`'s pointee is
@@ -2917,6 +2966,11 @@ impl Resolution {
             Ty::Array { elem, len } => Ty::Array { elem: self.subst_elem(store, elem, args), len },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.subst_elem(store, elem, args), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.subst_elem(store, elem, args), mutable },
+            // A boxed slice owns its element the same way: `Box<[T]>` at
+            // `T = i64` is `Box<[i64]>`. It is walked rather than listed as a leaf
+            // because it *holds* an element — the exhaustive match is what put this
+            // arm here rather than in a wildcard, when the variant landed.
+            Ty::BoxSlice { elem } => Ty::BoxSlice { elem: self.subst_elem(store, elem, args) },
             // A signature over a parameter is a different signature once the
             // parameter has one: `fn() -> T` under `T = Config` is `fn() -> Config`,
             // which is what `OnceLock::get_or_init` is called with.
@@ -2928,7 +2982,37 @@ impl Resolution {
                 }
                 None => ty,
             },
-            other => other,
+            // A projection this instantiation cannot normalise and an option whose
+            // payload has no element shape are answered in the pre-match and read as
+            // they stand. Every variant that cannot hold a type parameter is listed
+            // below rather than folded into a `_` arm, which is what makes this walk
+            // total by construction: a new `Ty` variant stops the match compiling
+            // until it is classified here, so no future variant can be silently left
+            // unsubstituted the way a container's element was.
+            Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Option { .. } | Ty::Opaque(_) => ty,
+            // `Closure` is one row per closure expression and `Dyn` one trait at its
+            // declaration's parameters (`dyn` of a generic trait is refused where it
+            // is written); `GenVar`/`GenRef` are the checker's own open variables,
+            // settled by unification rather than by an argument's position. A
+            // parameter cannot sit inside any of them.
+            Ty::Bool
+            | Ty::Char
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Unit
+            | Ty::Never
+            | Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::Str
+            | Ty::StrMut
+            | Ty::StrPointee
+            | Ty::String
+            | Ty::Const(_)
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::Closure(_)
+            | Ty::FnItem(_)
+            | Ty::Dyn { .. } => ty,
         }
     }
 
@@ -2939,7 +3023,7 @@ impl Resolution {
     fn subst_elem(&mut self, store: &mut Store, elem: ElemTy, args: &[Ty]) -> ElemTy {
         match elem {
             ElemTy::Param(index) => match args.get(index as usize).copied() {
-                Some(arg) => ElemTy::of(arg).unwrap_or(elem),
+                Some(arg) => ElemTy::of(store, arg).unwrap_or(elem),
                 None => elem,
             },
             ElemTy::Adt(def) => match self.instance(def).cloned() {
@@ -2967,7 +3051,7 @@ impl Resolution {
                 Some(row) => {
                     let self_ty = self.subst_shape(store, row.self_ty, args);
                     match self.normalise_assoc(store, row, self_ty) {
-                        Some(other) => ElemTy::of(other).unwrap_or(elem),
+                        Some(other) => ElemTy::of(store, other).unwrap_or(elem),
                         None => elem,
                     }
                 }
@@ -3206,6 +3290,16 @@ impl Resolution {
     /// The self type of the body being checked: the impl's type for a method, with
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
+        // A provided method's body belongs to the trait, not to any one impl: it is
+        // a template of its own whose first parameter is `Self`, and the
+        // instantiation that asked for this body supplies the implementing type
+        // there. Asked *before* the rows: a row names the impl it was written for,
+        // and every impl that omits the method has one — reading that would check
+        // the body, and every `Self` inside it, at whichever impl was registered
+        // first.
+        if self.provided_bodies.contains_key(&method_def) {
+            return Some(Ty::Param(0));
+        }
         self.methods.by_def(method_def).map(|method| method.self_ty)
     }
 
@@ -3265,6 +3359,59 @@ impl Resolution {
             _ => false,
         };
         matched.then_some(binds)
+    }
+
+    /// The row for an operator trait, materialised when the crate never named it.
+    ///
+    /// `m += 1` asks about `AddAssign` whether or not the source spells the trait,
+    /// and the answer is "no impl" (`E0368`) rather than "no such trait": a row that
+    /// does not exist yet is the same empty list as one nothing implements.
+    pub fn ensure_operator_trait(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if let Some(found) = self.builtin_trait_def(name) {
+            return Some(found);
+        }
+        operator_trait(store, self, name)
+    }
+
+    /// [`impl_method`] with the arguments a *provided* body is instantiated with.
+    ///
+    /// An impl's own method is one body per instantiation of the impl, so its
+    /// arguments are the binds the impl takes from `ty`. A provided method's body
+    /// belongs to the trait, whose parameters are `Self` and then the arguments the
+    /// impl header wrote, so its arguments are those — substituted with the same
+    /// binds. The vtable is the one caller that has the receiver type and needs to
+    /// instantiate without a `Method` row in hand; a call site builds the same list
+    /// from [`Method::provided`].
+    pub fn impl_method_args(&mut self, store: &mut Store, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        let found = {
+            let mut found = None;
+            for header in self.impls_of(trait_def) {
+                let Some(binds) = self.header_binds(header, ty) else { continue };
+                let Some(method) = self
+                    .methods
+                    .iter()
+                    .find(|method| method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def)
+                else {
+                    continue;
+                };
+                let binds: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+                found = Some((method.def, method.provided.as_deref().map(<[Ty]>::to_vec), binds));
+                break;
+            }
+            found
+        };
+        let (def, provided, binds) = found?;
+        match provided {
+            Some(args) => {
+                let mut out = Vec::with_capacity(args.len());
+                for arg in args {
+                    out.push(self.subst_shape(store, arg, &binds));
+                }
+                Some((def, out))
+            }
+            None => Some((def, binds)),
+        }
     }
 
     fn impl_method_where(&self, ty: Ty, trait_def: DefId, name: &str, keep: impl Fn(&ImplHeader) -> bool) -> Option<(DefId, Vec<Ty>)> {
@@ -3674,7 +3821,7 @@ impl Resolution {
         // `for` lowering walks are the ones the trait is implemented for, and this
         // is the same list `builtin_iter_item` yields items for.
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
-            return self.builtin_iter_item(ty).is_some();
+            return self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. } | Ty::Array { .. });
         }
         // `Iterator` likewise: the vector a chain collects into is this
         // build's materialised iterator, so it implements the trait its
@@ -3683,7 +3830,7 @@ impl Resolution {
         // only the first: a type with its own `impl Iterator` is asked of the
         // impls below rather than refused because it is not a vector.
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator")
-            && self.builtin_iter_item(ty).is_some()
+            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. }))
         {
             return true;
         }
@@ -4480,8 +4627,8 @@ impl Resolution {
                     // `type Buffer = i64` with a `&mut T::Buffer` parameter: the
                     // reference is to the number the binding named, which is what
                     // `&u8` is everywhere else.
-                    other => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable }),
+                    other => match ElemTy::of(store, other) {
+                        Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable }),
                         // A binding that is not a reference's pointee makes this
                         // instantiation impossible rather than silently wrong.
                         _ => None,
@@ -4599,12 +4746,12 @@ impl Resolution {
             // no element type). A vector's, a slice's and an array's elements are
             // substituted by the arms below.
             Ty::Option { elem } => {
-                let inner = self.subst_ty(store, elem.ty(), args)?;
+                let inner = self.subst_ty(store, elem.ty(store), args)?;
                 match inner {
                     Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
                     Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
                     Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
-                    other => ElemTy::of(other).map(|elem| Ty::Option { elem }),
+                    other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
                 }
             }
             // A container whose element is a parameter: `fn take<T>(v: Vec<T>)`,
@@ -4616,27 +4763,27 @@ impl Resolution {
             // wearing a type error's code.
             Ty::Vec { elem: ElemTy::Param(index) } => {
                 let arg = self.subst_ty(store, Ty::Param(index), args)?;
-                ElemTy::of(arg).map(|elem| Ty::Vec { elem })
+                ElemTy::of(store, arg).map(|elem| Ty::Vec { elem })
             }
             Ty::Vec { elem: ElemTy::Assoc(index) } => {
                 let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
-                ElemTy::of(arg).map(|elem| Ty::Vec { elem })
+                ElemTy::of(store, arg).map(|elem| Ty::Vec { elem })
             }
             Ty::Slice { elem: ElemTy::Param(index), mutable } => {
                 let arg = self.subst_ty(store, Ty::Param(index), args)?;
-                ElemTy::of(arg).map(|elem| Ty::Slice { elem, mutable })
+                ElemTy::of(store, arg).map(|elem| Ty::Slice { elem, mutable })
             }
             Ty::Slice { elem: ElemTy::Assoc(index), mutable } => {
                 let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
-                ElemTy::of(arg).map(|elem| Ty::Slice { elem, mutable })
+                ElemTy::of(store, arg).map(|elem| Ty::Slice { elem, mutable })
             }
             Ty::Array { elem: ElemTy::Param(index), len } => {
                 let arg = self.subst_ty(store, Ty::Param(index), args)?;
-                ElemTy::of(arg).map(|elem| Ty::Array { elem, len })
+                ElemTy::of(store, arg).map(|elem| Ty::Array { elem, len })
             }
             Ty::Array { elem: ElemTy::Assoc(index), len } => {
                 let arg = self.subst_ty(store, Ty::Assoc(index), args)?;
-                ElemTy::of(arg).map(|elem| Ty::Array { elem, len })
+                ElemTy::of(store, arg).map(|elem| Ty::Array { elem, len })
             }
             // `Option<__ptr<T>>` is an `OptRef` whose pointee is the parameter:
             // instantiating the item substitutes the argument into the pointee
@@ -4645,8 +4792,14 @@ impl Resolution {
                 Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
                 Ty::Assoc(id) => Some(Ty::OptRef { elem: ElemTy::Assoc(id), mutable }),
                 Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
-                other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable }),
+                other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
             },
+            // A reference to an element that is a tuple or an instance carries the
+            // parameter its element names, exactly as the shape walk does it:
+            // `&(T, u8)` at `T = i64` is `&(i64, u8)`. Without this, an
+            // *instantiation's* parameter type kept the template's `T`, so a
+            // clone's field read through the reference answered the wrong tuple.
+            Ty::PrimRef { elem, mutable } => Some(Ty::PrimRef { elem: self.subst_elem(store, elem, args), mutable }),
             // A tuple substitutes element by element and re-interns, so
             // `fn first<T>(p: (T, u8)) -> T` is one signature per `T`.
             // A container whose payload is an `ElemTy`, the same four shapes the
@@ -4718,7 +4871,16 @@ impl Resolution {
             // is the container's own, and the view is shared unless the receiver
             // is a `&mut` — rustc's `&mut self` may hand out either.
             (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
-                (from_mut || !to_mut) && store.pointee_of(pointee) == Some(Ty::Vec { elem: to })
+                (from_mut || !to_mut)
+                    && match store.pointee_of(pointee) {
+                        Some(Ty::Vec { elem }) => elem == to,
+                        // A boxed slice behind a reference supplies a slice of its
+                        // own element, the same way a vector does: `fn view(b: &Box<[u8]>)
+                        // -> &[u8]` and the `as_slice(&self)` an owning variant writes
+                        // both read the block the box owns.
+                        Some(Ty::BoxSlice { elem }) => elem == to,
+                        _ => false,
+                    }
             }
             _ => false,
         }
@@ -5167,7 +5329,7 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
 /// address with. `None` when the payload is a shape an option cannot hold: a
 /// bare type parameter stands here for an argument only an instantiation knows,
 /// and no option this build lays out carries one.
-pub fn option_payload(store: &Store, inner: Ty) -> Option<Ty> {
+pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
         Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
         Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
@@ -5178,7 +5340,7 @@ pub fn option_payload(store: &Store, inner: Ty) -> Option<Ty> {
         Ty::Ptr(pointee) => match *store.pointees.get(pointee as usize)? {
             Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable: false }),
             Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable: false }),
-            other => ElemTy::of(other).map(|elem| Ty::OptRef { elem, mutable: false }),
+            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable: false }),
         },
         // `Option<*const T>` / `Option<*mut T>`: a raw pointer is one word, the
         // shape `Ty::OptRef` already is, and every pointee this build lays out is
@@ -5187,7 +5349,7 @@ pub fn option_payload(store: &Store, inner: Ty) -> Option<Ty> {
         // kind, so one shape answers both spellings. `memchr` asks for this at a
         // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
         Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
-        other => match ElemTy::of(other) {
+        other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),
         },
@@ -5285,6 +5447,9 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // `Option<Self::Item>` in a trait signature: the binding the impl supplies
         // is what makes it `Option<u8>`, and that selection is not done here.
         ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => false,
+        // A container as an element: its row holds the inner element, which this
+        // comparison does not read — the same rule the projection arm takes.
+        ElemTy::Vec(_) => false,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
@@ -5463,6 +5628,9 @@ fn count_methods(items: &[ItemTree]) -> usize {
         .iter()
         .map(|item| match &item.data {
             ItemData::Impl(tree) => tree.methods.len(),
+            // A trait method the declaration gave a body is a def of its own, the
+            // same way an impl's method is: one body, checked per instantiation.
+            ItemData::Trait(tree) => tree.methods.iter().filter(|method| method.has_default).count(),
             ItemData::Mod(tree) => tree.items.as_deref().map(count_methods).unwrap_or(0),
             _ => 0,
         })
@@ -6138,7 +6306,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 let mut fields: Vec<FieldDef> = Vec::new();
                 let mut failed = None;
                 for field in &variant.fields {
-                    match resolve_meta_ty(&field.ty, &adts) {
+                    match resolve_meta_ty(store, &field.ty, &adts) {
                         Some(ty) => fields.push(FieldDef {
                             name: match structure.kind {
                                 busty_meta::MetaKind::Struct if !variant.tuple => Some(field.name.clone()),
@@ -6207,7 +6375,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(function.params.len());
             let mut failed = None;
             for param in &function.params {
-                match resolve_meta_ty(param, &adts) {
+                match resolve_meta_ty(store, param, &adts) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -6215,7 +6383,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(&function.ret, &adts);
+            let ret = resolve_meta_ty(store, &function.ret, &adts);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6257,7 +6425,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
-            let Some(ty) = resolve_meta_ty(&constant.ty, &adts) else {
+            let Some(ty) = resolve_meta_ty(store, &constant.ty, &adts) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -6494,7 +6662,7 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
-fn resolve_meta_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<Ty> {
+fn resolve_meta_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<Ty> {
     use busty_meta::MetaTy;
     match ty {
         MetaTy::Unit => Some(Ty::Unit),
@@ -6508,15 +6676,16 @@ fn resolve_meta_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Op
         },
         MetaTy::Adt(path) => adts.get(path).copied().map(Ty::Adt),
         MetaTy::Ref { path, mutable } => adts.get(path).copied().map(|def| Ty::Ref { def, mutable: *mutable }),
-        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(elem, adts)?, mutable: *mutable }),
-        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(elem, adts)?, len: *len }),
-        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(elem, adts)? }),
-        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(elem, adts)? }),
+        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts)?, mutable: *mutable }),
+        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts)?, len: *len }),
+        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts)? }),
+        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts)? }),
     }
 }
 
-fn resolve_elem_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<ElemTy> {
-    ElemTy::of(resolve_meta_ty(ty, adts)?)
+fn resolve_elem_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<ElemTy> {
+    let ty = resolve_meta_ty(store, ty, adts)?;
+    ElemTy::of(store, ty)
 }
 
 fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
@@ -7064,7 +7233,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
     if matches!(name, "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut") {
         params.push(param("U"));
     }
-    res.generics.push(def, params);
+    res.push_params(def, params);
     def
 }
 
@@ -7084,6 +7253,7 @@ fn builtin_trait_methods(store: &Store, res: &Resolution, name: &str) -> Vec<Tra
         params,
         ret,
         own_params: Vec::new(),
+        default: None,
         span: Span::DUMMY,
     };
     let self_ty = Ty::Param(0);
@@ -8318,6 +8488,15 @@ impl Resolution {
     /// appends to (`instances`, `layouts`, `sigs` via instantiations) regrow
     /// from their live size, which is exactly the peak trade this makes.
     pub fn shrink_to_fit(&mut self) {
+        // One row per def, and a row only for a def that declares parameters:
+        // [`Resolution::push_params`] is the only writer, and the fourth push site
+        // that answers "this def has none" by pushing an empty list was 98.8% of
+        // the rows on a `tier:100k` crate. A debug build fails here rather than in
+        // a measurement if a writer is added beside it.
+        debug_assert!(
+            self.generics.iter().all(|(_, params)| !params.is_empty()),
+            "the generics table holds a row for a def that declares no parameters"
+        );
         self.sigs.shrink_to_fit();
         self.adts.shrink_to_fit();
         self.layouts.shrink_to_fit();
@@ -8419,6 +8598,7 @@ pub fn register(
         layouts: Table::new(),
         methods: Methods::new(),
         traits: Vec::new(),
+        provided_bodies: HashMap::new(),
         impls: Vec::new(),
         impls_by_trait: HashMap::new(),
         impls_by_head: HashMap::new(),
@@ -8624,7 +8804,7 @@ pub fn register(
         };
         if let Some(params) = params {
             if !params.is_empty() {
-                res.generics.push(*def, params);
+                res.push_params(*def, params);
             }
         }
     }
@@ -8945,6 +9125,10 @@ pub fn register(
         let module = res.module_of(impl_def);
         register_impl(store, &mut res, module, impl_def, tree, span, derived, diags);
     }
+    // 7a. A trait method the declaration gave a body, on every impl that left it
+    //     out: the row a call finds there names that body, instantiated at the
+    //     implementing type.
+    register_provided_methods(&mut res);
     // Every `impl` has been read, so a length written as an associated constant can
     // no longer be waiting for one: a field that is still unresolved now names a
     // constant nothing provides, and `array_len` says so.
@@ -9676,7 +9860,11 @@ enum PendingItem<'a> {
 /// resolves to, a number is its own `PrimRef`, and a `str` is the value this build
 /// already spells for it.
 fn referenced_shape(ty: Ty) -> bool {
-    matches!(ty, Ty::Adt(_) | Ty::App(_) | Ty::Param(_) | Ty::Str) || ElemTy::of(ty).is_some() || reference_pointee(ty)
+    // A container is answered by `reference_pointee`: its reference is the `RefTo`
+    // row, so this never has to intern a `Vec<T>` element to answer yes.
+    matches!(ty, Ty::Adt(_) | Ty::App(_) | Ty::Param(_) | Ty::Str)
+        || ElemTy::inline_of(ty).is_some()
+        || reference_pointee(ty)
 }
 
 fn reference_pointee(ty: Ty) -> bool {
@@ -9843,6 +10031,31 @@ fn enforced_marker(name: &str) -> bool {
 /// The marker's own name, without a module path in front of it.
 fn marker_name(name: &str) -> &str {
     name.rsplit_once("::").map(|(_, bare)| bare).unwrap_or(name)
+}
+
+/// The names `marker_bound` lets by, in one place: a bound that resolved to the row
+/// the build materialises for one of them is the same marker bound as one that
+/// resolved to nothing.
+const MARKER_NAMES: [&str; 5] = ["Copy", "Send", "Sync", "Sized", "Unpin"];
+
+/// The marker a resolved bound *is*, when its trait is the row this build
+/// materialised for a marker.
+fn resolved_marker_name(res: &Resolution, def: DefId) -> Option<&'static str> {
+    MARKER_NAMES.into_iter().find(|name| res.builtin_trait_def(name) == Some(def))
+}
+
+/// Record a bound that resolved to a trait, and the marker name it stands for when
+/// that trait is one this build materialises a row for. `T: Copy` written before
+/// `Copy`'s row exists takes the marker-name path and records both the name and the
+/// row; the same bound written after it resolves here. Recording the name in both
+/// cases is what keeps the two registrations one thing — `Copy` is read by name
+/// where a body's copyability is decided, and a parameter that carries the
+/// obligation in `bounds` alone answers that its type copies nothing.
+fn push_resolved_bound(res: &Resolution, def: DefId, bounds: &mut Vec<DefId>, markers: &mut Vec<String>) {
+    bounds.push(def);
+    if let Some(name) = resolved_marker_name(res, def) {
+        markers.push(name.to_owned());
+    }
 }
 
 /// How many type parameters a trait declares, `Self` not counted: `trait Show`
@@ -10255,7 +10468,7 @@ fn apply_bound(
                 // is one complaint rather than a second about a type the source
                 // did declare.
                 if trait_arity(res, def, 0, span, diags).is_some() {
-                    bounds.push(def);
+                    push_resolved_bound(res, def, bounds, markers);
                     // `T: Add` where the trait writes `trait Add<Rhs = Self>` is
                     // `T: Add<T>`: a bare name takes the parameter defaults, with the
                     // bounded type standing for `Self`. A trait whose parameters have
@@ -10340,7 +10553,7 @@ fn apply_bound(
                 // of an instantiation the bound never picked: rustc's E0107, from
                 // the same arity rule the bare and applied arms read.
                 if trait_arity(res, def, 0, span, diags).is_some() {
-                    bounds.push(def);
+                    push_resolved_bound(res, def, bounds, markers);
                     // `T: Add<Output = Self>` names no positional argument, so the
                     // trait's default supplies one: the bound is `Add<Self, Output = Self>`.
                     if trait_param_count(res, def) > 0 {
@@ -10736,7 +10949,7 @@ fn subject_roots(store: &Store, res: &Resolution, ty: Ty, out: &mut Vec<u32>) {
                 subject_roots(store, res, row, out);
             }
         }
-        Ty::OptRef { elem, .. } => subject_roots(store, res, elem.ty(), out),
+        Ty::OptRef { elem, .. } => subject_roots(store, res, elem.ty(store), out),
         Ty::Tuple(id) => {
             if let Some(elements) = store.tuple_of(id) {
                 for element in elements {
@@ -10744,12 +10957,12 @@ fn subject_roots(store: &Store, res: &Resolution, ty: Ty, out: &mut Vec<u32>) {
                 }
             }
         }
-        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => subject_roots(store, res, elem.ty(), out),
+        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => subject_roots(store, res, elem.ty(store), out),
         Ty::ArrayParam { elem, param } => {
             push(param, out);
-            subject_roots(store, res, elem.ty(), out);
+            subject_roots(store, res, elem.ty(store), out);
         }
-        Ty::Slice { elem, .. } => subject_roots(store, res, elem.ty(), out),
+        Ty::Slice { elem, .. } => subject_roots(store, res, elem.ty(store), out),
         _ => {}
     }
 }
@@ -11874,8 +12087,8 @@ fn layout_is_known(res: &Resolution, store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Adt(def) => res.layouts.get(def).is_some(),
         Ty::App(_) | Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Param(_) | Ty::ParamRef { .. } => false,
-        Ty::Array { elem, .. } => layout_is_known(res, store, elem.ty()),
-        Ty::Option { elem } => layout_is_known(res, store, elem.ty()),
+        Ty::Array { elem, .. } => layout_is_known(res, store, elem.ty(store)),
+        Ty::Option { elem } => layout_is_known(res, store, elem.ty(store)),
         Ty::Tuple(index) => match store.tuple_of(index) {
             Some(members) => members.iter().all(|member| layout_is_known(res, store, *member)),
             None => true,
@@ -12380,7 +12593,7 @@ fn ty_of(
                     return None;
                 }
                 let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
-                return match ElemTy::of(inner) {
+                return match ElemTy::of(store, inner) {
                     Some(elem) => Some(Ty::Vec { elem }),
                     None => {
                         refusal(
@@ -12509,8 +12722,8 @@ fn ty_of(
             // the `&str` view itself, which is this build's spelling of the type.
             Some(Ty::Str) if !*mutable => Some(Ty::Str),
             Some(Ty::Str) => Some(Ty::StrMut),
-            Some(other) => match ElemTy::of(other) {
-                Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Some(Ty::PrimRef { elem, mutable: *mutable }),
+            Some(other) => match ElemTy::of(store, other) {
+                Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
                 // type this build does name, but which has no reference variant of
                 // its own. The pointee goes in the interned table `Ty::Ptr` and
@@ -12543,8 +12756,8 @@ fn ty_of(
             // substitutions now walk an `ElemTy`, so what reaches a body at a call is
             // the settled pointee. An element inference has not settled is a
             // different question — nothing supplies it — and stays refused.
-            Some(other) => match ElemTy::of(other) {
-                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) && !matches!(elem, ElemTy::String) => {
+            Some(other) => match ElemTy::of(store, other) {
+                Some(elem) if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) && !elem.owns_a_block() => {
                     Some(Ty::RawPtr { elem, mutable: *mutable })
                 }
                 _ => {
@@ -12605,7 +12818,7 @@ fn ty_of(
                 );
                 return None;
             }
-            match ElemTy::of(inner) {
+            match ElemTy::of(store, inner) {
                 // A zero-sized element has no byte to lay out — `[3 x void]` is not
                 // a type any backend accepts — so it is refused rather than reaching
                 // codegen as one.
@@ -12625,7 +12838,7 @@ fn ty_of(
         }
         TySrc::Slice { mutable, of } => {
             let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
-            match ElemTy::of(inner) {
+            match ElemTy::of(store, inner) {
                 Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
                     refusal(diags, span, &format!("a slice of the zero-sized type `{}`", res.ty_name(inner)));
                     None
@@ -12711,12 +12924,12 @@ fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
             true => Ty::StrMut,
             false => Ty::Str,
         },
-        other => match ElemTy::of(other) {
+        other => match ElemTy::of(store, other) {
             // A `String` is a three-word value, not a scalar the borrow can point
             // at word by word: `&self` on an `impl ... for String` is the
             // pointee-carrying reference below, the same row a written `&String`
             // resolves to.
-            Some(elem) if !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable },
+            Some(elem) if !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
             _ if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
             _ => return None,
         },
@@ -12823,7 +13036,10 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
 /// elements to the backend however separately they were written.
 fn aggregate_elements(res: &Resolution, ty: Ty) -> u64 {
     match ty {
-        Ty::Array { elem, len } => len.saturating_mul(aggregate_elements(res, elem.ty()).max(1)),
+        Ty::Array { elem, len } => {
+            let inline = elem.inline_ty().unwrap_or(Ty::Unit);
+            len.saturating_mul(aggregate_elements(res, inline).max(1))
+        }
         Ty::Adt(def) => res
             .adts
             .iter()
@@ -13816,6 +14032,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
             params,
             ret,
             own_params: Vec::new(),
+            default: None,
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
@@ -13851,7 +14068,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     if kind != 2 {
         params.push(param("Rhs", Some(self_ty)));
     }
-    res.generics.push(def, params);
+    res.push_params(def, params);
     Some(def)
 }
 
@@ -13906,6 +14123,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
             params: Vec::new(),
             ret: Ty::Unit,
             own_params: Vec::new(),
+            default: None,
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
@@ -13919,7 +14137,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         on_unimplemented: None,
         foreign: None,
     });
-    res.generics.push(def, Vec::new());
+    res.push_params(def, Vec::new());
     Some(def)
 }
 
@@ -14073,14 +14291,17 @@ fn register_trait(
 
     let mut methods = Vec::with_capacity(tree.methods.len());
     let mut seen: Vec<String> = Vec::new();
+    // The defs lowering wrote for the methods that carry a body, in the order the
+    // two walks share: the first unclaimed one with the name is this method's.
+    let mut body_defs: Vec<(String, DefId)> = store
+        .defs
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.parent == def && row.kind == def_kind::METHOD)
+        .map(|(index, row)| (store.get_str(row.name).unwrap_or_default().to_owned(), index as DefId))
+        .collect();
+    body_defs.reverse();
     for method in &tree.methods {
-        if method.has_default {
-            // A default body would be run where no impl provides the method, which
-            // is true monomorphisation of a second body per instantiation this
-            // build does not do. Refused by name rather than ignored.
-            refusal(diags, method.f.name_span, "a trait method with a default body");
-            return;
-        }
         if seen.iter().any(|name| name == &method.f.name) {
             diags.error(
                 Code::DUPLICATE_METHOD,
@@ -14094,12 +14315,26 @@ fn register_trait(
         // that is the order a call names them in — the same rule `register_impl`
         // follows for an impl's methods.
         let mut method_params = res.params(def).to_vec();
-        let mut own_params = Vec::new();
+        let own_start = method_params.len();
         if !method.f.generics.params.is_empty() {
             let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), false, diags) else { return };
-            method_params.extend(own.iter().cloned());
-            own_params = own;
+            method_params.extend(own);
         }
+        // A method's `where` clause constrains its own parameters and the
+        // declaration's alike — `fn visit_u8<E>(self, v: u8) -> Result<_, E> where E:
+        // Debug` — and a body the declaration carries is checked against it, so it
+        // folds into the parameter set here exactly as it does for an impl's
+        // method. A predicate on `Self` is the one it does not: `where Self: Sized`
+        // on a declaration is a promise every impl of the trait carries, which the
+        // impl's own header answers, and this build reads no obligations off a
+        // declaration's `Self`. Dropping it here is what lets the method exist at
+        // all; keeping it refused the declaration whole.
+        let mut generics = method.f.generics.clone();
+        generics.where_preds.retain(|predicate| !matches!(predicate.target, busty_syntax::WhereTarget::SelfType));
+        if where_bounds(store, res, module, &generics, &mut method_params, Some(self_ty), Some(def), &[], diags).is_none() {
+            return;
+        }
+        let own_params = method_params[own_start..].to_vec();
         let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
         let mut params = Vec::with_capacity(method.f.params.len());
         let mut failed = false;
@@ -14132,12 +14367,43 @@ fn register_trait(
         if failed {
             return;
         }
+        // A method the declaration gave a body is *provided*: the body is a
+        // template whose parameters are the trait's with `Self` first, registered
+        // exactly as a generic function's are, so an impl that leaves the method
+        // out still has a body to instantiate at its own type.
+        let default = if method.has_default {
+            let Some(position) = body_defs.iter().position(|(name, _)| name == &method.f.name) else {
+                diags.error(
+                    Code::NOT_BUILT,
+                    method.f.name_span,
+                    format!("`{}::{}` has a default body and no def row: lowering and registration disagree", tree.name, method.f.name),
+                );
+                return;
+            };
+            let (_, body_def) = body_defs.remove(position);
+            let receiver_ty = match method.f.receiver.map(|receiver| receiver.kind) {
+                Some(ReceiverKind::Value) => Some(Ty::Param(0)),
+                Some(ReceiverKind::Ref) => Some(Ty::ParamRef { index: 0, mutable: false }),
+                Some(ReceiverKind::MutRef) => Some(Ty::ParamRef { index: 0, mutable: true }),
+                None => None,
+            };
+            let mut sig_params = Vec::with_capacity(params.len() + usize::from(receiver_ty.is_some()));
+            sig_params.extend(receiver_ty);
+            sig_params.extend(params.iter().copied());
+            res.generics.push(body_def, method_params.clone());
+            res.sigs.push(body_def, FnSig { params: sig_params, ret });
+            res.provided_bodies.insert(body_def, def);
+            Some(body_def)
+        } else {
+            None
+        };
         methods.push(TraitMethod {
             name: method.f.name.clone(),
             receiver: method.f.receiver.map(|receiver| receiver.kind),
             params,
             ret,
             own_params,
+            default,
             span: method.f.name_span,
         });
     }
@@ -14204,7 +14470,7 @@ fn register_impl(
     if where_bounds(store, res, module, &tree.generics, &mut params, None, None, &[], diags).is_none() {
         return;
     }
-    res.generics.push(impl_def, params.clone());
+    res.push_params(impl_def, params.clone());
 
     let trait_def = match &tree.trait_path {
         Some(path) => {
@@ -14553,6 +14819,24 @@ fn register_impl(
                     continue;
                 }
                 seen.push(&method.name);
+                // An override this build cannot honour is worse than a refusal: the
+                // modelled `std::io::Write` provides `write_all` as a body beside the
+                // trait — the `io::write_all` walk over `write` — not as a member an
+                // `impl` may replace, so a declared one would be accepted and then
+                // ignored, and the bytes the override says not to write would be
+                // written. Refused where it is declared, which is the only place that
+                // sees it: a call through `&mut dyn Write` names no concrete type, so
+                // the object path is covered by the declaration being refused rather
+                // than by a check at each call. Dispatching through an override is the
+                // provided-method mechanism's job; until it lands this stays a false
+                // refusal rather than a wrong answer.
+                if method.name == "write_all"
+                    && trait_decl.name == "Write"
+                    && trait_decl.methods.iter().any(|declared| declared.name == "write")
+                {
+                    refusal(diags, method.name_span, "an `impl` of `std::io::Write` that declares `write_all`");
+                    return;
+                }
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
                     || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
                     || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
@@ -14873,8 +15157,8 @@ fn register_impl(
                     // a borrow of a number, a `bool`, a `char` or a tuple is the
                     // address of the value, which is what `&0` already is here
                     // ([`Ty::PrimRef`]) and what `*self` reads back through.
-                    (ReceiverKind::Ref, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: false },
+                    (ReceiverKind::Ref, other) => match ElemTy::of(store, other) {
+                        Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: false },
                         // `impl ToOwned for String`, `impl Mk for Vec<u8>`: the
                         // borrow of a container is the `RefTo` row a written
                         // `&String` already resolves to, so the receiver is the
@@ -14898,8 +15182,8 @@ fn register_impl(
                             return;
                         }
                     },
-                    (ReceiverKind::MutRef, other) => match ElemTy::of(other) {
-                        Some(elem) if !elem.is_open() && !matches!(elem, ElemTy::String) => Ty::PrimRef { elem, mutable: true },
+                    (ReceiverKind::MutRef, other) => match ElemTy::of(store, other) {
+                        Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: true },
                         _ if reference_pointee(other) => {
                             Ty::RefTo { pointee: store.intern_pointee(other), mutable: true }
                         }
@@ -15094,7 +15378,7 @@ fn register_impl(
                 continue;
             }
         }
-        res.generics.push(def, method_params.clone());
+        res.push_params(def, method_params.clone());
         res.sigs.push(def, sig.clone());
         res.push_method(Method {
             self_ty,
@@ -15118,6 +15402,7 @@ fn register_impl(
             def,
             receiver: f.receiver.map(|receiver| receiver.kind),
             sig,
+            provided: None,
         });
     }
 
@@ -15141,7 +15426,10 @@ fn register_impl(
                 // `description` is the pre-1.42 spelling of `source` and every impl
                 // of the trait in rustc is empty. The same table licenses an impl to
                 // *write* one (E0407), so it decides membership in both directions.
+                // A method the declaration itself wrote a body for is provided for
+                // the same reason, and the body it carries is the one the call runs.
                 if !declared.iter().any(|name| name == &required.name)
+                    && required.default.is_none()
                     && !trait_provided_members(&trait_decl.name).contains(&required.name.as_str())
                 {
                     diags.error(
@@ -15281,6 +15569,77 @@ fn register_impl(
         lists: impl_lists(params, trait_args, bindings, super_bounds),
         derived,
     });
+}
+
+/// The body a `trait` declared for a provided method, registered on every impl
+/// that does not override it — rustc's rule, and the one every `Visitor` impl
+/// leans on: a call to a method the impl left out runs the declaration's body with
+/// `Self` bound to the implementing type.
+///
+/// That is one body per implementing type, which is what this build's
+/// monomorphisation already produces for a generic function: the row a call finds
+/// names the declaration's body, whose parameters are the trait's with `Self`
+/// first, and the arguments the call instantiates it with are the implementing
+/// type and the arguments the impl header wrote. An impl that *does* write the
+/// method keeps its own row, which shadows this one exactly as an inherent method
+/// shadows a trait's.
+///
+/// Read after every impl: a `trait` may be declared below the `impl` that leans on
+/// it, and the row needs the declaration's bodies and the impl's header both.
+fn register_provided_methods(res: &mut Resolution) {
+    let headers: Vec<(DefId, DefId, Ty, Vec<Ty>)> = res
+        .impls
+        .iter()
+        .filter_map(|header| header.trait_def.map(|trait_def| (header.def, trait_def, header.self_ty, header.trait_args().to_vec())))
+        .collect();
+    for (impl_def, trait_def, self_ty, trait_args) in headers {
+        let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
+        if !decl.methods.iter().any(|method| method.default.is_some()) {
+            continue;
+        }
+        // The declaration's body is a template over the trait's parameters, which
+        // are `Self` and then the arguments this header wrote: a header that named
+        // fewer (a parameter default this build could not fill) is one the impl
+        // check already reported, and a row for it would instantiate at the wrong
+        // arity.
+        let arity = res.params(trait_def).len();
+        if 1 + trait_args.len() != arity {
+            continue;
+        }
+        let mut provided_args = Vec::with_capacity(arity);
+        provided_args.push(self_ty);
+        provided_args.extend(trait_args);
+        let impl_params = res.params(impl_def).to_vec();
+        let at = res.module_of(impl_def);
+        let self_def = match res.head(self_ty) {
+            Ty::Adt(def) => def,
+            _ => impl_def,
+        };
+        for method in decl.methods.clone() {
+            let Some(body_def) = method.default else { continue };
+            // The block's own answer wins: an override is a body of its own and the
+            // call runs it.
+            if res.methods.iter().any(|row| row.impl_def == impl_def && row.name == method.name) {
+                continue;
+            }
+            let Some(sig) = res.sig(body_def).cloned() else { continue };
+            let own_params = res.params(body_def).get(arity..).unwrap_or(&[]).to_vec();
+            res.push_method(Method {
+                self_ty,
+                impl_def,
+                self_def,
+                vis: Vis::Public,
+                at,
+                params: boxed_method_params(impl_params.clone(), own_params),
+                trait_def: Some(trait_def),
+                name: method.name.clone(),
+                def: body_def,
+                receiver: method.receiver,
+                sig,
+                provided: Some(provided_args.clone().into_boxed_slice()),
+            });
+        }
+    }
 }
 
 /// Walk the instantiation an `impl` header names, checking every bound the
@@ -15480,8 +15839,8 @@ fn names_projection(store: &Store, res: &Resolution, ty: Ty) -> bool {
         Ty::Array { elem, .. }
         | Ty::Slice { elem, .. }
         | Ty::Vec { elem }
-        | Ty::Option { elem }
-        | Ty::BoxSlice { elem } => names_projection(store, res, elem.ty()),
+        | Ty::Option { elem } => names_projection(store, res, elem.ty(store)),
+        | Ty::BoxSlice { elem } => names_projection(store, res, elem.ty(store)),
         Ty::Adt(_) | Ty::App(_) | Ty::Ref { .. } | Ty::AppRef { .. } => {
             res.shape(ty).is_some_and(|(_, args)| args.iter().any(|arg| names_projection(store, res, *arg)))
         }
@@ -15527,7 +15886,7 @@ fn is_static_seen(store: &Store, res: &Resolution, ty: Ty, seen: &mut Vec<DefId>
         // depends on the instantiation, and a parameter cannot carry a `'static`
         // bound here, so nothing can show the promise holds.
         Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::ParamRef { .. } | Ty::AssocRef { .. } => false,
-        Ty::Vec { elem } | Ty::Option { elem } => is_static_seen(store, res, elem.ty(), seen),
+        Ty::Vec { elem } | Ty::Option { elem } => is_static_seen(store, res, elem.ty(store), seen),
         Ty::Ptr(id) | Ty::Box(id) => store
             .pointee_of(id)
             .map(|pointee| is_static_seen(store, res, pointee, seen))

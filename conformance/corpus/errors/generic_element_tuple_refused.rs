@@ -1,19 +1,16 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
-// code = "BUSTY002"
-// phrase = "a type parameter inferred from a vector, slice or array element"
 // ---
 //
 // The element is a tuple with the parameter in its first slot, and the call names no
-// argument: `T` would have to come from `(u8, u8)`. On `64b1f398` the enumerating
-// predicate answered from the element's own variant, saw a tuple, and reported the
-// wall as a type error whose two sides print the same text:
+// argument: `T` comes from the argument's `(u8, u8)`.
 //
-//     error[E0308]: mismatched types: expected `Vec<{tuple}>`, found `Vec<{tuple}>`
-//
-// The recursive walk asks the element's arguments instead, so the shape is refused by
-// the name of what is missing rather than by a claim that two identical types differ.
+// This row was written as a refusal by #545, where the element had no rule of its own:
+// `unify_elem` enumerated the element variants it knew and ended in `_ => None`, so a
+// tuple element holding an open argument never unified and the wall was named instead.
+// The tail now asks the types themselves, and the tuple rule that already unifies its
+// members settles this one.
 fn take<T>(v: Vec<(T, u8)>) -> usize {
     v.len()
 }

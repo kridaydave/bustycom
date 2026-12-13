@@ -1993,6 +1993,13 @@ pub struct LoopExpr {
 #[derive(Clone, Debug)]
 pub struct AssignExpr {
     pub place: PlaceTree,
+    /// The operator a compound assignment wrote (`+=` is `Add`), when the source
+    /// wrote one. `value` is the desugared `place op rhs` either way, because that
+    /// is the program's meaning for every type whose operator is built in; the
+    /// operator is carried so the checker can call `AddAssign::add_assign(&mut
+    /// place, rhs)` for a type whose impl the crate wrote, which is rustc's rule
+    /// and takes a place rather than a value.
+    pub compound: Option<BinOp>,
     pub value: Box<ExprTree>,
 }
 
@@ -7759,11 +7766,28 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 right: Box::new(syn::Expr::Binary(syn::ExprBinary {
                     attrs: Vec::new(),
                     left: binary.left.clone(),
-                    op,
+                    op: op.clone(),
                     right: binary.right.clone(),
                 })),
             });
-            return expr_tree(&desugared, lines, file);
+            // The operator survives the desugaring: `a += b` is `a = a + b` for a
+            // built-in type and `AddAssign::add_assign(&mut a, b)` for a type whose
+            // impl the crate wrote. Which one it is depends on `a`'s type, so the
+            // checker asks, and the tree carries both facts to it.
+            let compound = binop(op);
+            let mut tree = expr_tree(&desugared, lines, file);
+            if let (Some(compound), ExprKind::Assign(payload)) = (compound, &tree.kind) {
+                let AssignExpr { place, value, compound: _ } = &**payload;
+                tree = ExprTree {
+                    span: tree.span,
+                    kind: ExprKind::Assign(Box::new(AssignExpr {
+                        place: place.clone(),
+                        compound: Some(compound),
+                        value: value.clone(),
+                    })),
+                };
+            }
+            return tree;
         }
         syn::Expr::Binary(binary) => {
             let Some(op) = binop(binary.op) else {
@@ -7985,7 +8009,11 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 value: Box::new(expr_tree(value, lines, file)),
             },
             _ => match place_tree(&assign.left, lines, file) {
-                Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, value: Box::new(expr_tree(&assign.right, lines, file)) })),
+                Some(place) => ExprKind::Assign(Box::new(AssignExpr {
+                    place,
+                    compound: None,
+                    value: Box::new(expr_tree(&assign.right, lines, file)),
+                })),
                 // A field of a temporary is a place rustc writes and discards; this
                 // build has no place for a temporary, so the shape is refused by name
                 // rather than mistaken for an invalid left-hand side.
@@ -9708,9 +9736,10 @@ impl BuiltinExpansion {
                 keep(ExprKind::Return(value.as_ref().map(|v| Box::new(self.expr(v, diags, failed, depth)))))
             }
             ExprKind::Assign(payload) => {
-                let AssignExpr { place, value } = &**payload;
+                let AssignExpr { place, compound, value } = &**payload;
                 keep(ExprKind::Assign(Box::new(AssignExpr {
                 place: place.clone(),
+                compound: *compound,
                 value: Box::new(self.expr(value, diags, failed, depth)),
             })))
             }

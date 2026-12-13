@@ -1,15 +1,13 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "5\n"
 // exit = 0
-// code = "BUSTY002"
 //
-// The shape beside `generic_compound_assign_param.rs`: a struct whose crate wrote
-// `BitOrAssign` for it, assigned with the compound bit-or. rustc calls the trait's
-// method and prints 5; this build reads the compound form as the plain operator
-// followed by an assignment, which is `BitOr` and not the trait the crate
-// implemented, so it refuses by name instead of reporting a missing `BitOr` the
-// crate never asked for. The refusal is the contract until the compound assignment
-// is lowered to the trait's method.
+// A struct whose crate wrote `BitOrAssign` for it, assigned with the compound
+// bit-or. rustc calls the trait's method and prints 5, and this build now lowers the
+// compound form to that same method — `bitor_assign(&mut f, o)` — instead of reading
+// it as the plain operator followed by an assignment, which is `BitOr` and not the
+// trait the crate implemented. The row was a `refuse` until that lowering landed;
+// the promotion is in place, on the same path.
 // ---
 struct F {
     bits: u32,

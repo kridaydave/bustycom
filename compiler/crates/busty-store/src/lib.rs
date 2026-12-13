@@ -766,7 +766,6 @@ impl Intrinsic {
             "take" => Intrinsic::Take,
             "append" => Intrinsic::Append,
             "flush" => Intrinsic::Flush,
-            "write_str" => Intrinsic::WriteStr,
             "take_string" => Intrinsic::TakeString,
             "write_int" => Intrinsic::WriteInt,
             "write_uint" => Intrinsic::WriteUint,
@@ -1124,6 +1123,14 @@ pub enum ElemTy {
     /// `[(u128, u64); 2]` are elements this build lays out, because the row holds
     /// the element types their own layout is walked from.
     Tuple(u32),
+    /// A container as an element: `Vec<T>`, by the row in [`Store::pointees`] that
+    /// holds its `Ty::Vec { elem }`. A vector is three words — buffer, length,
+    /// capacity — the same layout `String` has, and the sequence that holds one
+    /// releases the inner block where it gives the element up, which is what makes
+    /// a list of lists a list of allocations rather than a list of leaked headers.
+    /// It is an id rather than a payload because an element is `Copy` and a
+    /// container's element is not: the payload lives in the store's table.
+    Vec(u32),
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -1145,7 +1152,22 @@ pub enum ElemTy {
 
 impl ElemTy {
     /// The element a type is, when it can be one at all.
-    pub fn of(ty: Ty) -> Option<ElemTy> {
+    ///
+    /// The store is here for one case: a container as an element is held by its
+    /// row in [`Store::pointees`], because an element is `Copy` and the type it
+    /// carries is not.
+    pub fn of(store: &mut Store, ty: Ty) -> Option<ElemTy> {
+        match ty {
+            Ty::Vec { elem } => Some(ElemTy::Vec(store.intern_pointee(Ty::Vec { elem }))),
+            other => ElemTy::inline_of(other),
+        }
+    }
+
+    /// The element a type is when its type is carried inline — every element but a
+    /// container, whose row is the store's. A caller that answers a question about
+    /// *shapes* (`is this a reference's pointee?`) needs only this; a caller that
+    /// will lay a container element out needs [`ElemTy::of`].
+    pub fn inline_of(ty: Ty) -> Option<ElemTy> {
         match ty {
             Ty::Bool => Some(ElemTy::Bool),
             Ty::Char => Some(ElemTy::Char),
@@ -1172,8 +1194,18 @@ impl ElemTy {
         }
     }
 
-    pub fn ty(self) -> Ty {
-        match self {
+    /// The element's own type when it carries one, for a caller with no store: a
+    /// container element is the store's row and answers `None`.
+    pub fn inline_ty(self) -> Option<Ty> {
+        self.inline()
+    }
+
+    /// The type an element is, for every element whose type is carried inline.
+    /// `None` is a container, whose type is the store's row — the one element an
+    /// element cannot hold as itself.
+    fn inline(self) -> Option<Ty> {
+        Some(match self {
+            ElemTy::Vec(_) => return None,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
@@ -1188,7 +1220,24 @@ impl ElemTy {
             ElemTy::GenVar(index) => Ty::GenVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
+        })
+    }
+
+    pub fn ty(self, store: &Store) -> Ty {
+        match self.inline() {
+            Some(ty) => ty,
+            None => match self {
+                ElemTy::Vec(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
+                _ => unreachable!("only a container element is out of line"),
+            },
         }
+    }
+
+    /// Whether this element's value owns a heap block: the three-word shapes —
+    /// a `String`'s buffer, a vector's block. A `&T` whose element is one of these
+    /// is the pointee-carrying `RefTo` row, never a `PrimRef` to the first word.
+    pub fn owns_a_block(self) -> bool {
+        matches!(self, ElemTy::String | ElemTy::Vec(_))
     }
 
     /// Whether the checker still has to settle this element.
@@ -1202,8 +1251,18 @@ impl ElemTy {
         match self {
             ElemTy::Adt(_) => "{struct}".to_owned(),
             ElemTy::Tuple(_) => "{tuple}".to_owned(),
-            other => other.ty().name(),
+            // A container element's row is the store's, and a diagnostic may be
+            // built where no store is in reach: `{vec}` is the same kind of
+            // placeholder `{struct}` and `{tuple}` already are.
+            ElemTy::Vec(_) => "{vec}".to_owned(),
+            other => other.ty_ignoring_store().name(),
         }
+    }
+
+    /// The type of an element that carries its type inline, for a caller with no
+    /// store — diagnostics, and the widths a scalar is laid out at.
+    fn ty_ignoring_store(self) -> Ty {
+        self.inline_ty().unwrap_or(Ty::Unit)
     }
 
     /// Every struct and enum this element names, for a module's declarations.
@@ -1516,6 +1575,23 @@ impl Ty {
 /// `String` the same three, and the builtin `Option<T>` is a one-byte tag beside a
 /// payload. An enum *declared in source* is an `i32` tag beside every variant's
 /// payload, which `AdtLayout::members` already carries — once.
+/// The width an element's value occupies, for a caller with no store: a container
+/// element is the three words a `Vec` is, and every other element carries its type.
+pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+    match elem.inline() {
+        Some(ty) => size_of(ty, layouts, tuples),
+        None => 24,
+    }
+}
+
+/// The alignment an element's value has, on the same rule as [`elem_size`].
+pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+    match elem.inline() {
+        Some(ty) => align_of(ty, layouts, tuples),
+        None => 8,
+    }
+}
+
 pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 0,
@@ -1532,7 +1608,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
             _ => 8,
         },
         // The same rule for a raw pointer: rustc's `*const CStr` is wide.
-        Ty::RawPtr { elem, .. } => match elem.ty() {
+        Ty::RawPtr { elem, .. } => match elem.inline().unwrap_or(Ty::RawPtr { elem, mutable: false }) {
             Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
                 Some(true) => 16,
                 _ => 8,
@@ -1560,13 +1636,13 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `T = str` back into a reference.
         Ty::StrPointee => 0,
         Ty::Vec { .. } | Ty::String => 24,
-        Ty::Array { elem, len } => size_of(elem.ty(), layouts, tuples).saturating_mul(len),
+        Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
         // alignment, which is 2 bytes for an `Option<u8>`.
         Ty::Option { elem } => {
-            let align = align_of(elem.ty(), layouts, tuples).max(1);
+            let align = elem_align(elem, layouts, tuples).max(1);
             let at = 1u64.next_multiple_of(align);
-            (at + size_of(elem.ty(), layouts, tuples)).next_multiple_of(align)
+            (at + elem_size(elem, layouts, tuples)).next_multiple_of(align)
         }
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             // `members()` carries an enum's tag as its first member, so the layout
@@ -1634,8 +1710,8 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         Ty::Int(int) => (int.bits() / 8).max(1) as u64,
         Ty::Float(FloatTy::F32) => 4,
         Ty::Float(FloatTy::F64) => 8,
-        Ty::Array { elem, .. } => align_of(elem.ty(), layouts, tuples).max(1),
-        Ty::Option { elem } => align_of(elem.ty(), layouts, tuples).max(1),
+        Ty::Array { elem, .. } => elem_align(elem, layouts, tuples).max(1),
+        Ty::Option { elem } => elem_align(elem, layouts, tuples).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             Some(layout) => layout
                 .members()
@@ -2165,6 +2241,16 @@ impl Store {
 
     /// The index of a pointee for [`Ty::Ptr`], interned so two addresses of the
     /// same type are the same type.
+    /// The row `ty` already has in the pointee table, if it has one: a reader that
+    /// holds the store immutably (MIR lowering) answers a container element this
+    /// way, and the checker is what interned it.
+    pub fn pointee_row(&self, ty: Ty) -> Option<u32> {
+        match &self.pointee_index.get(&ty) {
+            Some(id) => Some(**id),
+            None => self.pointees.iter().position(|row| *row == ty).map(|i| i as u32),
+        }
+    }
+
     pub fn intern_pointee(&mut self, ty: Ty) -> u32 {
         if self.pointee_index.len() != self.pointees.len() {
             self.pointee_index = self.pointees.iter().enumerate().map(|(i, row)| (*row, i as u32)).collect();

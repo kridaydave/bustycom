@@ -17,10 +17,18 @@
 //! — `clear` and the end of a binding both drain through `emit_drain`, which pops
 //! one node at a time and releases the value out of it through the same `emit_drop`
 //! a struct's field is released through. That is the question this module does not
-//! answer by enumerating types: whether a value needs releasing is
-//! `needs_glue`, the emitter's own predicate, so a `String`, a `Box`, a struct
-//! holding either and a struct with an `impl Drop` are all one path and none of
-//! them leaks. A refusal here is only for a shape the emitter cannot lay out.
+//! answer by enumerating types: whether a value needs releasing is `needs_glue`,
+//! the emitter's own predicate, so an `impl Drop`, a struct holding a `Vec`, a
+//! tuple of either and a `Box` around either are one path and none of them leaks.
+//!
+//! What the *checker* admits is narrower than this module's vocabulary, and the
+//! difference is deliberate: an element must be a number, a `bool`, a `char`, or a
+//! struct/enum whose layout owns nothing this build's release cannot give back. A
+//! bare `String`, `Vec`, `Box` or `Option` element is **refused by name**, as is a
+//! struct, enum, tuple or array that holds a `String` anywhere behind its layout
+//! (a field, a field's field, or behind a `Box`) — refused because the value would
+//! leak, not because the drain could not run. Widening that guard is a change to
+//! the checker's predicate, not to this module.
 
 use busty_mir::{Local, Operand};
 use busty_store::{BuiltinKind, Ty};
@@ -51,9 +59,9 @@ pub fn is_list_adt(item: &CodegenItem<'_>, def: busty_store::DefId) -> bool {
 
 /// The element a `for` loop's binding refers to: `&T` is the loop's item, so the
 /// node walk needs the width of what the reference points at.
-fn pointee_ty(ty: Ty) -> Result<Ty, String> {
+fn pointee_ty(item: &CodegenItem<'_>, ty: Ty) -> Result<Ty, String> {
     match ty {
-        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => Ok(elem.ty()),
+        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => Ok(crate::elem_ty(item, elem)),
         Ty::Ref { def, .. } | Ty::Adt(def) => Ok(Ty::Adt(def)),
         other => Err(format!("a `LinkedList` iteration yielding `{}`", other.name())),
     }
@@ -155,9 +163,9 @@ pub fn emit_drain(
 ) -> Result<(), String> {
     let size = size_of(item, elem);
     // The fast path is for a value with no destructor at all — a number, a `bool`,
-    // a `char` — and nothing else. Asking `needs_glue` alone would take it for a
-    // `String`, whose buffer `emit_drop` does not free (the vec release does), and
-    // that is the leak this drain exists to prevent.
+    // a `char` — and nothing else: a scalar element has nothing to release, so one
+    // `busty_list_clear` call is the whole drain. Every other admitted element is a
+    // struct or an enum, and its destructor is its glue.
     if matches!(elem, Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_)) {
         ir.push_str(&format!("  call void @busty_list_clear(ptr noundef {list}, i64 noundef {size})\n"));
         return Ok(());
@@ -187,6 +195,12 @@ pub fn emit_drain(
 /// the vocabulary the emitter has for "a value at an address gave up what it
 /// owns", which is why this is a match on the same arms `emit_drop` and the vec
 /// free already use and not a predicate of its own.
+///
+/// The `String` and `Vec` arms cannot be reached by an admitted element today —
+/// the checker refuses a bare `String`, `Vec`, `Box` or `Option` element, and one
+/// that holds a `String` anywhere — so what actually releases an element here is
+/// its glue. They stay because they are the release a widened guard would want,
+/// and a reader should not have to work out which of the three arms is live.
 fn emit_release_value(
     item: &CodegenItem<'_>,
     ty: Ty,
@@ -262,7 +276,7 @@ pub fn emit_step(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
-    let elem = pointee_ty(dest_ty)?;
+    let elem = pointee_ty(item, dest_ty)?;
     let held = temps.next();
     ir.push_str(&format!("  %{held} = load i64, ptr %l{}\n", cursor.0));
     let node = temps.next();
