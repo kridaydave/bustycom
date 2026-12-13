@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "true false true\ntrue false true\nfalse true true\nfalse false\n"
+// stdout = "true false true\ntrue false true\nfalse true true\nfalse false\ntrue false false true\n"
 // exit = 0
 //
 // `a < b` on two `&[u8]`: rustc's `Ord for [A]` is lexicographic, so the answer is
@@ -14,9 +14,11 @@
 // hold on it are the or-equal ones, and the strict ones do not. Equality and inequality
 // keep the byte walk they had.
 //
-// The element is `u8`, which is the element this build orders by its bytes; a signed
-// or wider element's slices are refused by name instead, because a `-1i8` is the byte
-// `255` and a multi-byte element's bytes are little-endian.
+// The element is one whose bytes are its order — `u8`, and `bool` in the last line, whose
+// bytes are `0` and `1` — because the walk reads bytes. A signed or wider element's
+// slices are refused by name instead: a `-1i8` is the byte `255`, and a slice of an
+// element wider than a byte is refused before this arm at all, since a slice's `len`
+// counts elements and the walk counts bytes (`errors/slice_compare_u16_refused.rs`).
 // ---
 struct Bytes {
     data: [u8; 4],
@@ -36,6 +38,16 @@ impl Bytes {
     }
 }
 
+struct Flags {
+    on: [bool; 3],
+}
+
+impl Flags {
+    fn on(&self) -> &[bool] {
+        &self.on
+    }
+}
+
 fn main() {
     let x = Bytes { data: [1, 2, 3, 4] };
     let y = Bytes { data: [1, 2, 9, 4] };
@@ -43,4 +55,7 @@ fn main() {
     println!("{} {} {}", x.three() < y.three(), y.three() < x.three(), x.three() <= x.three());
     println!("{} {} {}", x.three() < x.three(), x.three() >= x.three(), x.whole() > x.three());
     println!("{} {}", x.three() == y.three(), x.whole() != x.whole());
+    let flags = Flags { on: [false, true, false] };
+    let other = Flags { on: [false, true, true] };
+    println!("{} {} {} {}", flags.on() < other.on(), flags.on() == other.on(), flags.on() > other.on(), flags.on() <= other.on());
 }
