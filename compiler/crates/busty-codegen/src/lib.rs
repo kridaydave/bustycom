@@ -1823,13 +1823,16 @@ impl LlvmBackend {
                 match statement {
                     Statement::Assign(_, Rvalue::Index { .. })
                     | Statement::Assign(_, Rvalue::ElementRef { .. })
-                    | Statement::StoreIndex { .. } => panics.push("index"),
+                    | Statement::StoreIndex { .. }
+                    | Statement::Swap { .. } => panics.push("index"),
                     Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                         panics.push("start");
                         panics.push("end");
                         panics.push("order");
                     }
-                    Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
+                    Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Push { .. }
+                    | Statement::Reserve { .. } => {
                         panics.push("capacity");
                     }
                     Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
@@ -2119,13 +2122,16 @@ impl LlvmBackend {
                 match statement {
                     Statement::Assign(_, Rvalue::Index { .. })
                     | Statement::Assign(_, Rvalue::ElementRef { .. })
-                    | Statement::StoreIndex { .. } => panics.push("index"),
+                    | Statement::StoreIndex { .. }
+                    | Statement::Swap { .. } => panics.push("index"),
                     Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                         panics.push("start");
                         panics.push("end");
                         panics.push("order");
                     }
-                    Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
+                    Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Push { .. }
+                    | Statement::Reserve { .. } => {
                         panics.push("capacity");
                     }
                     Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
@@ -2446,9 +2452,16 @@ impl LlvmBackend {
                     // `v.reserve(n)`: the length plus the ask, grown by the policy
                     // `push` uses — the one place that knows the element's size.
                     Statement::Reserve { base, additional } => {
-                        let (written, ty) = value_of(item, additional, &mut temps, &mut ir)?;
-                        let elem = match ty {
-                            ty => ElemTy::of(ty).unwrap_or(ElemTy::Int(IntTy::U8)),
+                        let (written, _) = value_of(item, additional, &mut temps, &mut ir)?;
+                        // The element's size is the *vector's*, never the count's:
+                        // `reserve` takes a `usize`, and taking the element from the
+                        // argument sized every reservation as if the vector held
+                        // `usize`s — a `Vec<P>` of a 16-byte struct reserved that way
+                        // allocates half what four pushes need and corrupts the heap
+                        // on the fifth.
+                        let (_, place_ty) = place_address(item, base, &mut temps, &mut ir)?;
+                        let Ty::Vec { elem } = place_ty else {
+                            return Err(format!("a reserve on `{}`, which holds no vector", place_ty.name()));
                         };
                         let (_, len_slot, _, _) = vec_words(item, base, &mut temps, &mut ir)?;
                         let len = temps.next();
