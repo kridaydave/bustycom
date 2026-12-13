@@ -6914,15 +6914,63 @@ self.is_place(base)
         // `String + &str`: rustc's `Add<&str> for String`, which takes the left
         // side by value and grows its buffer. It is not the numeric operator, so it
         // is read before the two sides are unified.
-        // A comparison involving a `String` is rustc's `PartialEq<str>`, which this
-        // build has no impl for: refused by name, because `E0277` would tell the
-        // reader rustc refuses a program it compiles.
+        // A comparison involving a `String` is decided by the `PartialEq` impls
+        // rustc writes for it — `PartialEq<str> for String`, `PartialEq<&str> for
+        // String`, `PartialEq<String> for str` and `PartialEq for String` — and the
+        // answer is the two byte runs compared: `text_view` already reads a
+        // `String`'s buffer, in a place or by materialising a value, so the branch
+        // below the text-type one serves it.
         // `a == b` with an `OsString`, an `OsStr`, a `Path` or a `PathBuf` on either
         // side: rustc compares through `PartialEq` impls this build does not
         // declare (`impl PartialEq<&str> for OsString` and the rest), and the answer
         // is the two texts compared byte for byte. `rustc_bootstrap == "1"` in a
         // build script is this comparison.
-        if op.is_comparison() && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty)) {
+        //
+        // Two shapes are not one of those impls and are refused by name rather than
+        // answered wrongly:
+        //
+        // * An ordering. `String < &str` is `PartialOrd`, a different answer from
+        //   equality: this build compares two `&str`s by their bytes, and a
+        //   `String`'s run measured that way answered `"ab" < "ac"` false.
+        // * A reference to a `String`. rustc has no `PartialEq<&String> for String`,
+        //   so `text == &other` is `E0277` there, and the type cannot say so here:
+        //   this build reads `&text` as the `&str` view it hands out, which is the
+        //   same type a `&str` operand has. The reference is read from the source,
+        //   not from the type.
+        let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        let string_side = self.is_str_or_string(left_ty) || self.is_str_or_string(right_ty);
+        let left_reference = self.refers_to_a_string(left_tree, &left);
+        let right_reference = self.refers_to_a_string(right_tree, &right);
+        if op.is_comparison() && string_side && (ordered || left_reference || right_reference) {
+            // A side that is a reference to a `String` names itself from the
+            // source: the checked type of an inline `&other` is the `&str` view
+            // it reads as, and `String == &str` is a pair rustc accepts, so the
+            // type alone would name the wrong pair.
+            let shown_left = match left_reference {
+                true => "&String".to_owned(),
+                false => self.shown(left_ty),
+            };
+            let shown_right = match right_reference {
+                true => "&String".to_owned(),
+                false => self.shown(right_ty),
+            };
+            match left_reference || right_reference {
+                true => self.diags.error(
+                    Code::BAD_OPERATOR_OPERAND,
+                    span,
+                    format!("can't compare `{shown_left}` with `{shown_right}`: the standard library has no `PartialEq` impl for that pair"),
+                ),
+                false => refusal(
+                    self.diags,
+                    span,
+                    &format!("an ordering comparison between `{shown_left}` and `{shown_right}` (this build compares text for equality only)"),
+                ),
+            }
+            return Err(());
+        }
+        if op.is_comparison()
+            && (self.is_text_ty(left_ty) || self.is_text_ty(right_ty) || string_side)
+        {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             let shown_left = self.shown(left_ty);
             let shown_right = self.shown(right_ty);
@@ -6937,18 +6985,6 @@ self.is_place(base)
                     return Err(());
                 }
             }
-        }
-        if op.is_comparison() && (left_ty == Ty::String || right_ty == Ty::String) {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a comparison between `{}` and `{}` (this build has no `PartialEq` for `String`)",
-                    self.shown(left_ty),
-                    self.shown(right_ty)
-                ),
-            );
-            return Err(());
         }
         if op == BinOp::Add && left_ty == Ty::String {
             if right_ty != Ty::Str {
@@ -8622,6 +8658,33 @@ self.is_place(base)
                 | (OsString, Str | OsStr | OsString | Path | PathBuf)
                 | (Path, Str | OsStr | OsString | Path | PathBuf)
                 | (PathBuf, String | OsStr | OsString | Path | PathBuf)
+        )
+    }
+
+    /// Whether `ty` is a `String` or a `&str`: the two sides rustc's
+    /// `PartialEq<str> for String` and `PartialEq for String` compare, and the two
+    /// `text_view` reads as a byte run.
+    fn is_str_or_string(&self, ty: Ty) -> bool {
+        matches!(self.representative(ty), Ty::Str | Ty::String)
+    }
+
+    /// Whether one side of a comparison is a reference to a `String`, which rustc
+    /// has no `PartialEq` impl naming on either side (`text == &other` is `E0277`).
+    ///
+    /// The checked type cannot answer this on its own: `&text` is read as the
+    /// `&str` view it hands out — there is no reference to a built-in string type
+    /// in this build — which is the same type a `&str` operand has, so an inline
+    /// borrow is visible only where it was written, as a `StringView` under a `&`.
+    /// A declaration keeps the reference in its type (`let r: &String = &t`), and
+    /// that one is read from the `RefTo` whose pointee is the `String`.
+    fn refers_to_a_string(&self, written: &ExprTree, checked: &TExpr) -> bool {
+        if matches!(written.kind, ExprKind::Ref { .. }) && matches!(checked.kind, TExprKind::StringView { .. }) {
+            return true;
+        }
+        matches!(
+            self.representative(checked.ty),
+            Ty::RefTo { pointee, .. }
+                if self.store.pointee_of(pointee).map(|ty| self.representative(ty)) == Some(Ty::String)
         )
     }
 
