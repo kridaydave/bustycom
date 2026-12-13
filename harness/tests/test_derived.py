@@ -1623,6 +1623,24 @@ class MergeQueueTest(unittest.TestCase):
                          "a merge-queue entry pays for the lanes the merge is gated on and the jobs "
                          "those need, and nothing else")
 
+    def test_a_landing_pays_for_the_build_and_the_corpus_gate_and_nothing_else(self):
+        """A push to master is where the queue's depth comes from, so its cost is a rule.
+
+        Every merge starts a full-lane `master` run, and on a busy hour the landing that
+        arrives behind it cancels it mid-`selftest`: 30 landings spent 141 runner-minutes
+        and 17 of them were cancelled after holding one to three runners for 20-480 s.
+        What a landing actually has to prove is that the tree the squash made builds and
+        passes the corpus gate — the lanes that keep a series (`distance`) and the lanes
+        that only report (`memory`'s row) buy nothing there, and the nightly measures
+        them. So the set is pinned: a new job that runs on `push` has to be argued for
+        here, in runner slots, and not added in passing.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        ran = sorted(name for name, job in jobs.items() if self.runs(self.condition(job, name), "push"))
+        self.assertEqual(ran, ["build", "selftest"],
+                         "a landing runs %s: a push is `build` plus the corpus gate `selftest` "
+                         "runs, and everything else waits for the nightly" % ", ".join(ran))
+
     def test_a_merge_queue_entry_measures_the_pull_request_ladder(self):
         memory = self.jobs(self.read("busty.yml"))["memory"]
         tiers = re.search(r"(?m)^      TIERS: (.+)$", memory)
