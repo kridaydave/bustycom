@@ -6478,6 +6478,11 @@ self.is_place(base)
         let right = self.representative(right);
         match (left, right) {
             (Ty::Str, Ty::Str) => true,
+            // Two slices of a byte-comparable element are compared by their bytes,
+            // the same walk a `&str` comparison is: rustc's `PartialEq for [A]`
+            // answers equality element by element, and for the integers, `bool`
+            // and `char` an element's bytes are the element.
+            (Ty::Slice { elem: a, .. }, Ty::Slice { elem: b, .. }) => byte_comparable(a) && byte_comparable(b),
             (Ty::Adt(a), Ty::Adt(b)) => a == b,
             // Both sides behind a reference, which is what an enum's payload has
             // after a match through `&self`. `T == &T` is rustc's E0308 and is not
@@ -6573,6 +6578,37 @@ self.is_place(base)
                     let zero = TExpr { ty: Ty::Int(IntTy::I64), span, kind: TExprKind::Int(0) };
                     Some(Ok((Ty::Bool, TExprKind::Binary(op, Box::new(order), Box::new(zero)))))
                 }
+            };
+        }
+        // A slice pair is the same byte walk: `&[u8] == &[u8]` is what a byte
+        // view is read against, and equality of the integers, `bool` and `char`
+        // is equality of their bytes. `byte_comparable` is what admitted the pair,
+        // so an element whose bytes are not the element, and every ordering, keeps
+        // rustc's `E0277` — this arm answers `==` and `!=` only.
+        if matches!((left_ty, right_ty), (Ty::Slice { .. }, Ty::Slice { .. })) {
+            return match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let operand = left_ty;
+                    let equal = TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::Intrinsic {
+                            id: busty_resolve::Intrinsic::StrEq,
+                            receiver: None,
+                            args: vec![left.value(operand, span), right.value(operand, span)],
+                        },
+                    };
+                    let kind = match op {
+                        BinOp::Ne => TExprKind::Binary(
+                            BinOp::Eq,
+                            Box::new(equal),
+                            Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                        ),
+                        _ => equal.kind,
+                    };
+                    Some(Ok((Ty::Bool, kind)))
+                }
+                _ => None,
             };
         }
         // The subject the impl is looked up on and the reference the operands
@@ -8251,7 +8287,7 @@ self.is_place(base)
                     return Ok(rw);
                 }
                 self.require_unsafe_callee(def, span)?;
-                let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+                let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
                 let ty = self.call_answer(def, shape.ret);
                 return Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
@@ -8370,7 +8406,7 @@ self.is_place(base)
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
         };
-        let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+        let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
         // `where F: Feed<Item = i64>` asks what the argument's associated type is.
         // The argument's own type is settled here even when the instantiation's
         // parameter is not yet, so the binding is judged against what the call
@@ -8529,8 +8565,9 @@ self.is_place(base)
         written: &[TySrc],
         args: &[ExprTree],
         span: Span,
+        hint: Option<Ty>,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
-        let settled = self.bind_generics_inner(sig, def, written, args, span)?;
+        let settled = self.bind_generics_inner(sig, def, written, args, span, hint)?;
         // A bound that pins an associated type to another parameter
         // (`I: IntoIterator<Item = T>`, the nested-`impl Trait` shape) is
         // settled by the argument itself: the impl's binding for the
@@ -8666,6 +8703,7 @@ self.is_place(base)
         written: &[TySrc],
         args: &[ExprTree],
         span: Span,
+        hint: Option<Ty>,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
         let params = self.res.params(def).to_vec();
         if !written.is_empty() {
@@ -8738,6 +8776,23 @@ self.is_place(base)
                 _ => None,
             };
             hints.push(hint);
+        }
+        // rustc unifies a call's result with the caller's expectation *before* the
+        // arguments are checked, and that is what settles a parameter the arguments
+        // cannot: in `let s: String = id("x".into())` the `String` reaches `id`'s `T`
+        // and so reaches the argument, where reading the arguments first checks it
+        // against an open variable and refuses the `into` with E0599 for a program
+        // rustc builds. Measured on `id("x".into())` and `g::<T: From<u8>>(1u8.into())`.
+        // A mismatch is not reported from here: the call's own `expect` reports it
+        // against the type the program wrote.
+        if let Some(expected) = hint {
+            if self.unify(shape.ret, expected).is_some() {
+                let settled_now: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+                for (slot, param) in shape.params.iter_mut().zip(sig.params.iter()) {
+                    *slot = self.res.subst_shape(&mut *self.store, *param, &settled_now);
+                }
+                shape.ret = self.res.subst_shape(&mut *self.store, sig.ret, &settled_now);
+            }
         }
         let checked = self.check_args(&shape, args, span, &hints, Some(def))?;
         // The arguments are what settle the call's own parameters, so the answer is
@@ -11304,9 +11359,10 @@ self.is_place(base)
             }
         }
         // `as_encoded_bytes` on an `OsStr`/`OsString`: the byte view of the
-        // text field, exactly `String::as_bytes` over field 0. A declared
-        // method cannot spell it: a `&[u8]` return is refused at
-        // registration beside a bare reference return.
+        // text field, exactly `String::as_bytes` over field 0. The return type is
+        // not what stops a declared method spelling it — a `-> &[u8]` is accepted
+        // now — but the body: no signature here can view a field of a built-in
+        // container as a slice, so the checker reads the bytes off the place.
         if name == "as_encoded_bytes" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string) {
@@ -11342,13 +11398,14 @@ self.is_place(base)
                 }
             }
         }
-        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`, which no
-        // signature in the prelude can spell — a slice return is refused at
-        // registration beside a bare reference return — so the checker reads them
-        // off the value's own buffer, as it reads `OsStr::as_encoded_bytes`. The
-        // vector's live bytes are the payload (the payload's NUL sits in its spare
-        // capacity), so the view is the whole vector, taken of the receiver's
-        // place because a view of a temporary would outlive it.
+        // `CString::as_bytes` / `to_bytes`: the payload as a `&[u8]`. A declared
+        // method can spell the return type now, but not the body — the payload is a
+        // `Vec<u8>` field and no signature here views one as a slice — so the
+        // checker reads the bytes off the value's own buffer, as it reads
+        // `OsStr::as_encoded_bytes`. The vector's live bytes are the payload (the
+        // payload's NUL sits in its spare capacity), so the view is the whole
+        // vector, taken of the receiver's place because a view of a temporary would
+        // outlive it.
         if matches!(name, "as_bytes" | "to_bytes") && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
@@ -12869,6 +12926,21 @@ self.is_place(base)
                         );
                         return Err(());
                     }
+                    // A method of a trait a dependency declared: the impl the call
+                    // would run is in that crate and the image carries no impls, so
+                    // E0599 would name a method rustc finds. Refused by name instead,
+                    // with the trait and the crate it came from.
+                    if let Some((trait_def, krate)) = self.res.foreign_method(self.store, name, self.module) {
+                        let declared = self.res.trait_name(self.store, trait_def);
+                        refusal(
+                            self.diags,
+                            name_span,
+                            &format!(
+                                "a call to `{name}`, a method of the trait `{declared}` that `{krate}` declares and implements: the impl such a call runs is that crate's own, so a trait method called across a crate boundary"
+                            ),
+                        );
+                        return Err(());
+                    }
                     let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
                     let hint = match out_of_scope {
                         Some(trait_def) => format!(
@@ -13043,6 +13115,22 @@ self.is_place(base)
                 }
             },
         };
+        // A declared method that hands out a *view* (`-> &[u8]`) is held to the
+        // rule `String::as_bytes` and `CString::as_bytes` already state: the view
+        // is a pointer into the receiver, and a receiver that is not a place is a
+        // temporary this build has no lifetime rule to keep alive, so the shape is
+        // refused by name rather than given a pointer into a slot that may be gone
+        // when the view is read — rustc's E0716 for the same program. A slice
+        // return is where that mistake would be easiest to make, because the two
+        // words it hands back are just an address and a length.
+        if matches!(args_sig.ret, Ty::Slice { .. }) && receiver_local.is_none() && !self.is_place(receiver) {
+            refusal(
+                self.diags,
+                span,
+                &format!("`{name}` on a temporary (the view would outlive it)"),
+            );
+            return Err(());
+        }
         let checked = self.check_args(&args_sig, args, span, &[], None)?;
         // A method that declares its own parameters carries its own bounds, and
         // they are answerable only now that the arguments have settled the types:
@@ -17379,6 +17467,18 @@ self.is_place(base)
         match self.representative(ty) {
             Ty::Ref { def, .. } => Ok((false, Ty::Adt(def))),
             Ty::AppRef { app, .. } => Ok((false, Ty::App(app))),
+            // `*x` through a `&String`/`&Vec<T>`/`&Option<T>`: the reference this
+            // build spells a written `&Container` with, whose pointee is the
+            // container itself. The projection is the one MIR already carries for
+            // it — `TProjection::Deref` over a `RefTo` names this same type — so
+            // the star is a read of the caller's value and not a copy of the word.
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(target) => Ok((false, target)),
+                None => {
+                    refusal(self.diags, span, "a dereference of an address this build has no type for");
+                    Err(())
+                }
+            },
             // A thin raw pointer dereferences to its element: `&mut *buf_ptr`
             // over a `*mut [MaybeUninit<u8>; N]` cast is the array's place.
             Ty::RawPtr { elem, .. } => Ok((false, elem.ty())),
@@ -21938,6 +22038,16 @@ self.function_item_of(segments)
                     // `*r = v` through a `&mut Struct`: the same store a field
                     // write is, one projection further in.
                     Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+                    // `*x = v` through a `&mut String`/`&mut Vec<T>`/`&mut
+                    // Option<T>`: the store replaces the caller's three words, so
+                    // the star names the container the reference points at.
+                    Ty::RefTo { pointee, mutable } => match self.store.pointee_of(pointee) {
+                        Some(target) => (target, mutable),
+                        None => {
+                            refusal(self.diags, span, "a write through a reference this build has no type for");
+                            return Err(());
+                        }
+                    },
                     other => {
                         // A user `Deref` with no `DerefMut` (or a place that is not a
                         // binding, so the `DerefMut` write above did not take it): the
@@ -22235,8 +22345,34 @@ self.function_item_of(segments)
                             refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
                             return Err(());
                         }
-                        // Nothing at all: the qualifier's own error is the one to
-                        // print, with the code the resolver gave it.
+                        // Nothing at all under a *module*: the name that does not
+                        // exist is the last segment, and rustc names it — `cannot
+                        // find value `NOPE` in crate `dep``. Printing the
+                        // qualifier's own error instead reported a type named
+                        // `dep`, which is a module.
+                        if let Ok(module) =
+                            self.res.module_path(self.store, self.module, qualifier, false, span)
+                        {
+                            if let Some(reason) = self.res.extern_reason(module, &name) {
+                                self.diags.error(Code::UNSUPPORTED, span, reason);
+                                return Err(());
+                            }
+                            // rustc names the enclosing crate or module: a
+                            // dependency's root is a crate, a `mod` is a module.
+                            let outer = self.res.module_name(module);
+                            let what = match self.res.extern_image_of(module) {
+                                Some((..)) => format!("crate `{outer}`"),
+                                None => format!("module `{outer}`"),
+                            };
+                            self.diags.error(
+                                Code::NAME_NOT_FOUND,
+                                span,
+                                format!("cannot find value `{name}` in {what}"),
+                            );
+                            return Err(());
+                        }
+                        // Otherwise the qualifier's own error is the one to print,
+                        // with the code the resolver gave it.
                         self.type_path_of(qualifier, span);
                         return Err(());
                     }
@@ -23404,6 +23540,20 @@ self.function_item_of(segments)
                 }
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
+                    // A container read whole out of a borrow — `let w = *x;` where
+                    // `x: &Vec<u8>` — is rustc's E0507: the borrower still owns the
+                    // buffer, so the value cannot move. `is_copy_ty` answers
+                    // "copyable" for a container (its buffer is
+                    // `owns_a_read_value`'s question), so the two owners a copy
+                    // would create are caught here, with the sentence a struct
+                    // behind a reference already gets.
+                    let starred_borrow = self
+                        .place_type_before_last_deref(&place)
+                        .is_some_and(|held| matches!(self.representative(held), Ty::RefTo { .. }));
+                    if starred_borrow && self.owns_a_read_value(ty) {
+                        refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                        return Err(());
+                    }
                     // A read through a shared handle copies the word the pointer
                     // holds, which is what `*arc` on a `Copy` payload is. A payload
                     // that owns an allocation is a move in rustc — E0507, because
@@ -24019,6 +24169,14 @@ self.function_item_of(segments)
         let ty = self.expect(span, ty, expected)?;
         Ok(TExpr { ty, span, kind })
     }
+}
+
+/// Whether a slice element is compared correctly by comparing the bytes it is
+/// made of: the integers, `bool` and the byte view. A float's `NaN` and `-0.0`
+/// answer differently from their bytes, and a struct's `PartialEq` is a method
+/// this build would have to call, so those elements keep rustc's `E0277`.
+fn byte_comparable(elem: ElemTy) -> bool {
+    matches!(elem, ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char | ElemTy::Bytes)
 }
 
 /// Whether a type is a reference: one of the shapes `&T` / `&mut T` resolves to.
