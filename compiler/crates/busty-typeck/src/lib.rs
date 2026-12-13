@@ -10814,6 +10814,31 @@ self.is_place(base)
                 }
                 None => rep,
             },
+            // A tuple's members settle like any other type: `Some((1, 2))` infers
+            // its payload from a tuple literal, and a member still an integer
+            // variable reaches MIR as a shape with no lowering. The row is
+            // re-interned once its members are settled, so the tuple's identity
+            // follows its parts the way an application's does.
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|row| row.to_vec()) {
+                Some(row) => {
+                    let members: Vec<Ty> = row
+                        .iter()
+                        .map(|member| match self.representative(*member) {
+                            // A literal member still an inference variable takes the
+                            // fallback width it would take at the end of the body:
+                            // nothing else will name it now that the row is built.
+                            Ty::IntVar(_) => Ty::Int(IntTy::I32),
+                            Ty::FloatVar(_) => Ty::Float(FloatTy::F64),
+                            other => self.settled(other),
+                        })
+                        .collect();
+                    match members == row {
+                        true => rep,
+                        false => Ty::Tuple(self.store.intern_tuple(&members)),
+                    }
+                }
+                None => rep,
+            },
             // An address settles its pointee: `__ptr<?0>` is `__ptr<Config>` once
             // the argument is known, and two addresses of the same type are one
             // type — which is what keeps `OnceLock<Config>::get`'s return type and
@@ -14283,6 +14308,12 @@ self.is_place(base)
                     _ => ElemTy::Float(busty_store::FloatTy::F64),
                 }
             }
+            // A tuple element settles through the tuple rule, so `Vec<(1, 2)>`
+            // and `Some((1, 2))` carry a row MIR can print and lay out.
+            ElemTy::Tuple(index) => match self.settled(Ty::Tuple(index)) {
+                Ty::Tuple(settled) => ElemTy::Tuple(settled),
+                _ => ElemTy::Tuple(index),
+            },
             other => other,
         }
     }
@@ -18430,7 +18461,7 @@ self.is_place(base)
                 let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
                 let _ = self.unify(open, Ty::Option { elem: ElemTy::IntVar(payload_var) });
                 let value = self.check_expr(&args[0], Some(payload_ty))?;
-                let elem = ElemTy::of(self.representative(value.ty)).unwrap_or(ElemTy::IntVar(payload_var));
+                let elem = ElemTy::of(self.settled(value.ty)).unwrap_or(ElemTy::IntVar(payload_var));
                 let _ = self.unify(open, Ty::Option { elem });
                 return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
             }
@@ -18492,7 +18523,12 @@ self.is_place(base)
                 // annotation error.
                 None => {
                     let value = self.check_expr(&args[0], None)?;
-                    let value_ty = self.representative(value.ty);
+                    // The payload's own type is read off the value and settled
+                    // first: `Some((1, 2))` is an option of a tuple whose members
+                    // are integer literals, and an unsettled row is a shape MIR
+                    // has no lowering for (a `BUSTY001` from `{:?}` of one).
+                    let value_ty = self.settled(value.ty);
+                    let value = TExpr { ty: value_ty, ..value };
                     let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                         refusal(
                             self.diags,
