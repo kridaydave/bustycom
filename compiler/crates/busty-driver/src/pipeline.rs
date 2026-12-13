@@ -461,9 +461,9 @@ pub mod core {
     ///
     /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
     /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
-    /// unsized slice of bytes behind a reference, and a slice field is refused by
-    /// name here ("a slice field needs a lifetime and a length this build does not
-    /// store"), so nothing in this build can hold a `CStr`'s body. Its operations
+    /// unsized slice of bytes behind a reference, and a struct whose last field is
+    /// an unsized slice is not a declaration this build can spell, so nothing in it
+    /// can hold a `CStr`'s body. Its operations
     /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
     /// surface that could produce a value, the `c"…"` literal and the pointer
     /// constructor, is absent too, so nothing can reach an operation on one.
@@ -1961,6 +1961,27 @@ const CORE_PRELUDE_TAIL: &str = r#"
             }
         }
 
+        /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
+        /// re-exports it here and at `std::borrow`, so `std::borrow::Borrow` is
+        /// the path a crate reads. Its parameter is `Borrowed: ?Sized` there; this
+        /// build has no `?Sized` relaxation, so the parameter is written plain and
+        /// the impls below are the sized ones it can lay out.
+        pub trait Borrow<Borrowed> {
+            fn borrow(&self) -> &Borrowed;
+        }
+
+        /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
+        /// the byte vector: `&self[..]` is the buffer's own view, which is the
+        /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
+        /// `impl<T>` form is not spellable here because an `impl` header cannot
+        /// name a generic element's slice, and the `str` half
+        /// (`impl Borrow<str> for String`) is refused at its header for the same
+        /// reason rustc's needs `?Sized` on the parameter.
+        impl Borrow<[u8]> for Vec<u8> {
+            fn borrow(&self) -> &[u8] {
+                &self[..]
+            }
+        }
     }
 
     /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.

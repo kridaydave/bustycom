@@ -1252,6 +1252,7 @@ match name.as_str() {
             span,
             scope,
             moved: false,
+            moved_paths: Vec::new(),
             init: true,
             assigned: true,
             untyped: false,

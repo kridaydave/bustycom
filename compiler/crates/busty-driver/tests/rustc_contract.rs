@@ -898,6 +898,58 @@ fn include_bytes_carries_a_high_byte_at_the_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `include_bytes!` and `b"…"` as *constant initialisers*: a `&[u8]` static, a
+/// `&[u8; N]` static and a `const`, over a blob whose first byte is a NUL and
+/// whose last is `0xff`. A reference-valued constant is read-only data, not a
+/// slot in the body that read it, so the bytes have to reach the array form; a
+/// C-string table would truncate at the leading NUL and a `String` table could not
+/// hold `0xff` at all. The printed values are what rustc prints for the same file,
+/// and the address line is the one a per-body slot gets wrong: two bodies reading
+/// one static must see one address.
+#[test]
+fn include_bytes_initialises_a_static_and_a_const() {
+    let dir = scratch("include-bytes-rodata");
+    let blob: [u8; 6] = [0x00, 0xff, 0x2a, 0x41, 0x80, 0x7f];
+    std::fs::write(dir.join("icon.bin"), blob).expect("the blob");
+    std::fs::write(
+        dir.join("bi.rs"),
+        "static ICON: &[u8] = include_bytes!(\"icon.bin\");\n\
+         static FIXED: &[u8; 6] = include_bytes!(\"icon.bin\");\n\
+         static MARK: &[u8; 3] = b\"abc\";\n\
+         const HEAD: &[u8] = include_bytes!(\"icon.bin\");\n\
+         \n\
+         fn first() -> usize {\n\
+         \x20   ICON.as_ptr() as usize\n\
+         }\n\
+         \n\
+         fn second() -> usize {\n\
+         \x20   ICON.as_ptr() as usize\n\
+         }\n\
+         \n\
+         fn main() {\n\
+         \x20   println!(\"{} {} {} {}\", ICON.len(), FIXED.len(), HEAD.len(), MARK.len());\n\
+         \x20   println!(\"{} {} {} {} {} {}\", ICON[0], ICON[1], ICON[2], ICON[5], FIXED[4], HEAD[3]);\n\
+         \x20   println!(\"{} {} {}\", MARK[0], MARK[1], MARK[2]);\n\
+         \x20   println!(\"{}\", (first() == second()) as i32);\n\
+         }\n",
+    )
+    .expect("a source file");
+    let out = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--crate-name", "bi", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "bi"])
+        .arg("bi.rs")
+        .output()
+        .expect("bustc runs");
+    assert_eq!(out.status.code(), Some(0), "bustc builds it: {}", String::from_utf8_lossy(&out.stderr));
+    let ran = Command::new(dir.join("bi")).output().expect("the produced binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "6 6 6 3\n0 255 42 127 128 65\n97 98 99\n1\n",
+        "the constant's bytes are exact and its address is one address"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `include_str!` refuses a file that is not valid UTF-8 by name: the bytes
 /// `hello` then `0xff 0xfe`. `conformance/corpus/macros/include_str_non_utf8/` pins
 /// the same refusal through cargo, and a corpus case can only say "both refused" —
