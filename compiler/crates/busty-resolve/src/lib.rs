@@ -4574,6 +4574,15 @@ impl Resolution {
             (Ty::Slice { elem: from, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
                 from == to && (from_mut || !to_mut)
             }
+            // A container's shared borrow supplies a slice of its own element:
+            // `impl Borrow<[u8]> for Vec<u8>`'s `fn borrow(&self) -> &[u8]` views
+            // the vector's buffer, which is what `&self[..]` in that body reads,
+            // and it is the same source rule read one container out. The element
+            // is the container's own, and the view is shared unless the receiver
+            // is a `&mut` — rustc's `&mut self` may hand out either.
+            (Ty::RefTo { pointee, mutable: from_mut }, Ty::Slice { elem: to, mutable: to_mut }) => {
+                (from_mut || !to_mut) && store.pointee_of(pointee) == Some(Ty::Vec { elem: to })
+            }
             _ => false,
         }
     }
