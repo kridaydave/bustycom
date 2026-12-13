@@ -1,5 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
+// phrase = "its one method returns `&[u8]`, and a function that returns a slice is refused"
 // stdout = "3\n[104, 195, 169]\n"
 // exit = 0
 //
@@ -20,7 +21,9 @@
 //
 // The module tree is real — `std::os`, `std::os::unix` and `std::os::unix::ffi`
 // all resolve, which is why this refusal names `OsStrExt` in `std::os::unix::ffi`
-// rather than failing one segment earlier. The program below is the `pass` it
+// rather than failing one segment earlier — and the sentence carries the cause in
+// the diagnostic itself (`NOT_BUILT_REASONS` in `busty-resolve`), which the
+// `phrase` above pins. The program below is the `pass` it
 // becomes, same path with `kind` flipped, in the commit that lets a function
 // return a slice; it prints `3` and the three bytes under rustc today.
 // ---

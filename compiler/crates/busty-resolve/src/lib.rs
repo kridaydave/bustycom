@@ -1288,6 +1288,19 @@ impl Resolution {
         self.floor.contains(&module)
     }
 
+    /// Whether a module holds nothing at all: the state the floor leaves a module
+    /// it ships and has not filled (`std::net`). A module that holds something —
+    /// `std::os` carries `unix` — owes a crate the particular name it asked for,
+    /// not the whole surface.
+    pub fn holds_nothing(&self, module: ModuleId) -> bool {
+        let scope = self.module(module);
+        scope.values.is_empty()
+            && scope.types.is_empty()
+            && scope.children.is_empty()
+            && scope.imports.is_empty()
+            && scope.globs.is_empty()
+    }
+
     /// Record that this crate's spliced surface left `omitted` out: each entry is a
     /// module the surface declares and the fragment that declares it.
     ///
@@ -6318,10 +6331,11 @@ pub fn resolve_leaf(
         return Err(PathError {
             code: Code::UNSUPPORTED,
             message: format!(
-                "an import of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
+                "an import of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet{}",
                 written.join("::"),
                 res.module_name(module),
-                last
+                last,
+                not_built_reason(&written.join("::"))
             ),
         });
     }
@@ -6339,6 +6353,42 @@ pub fn resolve_leaf(
         });
     }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
+}
+
+/// The names the shipped surface does not build whose *cause* this build can state,
+/// as `(path, why)`.
+///
+/// A refusal is only useful if it says what would have to land for the name to
+/// exist: "`core::borrow` ships as a module and `Borrow` is not built in it yet"
+/// names the module, and the clause this table appends names the construct. Both
+/// entries are walls measured by compiling the construct, not guesses.
+///
+/// This is not the "inventory of the names this compiler has deliberately not
+/// built" the impl-header refusal above argues against: nothing here decides
+/// *whether* a name is refused — the floor's own test does that, and a name this
+/// build does build never reaches either site. A row can therefore only make an
+/// already-refused name say more, and a row that goes stale as a name lands stops
+/// being reachable at all. Each is pinned the other way round by a conformance
+/// case whose `phrase` is the sentence, so a name that is modelled later fails its
+/// own case until the row is deleted.
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[
+    (
+        "core::borrow::Borrow",
+        "an impl's trait argument cannot be `?Sized` in this build, and the blanket `impl<T> Borrow<T> for T` registers but answers no method call",
+    ),
+    (
+        "std::os::unix::ffi::OsStrExt",
+        "its one method returns `&[u8]`, and a function that returns a slice is refused",
+    ),
+];
+
+/// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
+/// nothing for every other name.
+fn not_built_reason(path: &str) -> String {
+    match NOT_BUILT_REASONS.iter().find(|(name, _)| *name == path) {
+        Some((_, why)) => format!(" — {why}"),
+        None => String::new(),
+    }
 }
 
 /// The last segment of a `core::arch::…`/`std::arch::…` import: the vector
@@ -6485,16 +6535,27 @@ fn leaf_modules(
             }
             // A path that runs into a shipped module is a surface this build has
             // not built yet, not a name the crate mistyped: said so by the full
-            // path rather than as an unresolved import rustc would accept.
+            // path rather than as an unresolved import rustc would accept. A module
+            // that already holds items — `std::os` carries `unix` — owes the crate
+            // the segment it named, and calling that "its items are not built yet"
+            // would read as if the module were empty.
             None if res.is_floor(module) => {
-                return Err(PathError {
-                    code: Code::UNSUPPORTED,
-                    message: format!(
+                let message = if res.holds_nothing(module) {
+                    format!(
                         "an import of `{}` is not implemented in this build: `{}` ships as a module and its items are not built yet",
                         written.join("::"),
                         res.module_name(module)
-                    ),
-                })
+                    )
+                } else {
+                    format!(
+                        "an import of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet{}",
+                        written.join("::"),
+                        res.module_name(module),
+                        segment,
+                        not_built_reason(&written.join("::"))
+                    )
+                };
+                return Err(PathError { code: Code::UNSUPPORTED, message });
             }
             None => {
                 // A name under `std` that this build does not declare: the
@@ -12477,10 +12538,11 @@ fn register_impl(
                                     Code::UNSUPPORTED,
                                     tree.self_ty_span,
                                     format!(
-                                        "an impl of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet",
+                                        "an impl of `{}` is not implemented in this build: `{}` ships as a module and `{}` is not built in it yet{}",
                                         segments.join("::"),
                                         qualifier.join("::"),
-                                        segments[segments.len() - 1]
+                                        segments[segments.len() - 1],
+                                        not_built_reason(&segments.join("::"))
                                     ),
                                 );
                                 return;

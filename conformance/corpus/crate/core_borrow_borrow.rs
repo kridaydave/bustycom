@@ -1,5 +1,6 @@
 // kind = "refuse"
 // code = "BUSTY002"
+// phrase = "an impl's trait argument cannot be `?Sized` in this build"
 // stdout = "5\n2\n"
 // exit = 0
 //
@@ -22,7 +23,11 @@
 //   type that is not a parameter of the item (`BUSTY002`, named at the clause).
 //
 // So the honest model of `Borrow` here is the empty one, and the refusal names the
-// module so a crate learns which name it is missing. The program below is the
+// module so a crate learns which name it is missing — and, because this name has a
+// cause this build can state, it carries that cause in the diagnostic itself
+// (`NOT_BUILT_REASONS` in `busty-resolve`). The `phrase` above is that clause: the
+// case fails if the reason stops being said, which is what makes promotion a
+// deletion rather than a discovery. The program below is the
 // `pass` it becomes — same path, `kind` flipped — in the commit that lets an
 // impl's trait argument be `?Sized` and a `where` clause name a concrete type; it
 // compiles and prints `5`/`2` under rustc today, which is what the header records.
