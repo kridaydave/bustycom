@@ -5034,6 +5034,48 @@ fn emit_arc_release(
     Ok(())
 }
 
+/// The two shapes `Option` reaches a body in, so an answer this lowering builds and
+/// one a `match` reads cannot disagree: the builtin tag-and-payload (`{ i1, T }`,
+/// Some's tag 1) and the shipped enum's own layout. Answers the option's LLVM type,
+/// the payload's type, the two tag constants, and the payload's slot.
+fn option_shape(
+    item: &CodegenItem<'_>,
+    what: &str,
+) -> Result<(String, Ty, String, String, String, u32), String> {
+    match item.mir.ret {
+        Ty::Option { elem } => {
+            let payload_ty = elem_ty(item, elem);
+            let member = member_llvm(item, payload_ty);
+            Ok((item.llvm(item.mir.ret), payload_ty, member, "i1 1".to_owned(), "i1 0".to_owned(), 1))
+        }
+        // `Option<&T>` and `Option<&mut T>` are their own builtin shape — one tag
+        // and one address — so the payload is the pointer whatever it points at,
+        // an open parameter included.
+        Ty::OptRef { .. } => Ok((
+            item.llvm(item.mir.ret),
+            item.mir.ret,
+            "ptr".to_owned(),
+            "i1 1".to_owned(),
+            "i1 0".to_owned(),
+            1,
+        )),
+        Ty::Adt(def) => {
+            let Some(layout) = item.layout(def).cloned() else {
+                return Err(format!("no layout for the `Option` `{what}` returns ({def})"));
+            };
+            let some = layout.variants.iter().position(|variant| !variant.fields.is_empty()).unwrap_or(0);
+            let none = layout.variants.iter().position(|variant| variant.fields.is_empty()).unwrap_or(1);
+            let payload_ty = layout.variants[some].fields.first().copied().unwrap_or(Ty::Unit);
+            let Some(slot) = layout.llvm_index(some as u32, 0) else {
+                return Err(format!("the `Option` `{what}` returns has no payload slot"));
+            };
+            let member = member_llvm(item, payload_ty);
+            Ok((item.llvm(item.mir.ret), payload_ty, member, format!("i32 {some}"), format!("i32 {none}"), slot))
+        }
+        other => Err(format!("`{what}` did not return an `Option`: {}", other.name())),
+    }
+}
+
 /// The value type behind an `Arc` handle: the operand is either the value itself
 /// (a `drop`) or a reference to an `Arc<T>` (a clone, a count).
 fn arc_value_ty(item: &CodegenItem<'_>, ty: Ty) -> Ty {
@@ -5839,37 +5881,7 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let (strong_at, _) = refcount_offsets(item, value_ty);
-            // `Option` reaches a body in either of the two shapes this build
-            // spells it in: the builtin `Ty::Option` (`{ i1, T }`, Some's tag 1)
-            // and the shipped enum's own layout. The answer is built against
-            // whichever the return type is, so the two cannot disagree.
-            enum Shape {
-                Builtin,
-                Adt { some: u32, none: u32, slot: u32 },
-            }
-            let (option_ty, payload_ty, shape) = match item.mir.ret {
-                Ty::Option { elem } => (item.llvm(item.mir.ret), elem_ty(item, elem), Shape::Builtin),
-                Ty::Adt(def) => {
-                    let Some(layout) = item.layout(def).cloned() else {
-                        return Err(format!("no layout for the `Option` `Weak::upgrade` returns ({def})"));
-                    };
-                    let some = layout.variants.iter().position(|variant| !variant.fields.is_empty()).unwrap_or(0) as u32;
-                    let none = layout.variants.iter().position(|variant| variant.fields.is_empty()).unwrap_or(1) as u32;
-                    let payload_ty = layout.variants[some as usize].fields.first().copied().unwrap_or(Ty::Unit);
-                    let Some(slot) = layout.llvm_index(some, 0) else {
-                        return Err("`Option` has no payload slot".to_owned());
-                    };
-                    (item.llvm(item.mir.ret), payload_ty, Shape::Adt { some, none, slot })
-                }
-                other => {
-                    return Err(format!("`Weak::upgrade` did not return an `Option`: {}", other.name()));
-                }
-            };
-            let member = member_llvm(item, payload_ty);
-            let (some_tag, none_tag, payload_slot) = match shape {
-                Shape::Builtin => ("i1 1".to_owned(), "i1 0".to_owned(), 1),
-                Shape::Adt { some, none, slot } => (format!("i32 {some}"), format!("i32 {none}"), slot),
-            };
+            let (option_ty, _payload_ty, member, some_tag, none_tag, payload_slot) = option_shape(item, "Weak::upgrade")?;
             let block = temps.next();
             ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
             let none = temps.label();
@@ -5902,6 +5914,51 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} zeroinitializer, {some_tag}, 0\n"));
             let value = temps.next();
             ir.push_str(&format!("  %{value} = insertvalue {option_ty} %{tagged}, {member} %{rc}, {payload_slot}\n"));
+            ir.push_str(&format!("  store {option_ty} %{value}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{none}:\n"));
+            let empty = temps.next();
+            ir.push_str(&format!("  %{empty} = insertvalue {option_ty} zeroinitializer, {none_tag}, 0\n"));
+            ir.push_str(&format!("  store {option_ty} %{empty}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{done}:\n"));
+        }
+        // The unique-handle test behind `Rc::get_mut` and `Arc::get_mut`: the value's
+        // address, and only while this is the only strong handle *and* no `Weak`
+        // besides the implicit one is alive — rustc's rule, because a live `Weak`
+        // could upgrade and observe the write the borrow authorizes. One word
+        // compares both counts, and nothing moves, so a lost test leaves the block
+        // exactly as it was.
+        "__busty_rc_get_mut" | "__busty_arc_get_mut" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let (strong_at, weak_at) = refcount_offsets(item, value_ty);
+            let (option_ty, _payload_ty, member, some_tag, none_tag, payload_slot) = option_shape(item, name)?;
+            let block = temps.next();
+            let strong_slot = temps.next();
+            let weak_slot = temps.next();
+            let strong = temps.next();
+            let weak = temps.next();
+            let one_strong = temps.next();
+            let one_weak = temps.next();
+            let unique = temps.next();
+            let some_label = temps.label();
+            let none = temps.label();
+            let done = temps.label();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            ir.push_str(&format!("  %{strong_slot} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            ir.push_str(&format!("  %{weak_slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            ir.push_str(&format!("  %{strong} = load i64, ptr %{strong_slot}\n"));
+            ir.push_str(&format!("  %{weak} = load i64, ptr %{weak_slot}\n"));
+            ir.push_str(&format!("  %{one_strong} = icmp eq i64 %{strong}, 1\n"));
+            ir.push_str(&format!("  %{one_weak} = icmp eq i64 %{weak}, 1\n"));
+            ir.push_str(&format!("  %{unique} = and i1 %{one_strong}, %{one_weak}\n"));
+            ir.push_str(&format!("  br i1 %{unique}, label %{some_label}, label %{none}\n"));
+            ir.push_str(&format!("{some_label}:\n"));
+            let tagged = temps.next();
+            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} zeroinitializer, {some_tag}, 0\n"));
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = insertvalue {option_ty} %{tagged}, {member} %{block}, {payload_slot}\n"));
             ir.push_str(&format!("  store {option_ty} %{value}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{none}:\n"));

@@ -941,6 +941,12 @@ pub mod std {
                 __busty_arc_weak_count(this)
             }
 
+            /// `Arc`'s side of the same test: one strong handle and no `Weak`
+            /// besides the implicit one.
+            pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+                __busty_arc_get_mut(this)
+            }
+
             pub fn downgrade(this: &Arc<T>) -> Weak<T> {
                 __busty_arc_downgrade(this)
             }
@@ -1082,6 +1088,10 @@ pub mod std {
         }
 
         fn __busty_arc_downgrade<T>(this: &Arc<T>) -> Weak<T> {
+            loop {}
+        }
+
+        fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
             loop {}
         }
 
@@ -1725,6 +1735,17 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        // The word is the block's address and the value is that block's first
+        // field, so the target of the dereference is the pointer's own pointee —
+        // the same arrangement `Arc` has.
+        impl<T> core::ops::Deref for Rc<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
         impl<T> Rc<T> {
             pub fn new(value: T) -> Self {
                 __busty_rc_new(value)
@@ -1748,6 +1769,13 @@ pub mod std {
 
             pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
                 __busty_rc_ptr_eq(a, b)
+            }
+
+            /// The value itself while this is the only handle to it. A live
+            /// `Weak` counts as a reader and refuses the borrow, which is rustc's
+            /// rule and not a choice: it could upgrade and see the write.
+            pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+                __busty_rc_get_mut(this)
             }
         }
 
@@ -1797,6 +1825,10 @@ pub mod std {
         }
 
         fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
             loop {}
         }
 
