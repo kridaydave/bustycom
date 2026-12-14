@@ -366,6 +366,14 @@ fn parse_global(line: &str) -> Result<Option<Global>, String> {
     // ty then init: init is last token(s). Find by scanning: type parser consumes prefix.
     let (ty, rest2) = parse_type_prefix(after)?;
     let init_str = rest2.trim_ascii();
+    // An `external` global with no initialiser is a symbol this module names and
+    // does not own, whatever its type — not a zero of that type. Reading it as a
+    // zero definition was the `ptr`-only special case above leaking into every
+    // other type: two modules naming `@busty_argc = external global i32` then both
+    // defined it and the link refused the program.
+    if init_str.is_empty() && linkage == "external" {
+        return Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty, init: Init::External }));
+    }
     let init = parse_init(&ty, init_str)?;
     Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty, init }))
 }
@@ -1707,19 +1715,28 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
     // body out once to learn both, then again with a pool that fits. The first
     // pass's code is discarded; only the count and the widths are kept.
     //
-    // The first pass lays its pool out at the 16-byte floor, so when the body
-    // asked for no more than TEMP_POOL_MIN temps and no temp ever held more
-    // than 16 bytes, the second pass would lay out the identical frame and
-    // emit identical code — in that case the first pass *is* the shipping
-    // pass and the redundant re-lowering (half of all lowering on ordinary
-    // scalar functions) is skipped. Temps are numbered from 0 so the count
-    // is the pool size with no offset; the prologue's snapshot/sret slots
-    // live in a reserved region ahead of the pool, never inside it.
+    // The first pass lays its pool out at TEMP_POOL_MIN slots of the floor
+    // width, so when the second pass would lay out the same bytes of frame it
+    // would also emit the same code — in that case the first pass *is* the
+    // shipping pass and the redundant re-lowering (84% of the item pass's
+    // lowering at `tier:10k`) is skipped. What decides it is the pool the second
+    // pass would occupy, not the two facts that shape it; see `pool_bytes`.
+    // Temps are numbered from 0 so the count is the pool size with no offset;
+    // the prologue's snapshot/sret slots live in a reserved region ahead of the
+    // pool, never inside it.
     let (first, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &[])?;
-    if (needed as usize) <= TEMP_POOL_MIN && sizes.iter().all(|&v| v <= 16) {
+    // The second pass asks for `needed` slots at the widths the body materialized
+    // into them, and lays out nothing else differently: the widths only move the
+    // offsets of the slots behind them, and a slot past the floor pool is a slot
+    // the counting pass had no room for. So the counting pass is already the
+    // shipping pass exactly when the two pools come out the same size — the
+    // count and the widths are both in that one comparison, and neither has to be
+    // named separately (`sizes.iter().all(|&v| v <= 16)` was the width half of
+    // this written as a test on the widths rather than on the frame they lay out).
+    let pool = (needed as usize).max(TEMP_POOL_MIN);
+    if pool_bytes(pool, &sizes) == pool_bytes(TEMP_POOL_MIN, &[]) {
         return Ok(first);
     }
-    let pool = (needed as usize).max(TEMP_POOL_MIN);
     let (fnout, again, grown) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, pool, &sizes)?;
     if again as usize > pool { return Err(format!("{} outgrew its temp pool: {again} temps for {pool} slots", def.name)); }
     // A slot is sized from what the counting pass saw it hold; a second pass that
@@ -1757,6 +1774,24 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
 pub const MAX_FRAME_BYTES: i64 = 5 * 1024 * 1024;
 
 const TEMP_POOL_MIN: usize = 64;
+
+/// The width a pool slot takes when it holds nothing wider than this. A slot is
+/// never packed beside another, so this is also the granularity the pool is laid
+/// out in: a value wider than the floor takes the whole slot it rounds up to.
+const TEMP_SLOT_MIN: u64 = 16;
+
+/// The bytes one pool slot takes for a value `bytes` wide: the floor, rounded up
+/// to a whole slot.
+fn slot_bytes(bytes: u64) -> u64 {
+    bytes.max(TEMP_SLOT_MIN).next_multiple_of(TEMP_SLOT_MIN)
+}
+
+/// The frame a pool of `pool` slots occupies when the body materialized these
+/// widths into them. This is the whole of what a second pass can lay out
+/// differently, so two pools with the same bytes are two passes that agree.
+fn pool_bytes(pool: usize, widths: &[u64]) -> u64 {
+    (0..pool).map(|i| slot_bytes(widths.get(i).copied().unwrap_or(0))).sum()
+}
 
 fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
     let mut asm = Asm::new();
@@ -1855,8 +1890,7 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     for s in &mut snap_xmm { frame += 8; *s = -frame as i32; }
     let mut tmp_slot: Vec<i32> = Vec::with_capacity(pool);
     for i in 0..pool {
-        let need = tmp_sizes.get(i).copied().unwrap_or(16).max(16);
-        let sz = need.next_multiple_of(16).max(16) as i32;
+        let sz = slot_bytes(tmp_sizes.get(i).copied().unwrap_or(0)) as i32;
         frame += sz as i64;
         tmp_slot.push(-frame as i32);
         // No slot_ty entry for pool slots: the only readers look up MIR
