@@ -1628,6 +1628,18 @@ impl Resolution {
         self.extern_image_of(module).is_some_and(|(image, inside)| inside.is_empty() && image.macro_with_arms(last))
     }
 
+    /// Whether this crate writes a macro named `last` in `module`, or exports one
+    /// by that name — the two shapes a `use` of a macro this crate wrote binds.
+    ///
+    /// An exported definition belongs to the crate root whatever module its text
+    /// sits in, which is why the second clause reads the module the path walked to
+    /// rather than the one the definition was written in.
+    pub fn macro_named(&self, module: ModuleId, last: &str) -> bool {
+        self.macros
+            .iter()
+            .any(|(name, at, exported)| name == last && (*at == module || (*exported && module == CRATE_ROOT)))
+    }
+
     /// The trait a method call could be answered by when the trait is one a
     /// dependency declared, and the crate it came from. The impl such a call would
     /// run is in that crate, so the call is refused by name rather than left as
@@ -7581,6 +7593,16 @@ pub fn resolve_leaf(
     // import binds nothing here and expansion has already registered the arms under
     // the bound name, which is where an invocation of it is answered.
     if res.extern_macro_with_arms(module, last) {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
+    // `pub use anyhow as format_err;` — an import of a macro *this* crate wrote.
+    // A `#[macro_export]` definition is a name at the crate root's macro
+    // namespace whoever wrote it (anyhow's `anyhow` lives in `src/macros.rs` and
+    // is still `crate::anyhow`), and a plain `macro_rules!` is a name in its own
+    // module. Either way the import binds the macro and nothing else: there is no
+    // item row, so nothing is bound here and expansion has already put the arms
+    // under the bound name.
+    if res.macro_named(module, last) {
         return Ok((Target { module: None, defs: Vec::new() }, name));
     }
     let mut written: Vec<String> = path.to_vec();
