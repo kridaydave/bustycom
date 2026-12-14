@@ -18,7 +18,7 @@
 
 use super::lex::{self, Delim, Kind, Token};
 use crate::{
-    ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
+    ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
     ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
     ConstArgExpr, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
     WhileExpr, CfgSet,
@@ -985,23 +985,17 @@ impl<'a> Parser<'a> {
     }
 
     fn call_on(&mut self, callee: ExprTree, start_lo: u32) -> Result<ExprTree, Refusal> {
-        let (segments, callee_span) = match &callee.kind {
-            ExprKind::Path(p) => (p.segments.clone(), p.span),
-            _ => {
-                // The arguments are consumed even though the call is refused:
-                // returning with the `(` still ahead of the cursor sends the
-                // postfix loop back into this arm on the same token forever
-                // (`(self.call)(…)` in memchr's searcher was that loop).
-                let _ = self.call_args()?;
-                return Ok(ExprTree {
-                    span: callee.span,
-                    kind: ExprKind::Unsupported("a call whose callee is not a path".to_owned()),
-                })
-            }
+        let named = match &callee.kind {
+            ExprKind::Path(p) => Some((p.segments.clone(), p.span)),
+            _ => None,
         };
-        let lo = start_lo;
         let args = self.call_args()?;
-        let span = self.span_between(lo, self.tokens[self.pos - 1].hi);
+        let span = self.span_between(start_lo, self.tokens[self.pos - 1].hi);
+        // `(self.call)(…)`, `ops[i](…)`: the callee is a value rather than a name,
+        // and the call happens at whatever signature that value has.
+        let Some((segments, callee_span)) = named else {
+            return Ok(ExprTree { span, kind: ExprKind::CallValue(Box::new(CallValueExpr { callee: Box::new(callee), args })) });
+        };
         Ok(ExprTree {
             span,
             kind: ExprKind::Call(Box::new(CallExpr { callee: segments, callee_span, type_args: Vec::new(), args })),

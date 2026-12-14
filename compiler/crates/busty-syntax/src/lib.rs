@@ -1784,6 +1784,11 @@ pub enum ExprKind {
     /// specific instantiation of a generic it cannot infer from the arguments —
     /// `size_of::<[u8; 24]>()`, `f::<u8>()` — has no other way to say so.
     Call(Box<CallExpr>),
+    /// `(self.call)(args)`: a call whose callee is a value rather than a name — a
+    /// field, an index, a dereference, a parenthesised expression. The callee is
+    /// read as an ordinary expression and the call happens at the signature the
+    /// value has: a function pointer, a function item or a closure.
+    CallValue(Box<CallValueExpr>),
     /// `base.field`. `base` may be a field access itself: `p.inner.x` reads the
     /// inner struct by value first, which is what this build's copy semantics say.
     Field(Box<FieldExpr>),
@@ -1907,6 +1912,13 @@ pub struct CallExpr {
     pub callee: Vec<String>,
     pub callee_span: Span,
     pub type_args: Vec<TySrc>,
+    pub args: Vec<ExprTree>,
+}
+
+/// [`ExprKind::CallValue`]: `(base.field)(args)`, a call through a value.
+#[derive(Clone, Debug)]
+pub struct CallValueExpr {
+    pub callee: Box<ExprTree>,
     pub args: Vec<ExprTree>,
 }
 
@@ -9874,6 +9886,13 @@ impl BuiltinExpansion {
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             })))
             }
+            ExprKind::CallValue(payload) => {
+                let CallValueExpr { callee, args } = &**payload;
+                keep(ExprKind::CallValue(Box::new(CallValueExpr {
+                callee: Box::new(self.expr(callee, diags, failed, depth)),
+                args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
+            })))
+            }
             // A closure's body is expanded like the block it is, and its
             // parameters stay as written: expansion does not name them.
             ExprKind::Closure(payload) => {
@@ -14300,7 +14319,22 @@ fn arena_expr<S: SpanSource>(
                     }
                     (path_segments(&path.path), lines.span_of(call.func.span(), file))
                 }
-                _ => return Err(refuse("a call whose callee is not a path")),
+                // `(self.call)(args)`, `ops[i](args)`: the callee is a value, read
+                // as an expression and called at the signature it has. Its own
+                // parentheses are part of the call's syntax and are dropped.
+                other => {
+                    let inner = match other {
+                        syn::Expr::Paren(paren) => &*paren.expr,
+                        syn::Expr::Group(group) => &*group.expr,
+                        other => other,
+                    };
+                    let callee = arena_expr(builder, inner, lines, file)?;
+                    let mut args = Vec::with_capacity(call.args.len());
+                    for arg in &call.args {
+                        args.push(arena_expr(builder, arg, lines, file)?);
+                    }
+                    return builder.call_value(span, callee, &args);
+                }
             };
 
             let mut args = Vec::with_capacity(call.args.len());

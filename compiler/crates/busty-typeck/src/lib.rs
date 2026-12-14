@@ -41,7 +41,7 @@ use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
 };
 use busty_syntax::{
-    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
+    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
     FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
     MethodCallExpr, PatTree, PlaceTree,
     PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
@@ -24557,6 +24557,13 @@ self.is_place(base)
             self.unsafe_depth -= 1;
             return checked;
         }
+        // `(self.call)(args)`: the callee is a value, so it is checked as an
+        // expression and called at the signature it has — the same path a name
+        // bound to a closure or a function pointer takes, without a name.
+        if let ExprKind::CallValue(payload) = &expr.kind {
+            let CallValueExpr { callee, args } = &**payload;
+            return self.check_value_call(callee, args, span);
+        }
         if let ExprKind::Call(payload) = &expr.kind {
             let CallExpr { callee, callee_span, type_args, args } = &**payload;
             // A `core::arch` call this build's module does not carry: refused by
@@ -24831,7 +24838,7 @@ self.function_item_of(segments)
             }
         }
         let (ty, kind) = match &expr.kind {
-            ExprKind::Call(_) | ExprKind::Closure(_) | ExprKind::MethodCall(_) | ExprKind::Match(_) => {
+            ExprKind::Call(_) | ExprKind::CallValue(_) | ExprKind::Closure(_) | ExprKind::MethodCall(_) | ExprKind::Match(_) => {
                 unreachable!("handled above")
             }
             // `unsafe { … }` is checked before this match: the block adds nothing
@@ -29368,6 +29375,11 @@ out.push(segments.join("::"))
             ExprKind::Call(payload) => {
                 let CallExpr { args, .. } = &**payload;
 args.iter().for_each(|arg| arg.collect(out))
+            },
+            ExprKind::CallValue(payload) => {
+                let CallValueExpr { callee, args } = &**payload;
+                callee.collect(out);
+                args.iter().for_each(|arg| arg.collect(out))
             },
             ExprKind::Field(payload) => {
                 let FieldExpr { base, .. } = &**payload;
