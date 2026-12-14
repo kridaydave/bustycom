@@ -81,7 +81,10 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             out.push(']');
         }
         Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
-        Ty::StrPointee => out.push_str("void"),
+        // `str` and `dyn Trait` are unsized: they are never values, so no LLVM
+        // type describes either, and a body that reaches here is a refusal the
+        // checker should have made.
+        Ty::StrPointee | Ty::DynPointee { .. } => out.push_str("void"),
         Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
         Ty::String => out.push_str("{ ptr, i64, i64 }"),
         Ty::Option { elem } => {
@@ -224,4 +227,39 @@ pub(crate) fn ssa(name: &str) -> String {
     out.push('%');
     out.push_str(name);
     out
+}
+
+/// A local's own slot: `%l<n>`, the name `place_address` starts every walk from.
+pub(crate) fn local_name(n: u32) -> String {
+    let mut out = String::with_capacity(10);
+    out.push_str("%l");
+    dec(&mut out, n as u64);
+    out
+}
+
+/// `  %<temp> = load <ty>, ptr <pointer>`: one load of a typed place.
+pub(crate) fn load_ty(out: &mut String, temp: &str, ty: &str, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = load ");
+    out.push_str(ty);
+    out.push_str(", ptr ");
+    out.push_str(pointer);
+    out.push('\n');
+}
+
+/// `  %<temp> = <op> <from> <value> to <to>`: one conversion line, the shape
+/// every integer, float and pointer cast in `cast_value` writes.
+pub(crate) fn cast(out: &mut String, temp: &str, op: &str, from: &str, value: &str, to: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = ");
+    out.push_str(op);
+    out.push(' ');
+    out.push_str(from);
+    out.push(' ');
+    out.push_str(value);
+    out.push_str(" to ");
+    out.push_str(to);
+    out.push('\n');
 }

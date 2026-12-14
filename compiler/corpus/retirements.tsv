@@ -35,3 +35,4 @@ compiler/corpus/refusals/guard_deref_refused.rs	compiler/corpus/src/bin/p_refcel
 compiler/corpus/refusals/option_type_parameter.rs	compiler/corpus/src/bin/p_option_of_parameter.rs
 compiler/corpus/refusals/range_pattern.rs	compiler/corpus/src/bin/p_pattern_ranges.rs
 compiler/corpus/refusals/negative_literal_pattern.rs	compiler/corpus/src/bin/p_pattern_literal_signs.rs
+compiler/corpus/refusals/match_guard.rs	compiler/corpus/src/bin/p_match_guard.rs

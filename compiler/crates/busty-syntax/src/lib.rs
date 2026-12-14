@@ -171,6 +171,12 @@ pub enum ItemData {
     /// A `type Name<T> = RHS;` alias, nameable as a public path and expanded at
     /// each use.
     TypeAlias(TypeAliasTree),
+    /// A `union` item. Its shape is a struct's — a name, named fields, generics,
+    /// derives — and [`StructTree`] carries it, because every reader of a
+    /// struct's fields (registration, derives, the meta image) reads a union's
+    /// the same way. What differs is the layout and the rules on access, and
+    /// those are the later phases' to decide from the item kind.
+    Union(StructTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
     /// the item writes `extern crate name as alias;`).
@@ -1151,7 +1157,7 @@ pub enum TySrc {
     /// declares it, which is how a crate disambiguates one and how `itoa` writes
     /// the buffer it reads through. The type is resolved like `T::Item`, with the
     /// trait fixed by the path rather than searched for among the bounds.
-    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, name: String },
+    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, trait_args: Vec<TySrc>, name: String },
     /// `dyn Trait`: a trait object. Unsized on its own, so it only appears as the
     /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
     /// written, which resolution walks like any other path.
@@ -1166,6 +1172,15 @@ pub enum TySrc {
     /// tuple; `(A,)` is a one-element tuple, as rustc reads the trailing comma.
     Tuple(Vec<TySrc>),
     Unsupported(String),
+}
+
+/// The arguments a qualified path's trait carries, spelled for a diagnostic:
+/// `""` for none, `<u8>` for one, `<u8, u16>` for two.
+fn args_of(args: &[TySrc]) -> String {
+    match args.is_empty() {
+        true => String::new(),
+        false => format!("<{}>", args.iter().map(TySrc::spelling).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 impl TySrc {
@@ -1194,8 +1209,8 @@ impl TySrc {
                 format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("the type `<{} as {}>::{name}`", self_ty.describe(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                format!("the type `<{} as {}{}>::{name}`", self_ty.describe(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
@@ -1380,8 +1395,8 @@ impl TySrc {
                     _ => format!("({})", written.join(", ")),
                 }
             }
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("<{} as {}>::{name}", self_ty.spelling(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                format!("<{} as {}{}>::{name}", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Dyn(path) => format!("dyn {}", path.join("::")),
             TySrc::Unsupported(text) => text.clone(),
@@ -2650,18 +2665,22 @@ impl SynFrontend {
     /// item's at once.
     ///
     /// `None` means this source is not one to cut up: a shape the split does not
-    /// read, a macro anywhere in it (whose tokens are read back after the parse
-    /// and would carry the piece's positions rather than the file's), a piece
-    /// `syn` rejects, or an unreadable header. The caller then parses the file
-    /// whole. Nothing is reported from here, so a file that fails is diagnosed by
-    /// the whole-file path and its message cannot drift.
+    /// read, a piece `syn` rejects, or an unreadable header. The caller then
+    /// parses the file whole. Nothing is reported from here, so a file that fails
+    /// is diagnosed by the whole-file path and its message cannot drift.
+    ///
+    /// A source holding a macro is cut up like any other. It used to be the one
+    /// shape refused here, because a macro's tokens are read back after the parse
+    /// and were said to carry the piece's positions rather than the file's. Neither
+    /// half of that holds now: an invocation's stream is stamped at the call site
+    /// ([`retained`]) and an item's own stream is matched as token trees, never read
+    /// as source text. `tests/piece_parse_diff.rs` pins the tree and the spans of
+    /// every shipped source both ways, and the corpus's macro cases are where that
+    /// claim would fail first.
     fn parse_pieces(&self, file: FileId, src: &str) -> Option<ParsedFile> {
         let end = src.len() as u32;
         let (header, pieces) = {
             let lexed = fast::lex(src, file, 0).ok()?;
-            if carries_a_macro(&lexed) {
-                return None;
-            }
             let Region { header, items } = split_pieces(&lexed, end)?;
             (header, items)
         };
@@ -4419,6 +4438,16 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 shift(&mut a.name_span, base);
                 generics(&mut a.generics, base);
             }
+            ItemData::Union(s) => {
+                shift(&mut s.name_span, base);
+                for field in s.fields.iter_mut() {
+                    shift(&mut field.span, base);
+                }
+                generics(&mut s.generics, base);
+                for derive in s.derives.iter_mut() {
+                    shift(&mut derive.span, base);
+                }
+            }
             ItemData::Macro(_) | ItemData::ExternCrate { .. } | ItemData::Other => {}
         }
     }
@@ -4485,22 +4514,6 @@ fn skip_group(tokens: &[fast::Token], mut i: usize) -> Option<usize> {
         }
         i += 1;
     }
-}
-
-/// Whether the region holds a macro invocation or a `macro_rules!` definition.
-///
-/// A macro's own token stream is read back as tokens after the parse, and those
-/// tokens' positions would be the piece's, not the file's. Nothing else in the
-/// tree carries a position that is not this front end's own, so a source with no
-/// macro in it is exactly the set the item-at-a-time parse cannot move, and a
-/// source with one is parsed whole.
-#[cfg(feature = "syn-frontend")]
-fn carries_a_macro(lexed: &fast::Lexed<'_>) -> bool {
-    lexed.tokens.windows(2).any(|pair| {
-        matches!(pair[0].kind, fast::Kind::Ident)
-            && matches!(pair[1].kind, fast::Kind::Punct)
-            && lexed.text(&pair[1]) == "!"
-    })
 }
 
 /// Where the item at token `i` stops, as far as its own keywords say.
@@ -5858,6 +5871,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
                 ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), &f.block, spans, file))
             }
             syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, attrs, spans, file, cfg)),
+            syn::Item::Union(u) => ItemData::Union(union_tree(u, attrs, spans, file, cfg)),
             syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, attrs, spans, file, cfg)),
             syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, attrs, spans, file, cfg)),
             syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, attrs, spans, file, cfg)),
@@ -6246,6 +6260,39 @@ fn struct_tree<S: SpanSource>(
         where_clause: s.generics.where_clause.is_some(),
         attrs,
         visibility: vis_of(&s.vis),
+        derives,
+        input,
+    }
+}
+
+/// A `union` item's shape. A union's fields are always named (`syn::ItemUnion`
+/// carries `FieldsNamed`), and every other fact — generics, derives, visibility
+/// — is a struct's, so the tree is a [`StructTree`] whose style is `Named`.
+#[cfg(feature = "syn-frontend")]
+fn union_tree<S: SpanSource>(
+    u: &syn::ItemUnion,
+    mut attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> StructTree {
+    use quote::ToTokens;
+    let derives = derives_of(&u.attrs, lines, file, cfg);
+    let (_, fields) = fields_tree(&syn::Fields::Named(u.fields.clone()), lines, file, cfg, &mut attrs);
+    let input = {
+        let mut stripped = u.clone();
+        stripped.attrs.retain(|attr| !attr.path().is_ident("derive"));
+        stripped.to_token_stream().to_string()
+    };
+    StructTree {
+        name: u.ident.to_string(),
+        name_span: lines.span_of(u.ident.span(), file),
+        style: FieldsStyle::Named,
+        fields,
+        generics: generics_tree(&u.generics, lines, file),
+        where_clause: u.generics.where_clause.is_some(),
+        attrs,
+        visibility: vis_of(&u.vis),
         derives,
         input,
     }
@@ -6837,14 +6884,39 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 }
                 syn::PathArguments::Parenthesized(_) => false,
             };
-            if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
+            // Every trait segment but the last is a module path, which carries no
+            // arguments; the last is the trait itself, and `<T as Tr<u8>>::Out`
+            // applies it to a type the impl rows are keyed by.
+            if segments.iter().take(position.saturating_sub(1)).any(|segment| !lifetime_only(segment)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+            }
+            let mut trait_args = Vec::new();
+            if position > 0 {
+                match &segments[position - 1].arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(arguments) => {
+                        trait_args.reserve(arguments.args.len());
+                        for argument in &arguments.args {
+                            match argument {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => match generic_arg_src(argument) {
+                                    Some(src) => trait_args.push(src),
+                                    None => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+                                },
+                            }
+                        }
+                    }
+                    syn::PathArguments::Parenthesized(_) => {
+                        return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+                    }
+                }
             }
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
                 [name] if position > 0 => TySrc::Qualified {
                     self_ty: Box::new(ty_src(&qself.ty)),
                     trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
+                    trait_args,
                     name: name.clone(),
                 },
                 _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
@@ -7012,17 +7084,25 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         syn::Type::ImplTrait(written) => {
             TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
         }
-        syn::Type::TraitObject(object) => match object.bounds.first() {
-            Some(syn::TypeParamBound::Trait(bound))
-                if object.bounds.len() == 1
-                    && matches!(bound.modifier, syn::TraitBoundModifier::None)
-                    && bound.lifetimes.is_none()
-                    && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
-            {
-                TySrc::Dyn(path_segments(&bound.path))
+        // `dyn Expected + '_`: a lifetime bound beside the one trait bound is the
+        // same object. This build erases lifetimes (`&'a T` and a lifetime-generic
+        // trait's arguments are dropped the same way), and the lifetime in `dyn T +
+        // '_` says only how long a borrow of the object lives — nothing about the
+        // table or the value. Only lifetimes are read past: a second *trait* bound
+        // is still the promise about thread safety the arm below refuses.
+        syn::Type::TraitObject(object) => {
+            let mut traits = object.bounds.iter().filter(|bound| !matches!(bound, syn::TypeParamBound::Lifetime(_)));
+            match (traits.next(), traits.next()) {
+                (Some(syn::TypeParamBound::Trait(bound)), None)
+                    if matches!(bound.modifier, syn::TraitBoundModifier::None)
+                        && bound.lifetimes.is_none()
+                        && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
+                {
+                    TySrc::Dyn(path_segments(&bound.path))
+                }
+                _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             }
-            _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
-        },
+        }
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }
@@ -7816,18 +7896,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             let scrutinee = expr_tree(&found.expr, lines, file);
             let mut arms = Vec::with_capacity(found.arms.len());
             for arm in &found.arms {
-                if let Some((_, guard)) = &arm.guard {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!(
-                            "a `match` arm with a guard (`if {}`)",
-                            quote::quote!(#guard)
-                        )),
-                    };
-                }
                 arms.push(ArmTree {
                     pattern: pat_tree(&arm.pat, lines, file),
-                    guard: None,
+                    guard: arm.guard.as_ref().map(|(_, guard)| expr_tree(guard, lines, file)),
                     body: expr_tree(&arm.body, lines, file),
                     span: lines.span_of(arm.span(), file),
                 });

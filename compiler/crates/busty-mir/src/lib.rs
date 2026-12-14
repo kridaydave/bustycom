@@ -1126,36 +1126,20 @@ impl Builder<'_> {
         }
     }
 
-    /// Lower one formatting expression into the intrinsic writes it becomes: the
-    /// sink it owns or the writer it was handed, then one call per literal or
-    /// argument, then a flush (or a `take` for `format!`).
-    fn lower_fmt(&mut self, expr: &TExpr, target: &TFmtTarget, parts: &[TFmtPart]) -> Result<Operand, ()> {
-        // Values this statement builds for an argument and nothing else names: a
-        // `{}` of a temporary, a `String` a call returned, a `Box<dyn Display>` an
-        // expression built. rustc releases each at the end of the statement, which
-        // is *after* the formatter has written its bytes — releasing one here, at
-        // the call, prints its destructor ahead of the text it was formatted into.
-        let mut pending: Vec<PendingDrop> = Vec::new();
-        let formatter = match target {
-            TFmtTarget::Writer(writer) => self.lower_expr(writer)?,
-            TFmtTarget::Sink { kind, formatter, .. } => {
-                let handle = self.temp(Ty::Int(IntTy::I64));
-                self.assign(handle, Rvalue::Call {
-                    callee: Callee::Intrinsic(Intrinsic::Open),
-                    args: vec![Operand::Int(*kind as i128, Ty::Int(IntTy::I64))],
-                });
-                let value = self.temp(*formatter);
-                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(handle)] });
-                let Ty::Adt(def) = formatter else { return Err(()) };
-                let reference = self.temp(Ty::Ref { def: *def, mutable: true });
-                self.assign(reference, Rvalue::Borrow(Place { local: value, projections: Vec::new() }));
-                Operand::Copy(reference)
-            }
-        };
+    /// Lower one pass over a formatting expression's pieces into `formatter`:
+    /// one intrinsic per literal, argument and spec. `write!` over a crate's own
+    /// `fmt::Write` sink calls this once per piece against a buffer of its own,
+    /// so both paths write the same bytes through the same leaves.
+    fn lower_parts(
+        &mut self,
+        formatter: Operand,
+        parts: &[TFmtPart],
+        pending: &mut Vec<PendingDrop>,
+    ) -> Result<(), ()> {
         for part in parts {
             match part {
                 TFmtPart::Spec { spec, inner } => {
-                    self.lower_spec_part(formatter, spec, inner, &mut pending)?;
+                    self.lower_spec_part(formatter, spec, inner, pending)?;
                 }
                 TFmtPart::Char { expr, spec } => {
                     let value = self.lower_expr(expr)?;
@@ -1196,7 +1180,7 @@ impl Builder<'_> {
                     // once the bytes are out. Reading it through the move path
                     // emptied the vector it printed — `{:?}` of a `Vec` left the
                     // binding with length 0.
-                    let held = self.fmt_argument(value, &mut pending)?;
+                    let held = self.fmt_argument(value, pending)?;
                     let place = Place { local: held, projections: Vec::new() };
                     let prelude = self.store.prelude.ok_or(())?;
                     let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
@@ -1241,7 +1225,7 @@ impl Builder<'_> {
                     // once the bytes are out. Reading it through the move path
                     // emptied the vector it printed — `{:?}` of a `Vec` left the
                     // binding with length 0.
-                    let held = self.fmt_argument(value, &mut pending)?;
+                    let held = self.fmt_argument(value, pending)?;
                     let place = Place { local: held, projections: Vec::new() };
                     self.write_slice_debug(formatter, place, *elem)?;
                 }
@@ -1251,7 +1235,7 @@ impl Builder<'_> {
                     // once the bytes are out. Reading it through the move path
                     // emptied the vector it printed — `{:?}` of a `Vec` left the
                     // binding with length 0.
-                    let held = self.fmt_argument(value, &mut pending)?;
+                    let held = self.fmt_argument(value, pending)?;
                     let set = self.temp(Ty::Bool);
                     self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
                     let some_bb = self.new_block();
@@ -1401,22 +1385,108 @@ impl Builder<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The value a formatting macro answers when its sink cannot fail: `Ok(())`
+    /// of the nominal `fmt::Result`, in a local of the expression's own type.
+    fn fmt_ok(&mut self, ty: Ty) -> Operand {
+        let value = self.temp(ty);
+        let ok = match ty {
+            Ty::Adt(def) => self
+                .res
+                .adt(def)
+                .and_then(|adt| adt.variants.iter().position(|variant| variant.name == "Ok"))
+                .unwrap_or(0) as u32,
+            _ => 0,
+        };
+        self.assign(value, Rvalue::Aggregate { variant: Some(ok), fields: vec![Operand::Unit] });
+        Operand::Copy(value)
+    }
+
+    /// A `&mut Formatter` over a sink of this expression's own: `kind` 0 is the
+    /// in-memory buffer `format!` takes its text from, 1 stdout and 2 stderr.
+    fn open_sink(&mut self, kind: i64, formatter: Ty) -> Result<Operand, ()> {
+        let handle = self.temp(Ty::Int(IntTy::I64));
+        self.assign(handle, Rvalue::Call {
+            callee: Callee::Intrinsic(Intrinsic::Open),
+            args: vec![Operand::Int(i128::from(kind), Ty::Int(IntTy::I64))],
+        });
+        let value = self.temp(formatter);
+        self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(handle)] });
+        let Ty::Adt(def) = formatter else { return Err(()) };
+        let reference = self.temp(Ty::Ref { def, mutable: true });
+        self.assign(reference, Rvalue::Borrow(Place { local: value, projections: Vec::new() }));
+        Ok(Operand::Copy(reference))
+    }
+
+    /// Lower one formatting expression into the intrinsic writes it becomes: the
+    /// sink it owns or the writer it was handed, then one call per literal or
+    /// argument, then a flush (or a `take` for `format!`).
+    fn lower_fmt(&mut self, expr: &TExpr, target: &TFmtTarget, parts: &[TFmtPart]) -> Result<Operand, ()> {
+        // Values this statement builds for an argument and nothing else names: a
+        // `{}` of a temporary, a `String` a call returned, a `Box<dyn Display>` an
+        // expression built. rustc releases each at the end of the statement, which
+        // is *after* the formatter has written its bytes — releasing one here, at
+        // the call, prints its destructor ahead of the text it was formatted into.
+        let mut pending: Vec<PendingDrop> = Vec::new();
+        // `write!` over a crate's own `fmt::Write` sink: each piece is formatted
+        // into a buffer of its own and handed to the sink's own `write_str`, which
+        // is the granularity rustc's adapter writes at — a sink that brackets each
+        // call sees one call per literal and per argument under rustc too. A piece
+        // that formats to nothing (an empty literal) writes nothing, so a sink is
+        // not called with an empty string it would not see from rustc.
+        if let TFmtTarget::WriteSink { writer, write_str, formatter, ref_ty, .. } = target {
+            // The sink is the writer the program named: rustc hands `write_fmt` a
+            // `&mut W`, so a writer declared by value is borrowed in place here,
+            // and one already written `&mut w` stands as it is.
+            let sink = match writer.ty {
+                Ty::Ref { mutable: true, .. } | Ty::RefTo { mutable: true, .. } | Ty::ParamRef { mutable: true, .. } => {
+                    self.lower_expr(writer)?
+                }
+                _ => {
+                    let place = self.place_of_expr(writer).ok_or(())?;
+                    let reference = self.temp(*ref_ty);
+                    self.assign(reference, Rvalue::Borrow(place));
+                    Operand::Copy(reference)
+                }
+            };
+            for part in parts {
+                let buffer = self.open_sink(0, *formatter)?;
+                self.lower_parts(buffer, std::slice::from_ref(part), &mut pending)?;
+                let text = self.temp(Ty::String);
+                self.assign(text, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::TakeString), args: vec![buffer] });
+                let view = self.temp(Ty::Str);
+                self.assign(view, Rvalue::StringView(Place { local: text, projections: Vec::new() }));
+                let result = self.temp(expr.ty);
+                self.assign(
+                    result,
+                    Rvalue::Call { callee: Callee::Func(*write_str), args: vec![sink.clone(), Operand::Copy(view)] },
+                );
+            }
+            let value = self.fmt_ok(expr.ty);
+            for drop in pending.into_iter().rev() {
+                match drop {
+                    PendingDrop::Value(local) => self.emit(Statement::Drop(Place { local, projections: Vec::new() })),
+                    PendingDrop::Vec(place) => {
+                        let from = self.release_from(&place, None);
+                        self.emit(Statement::DropVec { base: place, from });
+                    }
+                }
+            }
+            return Ok(value);
+        }
+        let formatter = match target {
+            TFmtTarget::Writer(writer) => self.lower_expr(writer)?,
+            TFmtTarget::Sink { kind, formatter, .. } => self.open_sink(*kind, *formatter)?,
+            TFmtTarget::WriteSink { .. } => unreachable!("guarded above"),
+        };
+        self.lower_parts(formatter, parts, &mut pending)?;
         let result = match target {
             // `write!` is `write_fmt` in rustc and answers `fmt::Result`: the writes
             // above cannot fail here, so the value is `Ok(())`.
-            TFmtTarget::Writer(_) => {
-                let value = self.temp(expr.ty);
-                let ok = match expr.ty {
-                    Ty::Adt(def) => self
-                        .res
-                        .adt(def)
-                        .and_then(|adt| adt.variants.iter().position(|variant| variant.name == "Ok"))
-                        .unwrap_or(0) as u32,
-                    _ => 0,
-                };
-                self.assign(value, Rvalue::Aggregate { variant: Some(ok), fields: vec![Operand::Unit] });
-                Operand::Copy(value)
-            }
+            TFmtTarget::Writer(_) => self.fmt_ok(expr.ty),
+            TFmtTarget::WriteSink { .. } => unreachable!("guarded above"),
             // `format!`: the sink's buffer becomes this build's `String`, which is
             // the type rustc's `format!` answers.
             TFmtTarget::Sink { kind: 0, .. } => {
@@ -1737,6 +1807,12 @@ impl Builder<'_> {
         let reference_ty = match ty {
             Ty::Adt(def) => Ty::Ref { def, mutable: false },
             Ty::Char => Ty::PrimRef { elem: busty_store::ElemTy::Char, mutable: false },
+            // A borrowed trait object is handed over as it stands: `Display::fmt`
+            // written for `dyn Expected` takes `&dyn Expected`, which is the value
+            // this operand already is — the same two words. A `&mut dyn T` is the
+            // same two words, and a shared borrow of it is a reborrow of the same
+            // address and table.
+            Ty::Dyn { owned: false, .. } => return Ok(operand),
             _ => return Err(()),
         };
         let local = match operand {
@@ -2303,6 +2379,25 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ElementRef { base: place, index });
                 Ok((Place { local: temp, projections: vec![Projection::Deref] }, None))
             }
+            // A field or a dereference of a value is still a place when the value
+            // is materialised into a temporary: `cell.borrow_mut().files.len()`
+            // borrows the guard's field through it rather than copying the field
+            // out, which for a field that owns a buffer would be a second owner of
+            // it. The temporary is handed back so the statement releases the guard
+            // at its end, exactly where rustc drops it.
+            TExprKind::ReadField { base, deref, index } => {
+                let (mut place, owned) = self.receiver_place(base)?;
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                Ok((place, owned))
+            }
+            TExprKind::DerefRead { base } => {
+                let (mut place, owned) = self.receiver_place(base)?;
+                place.projections.push(Projection::Deref);
+                Ok((place, owned))
+            }
             _ => {
                 let value = self.lower_expr(expr)?;
                 let temp = self.temp(expr.ty);
@@ -2614,14 +2709,18 @@ impl Builder<'_> {
             TExprKind::StrViewOf { value, field } => {
                 let lowered = self.lower_expr(value)?;
                 // The value is an address when the view is of an element read
-                // through one (`v[0] == "x"`): its words are the pointee's.
-                let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. });
+                // through one (`v[0] == "x"`, `v[0].to_str()`): its words are the
+                // pointee's. A borrow of a text type is an address too — the
+                // pointer the element slot holds — so a field of it is read one
+                // dereference in, not at the pointer's own first word.
+                let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::Ref { .. });
                 let local = self.materialise(lowered, value.ty);
                 let mut place = Place { local, projections: Vec::new() };
+                if address {
+                    place.projections.push(Projection::Deref);
+                }
                 if let Some(field) = field {
                     place.projections.push(Projection::Field(*field));
-                } else if address {
-                    place.projections.push(Projection::Deref);
                 }
                 let view = self.temp(Ty::Str);
                 self.assign(view, Rvalue::StringView(place));
@@ -3251,16 +3350,14 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             // `*value`: the base's value goes into a temporary and the read walks
-            // through it — the pointer word first when the value is a standard
-            // library smart pointer, which is one word holding an address.
-            TExprKind::DerefRead { base, via_field } => {
+            // through the address it holds. A standard smart pointer's word is
+            // read out before this by the checker, which is the one place that
+            // knows where it sits.
+            TExprKind::DerefRead { base } => {
                 let value = self.lower_expr(base)?;
                 let temp = self.temp(base.ty);
                 self.assign(temp, Rvalue::Use(value));
                 let mut projections = Vec::new();
-                if *via_field {
-                    projections.push(Projection::Field(0));
-                }
                 projections.push(Projection::Deref);
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
@@ -3761,6 +3858,7 @@ impl Builder<'_> {
             TExprKind::Ok { value } => self.lower_result_ok(expr, value),
             TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
+            TExprKind::OptionOrd { left, right, op } => self.lower_option_ord(expr, left, right, *op),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
             // A closure value is two words: its shim's address and the environment.
             // The environment is a local of its own — an ordinary struct the ADT
@@ -3918,6 +4016,16 @@ impl Builder<'_> {
                 };
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee, args: operands });
+                Ok(Operand::Copy(temp))
+            }
+            // A union's one field is written into the slot's bytes at offset 0:
+            // the temporary is the union, and the store walks the same field
+            // projection a read of it would. Nothing is written to the other
+            // fields, which is what a union means.
+            TExprKind::UnionLit { field, value, .. } => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.emit(Statement::Store { place: Place { local: temp, projections: vec![Projection::Field(*field)] }, value });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Struct { variant, fields, .. } => {
@@ -4555,6 +4663,78 @@ impl Builder<'_> {
         Ok(Operand::Copy(inverted))
     }
 
+    /// `a < b` on two `Option`s: rustc's `PartialOrd for Option<T>`, which is the
+    /// tag before the payload — `None` is below every `Some`, two `Some`s are their
+    /// payloads' own order, and two `None`s are equal. Five blocks for the same
+    /// reason equality has four: an unset tag has no payload to read.
+    fn lower_option_ord(&mut self, expr: &TExpr, left: &TExpr, right: &TExpr, op: BinOp) -> Result<Operand, ()> {
+        let Ty::Option { elem } = left.ty else { return Err(()) };
+        let left_value = self.lower_expr(left)?;
+        let right_value = self.lower_expr(right)?;
+        let left_local = self.materialise(left_value, left.ty);
+        let right_local = self.materialise(right_value, right.ty);
+        let left_tag = self.temp(Ty::Bool);
+        self.assign(left_tag, Rvalue::OptionTag { value: Operand::Copy(left_local), negated: false });
+        let right_tag = self.temp(Ty::Bool);
+        self.assign(right_tag, Rvalue::OptionTag { value: Operand::Copy(right_local), negated: false });
+        let agree = self.temp(Ty::Bool);
+        self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
+
+        let dest = self.temp(Ty::Bool);
+        let tags_bb = self.new_block();
+        let differ_bb = self.new_block();
+        let payload_bb = self.new_block();
+        let empty_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(agree), then_bb: tags_bb, else_bb: differ_bb });
+
+        // Exactly one side is `Some`, and it is the greater one: `a < b` and
+        // `a <= b` hold when `a` is the empty side.
+        self.switch_to(differ_bb);
+        let answer = match op {
+            BinOp::Lt | BinOp::Le => Rvalue::Unary(UnOp::Not, Operand::Copy(left_tag)),
+            _ => Rvalue::Use(Operand::Copy(left_tag)),
+        };
+        self.assign(dest, answer);
+        self.terminate(Terminator::Goto(join));
+
+        // The same tag: two `None`s are equal and two `Some`s are compared.
+        self.switch_to(tags_bb);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(left_tag), then_bb: payload_bb, else_bb: empty_bb });
+
+        self.switch_to(empty_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(matches!(op, BinOp::Le | BinOp::Ge))));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(payload_bb);
+        let payload_ty = elem.ty(self.store);
+        let left_payload = self.temp(payload_ty);
+        self.assign(left_payload, Rvalue::OptionPayload(Operand::Copy(left_local)));
+        let right_payload = self.temp(payload_ty);
+        self.assign(right_payload, Rvalue::OptionPayload(Operand::Copy(right_local)));
+        match elem {
+            // A text payload orders by its bytes: `StrCmp` answers `-1`, `0` or
+            // `1`, and the operator is that integer against zero.
+            ElemTy::Str | ElemTy::Bytes => {
+                let order = self.temp(Ty::Int(IntTy::I64));
+                self.assign(
+                    order,
+                    Rvalue::Call {
+                        callee: Callee::Intrinsic(Intrinsic::StrCmp),
+                        args: vec![Operand::Copy(left_payload), Operand::Copy(right_payload)],
+                    },
+                );
+                self.assign(dest, Rvalue::Binary(op, Operand::Copy(order), Operand::Int(0, Ty::Int(IntTy::I64))));
+            }
+            _ => self.assign(dest, Rvalue::Binary(op, Operand::Copy(left_payload), Operand::Copy(right_payload))),
+        }
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(join);
+        let _ = expr;
+        Ok(Operand::Copy(dest))
+    }
+
     /// A callable's MIR callee, from its checked type. The same three shapes
     /// `OptionFilter`'s lowering reads.
     fn callable_callee(&self, callee: Operand, ty: Ty) -> Result<Callee, ()> {
@@ -5168,6 +5348,14 @@ impl Builder<'_> {
                 args.push(offset);
                 args.push(whence);
             }
+            // The path is written where it is read: one `getcwd` fills the
+            // `PathBuf` this arm hands the backend, and the call's word is only
+            // whether it succeeded.
+            Intrinsic::CurrentDir => {
+                let path = self.temp(payload);
+                args.push(self.borrow_local(path, prelude.path_buf, true));
+                filled = Some(path);
+            }
             _ => {}
         }
         // The bytes a UTF-8 check reads are the argument's own place, kept before
@@ -5215,6 +5403,17 @@ impl Builder<'_> {
                 self.assign(value, Rvalue::MakeStr(checked_bytes.ok_or(())?));
                 Operand::Copy(value)
             }
+            // The count `sysconf` answered is the `NonZeroUsize` the source
+            // declares: a plain struct over its integer, built here the way the
+            // backend's own aggregate would be, and only on the arm where the
+            // count is positive.
+            Intrinsic::AvailableParallelism => {
+                let count = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(count, Rvalue::Cast { value: Operand::Copy(raw), to: Ty::Int(IntTy::Usize) });
+                let value = self.temp(payload);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(count)] });
+                Operand::Copy(value)
+            }
             // The digits are read at a `u64`'s width and narrowed here: the
             // payload is the `u32`, `u8` or `i16` the source's expectation named.
             Intrinsic::StrParseInt => {
@@ -5223,6 +5422,7 @@ impl Builder<'_> {
                 Operand::Copy(value)
             }
             Intrinsic::CommandOutput | Intrinsic::CommandStatus => Operand::Copy(filled.ok_or(())?),
+            Intrinsic::CurrentDir => Operand::Copy(filled.ok_or(())?),
             _ => Operand::Copy(raw),
         };
         let fields = match matches!(intrinsic, Intrinsic::FsCreateDirAll | Intrinsic::FsRemoveFile | Intrinsic::FsWrite) {
@@ -5941,6 +6141,9 @@ impl Builder<'_> {
         for _ in arms {
             arm_blocks.push(self.new_block());
         }
+        // Where a failed test goes: the next arm's own test, and for the last
+        // arm the block that is unreachable in a program the checker passed.
+        let mut arm_entries: Vec<Bb> = Vec::with_capacity(arms.len());
         let fallthrough = self.new_block();
 
         // Each arm is a test and the bindings its pattern makes on the way to the
@@ -5953,6 +6156,7 @@ impl Builder<'_> {
             for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
                 self.switch_to(entry);
                 let next = self.new_block();
+                arm_entries.push(next);
                 self.lower_pattern(&arm.pattern, &scrutinee_place, block, next)?;
                 entry = next;
             }
@@ -5962,7 +6166,7 @@ impl Builder<'_> {
             self.terminate(Terminator::Goto(fallthrough));
         }
 
-        for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
+        for (index, (arm, block)) in arms.iter().zip(arm_blocks.iter().copied()).enumerate() {
             self.switch_to(block);
             // An arm's bindings are locals of the arm: a payload it binds and does
             // not move out of is dropped where the arm ends, exactly as rustc has
@@ -5972,6 +6176,21 @@ impl Builder<'_> {
             // alternative of an or-pattern; the arm's scope owns them from here.
             if let Some(scope) = self.scopes.last_mut() {
                 scope.locals.extend(busty_typeck::pattern_locals(&arm.pattern).into_iter().map(Local));
+            }
+            // `p if cond`: the pattern matched, and the guard decides whether this
+            // is the arm that runs. False is not the pattern-did-not-match edge —
+            // the bindings are already made — so it goes to the next arm's own
+            // test, and the scrutinee keeps the value the next arm will match.
+            if let Some(guard) = &arm.guard {
+                let temps = self.temps.len();
+                let cond = self.lower_expr(guard)?;
+                self.flush_temps_since(temps);
+                if self.open {
+                    let taken = self.new_block();
+                    let next = arm_entries.get(index).copied().unwrap_or(fallthrough);
+                    self.terminate(Terminator::Switch { cond, then_bb: taken, else_bb: next });
+                    self.switch_to(taken);
+                }
             }
             if let Some((place, elem)) = &moved_from {
                 if matches!(
@@ -6050,7 +6269,32 @@ impl Builder<'_> {
                 }
                 self.switch_to(matched);
                 self.bind_pattern(pattern, place)?;
-                self.terminate(Terminator::Goto(on_match));
+                // `Ok((a, b))`: each field whose pattern has structure is read into
+                // its local and matched against it, one block per field, so a
+                // pattern is a tree at every depth rather than one level deep.
+                let nested: &[busty_typeck::VariantField] = match pattern {
+                    TPat::Variant { nested, .. } => nested,
+                    _ => &[],
+                };
+                if nested.is_empty() {
+                    self.terminate(Terminator::Goto(on_match));
+                    self.switch_to(on_fail);
+                    return Ok(());
+                }
+                for (index, field) in nested.iter().enumerate() {
+                    let next = if index + 1 == nested.len() { on_match } else { self.new_block() };
+                    let mut projections = place.projections.clone();
+                    projections.push(Projection::Field(field.slot));
+                    let field_place = Place { local: place.local, projections };
+                    let ty = self.mir.locals.get(field.local as usize).copied().unwrap_or(Ty::Unit);
+                    self.assign(Local(field.local), Rvalue::Read(field_place.clone()));
+                    self.empty_moved_place(&field_place, ty);
+                    let inner_place = Place { local: Local(field.local), projections: Vec::new() };
+                    self.lower_pattern(&field.inner, &inner_place, next, on_fail)?;
+                    if index + 1 < nested.len() {
+                        self.switch_to(next);
+                    }
+                }
                 self.switch_to(on_fail);
                 Ok(())
             }
