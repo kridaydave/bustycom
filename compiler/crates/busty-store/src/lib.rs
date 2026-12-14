@@ -617,6 +617,21 @@ pub enum Intrinsic {
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
     SetClear,
+    /// `env::current_dir() -> Result<PathBuf, Error>`: one `getcwd` into a
+    /// stack buffer, whose bytes become a `PathBuf` of its own. Appended last so
+    /// no existing id moves.
+    CurrentDir,
+    /// `thread::spawn(f)`: the closure's environment copied onto the heap, a
+    /// `pthread_create` on it, and the `JoinHandle` the two blocks make. Appended
+    /// so no existing id moves.
+    ThreadStart,
+    /// `JoinHandle::join()`: `pthread_join`, the value the thread stored, and both
+    /// blocks given back. Appended last for the same reason.
+    ThreadJoin,
+    /// `thread::sleep(d)`: one `nanosleep` over the `Duration`'s two fields.
+    ThreadSleep,
+    /// `thread::available_parallelism()`: one `sysconf(_SC_NPROCESSORS_ONLN)`.
+    AvailableParallelism,
 }
 
 impl Intrinsic {
@@ -803,6 +818,14 @@ impl Intrinsic {
             98 => Intrinsic::WriteF64Spec,
             99 => Intrinsic::WriteStrSpec,
             100 => Intrinsic::WriteBoolSpec,
+            // `env::current_dir`, then the thread surface appended after it: 127
+            // is `CurrentDir`, 128 `ThreadStart`, 129 `ThreadJoin`, 130
+            // `ThreadSleep` and 131 `AvailableParallelism`.
+            127 => Intrinsic::CurrentDir,
+            128 => Intrinsic::ThreadStart,
+            129 => Intrinsic::ThreadJoin,
+            130 => Intrinsic::ThreadSleep,
+            131 => Intrinsic::AvailableParallelism,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -1521,6 +1544,14 @@ pub enum Ty {
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
     Dyn { def: DefId, mutable: bool, owned: bool },
+    /// `dyn Trait` itself, without a borrow. It is unsized — no layout, no place,
+    /// no field — so it is never a value; it exists because an `impl` block may be
+    /// *for* one (`impl Display for dyn Expected`), the only position rustc lets
+    /// the bare object be named besides `Self`. It is the head of the three
+    /// [`Ty::Dyn`] spellings, as [`Ty::StrPointee`] is the head of [`Ty::Str`], so
+    /// an impl registered here answers a `&dyn Trait` subject and its methods'
+    /// `&self` is that two-word value.
+    DynPointee { def: DefId },
     /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
     /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
     /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
@@ -1606,6 +1637,7 @@ impl Ty {
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
+            Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
         }
     }
@@ -1699,6 +1731,10 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // no layout and no codegen, only the substitution that turns `&T` at
         // `T = str` back into a reference.
         Ty::StrPointee => 0,
+        // `dyn Trait` is unsized for the same reason: the value's width is the
+        // vtable's, and an impl's self type reaches no layout — only the receiver
+        // registration that turns its `&self` into the two-word object.
+        Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
@@ -2717,5 +2753,8 @@ mod tests {
         // above them, and this is the line that would have caught it.
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
+        assert_eq!(Intrinsic::CurrentDir.code(), 127);
+        assert_eq!(Intrinsic::ThreadStart.code(), 128);
+        assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
     }
 }

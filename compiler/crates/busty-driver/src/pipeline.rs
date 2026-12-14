@@ -3294,70 +3294,91 @@ impl Floor {
 /// program wrote them — so each re-export and the module it reaches have to be
 /// decided together, by the same word scan that decides the fragment. A crate that
 /// never names `Rc`, `Weak` or an atomic pays for none of them.
+/// Each part of the floor with its text and whether `wants` splices it, in the order
+/// [`core_prelude`] writes them: the report a floor landing reads its own cost from.
+fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
+    vec![
+        ("core", CORE_PRELUDE, true),
+        ("arch", CORE_ARCH, wants.arch),
+        ("casemap", CORE_CASEMAP, wants.casemap),
+        ("builders", CORE_FMT_BUILDERS, wants.builders),
+        ("str", CORE_STR, wants.text),
+        ("hashers", CORE_HASHERS, wants.hash),
+        ("atomic", CORE_ATOMIC, wants.atomic),
+        ("alloc_rc", ALLOC_CRATE_RC, wants.alloc_rc),
+        ("alloc_sync", ALLOC_CRATE_SYNC, wants.alloc.sync),
+        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, wants.alloc.collections),
+        ("alloc_ffi", ALLOC_CRATE_FFI, wants.alloc.ffi),
+        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+        ("tail", CORE_PRELUDE_TAIL, true),
+    ]
+}
+
 pub(crate) fn core_prelude(wants: Floor) -> String {
+    let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
-        CORE_PRELUDE.len()
-            + CORE_PRELUDE_AFTER_ARCH.len()
-            + CORE_PRELUDE_AFTER_CASEMAP.len()
-            + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_FMT.len()
-            + CORE_PRELUDE_AFTER_STR.len()
-            + if wants.text { CORE_STR.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_HASHES.len()
-            + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
-            + if wants.hash { CORE_HASHERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_SYNC.len()
-            + if wants.arch { CORE_ARCH.len() } else { 0 }
-            + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
-            + if wants.atomic { CORE_ATOMIC.len() } else { 0 }
-            + if wants.alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
-            + if wants.alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
-            + if wants.alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
-            + if wants.proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
-            + CORE_PRELUDE_TAIL.len(),
+        stripped(CORE_PRELUDE)
+            + stripped(CORE_PRELUDE_AFTER_ARCH)
+            + stripped(CORE_PRELUDE_AFTER_CASEMAP)
+            + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_FMT)
+            + stripped(CORE_PRELUDE_AFTER_STR)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_HASHES)
+            + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
+            + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SYNC)
+            + if wants.arch { stripped(CORE_ARCH) } else { 0 }
+            + if wants.alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
+            + if wants.atomic { stripped(CORE_ATOMIC) } else { 0 }
+            + if wants.alloc.sync { stripped(ALLOC_CRATE_SYNC) } else { 0 }
+            + if wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
+            + if wants.alloc.ffi { stripped(ALLOC_CRATE_FFI) } else { 0 }
+            + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 }
+            + stripped(CORE_PRELUDE_TAIL),
     );
-    text.push_str(CORE_PRELUDE);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
     if wants.arch {
-        text.push_str(CORE_ARCH);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ARCH);
     }
-    text.push_str(CORE_PRELUDE_AFTER_ARCH);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ARCH);
     if wants.casemap {
-        text.push_str(CORE_CASEMAP);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_CASEMAP);
     }
-    text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_CASEMAP);
     if wants.builders {
-        text.push_str(CORE_FMT_BUILDERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_FMT_BUILDERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_FMT);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
     if wants.text {
-        text.push_str(CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
     }
-    text.push_str(CORE_PRELUDE_AFTER_STR);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_STR);
     if wants.hash {
-        text.push_str(CORE_HASHERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_HASHES);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
     if wants.atomic {
-        text.push_str(CORE_ATOMIC);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
-    text.push_str(CORE_PRELUDE_AFTER_SYNC);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
     if wants.alloc_rc {
-        text.push_str(ALLOC_CRATE_RC);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
     }
     if wants.alloc.sync {
-        text.push_str(ALLOC_CRATE_SYNC);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_SYNC);
     }
     if wants.alloc.collections {
-        text.push_str(ALLOC_CRATE_COLLECTIONS);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_COLLECTIONS);
     }
     if wants.alloc.ffi {
-        text.push_str(ALLOC_CRATE_FFI);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_FFI);
     }
-    text.push_str(CORE_PRELUDE_TAIL);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_TAIL);
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
-        text.push_str(crate::prelude::PROC_MACRO_CRATE);
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
     }
     text
 }
@@ -4170,6 +4191,17 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// What the splice would cost this crate, taken out of the compile.
+    ///
+    /// `BUSTY_ABLATE_PRELUDE=1` splices neither synthesised source, so a crate
+    /// compiled twice in one interleaved session — once with this set and once
+    /// without — prices the prelude's own per-compile wall and pages as a paired
+    /// delta instead of an attribution model. A crate that names what the prelude
+    /// holds then refuses where it named it, which is the measurement's bound rather
+    /// than a defect: `hello` refuses at its formatting macro. Nothing in a build
+    /// sets it; it is the instrument `scripts/` reads, beside `BUSTY_PHASE_STAMPS`
+    /// and `BUSTY_STOP_AFTER`.
+    pub ablate_prelude: bool,
     /// The files the crate is made of — its root and every file a `mod name;`
     /// named — in the order they were read. A synthesised source is not one of
     /// them: this is the text `names_the_prelude` reads to decide whether the
@@ -4390,6 +4422,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -4722,7 +4755,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
-    if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
+    if !s.ablate_prelude && (inv.test || (!parsed.items.is_empty() && names_the_prelude(s))) {
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
@@ -4775,7 +4808,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
+            let t_floor = std::time::Instant::now();
             let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
+            if std::env::var_os("BUSTY_PRELUDE_REPORT").is_some() {
+                eprintln!(
+                    "busty-prelude: floor {} bytes {} lines parse {:?}",
+                    floor.len(),
+                    floor.lines().count(),
+                    t_floor.elapsed()
+                );
+                // Per fragment, because the floor is the sum of its parts and a landing
+                // adds to one of them: a reader pricing a change needs the part that
+                // grew, not the total it was already paying.
+                for (name, body, spliced) in floor_parts(wants) {
+                    if spliced {
+                        eprintln!("busty-prelude: part {name} {} lines", body.lines().count());
+                    }
+                }
+            }
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -11577,5 +11627,28 @@ mod tests {
         assert!(cache.get(2).is_some(), "the body just parsed was dropped");
         assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
         assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
+    }
+    /// The prelude's own per-compile cost is measurable as a paired delta, and the
+    /// ablation is the instrument that takes it: with it on, a crate that names
+    /// nothing the prelude holds still splices neither synthesised source and carries
+    /// no prelude rows, while a crate that names the formatting floor refuses where
+    /// it named it. Both halves are what a measurement needs — the bound, and the
+    /// refusal that says a `println!` cannot be priced this way.
+    #[test]
+    fn the_ablation_splices_nothing_and_a_crate_that_names_the_prelude_refuses() {
+        let plain = write_crate("fn main() { let mut x = 1u64; x = x.wrapping_add(2u64); if x == 0u64 { x = 1u64; } }\n");
+        let inv = inv_for(&plain, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{}", first_error(&s).message);
+        assert!(s.prelude_file.is_none() && s.core_file.is_none(), "an ablated run spliced a synthesised source");
+        assert!(s.store.prelude.is_none(), "an ablated run recorded a prelude table");
+
+        let hello = write_crate("fn main() { println!(\"hello, rustc\"); }\n");
+        let inv = inv_for(&hello, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "a `println!` compiled with no formatting floor");
+        assert!(first_error(&s).message.contains("core::fmt"), "got: {}", first_error(&s).message);
     }
 }
