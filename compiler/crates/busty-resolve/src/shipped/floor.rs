@@ -150,6 +150,12 @@ const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
     ("std::time", "core::time", &["Duration"]),
     ("std::panic", "core::panic", &["Location"]),
     ("std::str", "core::str", &["Split", "from_utf8"]),
+    // `ParseIntError` is `core::num`'s in rustc and the text surface's here, and a
+    // crate names it by either path: `csv`'s `deserialize_int` answers a
+    // `Result<$inttype, ParseIntError>` built by `<$inttype>::from_str_radix`. The
+    // row is skipped when the text surface is not spliced, which is the same
+    // condition under which the type does not exist.
+    ("std::str", "core::num", &["ParseIntError"]),
     // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,
     // and the re-export is one of the imports this pass runs before — so the row
     // names the module that holds the item rather than the one that will.
