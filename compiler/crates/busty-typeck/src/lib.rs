@@ -9194,15 +9194,33 @@ self.is_place(base)
         // for `==` on raw pointers and references alike. A borrow of a text value
         // is not one of them: `&a == &b` compares the two strings, which the text
         // branch below builds.
+        let as_usize = |value: TExpr| TExpr {
+            ty: Ty::Int(IntTy::Usize),
+            span: value.span,
+            kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::Usize) },
+        };
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             let pointerish = |ty: Ty| matches!(ty, Ty::RawPtr { .. } | Ty::Ptr(_) | Ty::PrimRef { .. } | Ty::RefTo { .. });
             let text = self.is_text_ref(left_ty) || self.is_text_ref(right_ty);
             if pointerish(left_ty) && pointerish(right_ty) && !text {
-                let as_usize = |value: TExpr| TExpr {
-                    ty: Ty::Int(IntTy::Usize),
-                    span: value.span,
-                    kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::Usize) },
-                };
+                return Ok((
+                    Ty::Bool,
+                    TExprKind::Binary(op, Box::new(as_usize(left)), Box::new(as_usize(right))),
+                ));
+            }
+        }
+        // An ordering of two raw pointers is rustc's `PartialOrd for *const T`
+        // (and for `*mut T`): the two addresses compared as unsigned integers,
+        // which is the answer `ptr::addr` gives. A reference is not one of them —
+        // `&a < &b` is the pointee's own `PartialOrd`, not the addresses — so an
+        // ordering is admitted for a pair of *raw* pointers of one pointee only,
+        // with `*const T` against `*mut T` reading as rustc's cross impl.
+        if op.is_comparison() && !matches!(op, BinOp::Eq | BinOp::Ne) {
+            let same_pointee_raw = match (left_ty, right_ty) {
+                (Ty::RawPtr { elem: left_elem, .. }, Ty::RawPtr { elem: right_elem, .. }) => left_elem == right_elem,
+                _ => false,
+            };
+            if same_pointee_raw && !(self.is_text_ref(left_ty) || self.is_text_ref(right_ty)) {
                 return Ok((
                     Ty::Bool,
                     TExprKind::Binary(op, Box::new(as_usize(left)), Box::new(as_usize(right))),
