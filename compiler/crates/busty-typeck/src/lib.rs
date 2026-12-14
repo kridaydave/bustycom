@@ -13297,16 +13297,15 @@ self.is_place(base)
                 }
             }
         }
-        // `hash` on a `String` mixes its text and then `0xff`: rustc's
-        // `impl Hash for String` is the `str` impl on the view, and a `&self`
-        // receiver on `String` is not a reference this build can declare an impl
-        // with. `hash_into` states why the view is the shape, and a tuple goes
-        // through it because no impl of a trait over a tuple exists here.
+        // `hash` on a tuple, a sequence or an `Option` is built here because no
+        // impl of a trait over those shapes can be declared. A `String` is not in
+        // this list: `core::hash` ships `impl Hash for String`, so a call and a
+        // `K: Hash` bound read the same row.
         if name == "hash"
             && args.len() == 1
             && matches!(
                 base_ty,
-                Ty::String | Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
+                Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
             )
         {
             let value = receiver_expr.clone();
