@@ -153,8 +153,7 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 17] = [
-    "or_else",
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 16] = [
     "or",
     "filter_map",
     "flatten",
@@ -745,6 +744,10 @@ pub enum TExprKind {
     VecOnce { value: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
+    /// `o.or_else(|| ..)`: the option itself when it holds a payload, the
+    /// closure's otherwise. Nothing is read out of the payload, which is what
+    /// makes this the one `Option` method that hands a value over whole.
+    OptionOrElse { option: Box<TExpr>, closure: Box<TExpr> },
     /// `o.as_ref()`: the same tag beside the payload's own address — the
     /// `Option<&T>` shape, borrowed where the payload lives rather than moved.
     OptionAsRef { place: TPlace },
@@ -1899,6 +1902,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(predicate);
         }
         TExprKind::OptionTag { value, .. } => shift_expr(value),
+        TExprKind::OptionOrElse { option, closure } => {
+            shift_expr(option);
+            shift_expr(closure);
+        }
         TExprKind::OptionAsRef { place } => shift_place(place),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -14425,6 +14432,60 @@ self.is_place(base)
                         kind: TExprKind::OptionUnwrapOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
                     });
                 }
+                // `o.or_else(|| ..)`: this option when it holds a payload, the
+                // closure's otherwise. The payload is never read, so the branch
+                // that keeps the option hands over the value it already holds.
+                // The binding has to be one that copies, though: a consuming
+                // method records no move here yet, and a second use of an
+                // `Option<String>` after it would free one buffer twice — the
+                // defect the `E0382` row of a sibling PR fixes.
+                if let ("or_else", 1) = (name, args.len()) {
+                    let opt_ty = Ty::Option { elem };
+                    if !self.copies_by_read(opt_ty) {
+                        refusal(
+                            self.diags,
+                            span,
+                            "`or_else` on an `Option` whose payload owns a buffer (a consuming method records no move here yet, so a second use of the binding could free the payload twice)",
+                        );
+                        return Err(());
+                    }
+                    let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
+                    let closure = match &args[0].kind {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_expr(&args[0], None)?,
+                    };
+                    let Some(sig) = self.callable_sig(closure.ty) else {
+                        self.diags.error(
+                            Code::NOT_CALLABLE,
+                            span,
+                            format!("expected a closure, found `{}`", self.shown(closure.ty)),
+                        );
+                        return Err(());
+                    };
+                    if !sig.params.is_empty() {
+                        self.diags.error(
+                            Code::CLOSURE_WRONG_ARG_COUNT,
+                            span,
+                            format!(
+                                "this function takes {} argument{} but 0 were supplied",
+                                sig.params.len(),
+                                if sig.params.len() == 1 { "" } else { "s" }
+                            ),
+                        );
+                        return Err(());
+                    }
+                    if !self.expr_diverges(&closure) {
+                        self.expect(span, opt_ty, Some(sig.ret))?;
+                    }
+                    return Ok(TExpr {
+                        ty: opt_ty,
+                        span,
+                        kind: TExprKind::OptionOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
+                    });
+                }
                 if UNIMPLEMENTED_OPTION_METHODS.contains(&name) {
                     refusal(self.diags, span, &format!("an `Option` method this build does not implement (`{name}`)"));
                     return Err(());
@@ -14505,6 +14566,49 @@ self.is_place(base)
                             ty: payload_ty,
                             span,
                             kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
+                        });
+                    }
+                    // `o.or_else(|| ..)` on `Option<&T>`: the clap shape —
+                    // `self.cmd.get_version().or_else(|| self.cmd.get_long_version())`.
+                    // The answer is whichever `Option<&T>` holds a payload, so the
+                    // tag and the address pass through untouched.
+                    ("or_else", 1) => {
+                        let opt_ty = Ty::OptRef { elem, mutable };
+                        let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
+                        let closure = match &args[0].kind {
+                            ExprKind::Closure(payload) => {
+                                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                                self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                            }
+                            _ => self.check_expr(&args[0], None)?,
+                        };
+                        let Some(sig) = self.callable_sig(closure.ty) else {
+                            self.diags.error(
+                                Code::NOT_CALLABLE,
+                                span,
+                                format!("expected a closure, found `{}`", self.shown(closure.ty)),
+                            );
+                            return Err(());
+                        };
+                        if !sig.params.is_empty() {
+                            self.diags.error(
+                                Code::CLOSURE_WRONG_ARG_COUNT,
+                                span,
+                                format!(
+                                    "this function takes {} argument{} but 0 were supplied",
+                                    sig.params.len(),
+                                    if sig.params.len() == 1 { "" } else { "s" }
+                                ),
+                            );
+                            return Err(());
+                        }
+                        if !self.expr_diverges(&closure) {
+                            self.expect(span, opt_ty, Some(sig.ret))?;
+                        }
+                        return Ok(TExpr {
+                            ty: opt_ty,
+                            span,
+                            kind: TExprKind::OptionOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
                         });
                     }
                     ("unwrap_or", 1) => {
@@ -29500,6 +29604,10 @@ impl Finalize<'_> {
             TExprKind::VecPush { value, .. } => self.expr(value, false),
             TExprKind::Capacity(value) | TExprKind::VecPop(value) => self.expr(value, false),
             TExprKind::OptionTag { value, .. } => self.expr(value, false),
+            TExprKind::OptionOrElse { option, closure } => {
+                self.expr(option, false);
+                self.expr(closure, false);
+            }
             TExprKind::OptionAsRef { .. } => {}
             TExprKind::StrSplit { value, sep } => {
                 self.expr(value, false);
