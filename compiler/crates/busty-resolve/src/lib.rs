@@ -7797,7 +7797,7 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         // through that module's own names and `pub use`s — it must not be bound
         // here, or a re-export of it and this binding collide as E0252. Only a
         // trait with no declaration gets a row and a name.
-        let def = if let Some(def) = prelude_trait(store, res, &full) {
+        let def = if let Some(def) = prelude_trait(store, res, *from, &full) {
             def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
@@ -11169,7 +11169,7 @@ fn strip_binder(bound: &BoundTree) -> Option<BoundTree> {
 fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
     match res.trait_path(store, module, name) {
         Some(def) => Some(def),
-        None => prelude_trait(store, res, name),
+        None => prelude_trait(store, res, module, name),
     }
 }
 
@@ -14849,17 +14849,43 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     Some(def)
 }
 
-fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
+/// Whether a trait path's qualifier names the shipped `core::ops`/`std::ops`
+/// module *from the module the path is written in*.
+///
+/// `impl std::ops::Deref for W` and `use core::ops; impl ops::Deref for W` are the
+/// same trait, and the second is how memchr's `CowBytes` writes it. Matching the
+/// qualifier's spelling alone made the imported spelling a missing surface: the
+/// impl was refused with "`ops` ships as a module and `Deref` is not built in it
+/// yet" for a trait this build had built.
+///
+/// The qualifier is followed through the module graph, so an import that renames
+/// the module (`use std::ops as arithmetic;`) answers the same trait, while a
+/// module the crate declares itself — `mod ops { pub trait Deref {} }` — is a
+/// different trait and keeps its own name.
+fn spells_ops_module(res: &Resolution, store: &Store, module: ModuleId, prefix: &str) -> bool {
+    if matches!(prefix, "std::ops" | "core::ops") {
+        return true;
+    }
+    let segments: Vec<String> = prefix.split("::").map(str::to_owned).collect();
+    let Ok(at) = leaf_modules(res, store, module, &segments, false) else {
+        return false;
+    };
+    matches!(res.module_name(at).as_str(), "std::ops" | "core::ops")
+}
+
+fn prelude_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
         None => (None, path),
     };
     // `Drop` is in the prelude, so a bare name reaches it; `Deref` and `DerefMut`
     // are not, and a program that wrote one bare is rustc's E0405. Both live in
-    // `std::ops`/`core::ops` and nowhere above it.
+    // `std::ops`/`core::ops` and nowhere above it — spelled through an import
+    // (`use core::ops;` then `impl ops::Deref for W`) as well as written out,
+    // which is how memchr names it.
     let qualifies = match prefix {
         None => name == "Drop",
-        Some(prefix) => matches!(prefix, "std::ops" | "core::ops"),
+        Some(prefix) => spells_ops_module(res, store, module, prefix),
     };
     if !qualifies {
         return None;
@@ -15290,7 +15316,7 @@ fn register_impl(
                     // writes `impl std::ops::Deref for …`. That path names the same
                     // trait this language declares itself, and the last segment is
                     // what decides.
-                    None => match prelude_trait(store, res, path) {
+                    None => match prelude_trait(store, res, module, path) {
                         Some(def) => Some(def),
                         None => {
                             // `impl core::ops::RangeBounds for T`: the qualifier is
