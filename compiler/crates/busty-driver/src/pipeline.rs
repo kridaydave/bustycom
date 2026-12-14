@@ -4841,7 +4841,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             .get(owner as usize)
             .map(|row| preludes.contains(&row.file))
             .unwrap_or(false);
-        if from_prelude || resolution.builtins.methods.contains_key(&owner) {
+        // A `Drop::drop` body the floor declares is emitted even though the floor's
+        // own bodies wait for a call: a value's glue names that function's symbol
+        // directly, so there is no call site to reach it from, and a declaration
+        // without its body is a link error naming `glue_<n>`.
+        let drop_of_a_floor_type = from_prelude && resolution.drops.iter().any(|(_, method)| *method == owner);
+        if (from_prelude && !drop_of_a_floor_type) || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         let job = Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() };

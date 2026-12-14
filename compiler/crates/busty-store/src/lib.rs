@@ -871,8 +871,6 @@ pub struct Prelude {
     /// `core::cell::Ref` and `RefMut`: the two guard types. A `*guard` is a place
     /// use through a `Deref` this build does not lower, so the checker refuses it
     /// by name instead of reporting a type with no target at all.
-    pub ref_cell_ref: DefId,
-    pub ref_cell_ref_mut: DefId,
     /// `core::num::FpCategory`: the enum `f32`/`f64::classify` answers. The
     /// checker needs the type because the method's answer is this one enum, and
     /// the backend needs the variant order the declaration gave it.

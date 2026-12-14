@@ -6196,6 +6196,18 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
             ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
         }
+        // `RefCell`'s guards read and write the value the cell holds, and a guard is
+        // one pointer to it: the address of the second field, which is the value
+        // (`{ borrow: Cell<isize>, value: UnsafeCell<T> }`, the count first, as
+        // rustc lays it out). A source body cannot take a `&mut` out of a `&self`,
+        // so the borrow that makes `borrow_mut` sound is the backend's.
+        "__busty_refcell_ptr" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let place = temps.next();
+            ir.push_str(&format!("  %{place} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 1\n"));
+            store_result(ir, "ptr", &format!("%{place}"));
+        }
         // The `LinkedList` model's leaves: the node list is `std_runtime.c`, and
         // `list` owns what each entry point's argument shapes are.
         name if list::is_list_name(name) => {
