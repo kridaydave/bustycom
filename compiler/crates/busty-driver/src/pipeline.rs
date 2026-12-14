@@ -3291,6 +3291,20 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
         }
     }
 
+"#;
+
+/// The scalar leaves' own `Clone`, `Default` and `Hash` rows, spliced only for a crate
+/// that names one of them.
+///
+/// They are the impls rustc's core writes one by one, and what a generic body
+/// dispatches to when its parameter settles on a number — a derived `Clone` over
+/// `T` clones through `T`'s impl at the instantiation. A crate that writes none of
+/// `Clone`, `Default`, `Hash`, `clone`, `default` or `hash` has no call a row here
+/// could answer, and paid for 70 lines of them on every compile: `hello` is that
+/// crate. The keys are the names this text declares
+/// ([`crate::prelude::declared_row_names`]), read out of it rather than written
+/// down, so a row added here cannot go unlisted.
+pub(crate) const CORE_SCALAR_ROWS: &str = r#"
     // The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
     // core writes one by one. They are what a generic body dispatches to when
     // its parameter settles on a number — a derived `Clone` over `T` clones
@@ -3353,6 +3367,9 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
     impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
     impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 
+"#;
+
+const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
     // `core::error::Error`: the trait an error type is, and the one a program
     // names when it returns `Box<dyn Error>`. Its `description` is rustc's own
     // pre-1.42 method — the superseded spelling of `source` — kept because it is
@@ -3582,6 +3599,9 @@ pub(crate) struct Floor {
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
+    /// The scalar `Clone`/`Default`/`Hash` rows, which a call reaches by name:
+    /// `x.clone()`, `u8::default()`, a `#[derive(Hash)]`.
+    pub scalar_rows: bool,
     pub proc_macro: bool,
     /// `core::iter::ExactSizeIterator`: a trait a crate names, not one every compile
     /// should parse. Always spliced, the pair cost `hello` +38 kB of page peak over
@@ -3605,6 +3625,7 @@ impl Floor {
             casemap: true,
             hash: true,
             builders: true,
+            scalar_rows: true,
             text: true,
             proc_macro: true,
             exact_size: true,
@@ -3656,6 +3677,8 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
             + if wants.text { stripped(CORE_STR) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_HASHES)
+            + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
             + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SYNC)
@@ -3695,6 +3718,15 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
+    // The scalar rows sit where the one floor text had them, between the trait and
+    // `str` impl above and the rest of the floor below, so the splice order is the
+    // text order a crate saw before the split. They go through the same
+    // comment-stripping push every other block does: a block spliced with its
+    // comments costs the pages the strip was landed to save.
+    if wants.scalar_rows {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_SCALAR_ROWS);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SCALARS);
     if wants.atomic {
         crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
@@ -5121,6 +5153,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
+                    scalar_rows: crate::prelude::names_scalar_rows(texts.clone()),
                     // Decided once the surface demand is known, just below: the floor's
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
@@ -11322,6 +11355,21 @@ mod tests {
     /// ships, and an item inside one of them that has not been built yet is refused
     /// by its full path instead of the class refusal that stopped every crate that
     /// imported anything at all.
+    #[test]
+    fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
+        let with = core_prelude(Floor { scalar_rows: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_SCALAR_ROWS));
+        // The rest of the floor is the same text on both sides: the rows are one
+        // contiguous block, so removing them cannot have shifted anything else.
+        // (Both sides push with their comment lines stripped, so the comparison is
+        // against content, not against the raw const.)
+        assert!(with.contains("impl Clone for i8") && !without.contains("impl Clone for i8"));
+        assert!(with.contains("pub trait Hash") == without.contains("pub trait Hash"));
+        assert!(!without.contains("impl Clone for i8"));
+        assert!(!without.contains("impl crate::core::hash::Hash for u8"));
+    }
+
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
         let path = write_crate(
