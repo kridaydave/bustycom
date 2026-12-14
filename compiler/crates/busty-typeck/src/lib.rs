@@ -4066,12 +4066,20 @@ impl<'a> Checker<'a> {
                 }
                 continue;
             }
-            let satisfied = if bound.args.is_empty() {
-                self.res.implements(ty, bound.trait_def)
-            } else {
-                self.res.bound_holds_in(ty, bound.trait_def, &bound.args, &[])
-            };
-            if !satisfied {
+            let answer = self.res.bound_answer(ty, bound.trait_def, &bound.args, &[]);
+            if answer == busty_resolve::BoundAnswer::Overflow {
+                self.diags.error(
+                    Code::TRAIT_OVERFLOW,
+                    info.span,
+                    format!(
+                        "overflow evaluating the requirement `{}: {}`",
+                        self.shown(ty),
+                        self.res.trait_name(self.store, bound.trait_def)
+                    ),
+                );
+                continue;
+            }
+            if answer == busty_resolve::BoundAnswer::No {
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     info.span,
@@ -5371,6 +5379,9 @@ impl<'a> Checker<'a> {
     fn report_subject_bounds_in(&mut self, params: &[busty_resolve::GenericParam], args: &[Ty], span: Span) -> bool {
         let broken = self.res.broken_subject_bounds(self.store, params, args);
         let Some((subject, bound, bound_args)) = broken.into_iter().next() else { return true };
+        if self.report_overflow(subject, bound, &bound_args, args, span, params) {
+            return false;
+        }
         report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, args, params);
         false
     }
@@ -5387,7 +5398,38 @@ impl<'a> Checker<'a> {
         let Some((arg, bound, bound_args)) = found else {
             return true;
         };
+        if self.report_overflow(arg, bound, &bound_args, args, span, &params) {
+            return false;
+        }
         report_unmet_bound(self.res, self.diags, span, arg, bound, &bound_args, args, &params);
+        false
+    }
+
+    /// Whether this bound is one that re-asks itself, reported as rustc's `E0275`
+    /// instead of its `E0277`: `impl<T: Copy + Show> Show for T` given a `u8` asks
+    /// its own parameter for the obligation it is answering, and rustc names that
+    /// cycle rather than saying the type implements nothing.
+    fn report_overflow(
+        &mut self,
+        arg: Ty,
+        bound: DefId,
+        bound_args: &[Ty],
+        args: &[Ty],
+        span: Span,
+        params: &[busty_resolve::GenericParam],
+    ) -> bool {
+        if self.res.bound_answer(arg, bound, bound_args, args) != busty_resolve::BoundAnswer::Overflow {
+            return false;
+        }
+        self.diags.error(
+            Code::TRAIT_OVERFLOW,
+            span,
+            format!(
+                "overflow evaluating the requirement `{}: {}`",
+                self.res.ty_name(arg),
+                self.res.bound_name(bound, bound_args, params)
+            ),
+        );
         false
     }
 
@@ -7459,8 +7501,16 @@ self.is_place(base)
         let trait_name = self.res.trait_name(self.store, trait_def);
         let arg_name = self.shown(arg);
         let want_name = self.res.ty_name(want);
-        if !self.res.implements(arg, trait_def) {
-            return (Code::TRAIT_NOT_IMPLEMENTED, format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"));
+        // A bound that re-asks itself is not a subject that implements nothing:
+        // rustc names the cycle (E0275) and never reaches the binding question.
+        match self.res.bound_answer(arg, trait_def, &[], &[]) {
+            busty_resolve::BoundAnswer::Overflow => {
+                return (Code::TRAIT_OVERFLOW, format!("overflow evaluating the requirement `{arg_name}: {trait_name}`"));
+            }
+            busty_resolve::BoundAnswer::Holds => {}
+            busty_resolve::BoundAnswer::No => {
+                return (Code::TRAIT_NOT_IMPLEMENTED, format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"));
+            }
         }
         match found {
             Some(found) => {
@@ -29759,10 +29809,27 @@ impl Finalize<'_> {
         }
         for (param, arg) in params.iter().zip(args.iter()) {
             for (bound, bound_args) in self.res.param_bounds(param) {
+                // A bound that re-asks itself is not a bound that failed: rustc
+                // names the cycle (E0275) instead of saying the type does not
+                // implement the trait (E0277), and a program it reports that way
+                // gets the same sentence here.
+                if self.res.bound_answer(*arg, bound, bound_args, &args) == busty_resolve::BoundAnswer::Overflow {
+                    self.diags.error(
+                        Code::TRAIT_OVERFLOW,
+                        span,
+                        format!(
+                            "overflow evaluating the requirement `{}: {}`",
+                            self.res.ty_name(*arg),
+                            self.res.bound_name(bound, bound_args, &params)
+                        ),
+                    );
+                    self.ok = false;
+                    continue;
+                }
                 if !self.res.bound_holds_in(*arg, bound, bound_args, &args)
                     && bound_really_broken(self.res, self.store, *arg, bound)
                 {
-                    report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
+                                report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
                     self.ok = false;
                 }
             }
