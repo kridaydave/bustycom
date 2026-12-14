@@ -599,6 +599,10 @@ pub enum Intrinsic {
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
     SetClear,
+    /// `env::current_dir() -> Result<PathBuf, Error>`: one `getcwd` into a
+    /// stack buffer, whose bytes become a `PathBuf` of its own. Appended last so
+    /// no existing id moves.
+    CurrentDir,
 }
 
 impl Intrinsic {
@@ -785,6 +789,8 @@ impl Intrinsic {
             98 => Intrinsic::WriteF64Spec,
             99 => Intrinsic::WriteStrSpec,
             100 => Intrinsic::WriteBoolSpec,
+            // `env::current_dir` — the last variant, so its code is the enum's top.
+            127 => Intrinsic::CurrentDir,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -2659,5 +2665,6 @@ mod tests {
         // above them, and this is the line that would have caught it.
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
+        assert_eq!(Intrinsic::CurrentDir.code(), 127);
     }
 }

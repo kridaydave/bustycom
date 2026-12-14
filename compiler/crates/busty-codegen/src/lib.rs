@@ -3826,6 +3826,7 @@ impl LlvmBackend {
                                 | Intrinsic::ProcessExit
                                 | Intrinsic::RawAlloc
                                 | Intrinsic::RawDealloc
+                                | Intrinsic::CurrentDir
                                 | Intrinsic::RawAllocError),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;

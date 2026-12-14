@@ -5110,6 +5110,14 @@ impl Builder<'_> {
                 args.push(offset);
                 args.push(whence);
             }
+            // The path is written where it is read: one `getcwd` fills the
+            // `PathBuf` this arm hands the backend, and the call's word is only
+            // whether it succeeded.
+            Intrinsic::CurrentDir => {
+                let path = self.temp(payload);
+                args.push(self.borrow_local(path, prelude.path_buf, true));
+                filled = Some(path);
+            }
             _ => {}
         }
         // The bytes a UTF-8 check reads are the argument's own place, kept before
@@ -5165,6 +5173,7 @@ impl Builder<'_> {
                 Operand::Copy(value)
             }
             Intrinsic::CommandOutput | Intrinsic::CommandStatus => Operand::Copy(filled.ok_or(())?),
+            Intrinsic::CurrentDir => Operand::Copy(filled.ok_or(())?),
             _ => Operand::Copy(raw),
         };
         let fields = match matches!(intrinsic, Intrinsic::FsCreateDirAll | Intrinsic::FsRemoveFile | Intrinsic::FsWrite) {

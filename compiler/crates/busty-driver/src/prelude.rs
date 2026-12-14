@@ -2100,6 +2100,8 @@ pub mod std {
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
         use crate::std::ffi::OsString;
+        use crate::std::io::Error;
+        use crate::std::path::PathBuf;
         use crate::std::result::Result;
 
         /// Why `env::var` has no value: rustc's `std::env::VarError`, both variants
@@ -2203,9 +2205,37 @@ pub mod std {
         /// The process's arguments, as rustc's `ArgsOs` hands them over one
         /// by one. Here there is no iterator protocol to hand over: the
         /// arguments are materialised where they are asked for, the same
-        /// shape a chain's source already is, and the strings point at the
-        /// process's own argument table, which outlives the program.
+        /// shape a chain's source already is.
+        ///
+        /// Each word is copied out of the C runtime's table into a block the
+        /// `OsString` owns. rustc's `OsString` borrows that table and answers an
+        /// `OsStr` view; this build's owns its text, and its release is a `free`
+        /// — so a word that pointed into `argv` would be an invalid free as soon
+        /// as the vector holding it was dropped.
         pub fn args_os() -> Vec<OsString> {
+            loop {}
+        }
+
+        /// The process's arguments, one `String` each — rustc's `args` answers an
+        /// `Args` iterator and this build has no iterator to hand out, so it
+        /// materialises the list the way [`args_os`] does and copies each word into
+        /// a string the caller owns.
+        pub fn args() -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for arg in args_os() {
+                match arg.to_str() {
+                    Some(text) => out.push(String::from(text)),
+                    None => out.push(String::new()),
+                }
+            }
+            out
+        }
+
+        /// The process's working directory — rustc's signature and rustc's answer:
+        /// one `getcwd`, and the path it names owned by the value. The error is
+        /// `getcwd`'s own `errno` (a directory that was removed underneath the
+        /// process is `ENOENT`), with rustc's kind for it.
+        pub fn current_dir() -> Result<PathBuf, Error> {
             loop {}
         }
     }
@@ -4589,6 +4619,7 @@ pub fn classify(
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
     let env_args_os = item(env_mod, "args_os", false);
+    let env_current_dir = item(env_mod, "current_dir", false);
     let (Ok(process_mod), Ok(ffi_mod), Ok(path_mod)) = (spliced("process"), spliced("ffi"), spliced("path")) else {
         diags.not_built(span, "a prelude module the crate reaches did not register");
         return false;
@@ -4831,6 +4862,7 @@ pub fn classify(
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
         (env_args_os, Intrinsic::ArgsOs.code()),
+        (env_current_dir, Intrinsic::CurrentDir.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
         (termination_exit, Intrinsic::ProcessExit.code()),

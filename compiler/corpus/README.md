@@ -1381,6 +1381,14 @@ because they are runtime behaviour this layer deliberately does not implement:
     `VarError::NotUnicode(..)` by hand sees it; one that calls `var` cannot.
     `env::var_os` is unchanged: `Option<OsString>`, "not set" told apart from "set
     to nothing", and `to_str` always `Some` (see the path divergence below).
+  - **`env::args` answers a `Vec<String>`, not rustc's `Args`.** This build hands no
+    iterator type of its own out, so it materialises the list the way `args_os`
+    does; a `for` loop binds a `String` in both compilers, which is what
+    `conformance/corpus/process/env_args_cwd.rs` relies on. Each word is copied out
+    of the C runtime's argument table (an `OsString` here owns its text, and its
+    release is a `free`, so `args_os` cannot hand out the table's own pointers).
+    `env::current_dir` is rustc's signature and rustc's answer: `getcwd`'s bytes
+    as a `PathBuf` the caller owns, and `errno`'s own `io::Error` when it fails.
 
 - **Strings are built in, and bounded.** `String` is a type of this compiler's own,
   laid out as the three words a `Vec<u8>` is — a buffer, a length and a capacity —
