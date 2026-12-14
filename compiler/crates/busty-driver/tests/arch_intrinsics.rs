@@ -36,19 +36,20 @@ fn compile(dir: &PathBuf) -> (Option<i32>, String) {
     (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
-/// **TBE-421: this acceptance is a defect, pinned so it cannot move silently.**
+/// **TBE-421, closed: an intrinsic call outside `unsafe` is now `E0133`.**
 ///
-/// Every other `unsafe fn` in this build is `E0133` at the call — the user's own,
-/// methods, `from_utf8_unchecked`, `unreachable_unchecked`, a raw dereference.
-/// The eighteen intrinsics `core::arch::x86_64` lowered are the exception: the
-/// signature says `unsafe fn` and the call site does not enforce it, so this
-/// program compiles here where rustc answers
-/// `error[E0133]: call to function '_mm_add_epi64' with '#[target_feature]' is unsafe`.
+/// This test used to pin the opposite — the eighteen `core::arch::x86_64`
+/// intrinsics this build lowers were the one `unsafe fn` family whose call site
+/// did not enforce `unsafe`, so a program rustc rejects compiled here. Its own
+/// instruction was that the fix would make it fail and that the answer is a
+/// refusal case rather than a relaxed assertion; the bare-name call path in
+/// `check_call` was the missing question, and this is that refusal.
 ///
-/// When TBE-421's fix lands, this test must **fail**, and the answer is to replace
-/// it with a refusal case — not to relax the assertion.
+/// The second half is the licence, not the switch: the same call written inside
+/// an `unsafe` block must still compile, so a build that refused the intrinsic
+/// outright fails here.
 #[test]
-fn an_arch_intrinsic_called_without_unsafe_is_accepted_tbe_421() {
+fn an_arch_intrinsic_called_without_unsafe_is_refused_tbe_421() {
     let dir = scratch("no-unsafe");
     std::fs::write(
         dir.join("lib.rs"),
@@ -63,9 +64,25 @@ fn an_arch_intrinsic_called_without_unsafe_is_accepted_tbe_421() {
     let (code, stderr) = compile(&dir);
     assert_eq!(
         code,
-        Some(0),
-        "TBE-421 is open: an intrinsic call outside `unsafe` is accepted here. If this now refuses, \
-         the fix landed — replace this test with a refusal case:\n{stderr}"
+        Some(1),
+        "an intrinsic call outside `unsafe` must be `E0133`, as rustc's is:\n{stderr}"
     );
+    assert!(stderr.contains("E0133"), "the refusal codes the unsafe call: {stderr}");
+    assert!(stderr.contains("_mm_add_epi64"), "the refusal names the intrinsic: {stderr}");
+
+    let licensed = scratch("with-unsafe");
+    std::fs::write(
+        licensed.join("lib.rs"),
+        "use core::arch::x86_64::{_mm_add_epi64, _mm_setzero_si128};\n\n\
+         pub fn sum() -> i64 {\n\
+         \x20   let a = unsafe { _mm_setzero_si128() };\n\
+         \x20   let b = unsafe { _mm_add_epi64(a, a) };\n\
+         \x20   unsafe { core::arch::x86_64::_mm_cvtsi128_si64(b) }\n\
+         }\n",
+    )
+    .expect("the crate");
+    let (code, stderr) = compile(&licensed);
+    assert_eq!(code, Some(0), "the same call inside `unsafe` must compile:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&licensed);
 }
