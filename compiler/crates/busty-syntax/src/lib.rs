@@ -905,7 +905,8 @@ pub struct ConstTree {
     pub attrs: Attrs,
     pub name_span: Span,
     pub ty: TySrc,
-    /// The initialiser, `None` for a declaration inside a `trait`.
+    /// The initialiser: `None` for a declaration inside a `trait` that wrote no
+    /// default, `Some` for a constant and for a trait constant that did.
     pub value: Option<ExprTree>,
     pub span: Span,
     /// `static K: T = …` rather than `const K: T = …`: one value with an
@@ -6350,7 +6351,7 @@ fn trait_tree<S: SpanSource>(
                     attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
                     name_span: lines.span_of(constant.ident.span(), file),
                     ty: ty_src(&constant.ty),
-                    value: None,
+                    value: constant.default.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
                     span: lines.span_of(constant.span(), file),
                     is_static: false,
                     mutable: false,
