@@ -5464,6 +5464,12 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
             Ty::Option { .. } => None,
             other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
         },
+        // `Option<K>` where `K` is the enclosing item's own parameter: the payload
+        // slot holds the parameter and instantiation substitutes the argument, the
+        // same rule `Vec<T>`'s element follows. The sizes the payload's own
+        // operations read are the instantiation's, not the template's.
+        Ty::Param(index) => Some(Ty::Option { elem: ElemTy::Param(index) }),
+        Ty::Assoc(index) => Some(Ty::Option { elem: ElemTy::Assoc(index) }),
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),

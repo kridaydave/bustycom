@@ -1,16 +1,14 @@
 // kind = "refuse"
 // code = "BUSTY002"
-// phrase = "an `Option` of `{type parameter}`"
+// phrase = "a trait `impl` for Option<{type parameter}>"
 // stdout = "5\n"
 // exit = 0
 //
-// `impl<T: Mk> Mk for Option<T>` is refused one layer before the other containers:
-// an option whose payload is still the impl's parameter is not a `Ty` this build
-// can spell, so the header never reaches the container guard the vector arm
-// handles. That is the same wall as `Option<T>` in a signature — `fn next_key<K>(&mut
-// self) -> Result<Option<K>, Self::Error>` — and it is serde_core's largest single
-// remaining group, so it wants its own unit rather than an arm bolted onto this one.
-// The `stdout` line is what rustc prints.
+// `impl<T: Mk> Mk for Option<T>` stays refused. The option's *payload* is a shape
+// this build now spells — `Option<K>` in a signature landed, and
+// `items/option_of_a_parameter.rs` runs it — but a trait impl whose self type is an
+// option of the impl's own parameter is a different question and is still refused
+// at the header, naming the shape. `stdout` is what rustc prints.
 // ---
 trait Mk {
     fn mk(&self) -> i64;
