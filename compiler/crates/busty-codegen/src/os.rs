@@ -158,6 +158,10 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::RawAllocError => &["exit"],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
+        // The write is the module's own `@busty_utf8_encode` (the encoder
+        // `String::push` carries) and the panic it can reach is emitted beside
+        // it, so nothing here names a libc symbol.
+        Intrinsic::CharEncodeUtf8 => &[],
         // The `HashMap` table's calls are the map runtime's own, declared where
         // they are emitted.
         Intrinsic::MapNew
@@ -777,6 +781,34 @@ pub fn emit(
             let (data, len) = words(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
             let first = utf8_prefix(&data, &len, temps, ir)?;
             store_raw(item, dest, dest_ty, &first, ir);
+            Ok(())
+        }
+        // `c.encode_utf8(dst)`: the scalar's bytes written at the front of the
+        // caller's buffer, then the pair of words over exactly the bytes the
+        // encoder laid — the data address is the buffer's, the length is the
+        // encoder's answer and not the buffer's. The write is the module's own
+        // `@busty_utf8_encode`, the routine `String::push` already carries.
+        //
+        // rustc's contract asks the buffer's length first: an encoding wider than
+        // the buffer panics (`encode_utf8: buffer too small`) rather than running
+        // off its end, and the message is the same one for every width.
+        Intrinsic::CharEncodeUtf8 => {
+            let (code, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let (data, len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let width = temps.next();
+            ir.push_str(&format!("  %{width} = call i64 @busty_utf8_encode(i32 {code}, ptr {data})\n"));
+            let small = temps.next();
+            ir.push_str(&format!("  %{small} = icmp ult i64 {len}, %{width}\n"));
+            let (pain, room) = (temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 %{small}, label %{pain}, label %{room}\n"));
+            ir.push_str(&format!(
+                "{pain}:\n  call void @busty_panic_encode()\n  unreachable\n{room}:\n"
+            ));
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"));
+            let view = temps.next();
+            ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} %{pair}, i64 %{width}, 1\n"));
+            ir.push_str(&format!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0));
             Ok(())
         }
         Intrinsic::EnvVarOs => {

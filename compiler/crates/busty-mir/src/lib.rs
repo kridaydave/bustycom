@@ -2774,6 +2774,19 @@ impl Builder<'_> {
                 self.assign(bytes, Rvalue::Use(value));
                 Ok(Operand::Copy(bytes))
             }
+            // `c.encode_utf8(dst)`: the write into the caller's buffer and the
+            // `&mut str` over the bytes it laid — one call, because the width the
+            // pair's second word carries is the width the write returned.
+            TExprKind::CharEncodeUtf8 { value, dst } => {
+                let value = self.lower_expr(value)?;
+                let dst = self.lower_expr(dst)?;
+                let out = self.temp(expr.ty);
+                self.assign(
+                    out,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), args: vec![value, dst] },
+                );
+                Ok(Operand::Copy(out))
+            }
             TExprKind::MapNew { .. } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNew), args: Vec::new() });

@@ -613,6 +613,13 @@ pub enum Intrinsic {
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
     SetClear,
+    /// `c.encode_utf8(dst) -> &mut str`: the scalar's UTF-8 bytes written at the
+    /// front of the caller's buffer, and the pair of words over exactly those
+    /// bytes. Lowered from the checker's own arm rather than decoded from a
+    /// registered code (as `CellGet`'s and `CellSet`'s are), so `from_code`
+    /// answers `None` here and an id that moves breaks nothing. Appended last so
+    /// no existing id moves.
+    CharEncodeUtf8,
 }
 
 impl Intrinsic {
