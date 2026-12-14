@@ -2266,6 +2266,55 @@ pub mod core {
         }
     }
 
+    /// `core::slice`: the borrowed walk of a slice, as a value a program can
+    /// name, hold in a field and step.
+    ///
+    /// `Iter<'a, T>` is the cursor `str::Chars` already is for text — a view and
+    /// an offset — and its `next` is source rather than a lowering, so a `for`
+    /// loop over one is the same call a hand-written `loop { match it.next() }`
+    /// makes. The item is `&'a T`, which is what rustc's answers: a slice's
+    /// iterator copies nothing. `as_slice` and `len` are the two reads
+    /// `proc-macro2`'s `RcVec::iter` and syn's `Punctuated` make of one after
+    /// stepping it; `next_back` needs an end cursor and is not here yet.
+    ///
+    /// The checker builds this value where a sequence's own `.iter()` is written
+    /// (`iter.rs`'s `slice_iter_value`), so `.iter()` on a place names this type
+    /// instead of materialising a copy of the sequence.
+    pub mod slice {
+        /// `core::slice::Iter`: a slice and the offset the next `&T` sits at.
+        pub struct Iter<'a, T> {
+            data: &'a [T],
+            at: usize,
+        }
+
+        impl<'a, T> Iter<'a, T> {
+            /// The rest of the slice: what `as_str` is to `Chars`.
+            pub fn as_slice(&self) -> &'a [T] {
+                &self.data[self.at..]
+            }
+
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.data.len() - self.at
+            }
+        }
+
+        /// The walk a `for` loop drives: each turn is one `next`, and the item is
+        /// the element where it sits rather than a copy.
+        impl<'a, T> core::iter::Iterator for Iter<'a, T> {
+            type Item = &'a T;
+
+            fn next(&mut self) -> Option<&'a T> {
+                if self.at >= self.data.len() {
+                    return None;
+                }
+                let item = &self.data[self.at];
+                self.at += 1;
+                Some(item)
+            }
+        }
+    }
+
     // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
     // `IntoIterator` has an item and an iterator type; this build declares both so a
     // bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding
@@ -2905,7 +2954,44 @@ pub mod __busty_alloc_crate {
     /// `String` and `Box` are imported from. The three types are builtins of this
     /// compiler rather than declarations here, so a `use` of one binds the name the
     /// prelude already provides.
-    pub mod vec {}
+    pub mod vec {
+        /// `alloc::vec::IntoIter`: a vector taken by value, and the walk that
+        /// empties it from the front.
+        ///
+        /// The representation is the vector itself rather than rustc's two raw
+        /// pointers and their bounds: a program can hold one, name it in a field
+        /// and step it, and the buffer is released where the last element leaves —
+        /// which is `Vec`'s own rule. `next` takes the front element with
+        /// `Vec::remove`, so a walk over `n` elements shifts the tail `n` times;
+        /// that is a cost this build pays for having no `Drain`, and the vector a
+        /// caller hands over is the one whose buffer it already allocated.
+        pub struct IntoIter<T> {
+            inner: Vec<T>,
+        }
+
+        impl<T> IntoIter<T> {
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.inner.len()
+            }
+
+            /// The elements left, as the view a caller reads them through.
+            pub fn as_slice(&self) -> &[T] {
+                &self.inner[..]
+            }
+        }
+
+        impl<T> core::iter::Iterator for IntoIter<T> {
+            type Item = T;
+
+            fn next(&mut self) -> Option<T> {
+                if self.inner.len() == 0 {
+                    return None;
+                }
+                Some(self.inner.remove(0))
+            }
+        }
+    }
 
     pub mod string {
         /// `alloc::string::ToString`: declared so the import resolves; the
@@ -4902,10 +4988,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // The object stem every item's file/member name carries, built once
     // rather than formatted per item.
     let object_stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
-    // The parsed trees of the last few deferred bodies: a template's
-    // instantiations are queued together and each one used to parse the same
-    // text off the source again.
-    let mut body_cache = BodyCache::new();
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
             s.items_checked += 1;
@@ -4934,27 +5016,19 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         };
         let ast = match deferred {
             Some(span) => {
-                // The text behind a span is parsed once per body while a burst of
-                // instantiations needs it, not once per instantiation: see
-                // [`BodyCache`]. A miss is the only read of the source, so the
-                // copy of the body's bytes is inside it.
-                if body_cache.get(job.body).is_none() {
-                    let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
-                        s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
-                        return finish(s, inv, input_path.as_deref());
-                    };
-                    let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
-                        Some(body) => body,
-                        // The refusal is already the diagnostic: the body parser
-                        // named the program's own syntax at the byte that failed,
-                        // and a second error blaming the item pass would be this
-                        // compiler reporting its own reading of text it has the
-                        // span of.
-                        None => return finish(s, inv, input_path.as_deref()),
-                    };
-                    body_cache.insert(job.body, body);
-                }
-                let body = body_cache.get(job.body).expect("the body was parsed above");
+                let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
+                    s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
+                    return finish(s, inv, input_path.as_deref());
+                };
+                let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
+                    Some(body) => body,
+                    // The refusal is already the diagnostic: the body parser
+                    // named the program's own syntax at the byte that failed,
+                    // and a second error blaming the item pass would be this
+                    // compiler reporting its own reading of text it has the
+                    // span of.
+                    None => return finish(s, inv, input_path.as_deref()),
+                };
                 // The body's macros expand here, under the scope of the item
                 // that wrote them — the expansion the crate-wide pass used to
                 // do while every tree was resident.
@@ -4962,7 +5036,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // A deferred body was re-read from a real file, whose directory the
                 // engine already holds by `FileId`; nothing was spliced.
                 s.expansion.set_item_dir(None);
-                match s.expansion.expand_body(body, &mut s.diags) {
+                match s.expansion.expand_body(&body, &mut s.diags) {
                     Some(expanded) => expanded,
                     None => return finish(s, inv, input_path.as_deref()),
                 }
@@ -8493,58 +8567,6 @@ fn lower_body(
     Some(body_id as usize)
 }
 
-/// The parsed trees of the last few deferred bodies, so a burst of
-/// instantiations parses one body once.
-///
-/// The item pass reads a body off its span, checks it and drops the tree with the
-/// object. A template's instantiations are queued together, so the same body is
-/// asked for again a few items later: at `tier:10k`, 2,803 of 3,829 body reads
-/// re-parsed text parsed within the previous eight items. Keeping the last few
-/// trees makes those reads a lookup; artifacts are unchanged, because a tree is
-/// a function of the text and the cfgs alone and every instantiation still
-/// expands and checks it as its own body.
-///
-/// The window is bounded by entries and by bytes and is dropped with the item
-/// pass, so residency stays the few bodies a burst spans, never the crate's. A
-/// body older than the window is re-parsed exactly as it always was. One
-/// consequence of not re-reading the text: an inner `#![…]` in a body is
-/// reported once per body rather than once per instantiation.
-struct BodyCache {
-    /// Oldest first; a body that repeats is found by scanning, never re-added.
-    entries: std::collections::VecDeque<(u32, BodyTree)>,
-    bytes: u64,
-}
-
-impl BodyCache {
-    /// How wide a burst gets, with room to spare: the widest gap measured at
-    /// `tier:10k` between two instantiations of one template is 8 items.
-    const ENTRIES: usize = 8;
-    /// Nothing is kept past this. A crate of very large bodies then pays for the
-    /// one body the pass is checking, not for eight of them.
-    const BYTES: u64 = 64 * 1024;
-
-    fn new() -> BodyCache {
-        BodyCache { entries: std::collections::VecDeque::new(), bytes: 0 }
-    }
-
-    /// The tree this body parsed to, while it is still inside the window.
-    fn get(&self, body: u32) -> Option<&BodyTree> {
-        self.entries.iter().find(|(known, _)| *known == body).map(|(_, tree)| tree)
-    }
-
-    fn insert(&mut self, body: u32, tree: BodyTree) {
-        self.bytes += tree.capacity_bytes();
-        self.entries.push_back((body, tree));
-        // The newest entry stays even when it alone is over the byte bound: the
-        // pass is holding that tree anyway, and its own instantiations are the
-        // likeliest repeats. What the bound rules out is holding several.
-        while self.entries.len() > Self::ENTRIES || (self.bytes > Self::BYTES && self.entries.len() > 1) {
-            let (_, dropped) = self.entries.pop_front().expect("the window is not empty");
-            self.bytes -= dropped.capacity_bytes();
-        }
-    }
-}
-
 /// Re-read one stripped body slice, by default with the zero-`syn` fast parser.
 ///
 /// `BUSTY_BODY_PARSER=syn` forces the `syn` front end (escape hatch). Otherwise
@@ -11072,50 +11094,5 @@ mod tests {
         // Not a monotone series: the kernel lowers VmHWM when reclaim runs. What
         // must hold is that every reading is a reading.
         assert!(s.stamps.stamps.iter().all(|stamp| stamp.vm_rss_kb > 0), "a zero reading is a stamp that never happened");
-    }
-
-    /// A body asked for again inside the window is a lookup: this is the shape a
-    /// template's instantiations arrive in, and the parse is what the window
-    /// exists to avoid.
-    #[test]
-    fn a_body_inside_the_window_is_parsed_once() {
-        let mut cache = BodyCache::new();
-        let mut parses = 0;
-        for body in [7u32, 7, 9, 7, 9, 7, 7] {
-            if cache.get(body).is_none() {
-                parses += 1;
-                cache.insert(body, BodyTree::default());
-            }
-        }
-        assert_eq!(parses, 2, "the two bodies are parsed once each");
-        assert!(cache.get(7).is_some() && cache.get(9).is_some(), "both are still inside the window");
-    }
-
-    /// The window is bounded: past `ENTRIES` bodies the oldest is gone, and the
-    /// body that falls out is parsed again rather than answered wrongly.
-    #[test]
-    fn the_window_forgets_the_oldest_body() {
-        let mut cache = BodyCache::new();
-        for body in 0..BodyCache::ENTRIES as u32 {
-            cache.insert(body, BodyTree::default());
-        }
-        assert!(cache.get(0).is_some(), "the first body is inside a full window");
-        cache.insert(BodyCache::ENTRIES as u32, BodyTree::default());
-        assert_eq!(cache.entries.len(), BodyCache::ENTRIES, "the window grew past its bound");
-        assert!(cache.get(0).is_none(), "the oldest body outlived its window");
-        assert!(cache.get(BodyCache::ENTRIES as u32).is_some(), "the newest body was not kept");
-    }
-
-    /// A body too large to keep leaves one entry behind — itself — so the bound a
-    /// crate of very large bodies pays is the body the pass is checking.
-    #[test]
-    fn a_body_over_the_byte_bound_evicts_the_window_but_stays() {
-        let big = (BodyCache::BYTES as usize / std::mem::size_of::<busty_syntax::StmtTree>()) + 1;
-        let mut cache = BodyCache::new();
-        cache.insert(1, BodyTree::default());
-        cache.insert(2, BodyTree { stmts: Vec::with_capacity(big), tail: None });
-        assert!(cache.get(2).is_some(), "the body just parsed was dropped");
-        assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
-        assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
     }
 }

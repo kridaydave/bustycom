@@ -314,6 +314,21 @@ impl<'a> Checker<'a> {
                 return Err(());
             }
         }
+        // `s.iter()` on a sequence in a place answers the shipped
+        // `core::slice::Iter` rather than a materialised copy of the sequence:
+        // the two are different types, and a caller that names the one rustc's
+        // `.iter()` has (`fn iter(&self) -> slice::Iter<T>`, which syn's
+        // `Punctuated` and proc-macro2's `RcVec` both write) demands it.
+        if name == "iter" {
+            if let Some(value) = self.slice_iter_value(receiver.clone(), expected, span)? {
+                return Ok(Some(value));
+            }
+        }
+        if name == "into_iter" {
+            if let Some(value) = self.vec_into_iter_value(receiver.clone(), expected, span)? {
+                return Ok(Some(value));
+            }
+        }
         let mut prelude = Vec::new();
         let chain = match name {
             "iter" | "into_iter" => match self.sequence_source(&mut prelude, receiver, name == "into_iter", span)? {
@@ -342,6 +357,136 @@ impl<'a> Checker<'a> {
             _ => return Ok(None),
         };
         self.apply_iter(name, chain, args, span, expected).map(Some)
+    }
+
+    /// `s.iter()` where `s` is a sequence in a place: the shipped
+    /// `core::slice::Iter`, built as the two-field value it is — the sequence's
+    /// view and the offset nought.
+    ///
+    /// A slice receiver is already the view. An array or a vector is viewed
+    /// through the place that holds it, which is why a receiver with no place of
+    /// its own is left to the materialising path below: the iterator borrows, so
+    /// it would borrow a temporary that dies with the call.
+    fn slice_iter_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.slice_iter else { return Ok(None) };
+        // Only where the position names the type: `fn iter(&self) -> slice::Iter<T>`
+        // is the shape a crate writes, and every other `.iter()` — a `for` head's,
+        // a bound name the adapters are written on — keeps the lowering it had. The
+        // builtin derives are the reason this is not unconditional: `PartialEq`'s
+        // expansion writes `self.items.iter()` and then `.map` over it, which is a
+        // chain this build lowers, not a value of any declared type.
+        let Some(want) = expected.map(|ty| self.representative(ty)).and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 1).then(|| args[0])
+        }) else {
+            return Ok(None);
+        };
+        let place_of = |value: &TExpr| -> Option<TPlace> {
+            match &value.kind {
+                TExprKind::Local(local) => Some(place(*local)),
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            }
+        };
+        let sequence = self.representative(receiver.ty);
+        let (elem, view) = match sequence {
+            Ty::Slice { elem, .. } => (elem, receiver),
+            Ty::Array { elem, len } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                };
+                (elem, view)
+            }
+            Ty::Vec { elem } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                };
+                (elem, view)
+            }
+            _ => return Ok(None),
+        };
+        let elem_ty = elem.ty(self.store);
+        let want = self.representative(want);
+        if elem_ty != want && self.unify(elem_ty, want).is_none() {
+            return self.mismatch(span, want, elem_ty);
+        }
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `.iter()` over `{}` (the iterator's instantiation does not settle)", self.shown(sequence)),
+            );
+            return Err(());
+        };
+        let at = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![view, at] },
+        }))
+    }
+
+    /// `v.into_iter()` where the position names `alloc::vec::IntoIter<T>`: the
+    /// shipped type, holding the vector the call takes by value.
+    ///
+    /// Gated on the expected type for the same reason `.iter()` is: every other
+    /// `into_iter()` — a `for` head's, a bound name an adapter is written on —
+    /// keeps the lowering it had, which is the buffer the loop owns.
+    ///
+    /// A receiver that is not a name has no binding to empty, exactly as the
+    /// materialising path's `into_iter` says: the loop (or the iterator) would
+    /// free a buffer the field or the temporary still names.
+    fn vec_into_iter_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.vec_into_iter else { return Ok(None) };
+        let Some(want) = expected.map(|ty| self.representative(ty)).and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 1).then(|| args[0])
+        }) else {
+            return Ok(None);
+        };
+        let Ty::Vec { elem } = self.representative(receiver.ty) else { return Ok(None) };
+        let elem_ty = elem.ty(self.store);
+        let want = self.representative(want);
+        if elem_ty != want && self.unify(elem_ty, want).is_none() {
+            return self.mismatch(span, want, elem_ty);
+        }
+        let local = match &receiver.kind {
+            TExprKind::Local(local) => *local,
+            TExprKind::Read { place } if place.projections.is_empty() => place.local,
+            _ => {
+                refusal(
+                    self.diags,
+                    span,
+                    "an `into_iter()` by value on a vector that is not a name (a field of a place, or a temporary), which has no binding to empty",
+                );
+                return Err(());
+            }
+        };
+        self.move_out(local, span)?;
+        // The vector's *value*, not a read of its place: `TExprKind::Local` of a moved
+        // binding is the whole-value transfer (`TExprKind::Read` copies the three
+        // words and leaves the source's own release in place, which freed the same
+        // buffer twice — measured as an abort after the right answer printed).
+        let inner = TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::Local(local) };
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("an `into_iter()` over `{}` (the iterator's instantiation does not settle)", self.shown(receiver.ty)),
+            );
+            return Err(());
+        };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![inner] },
+        }))
     }
 
     /// Whether this expression is a chain rooted at a name whose type is a sequence.

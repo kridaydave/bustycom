@@ -4,7 +4,7 @@
 use busty_store::{ElemTy, IntTy, Store, Ty};
 use busty_syntax::ReceiverKind;
 
-use super::{Area, TraitRow};
+use super::{item, Area, Builtins, TraitRow};
 use crate::Resolution;
 
 pub(super) const AREA: Area = Area {
@@ -28,9 +28,19 @@ pub(super) const AREA: Area = Area {
         TraitRow::members("DoubleEndedIterator")
             .provides(&["advance_back_by", "next_chunk_back", "nth_back", "rfind", "rfold", "try_rfold"]),
     ],
-    locate: None,
+    locate: Some(locate),
     signature: Some(signature),
 };
+
+/// The two sequence walks a program can name: `core::slice::Iter` and
+/// `alloc::vec::IntoIter`. Both are declared in the prelude source (`pipeline`'s
+/// `core::slice` and `alloc::vec`), and the checker builds one where a sequence's
+/// `.iter()` / `.into_iter()` sits in a position that names the type.
+fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
+    out.slice_iter = item(store, res, &["core", "slice", "Iter"]);
+    out.vec_into_iter = item(store, res, &["alloc", "vec", "IntoIter"])
+        .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]));
+}
 
 fn signature(store: &mut Store, _res: &mut Resolution, trait_name: &str, method: &str) -> Option<(Option<ReceiverKind>, Vec<Ty>, Ty)> {
     match (trait_name, method) {

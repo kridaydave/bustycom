@@ -149,6 +149,14 @@ pub struct Builtins {
     pub char_is_lower: Option<DefId>,
     pub char_is_upper: Option<DefId>,
     pub char_is_alphanumeric: Option<DefId>,
+    /// `core::slice::Iter` and `alloc::vec::IntoIter`: the two sequence walks a
+    /// program can name, hold in a field and step. The checker builds each where
+    /// a sequence's own `.iter()` / `.into_iter()` names it (`typeck`'s
+    /// `slice_iter_value` and `vec_into_iter_value`), and each is instantiated at
+    /// the caller's element rather than being a `BuiltinKind` template of its own:
+    /// nothing in `templates()` describes a value the compiler lowers by name.
+    pub slice_iter: Option<DefId>,
+    pub vec_into_iter: Option<DefId>,
 }
 
 impl Builtins {
