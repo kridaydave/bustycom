@@ -202,6 +202,14 @@ impl<'a> CodegenItem<'a> {
         self.instance_args.get(def).map(|row| row.args.as_ref())
     }
 
+    /// The template an instantiation was built from, when the def is one: the
+    /// generic item whose arguments `instance_types` holds. `TypeId` reads it to
+    /// fold a concrete application to a number that does not depend on the
+    /// instantiation's own, crate-local def id.
+    fn instance_template(&self, def: DefId) -> Option<DefId> {
+        self.instance_args.get(def).map(|row| row.template)
+    }
+
     /// The intrinsic name a callee was declared with, when it is one.
     fn intrinsic(&self, def: DefId) -> Option<&str> {
         self.intrinsics.get(def).map(|name| name.as_str())
@@ -5189,6 +5197,273 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
     }
 }
 
+/// The `TypeId` a type carries: FNV-1a 64 over a canonical spelling of it.
+///
+/// The spelling is a function of the type's *identity*, never of a def id that
+/// is local to one compilation: a struct or enum is a def's own mangled symbol,
+/// which this crate computed for its own items and which a dependency's metadata
+/// carries verbatim for an extern one, and a concrete application of a generic is
+/// its template's symbol beside its substituted arguments. Two crates that name
+/// one type therefore fold one number for it.
+///
+/// FNV-1a is a fixed function of the bytes: nothing here reads a hash seed or an
+/// address, so a rebuild that moves a def to a different id still answers the same
+/// number for the same type.
+fn type_id_number(item: &CodegenItem<'_>, ty: Ty) -> Result<u64, String> {
+    let mut spelling = String::new();
+    type_id_spelling(item, ty, &mut spelling)?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in spelling.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(hash)
+}
+
+/// One type's spelling inside a `TypeId`, appended to `out`. Every composite is
+/// `head(…)` and every atom a token of its own, so two different types cannot
+/// spell the same string: the delimiters are characters a symbol cannot hold
+/// (`symbol_at` is `[A-Za-z0-9_]`).
+///
+/// A type that is open — a `Param`, a projection, an inference variable — has no
+/// identity to fold: it cannot reach codegen (an instantiation substitutes every
+/// one), so a row that does is a compiler defect reported rather than hashed.
+fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<(), String> {
+    match ty {
+        Ty::Bool => out.push_str("bool"),
+        Ty::Char => out.push_str("char"),
+        Ty::Int(int) => {
+            out.push_str("int(");
+            out.push_str(int.name());
+            out.push(')');
+        }
+        Ty::Float(float) => {
+            out.push_str("float(");
+            out.push_str(float.name());
+            out.push(')');
+        }
+        Ty::Unit => out.push_str("unit"),
+        Ty::Never => out.push_str("never"),
+        Ty::Adt(def) => type_id_adt(item, def, out)?,
+        Ty::Tuple(row) => {
+            let members = item
+                .tuples
+                .get(row as usize)
+                .ok_or_else(|| "`TypeId::of` of a tuple with no row: the type and the table disagree".to_owned())?;
+            out.push_str("tuple(");
+            for (position, member) in members.iter().enumerate() {
+                if position > 0 {
+                    out.push(',');
+                }
+                type_id_spelling(item, *member, out)?;
+            }
+            out.push(')');
+        }
+        Ty::Ref { def, mutable } => {
+            out.push_str(if mutable { "refmut(" } else { "ref(" });
+            type_id_adt(item, def, out)?;
+            out.push(')');
+        }
+        Ty::PrimRef { elem, mutable } => {
+            out.push_str(if mutable { "primrefmut(" } else { "primref(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::RawPtr { elem, mutable } => {
+            out.push_str(if mutable { "rawmut(" } else { "raw(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::OptRef { elem, mutable } => {
+            out.push_str(if mutable { "optrefmut(" } else { "optref(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::Array { elem, len } => {
+            out.push_str("array(");
+            type_id_elem(item, elem, out)?;
+            out.push(',');
+            out.push_str(&len.to_string());
+            out.push(')');
+        }
+        Ty::Const(value) => {
+            out.push_str("const(");
+            out.push_str(&value.to_string());
+            out.push(')');
+        }
+        Ty::Slice { elem, mutable } => {
+            out.push_str(if mutable { "slicemut(" } else { "slice(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::Str => out.push_str("strref"),
+        Ty::StrMut => out.push_str("strmut"),
+        Ty::StrPointee => out.push_str("str"),
+        Ty::Vec { elem } => {
+            out.push_str("vec(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::String => out.push_str("string"),
+        Ty::Option { elem } => {
+            out.push_str("option(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        // A closure's row is this compilation's own: a closure type is nameable in
+        // no other crate, so its identity cannot cross one and nothing compares two
+        // crates' closures. Two closures in one crate are two rows, which is the
+        // distinction rustc gives two closure expressions.
+        Ty::Closure(row) => {
+            out.push_str("closure(");
+            out.push_str(&row.to_string());
+            out.push(')');
+        }
+        Ty::Ptr(row) => {
+            out.push_str("ptr(");
+            type_id_spelling(item, type_id_pointee(item, row)?, out)?;
+            out.push(')');
+        }
+        Ty::Box(row) => {
+            out.push_str("box(");
+            type_id_spelling(item, type_id_pointee(item, row)?, out)?;
+            out.push(')');
+        }
+        Ty::BoxSlice { elem } => {
+            out.push_str("boxslice(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        // A function pointer is spelled from its signature, not its row: the
+        // signature is what makes two pointers one type, and it crosses a crate
+        // boundary in a metadata signature, so the spelling is stable where a row
+        // index would not be.
+        Ty::FnPtr(row) => {
+            let sig = item
+                .fn_ptrs
+                .get(row as usize)
+                .ok_or_else(|| "`TypeId::of` of a function pointer with no signature: the type and the table disagree".to_owned())?;
+            out.push_str(if sig.unsafety { "fnptru(" } else { "fnptr(" });
+            for (position, param) in sig.params.iter().enumerate() {
+                if position > 0 {
+                    out.push(',');
+                }
+                type_id_spelling(item, *param, out)?;
+            }
+            out.push_str(")->");
+            type_id_spelling(item, sig.ret, out)?;
+            out.push(')');
+        }
+        Ty::FnItem(def) => {
+            out.push_str("fnitem(");
+            out.push_str(&item.symbol_at(def));
+            out.push(')');
+        }
+        Ty::Dyn { def, mutable, owned } => {
+            out.push_str("dyn(");
+            out.push_str(&item.symbol_at(def));
+            out.push(',');
+            out.push_str(if mutable { "mut" } else { "const" });
+            out.push(',');
+            out.push_str(if owned { "owned" } else { "borrowed" });
+            out.push(')');
+        }
+        Ty::RefTo { pointee, mutable } => {
+            out.push_str(if mutable { "reftomut(" } else { "refto(" });
+            type_id_spelling(item, type_id_pointee(item, pointee)?, out)?;
+            out.push(')');
+        }
+        // An open type has no identity: `Param`, a projection, an inference
+        // variable and an unsettled application are all substituted before a body
+        // reaches the backend, so one here is a compiler defect, not a program's.
+        other => {
+            return Err(format!(
+                "`TypeId::of` of `{}`, a type whose identity is open here: the instantiation reached the backend unsettled",
+                other.name()
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// The head of an `Adt`: its concrete application's template beside its arguments,
+/// or the def itself. A prelude type is spelled by its `BuiltinKind` rather than by
+/// its symbol, because a prelude def is this compilation's own (`Vec<T>` and
+/// `ManuallyDrop<T>` are spliced per crate) while the kind is the same everywhere.
+fn type_id_adt(item: &CodegenItem<'_>, def: DefId, out: &mut String) -> Result<(), String> {
+    match (item.instance_template(def), item.instance_types(def)) {
+        (Some(template), Some(args)) => {
+            out.push_str("inst(");
+            type_id_base(item, template, out);
+            for arg in args {
+                out.push(',');
+                type_id_spelling(item, *arg, out)?;
+            }
+            out.push(')');
+        }
+        _ => type_id_base(item, def, out),
+    }
+    Ok(())
+}
+
+fn type_id_base(item: &CodegenItem<'_>, def: DefId, out: &mut String) {
+    match item.builtin_kind(def) {
+        Some(kind) => {
+            out.push_str("builtin(");
+            out.push_str(&format!("{kind:?}"));
+            out.push(')');
+        }
+        None => {
+            out.push_str("def(");
+            out.push_str(&item.symbol_at(def));
+            out.push(')');
+        }
+    }
+}
+
+fn type_id_pointee(item: &CodegenItem<'_>, row: u32) -> Result<Ty, String> {
+    item.pointees
+        .get(row as usize)
+        .copied()
+        .ok_or_else(|| "`TypeId::of` of a pointer with no pointee row: the type and the table disagree".to_owned())
+}
+
+fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Result<(), String> {
+    match elem {
+        ElemTy::Bool => out.push_str("ebool"),
+        ElemTy::Char => out.push_str("echar"),
+        ElemTy::Int(int) => {
+            out.push_str("eint(");
+            out.push_str(int.name());
+            out.push(')');
+        }
+        ElemTy::Float(float) => {
+            out.push_str("efloat(");
+            out.push_str(float.name());
+            out.push(')');
+        }
+        ElemTy::Adt(def) => type_id_adt(item, def, out)?,
+        ElemTy::Str => out.push_str("strref"),
+        ElemTy::String => out.push_str("string"),
+        ElemTy::Bytes => out.push_str("bytesref"),
+        ElemTy::Tuple(row) => type_id_spelling(item, Ty::Tuple(row), out)?,
+        // A container held as an element lives in the pointee table, which names
+        // its `Ty::Vec`; reading that type back is the same spelling a `Vec<T>`
+        // written anywhere else has.
+        ElemTy::Vec(row) => {
+            let ty = type_id_pointee(item, row)?;
+            type_id_spelling(item, ty, out)?;
+        }
+        other => {
+            return Err(format!(
+                "`TypeId::of` of an element `{}` the instantiation reached the backend unsettled",
+                other.name()
+            ))
+        }
+    }
+    Ok(())
+}
+
 fn intrinsic_call(
     item: &CodegenItem<'_>,
     name: &str,
@@ -5851,6 +6126,21 @@ fn intrinsic_call(
                 ));
             };
             store_result(ir, "i64", &size_of(item, pointee).to_string());
+        }
+        // `core::any::TypeId::of`: the type argument is the whole of the answer,
+        // and the number is a fold of the type's identity rather than a call. The
+        // value is computed from the mangled symbol a def already carries and the
+        // instantiation's substituted arguments, so two crates that name one type
+        // compute one number for it — which is what makes an `anyhow` error's
+        // `is::<E>()` compare a value the crate that made it and the crate that
+        // asks agree on.
+        "__busty_type_id" => {
+            let ty = item
+                .instance_types(def)
+                .and_then(|args| args.first().copied())
+                .ok_or_else(|| "`TypeId::of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            let value = type_id_number(item, ty)?;
+            store_result(ir, "i64", &(value as i64).to_string());
         }
         "__busty_swap" => {
             let (a, a_ty) = argument(0, temps, ir)?;
