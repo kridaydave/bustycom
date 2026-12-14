@@ -192,17 +192,32 @@ row an `impl` of the name materialises in the crate's own source.
 The floor's own impls — `Clone for i8`, `ToOwned for String` — are never carried:
 they are the dependent's already, and their symbols are not the dependency's.
 
-One shape is still an honest gap: **`Debug`**, whose method is
-`fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` — `Formatter` and
-`Result` are shipped types no `MetaTy` spells, so no record is carried and a
-`#[derive(Debug)]` in a dependency still refuses at the formatting site:
+**A signature may name a type the compiler ships.** `Debug`'s and `Display`'s
+method is `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>`, and `Formatter`
+and `Result` are the floor's types rather than the dependency's — so the image
+spells them by the path a program writes:
 
-    error[E0277]: `struct `S`` doesn't implement `Debug`
+    trait-method	core::fmt::Debug	S	fmt	<symbol>	&self	&mut core::fmt::Formatter	core::fmt::Result
 
-where rustc prints the struct. That is measured (`cargo_plumbing.rs`,
-`a_derived_debug_of_a_dependency_still_answers_e0277`), it is the same limit that
-keeps a `fmt` parameter out of a `fn` record, and the unit that lifts it is a
-spelling for shipped types in a signature — not a new record kind.
+That is an ordinary `MetaTy::Ref` and `MetaTy::Adt`, not a new record kind: the
+dependent resolves the path through its own floor, and the spelling costs nothing
+because both crates' `Formatter` is the same floor type. Only this walk uses the
+spelling — a `fn` record still keeps to the surface its crate owns.
+
+The value of it is that a dependent formats a value whose impl lives elsewhere:
+`println!("{:?}", s)` on a dependency's `#[derive(Debug)]` struct prints the struct,
+and the dependent's formatter and the dependency's compiled `fmt` agree on the
+pointer they share. That agreement is what the row asserts against rustc's own
+output, not merely that the call compiles.
+
+One seam is worth stating because it is where a carried impl is *not* an impl. A
+dependency's impl is carried as **method rows**, and the block itself is in the other
+crate; so the dispatch that answers "which body runs for `ty: Trait`" reads the rows
+when no local `impl` header answers — which is the path `{:?}` and `{}` take. An
+**operator** selects on the header instead (`impl PartialEq<B> for A` picks by the
+right operand), so an operator whose impl lives in a dependency is a false refusal
+and not a wrong answer. A signature naming a *container* of a shipped type is still
+withheld, for the same reason a container of a type-parameter is.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the
