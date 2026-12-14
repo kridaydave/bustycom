@@ -5098,6 +5098,7 @@ impl<'a> Checker<'a> {
             if !self.param_reads.iter().any(|(seen, at)| *seen == local && *at == span) {
                 if self.param_reads.iter().any(|(seen, _)| *seen == local) {
                     let name = self.locals[local as usize].name.clone();
+
                     self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
                     return Err(());
                 }
@@ -13340,16 +13341,15 @@ self.is_place(base)
                 }
             }
         }
-        // `hash` on a `String` mixes its text and then `0xff`: rustc's
-        // `impl Hash for String` is the `str` impl on the view, and a `&self`
-        // receiver on `String` is not a reference this build can declare an impl
-        // with. `hash_into` states why the view is the shape, and a tuple goes
-        // through it because no impl of a trait over a tuple exists here.
+        // `hash` on a tuple, a sequence or an `Option` is built here because no
+        // impl of a trait over those shapes can be declared. A `String` is not in
+        // this list: `core::hash` ships `impl Hash for String`, so a call and a
+        // `K: Hash` bound read the same row.
         if name == "hash"
             && args.len() == 1
             && matches!(
                 base_ty,
-                Ty::String | Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
+                Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
             )
         {
             let value = receiver_expr.clone();
@@ -18639,25 +18639,13 @@ self.is_place(base)
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
         let Some(iterator) = self.iterator_trait() else { return Ok(None) };
-        let mark = self.diags.checkpoint();
-        let saved_moves = self.move_flags();
-        let saved_inits = self.init_flags();
-        let saved_vars = self.vars.clone();
-        let saved_generic = self.generic.clone();
-        let saved_locals = self.locals.len();
         // A place is read for its type, not evaluated: `for v in v` over a name is
         // the shape every crate writes, and reading it neither moves it nor runs
         // anything twice.
-        let probed = match self.is_place(iter) {
-            true => self.check_place(iter).map(|(_, ty)| ty),
-            false => self.check_expr(iter, None).map(|value| value.ty),
-        };
-        self.locals.truncate(saved_locals);
-        self.restore_move_flags(&saved_moves);
-        self.restore_init_flags(&saved_inits);
-        self.vars = saved_vars;
-        self.generic = saved_generic;
-        self.diags.rewind(mark);
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(iter) {
+            true => checker.check_place(iter).map(|(_, ty)| ty),
+            false => checker.check_expr(iter, None).map(|value| value.ty),
+        });
         let Ok(probed) = probed else { return Ok(None) };
         let ty = self.representative(probed);
         // `Rev<I>` is a walk from the end: rustc's `Rev::next` is `I::next_back`, and
@@ -18995,12 +18983,14 @@ self.is_place(base)
     }
 
     /// One expression read and thrown away: the diagnostics, the locals, the move and
-    /// init flags and the generic arguments all come back as they were, so a shape
-    /// that is only being *probed* leaves nothing for the next read to trip over.
+    /// init flags, the occurrences of a `Copy`-less type parameter and the generic
+    /// arguments all come back as they were, so a shape that is only being *probed*
+    /// leaves nothing for the next read to trip over.
     fn probe_rolled_back<T>(&mut self, probe: impl FnOnce(&mut Self) -> T) -> T {
         let mark = self.diags.checkpoint();
         let saved_moves = self.move_flags();
         let saved_inits = self.init_flags();
+        let saved_reads = self.param_reads.clone();
         let saved_vars = self.vars.clone();
         let saved_generic = self.generic.clone();
         let saved_locals = self.locals.len();
@@ -19008,6 +18998,7 @@ self.is_place(base)
         self.locals.truncate(saved_locals);
         self.restore_move_flags(&saved_moves);
         self.restore_init_flags(&saved_inits);
+        self.param_reads = saved_reads;
         self.vars = saved_vars;
         self.generic = saved_generic;
         self.diags.rewind(mark);
@@ -21316,7 +21307,6 @@ self.is_place(base)
             },
             Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_argument(ty) {
                 Some(target) => Ok((true, target)),
-                None if self.refused_guard_deref(ty, span) => Err(()),
                 None => {
                     self.diags.error(
                         Code::CANNOT_DEREF,
@@ -22341,9 +22331,6 @@ self.is_place(base)
                     ty = target;
                 }
                 other => {
-                    if self.refused_guard_deref(other, place.span) {
-                        return Err(());
-                    }
                     if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
                         refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
                         return Err(());
@@ -26167,35 +26154,6 @@ self.is_place(base)
     /// a scope this check stops policing; nothing about the lowering changes.
     /// A call to an `unsafe fn` is itself unsafe: rustc asks for the block at
     /// the call, whatever the body may do without one.
-    /// Refuse `*guard` on one of `RefCell`'s guards by name. A guard's `Deref` is a
-    /// place use through a user impl, which this build does not lower, so the answer
-    /// is a refusal that names the guard rather than "type `Ref<i32>` cannot be
-    /// dereferenced" — a sentence that is false about rustc's `Ref` and says nothing
-    /// about what this build is missing.
-    fn refused_guard_deref(&mut self, ty: Ty, span: Span) -> bool {
-        let Some(prelude) = self.store.prelude else { return false };
-        let def = match self.representative(ty) {
-            Ty::Adt(def) => def,
-            Ty::App(id) => match self.res.apps.get(id as usize) {
-                Some((def, _)) => *def,
-                None => return false,
-            },
-            _ => return false,
-        };
-        let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
-        let shared = def == prelude.ref_cell_ref || template == prelude.ref_cell_ref;
-        let mutable = def == prelude.ref_cell_ref_mut || template == prelude.ref_cell_ref_mut;
-        if !shared && !mutable {
-            return false;
-        }
-        refusal(
-            self.diags,
-            span,
-            "a dereference of a `RefCell` guard (`*guard`, whose `Deref` is a place use through a user impl this build does not lower)",
-        );
-        true
-    }
-
     /// Refuse a call to a prelude method this build declares and does not build,
     /// at the call site and **with the method's own name**: the program wrote
     /// `c.borrow_mut()`, so that is what the diagnostic has to say rather than the
