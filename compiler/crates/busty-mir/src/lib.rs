@@ -5569,19 +5569,29 @@ impl Builder<'_> {
         // it is — rustc marks the value moved only for an arm that binds it by
         // value, and a wildcard or a tag-only arm leaves the owner's own scope to
         // drop it, in that scope's order.
-        let reads_only = matches!(scrutinee.kind, TExprKind::Local(_))
-            && !arms.iter().any(|arm| pattern_moves_owned(self.store, &self.mir.locals, &arm.pattern));
-        let scrutinee_local = match (&scrutinee.kind, reads_only) {
-            (TExprKind::Local(local), true) => Local(*local),
+        let moved_out = arms.iter().any(|arm| pattern_moves_owned(self.store, &self.mir.locals, &arm.pattern));
+        let reads_only = matches!(scrutinee.kind, TExprKind::Local(_)) && !moved_out;
+        let (scrutinee_local, own_temp) = match (&scrutinee.kind, reads_only) {
+            (TExprKind::Local(local), true) => (Local(*local), false),
             _ => match self.lower_expr(scrutinee)? {
-                Operand::Copy(local) => local,
+                Operand::Copy(local) => (local, true),
                 value => {
                     let temp = self.temp(scrutinee.ty);
                     self.assign(temp, Rvalue::Use(value));
-                    temp
+                    (temp, true)
                 }
             },
         };
+        // A call-shaped scrutinee is a temporary of the enclosing statement, and an
+        // arm that only reads leaves the whole of it in that temporary — `bytes: _`
+        // frees nothing at all. rustc releases it at the end of the statement, after
+        // the arms have run, which is what a deferred temporary is: an arm that
+        // diverges releases it on the way out, and the statement's end releases it
+        // once. Nothing takes an owning value out of it by value here, so the drop
+        // cannot free what a binding already owns.
+        if own_temp && !moved_out {
+            self.defer_temp_drop(scrutinee_local);
+        }
         // A reference scrutinee is read through itself before the patterns see it:
         // `match self` inside an `&self` method compares the tag of the value the
         // receiver points at, not the pointer.
