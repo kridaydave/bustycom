@@ -104,6 +104,41 @@ fn names_box_from(callee: &[String]) -> bool {
     head == "Box" || busty_resolve::builtin_path_name(&head) == Some("Box")
 }
 
+/// The three `Box` associated functions that hand the allocation on rather than
+/// build one: `Box::leak`, `Box::into_raw` and `Box::from_raw`. `Box::new` and
+/// `Box::from(&[T])` allocate and are read elsewhere; these move a word the box
+/// already holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoxRawFn {
+    /// `Box::leak(b)`: the allocation's address as the reference it outlives.
+    Leak,
+    /// `Box::into_raw(b)`: the same address as a `*mut T`.
+    IntoRaw,
+    /// `Box::from_raw(p)`: a box owning the allocation `p` names.
+    FromRaw,
+}
+
+/// Which `Box` associated function a call's path names, in the spellings rustc's
+/// module puts it in (`alloc::boxed::Box::leak`, `std::boxed::Box::into_raw`):
+/// [`busty_resolve::builtin_path_name`] answers the qualifier for the same names
+/// in a type position.
+fn box_raw_fn(callee: &[String]) -> Option<BoxRawFn> {
+    let (item, qualifier) = callee.split_last()?;
+    if qualifier.is_empty() {
+        return None;
+    }
+    let head = qualifier.join("::");
+    if head != "Box" && busty_resolve::builtin_path_name(&head) != Some("Box") {
+        return None;
+    }
+    match item.as_str() {
+        "leak" => Some(BoxRawFn::Leak),
+        "into_raw" => Some(BoxRawFn::IntoRaw),
+        "from_raw" => Some(BoxRawFn::FromRaw),
+        _ => None,
+    }
+}
+
 /// The `Vec` methods `std` has and this build does not. Each is refused by name
 /// under `BUSTY002` — a surface not implemented yet — rather than answered with
 /// `E0599`, "no method named … for `Vec<T>`", which would be a false statement
@@ -864,6 +899,11 @@ pub enum TExprKind {
     /// `Box::new(value)`: one heap allocation holding the value, whose address is
     /// the box's whole content.
     BoxNew(Box<TExpr>),
+    /// `Box::leak(b)`, `Box::into_raw(b)`, `Box::from_raw(p)`: the address the box
+    /// holds, retyped. The word is already the answer — a `&mut T`, a `*mut T`, or
+    /// the `Box<T>` that takes it back — so nothing is allocated and nothing is
+    /// freed: the binding whose box this was no longer owns the block.
+    BoxRetype(Box<TExpr>),
     /// `Box::from(&[T])`: one heap block holding a copy of the borrowed slice's
     /// elements, beside their count — the two words a `Box<[T]>` is. The source is
     /// always the borrowed slice: a `Vec`'s buffer and an array by value are the
@@ -1665,6 +1705,7 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::Unary(_, inner)
         | TExprKind::CoerceFnPtr(inner)
         | TExprKind::BoxNew(inner)
+        | TExprKind::BoxRetype(inner)
         | TExprKind::BoxSliceFrom(inner)
         | TExprKind::VecFromSlice(inner) => shift_expr(inner),
         TExprKind::BoxTake { place } => shift_place(place),
@@ -20755,6 +20796,138 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::BoxNew(Box::new(value)) })
     }
 
+    /// `Box::leak(b)`, `Box::into_raw(b)` and `Box::from_raw(p)`: the address a
+    /// box holds, handed on. The address is one word whether the caller sees it as
+    /// a `Box<T>`, a `&'static mut T` or a `*mut T`, and the box's own drop is what
+    /// would have freed it — so the binding that gave the word up is moved out of
+    /// and released by nobody, and `from_raw` is what puts the word back under an
+    /// owner that frees it again.
+    fn check_box_raw(
+        &mut self,
+        kind: BoxRawFn,
+        args: &[ExprTree],
+        span: Span,
+        callee_span: Span,
+    ) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                callee_span,
+                format!("this function takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        if kind == BoxRawFn::FromRaw {
+            self.require_unsafe(span, "a call to `Box::from_raw`")?;
+        }
+        let argument = self.check_expr(&args[0], None)?;
+        let ty = match kind {
+            // The pointer is taken back as a box: the pointee is what the pointer
+            // points at, and the box owns the block from here.
+            BoxRawFn::FromRaw => {
+                let Ty::RawPtr { elem, .. } = self.representative(argument.ty) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`Box::from_raw` of a `{}` (it takes a `*mut T`)",
+                            self.shown(argument.ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                let pointee = self.settle_app(self.representative(elem.ty(self.store)), span);
+                // The pointee a box can own is the one `Box::new` accepts: a type
+                // with storage. A pointer into a type this build cannot lay out is
+                // refused by name rather than boxed into a layout nobody wrote.
+                if matches!(
+                    pointee,
+                    Ty::Unit | Ty::Never | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_) | Ty::App(_) | Ty::AppRef { .. }
+                ) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("`Box::from_raw` of a pointer to `{}`", self.shown(pointee)),
+                    );
+                    return Err(());
+                }
+                self.store.intern_box(pointee)
+            }
+            // `leak` and `into_raw` read the box's pointee and hand its address on.
+            // A boxed slice is the one pointee whose address is not the whole
+            // value — the pair is the address beside the count — so it is refused
+            // by name rather than losing its length.
+            BoxRawFn::Leak | BoxRawFn::IntoRaw => {
+                let Ty::Box(pointee) = self.representative(argument.ty) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`Box::{}` of a `{}` (it takes a `Box<T>`, and a `Box<dyn Trait>` and a boxed slice are not lowered here)",
+                            match kind {
+                                BoxRawFn::Leak => "leak",
+                                _ => "into_raw",
+                            },
+                            self.shown(argument.ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                let pointee = match self.store.pointee_of(pointee) {
+                    Some(pointee) => self.representative(pointee),
+                    None => {
+                        refusal(self.diags, span, "`Box::leak` of a box whose pointee this build cannot name");
+                        return Err(());
+                    }
+                };
+                if kind == BoxRawFn::IntoRaw {
+                    let Some(elem) = ElemTy::of(self.store, pointee) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("`Box::into_raw` of a box of `{}` (a raw pointer here names a number, a struct, an enum or a string slice)", self.shown(pointee)),
+                        );
+                        return Err(());
+                    };
+                    Ty::RawPtr { elem, mutable: true }
+                } else {
+                    // `Box::leak` answers `&'static mut T`: the reference the
+                    // pointee's own shape names, the same one a written `&mut T`
+                    // resolves to.
+                    let answer = match pointee {
+                        Ty::Adt(def) => Some(Ty::Ref { def, mutable: true }),
+                        Ty::Param(index) => Some(Ty::ParamRef { index, mutable: true }),
+                        Ty::Str => Some(Ty::StrMut),
+                        // `&Vec<T>`, `&String`, `&Option<T>`: the pointee goes in the
+                        // interned table, and a dereference is the row it names.
+                        Ty::Vec { .. } | Ty::String | Ty::Option { .. } | Ty::Box(_) | Ty::BoxSlice { .. } => {
+                            Some(Ty::RefTo { pointee: self.store.intern_pointee(pointee), mutable: true })
+                        }
+                        other => match ElemTy::of(self.store, other) {
+                            Some(elem) if !elem.is_open() && !elem.owns_a_block() => {
+                                Some(Ty::PrimRef { elem, mutable: true })
+                            }
+                            _ => None,
+                        },
+                    };
+                    let Some(answer) = answer else {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "`Box::leak` of a box of `{}` (a reference here is to a struct, an enum, a number or a container)",
+                                self.shown(pointee)
+                            ),
+                        );
+                        return Err(());
+                    };
+                    answer
+                }
+            }
+        };
+        Ok(TExpr { ty, span, kind: TExprKind::BoxRetype(Box::new(argument)) })
+    }
+
     /// `Box::from(&[T])`: rustc's `Box<[T]>`, one block holding a copy of a
     /// borrowed slice's elements beside their count. The element is the one the
     /// turbofish writes (`Box::<[u8]>::from(b)`) or the one the argument has.
@@ -25644,6 +25817,28 @@ self.is_place(base)
                 let ty = self.expect(span, call.ty, expected)?;
                 return Ok(TExpr { ty, ..call });
             }
+            // `Box::leak(b)`, `Box::into_raw(b)` and `Box::from_raw(p)`: the
+            // allocation handed on as a value of another type. The word the box
+            // holds *is* the answer — a reference, a raw pointer or the box that
+            // takes it back — so each call is a retype, and the box's binding stops
+            // owning the block: nothing frees it, which is what makes the address
+            // outlive the box.
+            if let Some(kind) = box_raw_fn(callee) {
+                if !type_args.is_empty() {
+                    self.diags.error(
+                        Code::UNSUPPORTED,
+                        *callee_span,
+                        format!(
+                            "`{}` with explicit type arguments (`::<…>`) is not implemented in this build: the call is read at its argument's own type, so it has no instantiation for them to settle",
+                            callee.join("::")
+                        ),
+                    );
+                    return Err(());
+                }
+                let call = self.check_box_raw(kind, args, span, *callee_span)?;
+                let ty = self.expect(span, call.ty, expected)?;
+                return Ok(TExpr { ty, ..call });
+            }
             let call = self.check_call(callee, *callee_span, type_args, args, expected, span)?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
@@ -29392,7 +29587,7 @@ impl Finalize<'_> {
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
-            TExprKind::BoxNew(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
+            TExprKind::BoxNew(inner) | TExprKind::BoxRetype(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
             TExprKind::BoxTake { .. } => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {
