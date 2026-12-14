@@ -29175,17 +29175,10 @@ self.function_item_of(segments)
                         let value = self.check_expr(inner, pointee_hint)?;
                         let referent = self.representative(value.ty);
                         let borrowed = match referent {
-                            Ty::Adt(def) => {
-                                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                                    refusal(
-                                        self.diags,
-                                        span,
-                                        &format!("a reference to the zero-sized type `{}`", self.shown(referent)),
-                                    );
-                                    return Err(());
-                                }
-                                Some(Ty::Ref { def, mutable: *mutable })
-                            }
+                            // A zero-sized temporary is a slot like any other: the
+                            // reference is one word and nothing is read through it, so
+                            // `&Z` is the same `Ty::Ref` a sized referent takes.
+                            Ty::Adt(def) => Some(Ty::Ref { def, mutable: *mutable }),
                             Ty::App(app) => Some(Ty::AppRef { app, mutable: *mutable }),
                             Ty::Option { .. } => Some(Ty::RefTo {
                                 pointee: self.store.intern_pointee(referent),
@@ -29441,14 +29434,10 @@ self.function_item_of(segments)
                         }
                     },
                 };
-                if matches!(borrowed_pointee(borrowed), Some(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to the zero-sized type `{}`", self.shown(ty)),
-                    );
-                    return Err(());
-                }
+                // A zero-sized place has an address and no bytes, and a reference is
+                // one word whatever its pointee's size: `&Z` is `Ty::Ref` like any
+                // other, and the place's address is the pointer. rustc passes one as a
+                // word and reads nothing through it.
                 if *mutable {
                     self.check_place_can_write(&place, inner.span, false)?;
                 }
