@@ -6052,6 +6052,13 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
                 return true;
             }
+            // `ManuallyDrop` is the one kind that answers for its payload's glue as
+            // well as its own: the type exists so that the end of its scope releases
+            // *nothing*, whatever the field owns. The layout walk below is what would
+            // otherwise reach the payload, so this is where the release is declined.
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::ManuallyDrop) {
+                return false;
+            }
             match item.layout(def) {
                 Some(layout) => layout
                     .variants
@@ -6798,6 +6805,10 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         | BuiltinKind::Result
         | BuiltinKind::Option
         | BuiltinKind::MapEntry => BuiltinRelease::Nothing,
+        // `ManuallyDrop` allocates nothing of its own either — and it is the one
+        // kind whose payload is *not* released through it, which is `needs_glue`'s
+        // arm rather than a release arm here.
+        BuiltinKind::ManuallyDrop => BuiltinRelease::Nothing,
         BuiltinKind::HashMap | BuiltinKind::HashSet => BuiltinRelease::Map,
         BuiltinKind::BTreeMap | BuiltinKind::BTreeSet => BuiltinRelease::BTree,
         BuiltinKind::LinkedList => BuiltinRelease::List,

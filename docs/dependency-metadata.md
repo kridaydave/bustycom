@@ -15,17 +15,19 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA5`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA6`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA5
+BUSTYMETA6
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
 method	Point	new	busty_dep_<hash>_61	-		Point
 method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
+trait-method	Named	Point	title	busty_dep_<hash>_63	&self	String
+trait-method	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
 struct	Slot	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
 struct	Point	Point{+x=i64|+y=i64}
@@ -83,9 +85,43 @@ can reach.
 Two shapes stay out of a `method` record and are recorded as `withheld`: a method
 that declares type parameters of its own, or sits in an `impl` that does — the
 image carries no generics — and one whose signature names a type the image cannot
-spell. A method of a **trait** impl is not carried at all: the rule below (a call
-to a dependency's trait method is refused by name) is unchanged by this record,
-which covers inherent items only.
+spell.
+
+A `trait-method` record is the other half: one method of an `impl` of a trait the
+crate publishes, which is what makes `impl ToKebabCase for str` in a dependency
+answerable. Its fields are the trait's public path, the **self type**, the name,
+the symbol, the receiver, the parameters written after the receiver, and the
+return. Two differences from a `method` record are deliberate:
+
+- The self type is a token, not a type: `str`, a primitive's own name, `String`,
+  `bool`, `char`, or a path the image's `struct` records carry. A `MetaTy` never
+  spells the bare unsized `str` an `impl … for str` names.
+- The parameters start *after* the receiver, because the receiver is the self type
+  under a kind the record already carries and `&u32` / `&String` are references the
+  type grammar has no spelling for. A reader rebuilds the receiver and puts it
+  first, where a call lowers it, so one spelling of the self type serves both.
+
+The trait's path is the one the crate publishes it under: a trait written in a
+private module and re-exported (`mod kebab; pub use kebab::ToKebabCase;`) is carried
+under the re-export, because that is the only path a dependent may name. A dependent
+binds each row as a method of the trait it already published, so the ordinary method
+lookup finds it — including the trait-in-scope rule, because the caller still has to
+import the trait, as rustc asks.
+
+What stays out of a `trait-method` record is what stays out of a `method` one, plus
+three shapes of its own: an `impl` or method with type parameters (a blanket
+`impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an associated
+type the floor cannot answer — `fn to_kebab_case(&self) -> Self::Owned` is carried
+because `<str as ToOwned>::Owned` is `String`, and one nothing answers keeps the
+refusal it had — and a **provided** method, the one a trait declares with a body and
+an impl inherits without writing. Only the method rows an impl block writes are
+carried, because a carried row names the symbol of a body this crate emitted; a
+defaulted method's body is the declaration's, and a call to one through a
+dependency's impl still refuses **by name** — `BUSTY002`, naming the trait and the
+crate — rather than answering `E0599` for a method rustc resolves. (An `impl` of a
+**shipped** trait — `Clone`, `Debug` — is carried by the next commit on this line;
+here it has no path this writer spells yet, so a `#[derive]` in a dependency still
+refuses.)
 
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not
@@ -134,10 +170,54 @@ So a path a dependent wrote into a dependency is answered from what the image
 | exports a macro of that name | `BUSTY002`, naming it as a macro |
 | does not export it at all | `E0432`/`E0425`, the codes rustc gives |
 
-One more shape is named rather than mis-answered: **a call to a method of a
-dependency's trait.** The impl the call would run is the dependency's own, and its
-symbol is not in this image, so the call is refused by name — naming the trait and
-the crate — instead of rustc's `E0599`, which would claim no such method exists.
+**A call to a method of a dependency's trait** resolves through the `trait-method`
+records: the impl the call runs is the dependency's own, and its symbol is the one
+the record names, so the call compiles to that body. Two shapes no record covers and
+the call is still refused **by name**, naming the trait and the crate instead of
+rustc's `E0599`, which would claim no such method exists: a **generic** impl (a
+blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`) and a signature naming an
+associated type the floor cannot answer.
+
+**An `impl` of a shipped trait** crosses too, when its methods' signatures are shapes
+the image spells: a dependency's `#[derive(Clone)]` is carried as
+`trait-method	Clone	S	clone	<symbol>	&self		S`, and a dependent's `s.clone()`
+runs the impl the dependency compiled. Two spellings of the trait's path are
+deliberate: a trait this build **synthesises** with no declaration of its own
+(`Clone`, `Default`, `PartialEq`, `AsRef`) is carried under the bare name a program
+writes, because it is in no module and has no def until something mentions it; a
+trait the floor **declares** (`alloc::borrow::ToOwned`) keeps the path its module
+gives it. The reader materialises the synthesised row on demand, which is the same
+row an `impl` of the name materialises in the crate's own source.
+
+The floor's own impls — `Clone for i8`, `ToOwned for String` — are never carried:
+they are the dependent's already, and their symbols are not the dependency's.
+
+**A signature may name a type the compiler ships.** `Debug`'s and `Display`'s
+method is `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>`, and `Formatter`
+and `Result` are the floor's types rather than the dependency's — so the image
+spells them by the path a program writes:
+
+    trait-method	core::fmt::Debug	S	fmt	<symbol>	&self	&mut core::fmt::Formatter	core::fmt::Result
+
+That is an ordinary `MetaTy::Ref` and `MetaTy::Adt`, not a new record kind: the
+dependent resolves the path through its own floor, and the spelling costs nothing
+because both crates' `Formatter` is the same floor type. Only this walk uses the
+spelling — a `fn` record still keeps to the surface its crate owns.
+
+The value of it is that a dependent formats a value whose impl lives elsewhere:
+`println!("{:?}", s)` on a dependency's `#[derive(Debug)]` struct prints the struct,
+and the dependent's formatter and the dependency's compiled `fmt` agree on the
+pointer they share. That agreement is what the row asserts against rustc's own
+output, not merely that the call compiles.
+
+One seam is worth stating because it is where a carried impl is *not* an impl. A
+dependency's impl is carried as **method rows**, and the block itself is in the other
+crate; so the dispatch that answers "which body runs for `ty: Trait`" reads the rows
+when no local `impl` header answers — which is the path `{:?}` and `{}` take. An
+**operator** selects on the header instead (`impl PartialEq<B> for A` picks by the
+right operand), so an operator whose impl lives in a dependency is a false refusal
+and not a wrong answer. A signature naming a *container* of a shipped type is still
+withheld, for the same reason a container of a type-parameter is.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the

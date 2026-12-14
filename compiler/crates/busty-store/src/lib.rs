@@ -83,6 +83,11 @@ builtin_kinds! {
     /// whole contract, so the ring's wrap is the runtime's business and this
     /// build's business is that every method reads it in logical order.
     VecDeque,
+    /// `core::mem::ManuallyDrop`: a `T` whose end of scope releases nothing. The
+    /// kind exists for the one question a field's own type cannot answer — a
+    /// `ManuallyDrop<String>` holds a `String` field yet frees no buffer, so the
+    /// layout walk has to be stopped by the *wrapper* and not by its layout.
+    ManuallyDrop,
 }
 
 impl BuiltinKind {
@@ -115,7 +120,8 @@ impl BuiltinKind {
             | BuiltinKind::PoisonError
             | BuiltinKind::Result
             | BuiltinKind::Option
-            | BuiltinKind::MapEntry => false,
+            | BuiltinKind::MapEntry
+            | BuiltinKind::ManuallyDrop => false,
         }
     }
 }

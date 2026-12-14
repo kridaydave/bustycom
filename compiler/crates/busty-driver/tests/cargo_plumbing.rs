@@ -1198,32 +1198,108 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A call to a method of a trait the dependency declares: the impl the call would
-/// run is that crate's own, so the refusal names the trait instead of claiming no
-/// method of that name exists.
+/// A call to a method of a trait the dependency declares: the impl the call runs is
+/// that crate's own body, which the image carries as a `trait-method` record, so the
+/// call resolves through the trait the dependent imported and prints what rustc
+/// prints.
 #[test]
-fn a_trait_method_of_a_dependency_is_refused_by_name() {
+fn a_trait_method_of_a_dependency_runs_through_its_impl() {
     let dir = scratch("trait-method");
     compile_dependency(
         &dir,
         "pub struct Point { pub x: i64 }\n\
          pub trait Named {\n\
              fn name(&self) -> &'static str;\n\
+             fn tag() -> i64;\n\
          }\n\
          impl Named for Point {\n\
              fn name(&self) -> &'static str { \"point\" }\n\
+             fn tag() -> i64 { 7 }\n\
          }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::{Named, Point};\nfn main() { let p = Point { x: 1 }; println!(\"{} {}\", p.name(), Point::tag()); }\n",
+    );
+    assert_eq!(code, Some(0), "a trait impl crosses the image:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "point 7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same call where no record covers the impl: a **blanket** `impl<T>` is a
+/// generic the image does not carry, so the refusal still names the trait and the
+/// crate rather than claiming no method of that name exists.
+#[test]
+fn a_generic_trait_impl_of_a_dependency_is_refused_by_name() {
+    let dir = scratch("trait-method-generic");
+    compile_dependency(
+        &dir,
+        "pub trait Named {\n\
+             fn name(&self) -> i64;\n\
+         }\n\
+         impl<T> Named for T {\n\
+             fn name(&self) -> i64 { 1 }\n\
+         }\n\
+         pub struct Point { pub x: i64 }\n",
     );
     let (code, stderr) = compile_dependent(
         &dir,
         "use dep::{Named, Point};\nfn main() { let p = Point { x: 1 }; println!(\"{}\", p.name()); }\n",
     );
-    assert_ne!(code, Some(0), "the impl is not in the image:\n{stderr}");
+    assert_ne!(code, Some(0), "a blanket impl is not in the image:\n{stderr}");
     assert!(
         stderr.contains("a call to `name`, a method of the trait `Named` that `dep` declares and implements"),
         "the refusal names the method, the trait and the crate:\n{stderr}"
     );
     assert!(!stderr.contains("no method named"), "and not rustc's E0599, which would be false:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `impl` of a **shipped** trait crosses: the derive's own body and symbol are in
+/// the dependency, the image carries it as a `trait-method` row under the name a
+/// program writes (`Clone`), and a dependent's `s.clone()` runs it. Both shapes —
+/// a `#[derive(Clone)]` and a hand-written `impl Clone` — print what rustc prints.
+#[test]
+fn a_derived_impl_of_a_shipped_trait_crosses() {
+    let dir = scratch("shipped-trait");
+    compile_dependency(&dir, "#[derive(Clone)]\npub struct S { pub x: i64 }\npub struct H { pub y: i64 }\nimpl Clone for H { fn clone(&self) -> Self { H { y: self.y } } }\n");
+    for (what, source, expected) in [
+        ("a `#[derive(Clone)]` impl", "use dep::S;\nfn main() { let s = S { x: 1 }; let t = s.clone(); println!(\"{}\", t.x); }\n", "1\n"),
+        ("a hand-written `impl Clone`", "use dep::H;\nfn main() { let h = H { y: 2 }; let g = h.clone(); println!(\"{}\", g.y); }\n", "2\n"),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_eq!(code, Some(0), "{what} crosses the image:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{what} runs the dependency's body");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A signature that names a **shipped** type crosses: `Debug`'s and `Display`'s
+/// `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` are the floor's types,
+/// not the dependency's, and the image spells them by the path a program writes
+/// (`core::fmt::Formatter`, `core::fmt::Result`). So a dependent formats a value
+/// whose impl lives in another crate — and the output is rustc's, which is what
+/// proves the dependent's formatter and the dependency's compiled `fmt` agree on the
+/// layout of the pointer they share.
+#[test]
+fn a_derived_debug_of_a_dependency_crosses() {
+    let dir = scratch("shipped-signature");
+    compile_dependency(
+        &dir,
+        "#[derive(Debug, Default)]\npub struct S { pub x: i64 }\n         pub struct T { pub n: i64 }\n         impl std::fmt::Display for T {\n             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n                 write!(f, \"T({})\", self.n)\n             }\n         }\n",
+    );
+    for (what, source, expected) in [
+        ("a `#[derive(Debug)]` impl", "use dep::S;\nfn main() { let s = S { x: 1 }; println!(\"{:?}\", s); }\n", "S { x: 1 }\n"),
+        ("a hand-written `impl Display`", "use dep::T;\nfn main() { let t = T { n: 3 }; println!(\"{}\", t); }\n", "T(3)\n"),
+        ("a `#[derive(Default)]` impl", "use dep::S;\nfn main() { let s = S::default(); println!(\"{}\", s.x); }\n", "0\n"),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_eq!(code, Some(0), "{what} crosses the image:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{what} prints what rustc prints");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

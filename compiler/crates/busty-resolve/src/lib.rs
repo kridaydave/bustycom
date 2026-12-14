@@ -194,6 +194,10 @@ pub struct Target {
     /// Every item of that name the path reached, in the type and value namespaces:
     /// `struct x` beside `fn x` is two declarations, and one `use` binds both.
     pub defs: Vec<DefId>,
+    /// The enum and variant index, when the path named a variant. A variant is
+    /// not an item and has no def of its own, so a `use` of one binds here rather
+    /// than in `defs`.
+    pub variants: Vec<(DefId, u32)>,
 }
 
 /// The namespace a final path segment is looked up in.
@@ -802,6 +806,8 @@ pub struct Builtins {
     pub linkedlist: Option<DefId>,
     /// `std::collections::VecDeque`.
     pub vecdeque: Option<DefId>,
+    /// `core::mem::ManuallyDrop`: the wrapper whose end of scope releases nothing.
+    pub manually_drop: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -815,12 +821,11 @@ pub struct Builtins {
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
     pub bytes: Option<DefId>,
-    /// `core::fmt::{lower_char, upper_char}`: the floor's one-scalar case
-    /// mappings, called by the checker for `char::to_lowercase` /
-    /// `char::to_uppercase`, whose rustc iterators also carry the
-    /// multi-scalar expansions this answer cannot spell.
-    pub char_lower: Option<DefId>,
-    pub char_upper: Option<DefId>,
+    /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
+    /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
+    /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
+    /// rather than dropped.
+    pub char_case: Option<DefId>,
     /// `core::fmt::{is_lowercase_char, is_uppercase_char, is_alphanumeric_char}`:
     /// the floor's case predicates, called by the checker for
     /// `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`.
@@ -831,7 +836,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 17] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 18] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -850,6 +855,7 @@ impl Builtins {
             (self.hashset, BuiltinKind::HashSet),
             (self.linkedlist, BuiltinKind::LinkedList),
             (self.vecdeque, BuiltinKind::VecDeque),
+            (self.manually_drop, BuiltinKind::ManuallyDrop),
         ]
     }
 }
@@ -1504,6 +1510,11 @@ pub struct Resolution {
     /// The enum variants a glob brought into a module, by the name it brought
     /// them under: `use a::E::*;` makes a bare `V` a value of `a::E`.
     glob_variants: Vec<(ModuleId, String, DefId, u32)>,
+    /// The enum variants a `use` named one at a time: `use a::E::V;` binds the
+    /// same bare name a glob would, and an explicit import wins over a glob
+    /// wherever the two name the same thing. Kept apart from the table above for
+    /// that reason alone — one accessor answers both.
+    variant_imports: Vec<(ModuleId, String, DefId, u32)>,
 }
 
 impl Resolution {
@@ -1934,12 +1945,20 @@ impl Resolution {
         self.ambiguous.iter().any(|(at, seen, namespace)| *at == module && *namespace == ns && seen == name)
     }
 
-    /// The enum and variant index a glob brought into `module` under `name`.
-    pub fn glob_variant(&self, module: ModuleId, name: &str) -> Option<(DefId, u32)> {
-        self.glob_variants
+    /// The enum and variant index a bare name in `module` means, brought there by
+    /// an explicit `use a::E::V;` or by a glob: both bind the variant, and the
+    /// explicit import is the one that wins, as it does over any glob.
+    pub fn variant_binding(&self, module: ModuleId, name: &str) -> Option<(DefId, u32)> {
+        self.variant_imports
             .iter()
+            .chain(self.glob_variants.iter())
             .find(|(at, seen, _, _)| *at == module && seen == name)
             .map(|(_, _, def, index)| (*def, *index))
+    }
+
+    /// Whether an explicit `use a::E::V;` bound `name` in `module`.
+    fn variant_imported(&self, module: ModuleId, name: &str) -> bool {
+        self.variant_imports.iter().any(|(at, seen, _, _)| *at == module && seen == name)
     }
 
     /// One function's signature, or `None` for a def that is not a function.
@@ -3454,7 +3473,21 @@ impl Resolution {
     /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
     /// the trait matches the type.
     pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
-        self.impl_method_where(ty, trait_def, name, |_| true)
+        if let Some(found) = self.impl_method_where(ty, trait_def, name, |_| true) {
+            return Some(found);
+        }
+        // An impl that came from a dependency's image is a **method row** and not
+        // an `impl` header: the block is in the other crate. So the lookup that
+        // answers "which body runs for `ty: Trait`" reads the rows as well, with no
+        // instantiation — the row is one body for one concrete self type. This is
+        // what lets `println!("{:?}", s)` reach a dependency's derived `Debug`.
+        let head = self.head(ty);
+        self.methods
+            .with_head(head)
+            .find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && self.head(method.self_ty) == head
+            })
+            .map(|method| (method.def, Vec::new()))
     }
 
     /// The method an operator names: the impl whose written trait arguments are the
@@ -6896,6 +6929,179 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
             }
         }
+        // A signature inside a carried trait impl may name a type the **compiler
+        // ships** (`Debug`'s `&mut Formatter<'_>` and its `Result`), spelled by the
+        // path a program writes. Those resolve through this crate's own floor, so
+        // the type table gets them before any row is read — which is what lets a
+        // `MetaTy::Ref` to `core::fmt::Formatter` decode with no new record kind.
+        for method in &krate.trait_methods {
+            let paths = method.params.iter().chain([&method.ret]).flat_map(shipped_paths_in);
+            for path in paths {
+                if adts.contains_key(&path) {
+                    continue;
+                }
+                let Some(segments) = path_segments(&path) else { continue };
+                if let Ok(def) = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY) {
+                    adts.insert(path, def);
+                }
+            }
+        }
+        // A carried trait impl's methods: `impl ToKebabCase for str` in a
+        // dependency is the body `"FooBar".to_kebab_case()` runs, and the image
+        // carries no impls at all. Each row is bound as a method of the trait the
+        // image already published, so the ordinary method lookup finds it — and
+        // the trait-in-scope rule still applies, because the row's `trait_def` is
+        // the dependency's trait and the caller has to import it, as rustc asks.
+        for method in &krate.trait_methods {
+            let self_ty = match method.self_ty.as_str() {
+                "str" => Ty::StrPointee,
+                "String" => Ty::String,
+                "bool" => Ty::Bool,
+                "char" => Ty::Char,
+                token => match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
+                    Some(ty) => ty,
+                    None => match adts.get(token).copied() {
+                        Some(def) => Ty::Adt(def),
+                        None => {
+                            diags.error(
+                                Code::UNSUPPORTED,
+                                Span::DUMMY,
+                                format!(
+                                    "the metadata of `{}` gives a method to `{}`, which its own records do not carry",
+                                    krate.name, method.self_ty
+                                ),
+                            );
+                            continue;
+                        }
+                    },
+                },
+            };
+            let Some((trait_module_path, trait_name)) = split_item_path(&method.trait_path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` names an implemented trait path with no trait: `{}`",
+                        krate.name, method.trait_path
+                    ),
+                );
+                continue;
+            };
+            let trait_module = ensure_extern_modules(store, res, root, &trait_module_path);
+            let mut trait_def = res.modules.modules[trait_module as usize]
+                .types
+                .iter()
+                .find(|entry| entry.name == store.intern_str(trait_name))
+                .map(|entry| entry.def)
+                .filter(|def| res.trait_of(*def).is_some());
+            // A trait the compiler ships — `core::clone::Clone`, the trait a
+            // `#[derive]` in a dependency implements — is not in the dependency's
+            // image: it is in the floor, and the path is the one a program writes.
+            if trait_def.is_none() && builtin_trait(trait_name) {
+                // A builtin trait this build synthesises — `Clone`, `Into`,
+                // `AsRef` — is no module's member and has no def until a crate
+                // mentions it, so the row is materialised here under the name a
+                // program writes.
+                trait_def = Some(ensure_builtin_trait(store, res, trait_name));
+            }
+            if trait_def.is_none() {
+                let mut segments = trait_module_path.clone();
+                segments.push(trait_name.to_owned());
+                trait_def = res
+                    .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+                    .ok()
+                    .filter(|def| res.trait_of(*def).is_some());
+            }
+            let Some(trait_def) = trait_def else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}::{}` a method of the trait `{}`, which its own trait records do not carry",
+                        krate.name, method.self_ty, method.name, method.trait_path
+                    ),
+                );
+                continue;
+            };
+            let mut params = Vec::with_capacity(method.params.len());
+            let mut failed = None;
+            for param in &method.params {
+                match resolve_meta_ty(store, param, &adts, &mut opaques) {
+                    Some(ty) => params.push(ty),
+                    None => {
+                        failed = Some(param.encode());
+                        break;
+                    }
+                }
+            }
+            let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
+            if failed.is_some() || ret.is_none() {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{trait_name}::{}` a signature this build cannot represent: `{}`",
+                        krate.name,
+                        method.name,
+                        failed.unwrap_or_else(|| method.ret.encode())
+                    ),
+                );
+                continue;
+            }
+            let Some(ret) = ret else { continue };
+            let receiver = match method.receiver {
+                busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                busty_meta::MetaReceiver::None => None,
+            };
+            // The receiver is the self type under the kind the record carries: the
+            // writer leaves it out because `&u32` and `&String` are references this
+            // image has no spelling for, and one of the two spellings would be a
+            // guess.
+            let mut params = params;
+            if let Some(kind) = receiver {
+                let receiver_ty = match (self_ty, kind) {
+                    (ty, ReceiverKind::Value) => Some(ty),
+                    (Ty::Adt(def), _) => Some(Ty::Ref { def, mutable: matches!(kind, ReceiverKind::MutRef) }),
+                    (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
+                    (Ty::StrPointee, _) => Some(Ty::StrMut),
+                    (ty, _) => ElemTy::of(store, ty)
+                        .filter(|elem| matches!(elem, ElemTy::Str | ElemTy::String) || elem.ty(store) == ty)
+                        .map(|elem| Ty::PrimRef { elem, mutable: matches!(kind, ReceiverKind::MutRef) }),
+                };
+                let Some(receiver_ty) = receiver_ty else {
+                    diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "the metadata of `{}` gives `{}::{}` a receiver this build cannot spell",
+                            krate.name, method.self_ty, method.name
+                        ),
+                    );
+                    continue;
+                };
+                params.insert(0, receiver_ty);
+            }
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            let sig = FnSig { unsafety: false, params, ret };
+            res.sigs.push(def, sig.clone());
+            res.extern_symbols.push((def, method.symbol.clone()));
+            res.push_method(Method {
+                self_ty,
+                impl_def: def,
+                self_def: def,
+                vis: Vis::Public,
+                at: trait_module,
+                params: None,
+                trait_def: Some(trait_def),
+                name: method.name.clone(),
+                def,
+                receiver,
+                sig,
+                provided: None,
+            });
+        }
         for (def, adt) in opaques.pending {
             res.set_adt(def, adt);
         }
@@ -7040,6 +7246,17 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
+/// The paths a [`busty_meta::MetaTy`] may need resolved through the floor: a type by
+/// value and the target of a reference. Every other spelling already resolves
+/// through the published surface the image carries.
+fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
+    match ty {
+        busty_meta::MetaTy::Adt(path) => vec![path.clone()],
+        busty_meta::MetaTy::Ref { path, .. } => vec![path.clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn resolve_meta_ty(
     store: &mut Store,
     ty: &busty_meta::MetaTy,
@@ -7063,6 +7280,12 @@ fn resolve_meta_ty(
         MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts, opaques)?, len: *len }),
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
         MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
+        // A raw pointer is one type in this build's store (there is no const/mut
+        // distinction in `Ty::Ptr`), so the mood is carried for the reader that
+        // would need it and does not change the type it rebuilds.
+        MetaTy::Ptr { pointee, mutable } => {
+            Some(Ty::RawPtr { elem: resolve_elem_ty(store, pointee, adts, opaques)?, mutable: *mutable })
+        }
         // A type the image could not name, carried as its layout: a private field's
         // shape. The def made here is a placeholder nobody writes — its name is not
         // a path, and it never appears in a signature — but it has the size and
@@ -7797,11 +8020,33 @@ pub fn resolve_leaf(
     if segments.is_empty() {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
     }
-    if enum_variant_import(res, store, from, segments, leaf.leading_colon) {
-        return Err(PathError {
-            code: Code::UNSUPPORTED,
-            message: "importing an enum variant is not implemented in this build".to_owned(),
-        });
+    // A `use` whose last segment names an enum's variant binds the variant, not
+    // the type: `use core::result::Result::Err;` makes a bare `Err` a value, a
+    // constructor and a pattern of `Result` — the same binding `use
+    // core::result::Result::*;` makes, made by one name instead of a set. rustc
+    // decides the path through the type's own visibility, and a re-export may not
+    // reach wider than the type it reaches through.
+    if let Some(found) = variant_leaf(res, store, from, segments, leaf.leading_colon) {
+        let VariantLeaf { at, ty_name, def, index, vis: ty_vis } = found;
+        if !res.visible(&ty_vis, at, from) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("enum `{ty_name}` is private") });
+        }
+        if wider_than(res, vis, from, &ty_vis, at) {
+            let name = leaf.alias.clone().unwrap_or_else(|| segments[segments.len() - 1].clone());
+            if name_held_here(res, store, from, &name) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{name}` is defined multiple times"),
+                });
+            }
+            return Err(widening_error(store, def, &ty_name));
+        }
+        let scope = export_scope(res, from, vis)?;
+        if !res.visible(&ty_vis, at, scope) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("enum `{ty_name}` is private") });
+        }
+        let name = leaf.alias.clone().unwrap_or_else(|| segments[segments.len() - 1].clone());
+        return Ok((Target { module: None, defs: Vec::new(), variants: vec![(def, index)] }, name));
     }
     // `use crate as r;`: the leaf names a module and the alias names it. A keyword
     // is not a name a `use` may bind, so the alias is required — rustc answers
@@ -7814,7 +8059,7 @@ pub fn resolve_leaf(
             });
         };
         let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
-        return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+        return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
     }
     // `use crate::a::{self}` imports the module itself, under its own name.
     if segments.last().is_some_and(|last| last == "self") {
@@ -7842,7 +8087,7 @@ pub fn resolve_leaf(
                     message: format!("the name `{alias}` is defined multiple times"),
                 });
             }
-            return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+            return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
         }
         let parent = leaf_modules(res, store, from, &path[..path.len() - 1], leaf.leading_colon)?;
         let child = res.child(store, parent, module_name).ok_or_else(|| PathError {
@@ -7885,7 +8130,7 @@ pub fn resolve_leaf(
         // `{self}` names the module and nothing else: where a function shares the
         // module's name, rustc still binds only the module, and `b()` is then
         // "expected function, found module `b`".
-        return Ok((Target { module: Some(child.module), defs: Vec::new() }, name));
+        return Ok((Target { module: Some(child.module), defs: Vec::new(), variants: Vec::new() }, name));
     }
     let Some((last, path)) = segments.split_last() else {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
@@ -7926,7 +8171,7 @@ pub fn resolve_leaf(
         // The twins carry their *own* visibility — rustc neither widens nor refuses
         // them here, it binds them as they are declared.
         let defs = holders(res, store, module, last);
-        return Ok((Target { module: Some(child.module), defs }, name));
+        return Ok((Target { module: Some(child.module), defs, variants: Vec::new() }, name));
     }
     let defs = holders(res, store, module, last);
     if !defs.is_empty() {
@@ -7957,7 +8202,7 @@ pub fn resolve_leaf(
                 });
             }
         }
-        return Ok((Target { module: None, defs }, name));
+        return Ok((Target { module: None, defs, variants: Vec::new() }, name));
     }
     // `use alloc::vec::Vec;` and its `String`/`Box` siblings: the three are
     // builtins of this build rather than declarations, so the import binds nothing
@@ -7965,7 +8210,7 @@ pub fn resolve_leaf(
     // uses. Restricting it to the module that really carries the name keeps
     // `use crate::vec::Vec;` on a crate's own empty module an error.
     if builtin_type_import(res, module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `use alloc::format;`, `use core::{concat, stringify};`: a `use` whose last
     // segment names a macro this build expands. A macro is a name in a namespace of
@@ -7974,7 +8219,7 @@ pub fn resolve_leaf(
     // module may answer this: a name missing from a crate's own module is the
     // crate's own mistake, and rustc's `E0432` is the truth about it.
     if res.is_floor(module) && busty_syntax::is_builtin_macro(last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `use dep::name;` for a `#[macro_export]` macro `dep`'s image carried the arms
     // of. A macro is a name in a namespace of its own — there is no item row to
@@ -7982,7 +8227,7 @@ pub fn resolve_leaf(
     // import binds nothing here and expansion has already registered the arms under
     // the bound name, which is where an invocation of it is answered.
     if res.extern_macro_with_arms(module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `pub use anyhow as format_err;` — an import of a macro *this* crate wrote.
     // A `#[macro_export]` definition is a name at the crate root's macro
@@ -7992,7 +8237,7 @@ pub fn resolve_leaf(
     // item row, so nothing is bound here and expansion has already put the arms
     // under the bound name.
     if res.macro_named(module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
@@ -8005,7 +8250,7 @@ pub fn resolve_leaf(
         && written[1] == "arch"
         && written[2] == "asm"
     {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `core::arch` is different from the rest of the floor: its content is a
     // *declared* subset, so a name missing from it is one this build chose not
@@ -8290,21 +8535,31 @@ fn leaf_modules(
     Ok(module)
 }
 
-fn enum_variant_import(
+/// One `use` path whose last segment names a variant of the enum its parent
+/// segments name, and everything binding it needs: the module the type was found
+/// in, that type's own visibility, the def and the variant's index.
+struct VariantLeaf {
+    at: ModuleId,
+    ty_name: String,
+    def: DefId,
+    index: u32,
+    vis: Vis,
+}
+
+fn variant_leaf(
     res: &Resolution,
     store: &Store,
     from: ModuleId,
     segments: &[String],
     leading: bool,
-) -> bool {
-    let Some((last, path)) = segments.split_last() else { return false };
-    let Some((type_name, modules)) = path.split_last() else { return false };
-    let Ok(module) = leaf_modules(res, store, from, modules, leading) else { return false };
-    let Some(def) = res.lookup_type(store, module, type_name) else { return false };
-    res.enum_variants
-        .iter()
-        .find(|(def_id, _)| *def_id == def)
-        .is_some_and(|(_, variants)| variants.iter().any(|variant| variant == last))
+) -> Option<VariantLeaf> {
+    let (last, path) = segments.split_last()?;
+    let (ty_name, modules) = path.split_last()?;
+    let at = leaf_modules(res, store, from, modules, leading).ok()?;
+    let entry = res.binding(store, at, ty_name, Namespace::Type)?;
+    let (_, variants) = res.enum_variants.iter().find(|(seen, _)| *seen == entry.def)?;
+    let index = variants.iter().position(|variant| variant == last)?;
+    Some(VariantLeaf { at, ty_name: ty_name.clone(), def: entry.def, index: index as u32, vis: entry.vis.clone() })
 }
 
 fn bind(
@@ -8379,6 +8634,38 @@ fn bind(
     for def in target.defs {
         bind_item(store, res, module, name, name_id, def, vis, span, diags);
     }
+    for (def, index) in target.variants {
+        bind_variant(store, res, module, name, def, index, span, diags);
+    }
+}
+
+/// Bind one enum variant an explicit `use` named, in the value namespace.
+///
+/// A variant has no def of its own, so it is held in the variant table rather
+/// than in a `Name` row, and a reader of a bare name asks
+/// [`Resolution::variant_binding`] for it and for a glob's alike. The name is
+/// already the leaf's own: the enum's visibility was decided where the leaf
+/// resolved, and an alias was applied there.
+fn bind_variant(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    name: &str,
+    def: DefId,
+    index: u32,
+    span: Span,
+    diags: &mut Diags,
+) {
+    if let Some(existing) = res.binding(store, module, name, Namespace::Value) {
+        let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+        diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+        return;
+    }
+    if res.variant_imported(module, name) {
+        diags.error(Code::DUPLICATE_IMPORT, span, format!("the name `{name}` is defined multiple times"));
+        return;
+    }
+    res.variant_imports.push((module, name.to_owned(), def, index));
 }
 
 fn holders(res: &Resolution, store: &Store, module: ModuleId, name: &str) -> Vec<DefId> {
@@ -9127,6 +9414,7 @@ pub fn register(
         foreign_methods: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
+        variant_imports: Vec::new(),
     };
     // Lowering creates one def per item, in item order, before this pass runs. The
     // two lists are walked together so a signature is always attached to the def
@@ -9207,7 +9495,7 @@ pub fn register(
     //    header written below can name one.
     for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, false, diags) {
+            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, &[], false, diags) {
                 // A clause this build cannot fold has already been refused by name;
                 // the parameters stay registered so the signature below names the
                 // one mistake rather than adding a second complaint about them.
@@ -9229,7 +9517,7 @@ pub fn register(
             // already been refused by name; `Self` alone still goes in, so the
             // signatures below name one mistake rather than a second one about a
             // type the source did declare.
-            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), true, diags) {
+            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), &[], true, diags) {
                 Some(mut params) => {
                     params.insert(
                         0,
@@ -9280,7 +9568,7 @@ pub fn register(
             // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
             // 1 as written. A default on a trailing parameter is folded here, so
             // a use that omits it (`Result<T>`) takes it at the same pass.
-            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, false, diags) {
+            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, &[], false, diags) {
                 Some(mut params) => {
                     param_defaults(store, &mut res, *module, &a.generics, &mut params, DefaultSite::Alias, diags);
                     Some(params)
@@ -10296,12 +10584,12 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let hashset = lookup(res, &["std", "collections", "HashSet"]);
     let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
+    let manually_drop = lookup(res, &["core", "mem", "ManuallyDrop"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
     let bytes = lookup(res, &["core", "str", "Bytes"]);
-    let char_lower = lookup_value(res, &["core", "fmt", "lower_char"]);
-    let char_upper = lookup_value(res, &["core", "fmt", "upper_char"]);
+    let char_case = lookup(res, &["core", "fmt", "CaseMap"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
     let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
     let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
@@ -10322,12 +10610,12 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.hashset = hashset;
     res.builtins.linkedlist = linkedlist;
     res.builtins.vecdeque = vecdeque;
+    res.builtins.manually_drop = manually_drop;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
     res.builtins.bytes = bytes;
-    res.builtins.char_lower = char_lower;
-    res.builtins.char_upper = char_upper;
+    res.builtins.char_case = char_case;
     res.builtins.char_is_lower = char_is_lower;
     res.builtins.char_is_upper = char_is_upper;
     res.builtins.char_is_alphanumeric = char_is_alphanumeric;
@@ -10795,6 +11083,13 @@ fn generic_params(
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     self_ty: Option<Ty>,
+    // The parameters of the item this list is nested in, in their final order —
+    // a method's are its trait's or its `impl` block's. A method-generic's bound
+    // may name one (`fn extend<T: IntoIterator<Item = A>>` under `trait
+    // Extend<A>`), and it resolves to the position that parameter holds in the
+    // *call's* list, which is this prefix followed by the written ones. Empty for
+    // a top-level item.
+    outer: &[GenericParam],
     // Whether the finished list begins with `Self`: a trait's does, and every
     // parameter's position — and so every `Ty::Param` a bound resolves to — is
     // the one it holds there, not the one it holds in the written list alone.
@@ -10809,7 +11104,8 @@ fn generic_params(
     // Every parameter is in scope in every bound, the way rustc has it: `fn
     // run<F: FnOnce() -> T, T>` names `T` before `T` is written, and resolving the
     // bounds in the order they appear refused it with `cannot find type T`.
-    let mut all: Vec<GenericParam> = Vec::with_capacity(generics.params.len() + 1);
+    let mut all: Vec<GenericParam> = Vec::with_capacity(outer.len() + generics.params.len() + 1);
+    all.extend_from_slice(outer);
     if self_first {
         all.push(GenericParam {
             name: "Self".to_owned(),
@@ -10842,8 +11138,9 @@ fn generic_params(
     }));
     // `Self` holds position 0 of a trait's list, so the n-th written parameter
     // holds position n+1 there: a bound written on it names that position, and the
-    // registered row has to agree or the argument shifts onto `Self`.
-    let offset = u32::from(self_first);
+    // registered row has to agree or the argument shifts onto `Self`. A nested
+    // item's list starts after the enclosing parameters for the same reason.
+    let offset = (outer.len() + usize::from(self_first)) as u32;
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for (index, param) in generics.params.iter().enumerate() {
         let mut bounds = Vec::new();
@@ -11496,7 +11793,7 @@ fn adt_params(
     generics: &busty_syntax::GenericsTree,
     diags: &mut Diags,
 ) -> Option<Vec<GenericParam>> {
-    let mut params = generic_params(store, res, module, generics, None, false, diags)?;
+    let mut params = generic_params(store, res, module, generics, None, &[], false, diags)?;
     where_bounds(store, res, module, generics, &mut params, None, None, &[], diags);
     // `struct Set<T, S = Mark>`: the default is a type the declaration names, read
     // in the parameter scope the list just built. A default that names an *earlier*
@@ -14847,7 +15144,12 @@ fn register_trait(
         let mut method_params = res.params(def).to_vec();
         let own_start = method_params.len();
         if !method.f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), false, diags) else { return };
+            // The trait's own parameters are in scope in a method-generic's bound:
+            // `trait Extend<A> { fn extend<T: IntoIterator<Item = A>>(…) }` names
+            // `A` from inside the method's list, at the position it holds in the
+            // call's list.
+            let enclosing = method_params.clone();
+            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), &enclosing, false, diags) else { return };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the
@@ -15003,7 +15305,7 @@ fn register_impl(
         refusal(diags, span, "a macro item inside an `impl` block this build did not expand");
         return;
     }
-    let mut params = match generic_params(store, res, module, &tree.generics, None, false, diags) {
+    let mut params = match generic_params(store, res, module, &tree.generics, None, &[], false, diags) {
         Some(params) => params,
         None => return,
     };
@@ -15795,7 +16097,11 @@ fn register_impl(
         // parameters keep the positions `self_ty` already refers to.
         let mut method_params = res.params(impl_def).to_vec();
         if !f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), false, diags) else { continue };
+            // The block's parameters are in scope in a method-generic's bound, at
+            // the positions they hold in the call's list: `impl<T> Rc<T> { fn
+            // extend<I: IntoIterator<Item = T>>(…) }` names `T`.
+            let enclosing = method_params.clone();
+            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), &enclosing, false, diags) else { continue };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the impl's

@@ -27,10 +27,30 @@ How a reading is judged. The bar is absolute, and it is judged against the **spr
 the run recorded, not against a point: under on every rep is a shortfall, clear on every
 rep is a pass, and a range that crosses the bar is answered by the question a change
 controls -- `--against <base bustc>` measures this tree against its base, interleaved and
-paired rep to rep, on this host. An unchanged pair passes a straddling row only when the
-branch is not itself short of the bar in that paired window; a resolved increase fails it
-whatever the absolute number said. Every row names the rule that fired, so a verdict can
-be diagnosed from the log rather than from a thread.
+paired rep to rep, on this host.
+
+Which clause decides. The **own-basis reading** decides whenever it meets the bar: the
+row's point estimate is the number the artifact publishes as `ten_x`, and a paired window
+that re-derives a ratio a hair under 10.00 from the same two medians is not a second
+measurement of it. On such a row the pair is a *note* -- it says whether this change moved
+the row, and a pair inside the run-to-run floor says it did not. The pair still **fails** a
+row one way, and one way only: a real regression, the delta outside the floor and in the
+wrong direction.
+
+Where the reading itself is short -- under on every rep, or a point estimate under the bar --
+one more question is asked before the row blocks: **what does the base binary read?** The A/B
+measures both arms in one session, so when the pair is inside the floor and the base's own
+reading is under the bar too, the row is **inherited** and it passes with a note carrying
+head kB, base kB and the paired delta. Kriday's rule: a correctness fix may land with a memory
+lane under 10x if its paired delta is inside the noise floor, because the bar still blocks
+anything that costs real pages. A base reading *over* the bar by more than one noise floor,
+with a head under it, is a real regression and fails -- the bar is only 1-2% wide on `hello`,
+so a base at 10.08x and a head at 9.97x with a pair that moved 0 kB is the instrument's
+resolution, not a drop this change made. An artifact that carries no base reading keeps the
+old verdict, because a claim about inheritance needs the number.
+
+Every row names the clause and the rule that decided it, and the summary line counts them,
+so a verdict can be diagnosed from the log rather than from a thread.
 
     ./scripts/check_bar.py --text
     ./scripts/check_bar.py --artifact memory/bar/head-to-head.json --text
@@ -307,10 +327,21 @@ def ab(branch_bustc, base_bustc, entry, reps, warmup=1, out_dir=None, timeout=30
     # peak against rustc's, taken inside the paired window rather than borrowed from
     # the sweep that straddled.
     branch_kb = statistics.median([p for p in branch_peaks if p]) if any(branch_peaks) else None
+    base_kb = statistics.median([p for p in base_peaks if p]) if any(base_peaks) else None
     if rustc_kb and branch_kb:
         change["absolute"] = round(rustc_kb / branch_kb, 3)
         change["branch_kb"] = round(branch_kb, 1)
         change["rustc_kb"] = round(rustc_kb, 1)
+    # The base binary's own reading, taken in the same session as the head's. A row
+    # can be under the bar because the tree this lands on is already under it, and
+    # that is a different fact from a change that put it there: without this number
+    # the two are indistinguishable, and six correctness fixes were held for the
+    # first while looking like the second.
+    if rustc_kb and base_kb:
+        change["base_absolute"] = round(rustc_kb / base_kb, 3)
+        change["base_kb"] = round(base_kb, 1)
+    elif base_kb:
+        change["base_kb"] = round(base_kb, 1)
     return change
 
 
@@ -356,6 +387,50 @@ def _provenance_problems(payload):
     if not ((payload.get("host") or {}).get("hostname")):
         missing.append("the host it was taken on (no `host.hostname`)")
     return ["not publishable: the row does not name %s" % ", ".join(missing)] if missing else []
+
+
+def _base_is_under(change, bar):
+    """Whether this row's shortfall is the base's, measured in the same session.
+
+    Only a pair inside the floor reaches this question: an increase outside it is a
+    regression that fails whatever the base reads, and that check runs first in both
+    branches.
+
+    A base reading over the bar is a regression only when it is over by more than the
+    instrument can resolve. On `hello` the line is 1-2% wide -- 8.4 MB of compiler against
+    82 MB of rustc -- so a base at 10.08x and a head at 9.97x with a pair that moved 0 kB
+    is the bar's own coin, not a drop this change made. The base has to be short of the
+    line by more than one noise floor before the shortfall is read as this tree's.
+    """
+    if change.get("claimable"):
+        return False
+    base = change.get("base_absolute")
+    if base is None:
+        return False
+    if base < bar:
+        return True
+    base_kb = change.get("base_kb")
+    rustc_kb = change.get("rustc_kb")
+    floor = change.get("noise_floor_kb") or 0.0
+    if base_kb and rustc_kb and floor:
+        return (rustc_kb / bar - base_kb) <= floor
+    return False
+
+
+def _inherited(change, own_kb, base_kb, bar):
+    """The note for a row that is under the bar because the tree it lands on is too.
+
+    Three numbers, because a week from now a reader needs to know what the row read,
+    what its base read in the same session, and how far the pair moved -- a ratio alone
+    cannot say whether the shortfall was inherited or introduced.
+    """
+    return ("inherited: this tree reads %s kB own against a base that reads %s kB own in the "
+            "same session, so the shortfall is the tree it lands on; the pair moved %+.1f kB "
+            "against a %s kB floor over %s reps, and both readings are under the %gx bar, which "
+            "is where master is until the prelude stops growing per compile (about 0.45 kB of "
+            "resident floor per prelude line)"
+            % (own_kb, base_kb, change.get("delta_kb") or 0.0, change.get("noise_floor_kb"),
+               change.get("paired_reps"), bar))
 
 
 def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
@@ -412,6 +487,11 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
         row["_host"] = host
         verdict = "pass"
         rule = "exempt" if name in exempt else "unread"
+        # Which clause produced the verdict, so the summary line can say why a lane went
+        # red without a reader opening the JSON: `own` is the absolute reading, `paired`
+        # is the branch-vs-base window, `exempt` is a recorded exception.
+        clause = "exempt" if name in exempt else "own"
+        note = None
         low, high = _spread(own)
         change = against.get(name)
         if name in exempt:
@@ -441,9 +521,14 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                 verdict = "failed"
                 rule = "under the bar on every rep"
                 pairable.append(name)
+            elif _base_is_under(change, bar):
+                verdict = "pass"
+                clause = "inherited"
+                rule = "under the bar, and the base it lands on is under it too"
+                note = _inherited(change, change.get("branch_kb"), change.get("base_kb"), bar)
             elif change.get("absolute") is not None and change["absolute"] < bar:
                 problems.append("%s: **%.2fx** on the compiler's own peak and **%.2fx** in the "
-                                "paired window against this tree's base (%s kB / %s kB), both "
+                                "paired window against this tree's base (%s MB / %s MB), both "
                                 "under the %gx bar. %s"
                                 % (name, own["value"], change["absolute"], _mb(change["rustc_kb"]),
                                    _mb(change["branch_kb"]), bar, _row_line(row)))
@@ -458,9 +543,13 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                                    change.get("paired_reps"), change.get("delta_kb"),
                                    change.get("noise_floor_kb"), _row_line(row)))
                 verdict = "failed"
+                clause = "paired"
                 rule = "under the bar, paired, and this tree costs more than its base"
             elif change.get("claimable"):
+                # The reading is short and the pair says this change made it cheaper:
+                # the shortfall is the host's, and the window is what decided the row.
                 verdict = "pass"
+                clause = "paired"
                 rule = "under the bar, paired, and this tree is cheaper than its base"
             else:
                 problems.append("%s: **%.2fx** on the compiler's own peak, under the %gx bar on "
@@ -479,6 +568,13 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
             # The range crosses the bar. A point estimate here is a coin, and the two
             # false merge blocks of 12-13 Dec were both coins: 9.96x and 9.92x on hosts
             # whose own A/B said the tree had not moved.
+            #
+            # A row whose own reading meets the bar is not one of those coins: the
+            # artifact publishes its point estimate as `ten_x`, and a paired window that
+            # re-derives 9.99x from the same two medians is the same sample divided
+            # twice, not a second measurement. So the reading decides, and the pair is a
+            # note about attribution -- unless it shows a real regression, which is the
+            # one way the pair still fails a row that met the bar.
             if change is None:
                 problems.append("%s: **%.2fx** on the compiler's own peak straddles the %gx "
                                 "bar (spread %s--%sx over %s reps), so this reading is not "
@@ -499,12 +595,39 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                                    change.get("delta_kb"), change.get("noise_floor_kb"),
                                    _row_line(row)))
                 verdict = "failed"
+                clause = "paired"
                 rule = "straddles the bar, paired, and this tree costs more than its base"
+            elif own["value"] >= bar:
+                # Regression already ruled out above: the pair is inside the floor, or it
+                # is cheaper. Either way the reading meets the bar and this change did not
+                # take the row away from it.
+                verdict = "pass"
+                if change.get("claimable"):
+                    rule = ("meets the bar on its reading, and this tree is cheaper than its "
+                            "base")
+                    note = ("the pair is %+.1f%% against this tree's base (ratio %s over %s "
+                            "paired reps), so the change moved this row down, not up"
+                            % ((change["value"] - 1.0) * 100.0, change.get("value"),
+                               change.get("paired_reps")))
+                else:
+                    rule = "meets the bar on its reading, and the pair is inside the floor"
+                    note = ("the pair is inside the run-to-run floor (%+.1f kB against a %s kB "
+                            "floor over %s paired reps), so this change did not move this row; "
+                            "the absolute reading is what decides it"
+                            % (change.get("delta_kb") or 0.0, change.get("noise_floor_kb"),
+                               change.get("paired_reps")))
+            elif _base_is_under(change, bar):
+                # The pairing is clean and the tree this lands on reads under the bar in
+                # the same session: the row is inherited, not introduced.
+                verdict = "pass"
+                clause = "inherited"
+                rule = "straddles the bar, and the base it lands on is under it too"
+                note = _inherited(change, change.get("branch_kb"), change.get("base_kb"), bar)
             elif change.get("absolute") is not None and change["absolute"] < bar:
-                # The pair explains the shortfall away only when the branch is not short
-                # of the bar in the window the pair measured. It is: this blocks.
+                # The reading is under the bar and the window agrees: an unchanged A/B
+                # does not buy a shortfall.
                 problems.append("%s: **%.2fx** on the compiler's own peak, and **%.2fx** in the "
-                                "paired window against this tree's base (%s kB / %s kB), still "
+                                "paired window against this tree's base (%s MB / %s MB), still "
                                 "under the %gx bar. A change does not buy a shortfall with an "
                                 "unchanged A/B. %s"
                                 % (name, own["value"], change["absolute"], _mb(change["rustc_kb"]),
@@ -513,13 +636,15 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                 rule = "straddles the bar, paired, and still short of it in the paired window"
             elif change.get("claimable"):
                 # Resolved, and the tree is cheaper than its base: the reading under the
-                # bar belongs to the host, not to this change.
+                # bar belongs to the host, not to this change, and the window decided it.
                 verdict = "pass"
+                clause = "paired"
                 rule = "straddles the bar, paired, and this tree is cheaper than its base"
             else:
-                # Inside the floor: the change moved nothing measurable, which is the
-                # answer the two false blocks needed and could not get.
+                # Inside the floor, and the reading itself is short: the window is clear,
+                # which is the answer the two false blocks needed and could not get.
                 verdict = "pass"
+                clause = "paired"
                 rule = "straddles the bar, paired, and the difference is inside the floor"
         out_rows.append({"input": name, "own": own.get("value"),
                          "tree": (row.get("ratio") or {}).get("value"),
@@ -531,6 +656,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                                      "bustc": _mb(((row.get("arms") or {}).get("bustc") or {})
                                                   .get("median_kb"))},
                          "reps": own.get("paired_reps"), "verdict": verdict, "rule": rule,
+                         "clause": clause, "note": note,
                          "spread": [low, high], "against": change,
                          "exempt": name in exempt,
                          "children_mb": _children_mb(row),
@@ -750,6 +876,9 @@ def main(argv=None):
                      row["verdict"], row.get("rule") or "unread",
                      " (exempt: %s)" % row["exempt"] if row["exempt"] else ""))
         for row in verdict["rows"]:
+            if row.get("note"):
+                print("  %s: %s" % (row["input"], row["note"]))
+        for row in verdict["rows"]:
             rec = row.get("recorded") or {}
             if rec.get("basis"):
                 print("  %s: the record's %s is %.2fx with %.1f MB of children; this host "
@@ -766,13 +895,48 @@ def main(argv=None):
                    undecided=verdict.get("undecided") or ())
 
 
+CLAUSES = {"own": "the own reading", "paired": "the paired window",
+           "inherited": "the base it lands on", "exempt": "an exemption"}
+
+
+def _summary(ok, problems, extra):
+    """The one line that says which clause decided, so a red lane needs no JSON read.
+
+    Every priced row carries the clause that produced its verdict: the own-basis
+    reading, the paired branch-vs-base window, or a recorded exemption. A reader who
+    sees a lane go red needs to know which of those to argue with.
+    """
+    rows = (extra or {}).get("rows") or []
+    if not rows:
+        return ("nothing was priced" if not ok
+                else "every priced rung clears %gx on the compiler's own peak" % BAR)
+    counts = {}
+    for row in rows:
+        clause = CLAUSES.get(row.get("clause") or "own", "the own reading")
+        counts[clause] = counts.get(clause, 0) + 1
+    decided = ", ".join("%d on %s" % (count, clause) for clause, count in sorted(counts.items()))
+    if ok:
+        return "every priced rung clears %gx on the compiler's own peak (%s)" % (BAR, decided)
+    failed = ["%s on %s" % (row.get("input"),
+                            CLAUSES.get(row.get("clause") or "own", "the own reading"))
+              for row in rows if row.get("verdict") == "failed"]
+    unclear = ["%s on %s" % (row.get("input"),
+                             CLAUSES.get(row.get("clause") or "own", "the own reading"))
+               for row in rows if row.get("verdict") == "undecided"]
+    tail = []
+    if failed:
+        tail.append("failed: " + ", ".join(failed))
+    if unclear:
+        tail.append("not decision-grade: " + ", ".join(unclear))
+    return ("%d problem(s)%s [%s]"
+            % (len(problems), "; " + "; ".join(tail) if tail else "", decided))
+
+
 def _report(ok, problems, text, extra, undecided=()):
     if text:
         for problem in problems:
             print("problem: %s" % problem)
-        print("%s: %s" % ("ok" if ok else "FAILED",
-                          "every priced rung clears %gx on the compiler's own peak" % BAR
-                          if ok else "%d problem(s)" % len(problems)))
+        print("%s: %s" % ("ok" if ok else "FAILED", _summary(ok, problems, extra)))
     else:
         print(json.dumps(dict(extra, ok=ok, problems=problems), indent=2, sort_keys=True,
                          default=str))

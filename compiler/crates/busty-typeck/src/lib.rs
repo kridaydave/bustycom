@@ -3564,9 +3564,9 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// The enum and variant index a glob brought into this body's scope under a
-    /// bare name: an open block's own glob first, then the module's.
-    fn glob_variant_of(&self, name: &str) -> Option<(DefId, u32)> {
+    /// The enum and variant index a bare name in this body's scope means: an open
+    /// block's own `use` first — a glob's or a named one's — then the module's.
+    fn variant_binding_of(&self, name: &str) -> Option<(DefId, u32)> {
         if self.is_ambiguous(name, Namespace::Value) || self.is_ambiguous(name, Namespace::Type) {
             return None;
         }
@@ -3580,7 +3580,46 @@ impl<'a> Checker<'a> {
                 return Some((def, index));
             }
         }
-        self.res.glob_variant(self.module, name)
+        self.res.variant_binding(self.module, name)
+    }
+
+    /// The enum and variant a *path* names, when the last segment is a variant
+    /// some module bound: one answer for the bare name and for a module-qualified
+    /// `m::V`, since a variant a module imported is a value under that module.
+    fn variant_path_of(&self, path: &[String]) -> Option<(DefId, u32)> {
+        let (name, modules) = path.split_last()?;
+        if modules.is_empty() {
+            return self.variant_binding_of(name);
+        }
+        let module = self.res.module_path(self.store, self.module, modules, false, Span::DUMMY).ok()?;
+        self.res.variant_binding(module, name)
+    }
+
+    /// A unit variant read as a value, which is the one shape of a variant that is
+    /// a value rather than a function item: a tuple variant is a constructor (and a
+    /// function pointer here) and a struct variant is not a value at all.
+    fn unit_variant_value(
+        &mut self,
+        variant_enum: DefId,
+        variant: u32,
+        written: &str,
+        span: Span,
+    ) -> Result<(Ty, TExprKind), ()> {
+        let Some(adt) = self.res.adt(variant_enum) else { return Err(()) };
+        let declared = adt.variants.get(variant as usize).cloned();
+        if declared.as_ref().is_some_and(|variant| variant.named) {
+            self.diags.error(Code::STRUCT_VARIANT, span, format!("expected value, found struct variant `{written}`"));
+            return Err(());
+        }
+        let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
+        if tuple || declared.as_ref().is_some_and(|variant| !variant.fields.is_empty()) {
+            refusal(self.diags, span, &format!("a variant constructor used as a value (`{written}`, a function pointer)"));
+            return Err(());
+        }
+        Ok((
+            Ty::Adt(variant_enum),
+            TExprKind::Struct { def: variant_enum, inst: Vec::new(), variant: Some(variant), fields: Vec::new() },
+        ))
     }
 
     /// Whether `name` is one two globs landed on with different targets.
@@ -3665,6 +3704,9 @@ impl<'a> Checker<'a> {
             for ns in self.block_namespaces(def) {
                 put(self, ns, BlockTarget::Def(def));
             }
+        }
+        for (def, index) in target.variants {
+            put(self, Namespace::Value, BlockTarget::Variant(def, index));
         }
     }
 
@@ -9166,7 +9208,7 @@ self.is_place(base)
         // A variant a glob brought into scope: `use a::E::*;` makes `V { … }` a
         // literal of the enum's struct variant.
         if path.len() == 1 {
-            if let Some((def, variant)) = self.glob_variant_of(&path[0]) {
+            if let Some((def, variant)) = self.variant_binding_of(&path[0]) {
                 return Ok((def, variant));
             }
         }
@@ -9552,6 +9594,15 @@ self.is_place(base)
                     None => type_without_adt = Some(def),
                 }
             }
+            // A variant a module bound by a `use` is a constructor under that
+            // module too: `$crate::__private::Err(e)` is how anyhow's macros build
+            // the error value they return.
+            if let Some((def, variant)) = self.variant_path_of(callee) {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                return self.check_variant_ctor(def, Vec::new(), variant, args, hint, span);
+            }
             if let Some(def) = self.try_value_path(callee, callee_span) {
                 let Some(sig) = self.res.sig(def).cloned() else {
                     refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
@@ -9616,7 +9667,7 @@ self.is_place(base)
         }
         // A tuple variant a glob brought into scope is a constructor like any
         // other: `use a::E::*;` then `V(1)`.
-        if let Some((def, variant)) = self.glob_variant_of(callee) {
+        if let Some((def, variant)) = self.variant_binding_of(callee) {
             if !type_args_ok(self, callee_span) {
                 return Err(());
             }
@@ -13904,20 +13955,23 @@ self.is_place(base)
                 });
             }
             // `char::to_lowercase` / `to_uppercase`: rustc answers an iterator
-            // over the expansion, which also carries the multi-scalar cases
-            // (`ß` to `SS`); this build answers the one-scalar mapping
-            // through the floor's `lower_char`/`upper_char`, so a caller that
-            // walks the iterator is refused by the ordinary lookup and the
-            // divergence is the floor comment's, not a silent wrong answer.
+            // over the expansion, and this build answers the floor's `CaseMap`,
+            // which carries every scalar of it — the multi-scalar cases (`ß`
+            // to `SS`, `İ` to `i` and U+0307) included, where a single `char`
+            // answer dropped the rest. Construction is the floor's own
+            // `CaseMap::upper`/`lower`, looked up as an inherent method so the
+            // answer's type is the one the floor declares.
             Ty::Char if (name == "to_lowercase" || name == "to_uppercase") && args.is_empty() => {
-                let callee = if name == "to_lowercase" { self.res.builtins.char_lower } else { self.res.builtins.char_upper };
-                let Some(callee) = callee else { return Err(()) };
-                let arg = self.coerce(span, Ty::Char, receiver_expr)?;
-                return Ok(TExpr {
-                    ty: Ty::Char,
-                    span,
-                    kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![arg] },
-                });
+                let Some(case_map) = self.res.builtins.char_case else { return Err(()) };
+                let ctor = if name == "to_lowercase" { "lower" } else { "upper" };
+                let Lookup::Found(method, inst) = self.applicable_method(Ty::Adt(case_map), ctor, span, false) else {
+                    return Err(());
+                };
+                let sig = self.shape_of_sig(&method.sig, &inst);
+                let Some(param) = sig.params.first().copied() else { return Err(()) };
+                let arg = self.coerce(span, param, receiver_expr)?;
+                self.check_own_bounds(&method, &inst, span)?;
+                return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } });
             }
             // `String`'s own methods: the three a builder reads and the two that
             // hand out a view of what it holds. `String` is a built-in type here,
@@ -14434,21 +14488,12 @@ self.is_place(base)
                 }
                 // `o.or_else(|| ..)`: this option when it holds a payload, the
                 // closure's otherwise. The payload is never read, so the branch
-                // that keeps the option hands over the value it already holds.
-                // The binding has to be one that copies, though: a consuming
-                // method records no move here yet, and a second use of an
-                // `Option<String>` after it would free one buffer twice — the
-                // defect the `E0382` row of a sibling PR fixes.
+                // that keeps the option hands over the value it already holds —
+                // including a payload that owns a buffer, whose words move to the
+                // answer with the binding's value the call consumed.
                 if let ("or_else", 1) = (name, args.len()) {
                     let opt_ty = Ty::Option { elem };
-                    if !self.copies_by_read(opt_ty) {
-                        refusal(
-                            self.diags,
-                            span,
-                            "`or_else` on an `Option` whose payload owns a buffer (a consuming method records no move here yet, so a second use of the binding could free the payload twice)",
-                        );
-                        return Err(());
-                    }
+                    self.consume_option_receiver(receiver_local, opt_ty, span)?;
                     let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
                     let closure = match &args[0].kind {
                         ExprKind::Closure(payload) => {
@@ -22263,6 +22308,32 @@ self.is_place(base)
                 if name == "None" && matches!(self.representative(scrutinee_ty), Ty::Option { .. }) && !*mutable {
                     return Ok(TPat::OptionNone);
                 }
+                // A bare name a `use` bound to an enum's variant — one named by
+                // `use a::E::V;` or brought in by a glob — is that variant and not a
+                // binding: rustc reads the name in the value namespace first, which
+                // is why E0170 below is about a name that does *not* resolve to one.
+                // The variant's own enum has to be the scrutinee's, and a name that
+                // is not is a mismatch rather than a new binding, the same reading
+                // rustc gives the unit struct below.
+                if let Some((variant_enum, _)) = self.variant_binding_of(name) {
+                    let same_enum =
+                        matches!(self.decompose(scrutinee_ty), Some((def, _)) if def == variant_enum);
+                    if !same_enum {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            *span,
+                            format!("mismatched types: `{name}` is interpreted as a unit variant, not a new binding"),
+                        );
+                        return Err(());
+                    }
+                    let variant = PatTree::Variant {
+                        path: vec![name.clone()],
+                        path_span: *span,
+                        args: Vec::new(),
+                        parens: false,
+                    };
+                    return self.check_pattern(&variant, scrutinee_ty, whole_ty, scrutinee_local, deref, known_len);
+                }
                 // A binding named the same as a variant of the matched type covers
                 // every value and swallows the arms after it, which is a program
                 // that reads as a match and does not match: rustc refuses it with
@@ -23351,7 +23422,7 @@ self.is_place(base)
         // A variant a glob brought into scope: `use a::E::*;` makes `P { x }` a
         // pattern of the enum's struct variant.
         if path.len() == 1 {
-            if let Some((def, variant)) = self.glob_variant_of(&path[0]) {
+            if let Some((def, variant)) = self.variant_binding_of(&path[0]) {
                 return Some((def, variant));
             }
             if self.ambiguous_name(&path[0], Namespace::Type, span) {
@@ -26105,6 +26176,14 @@ self.function_item_of(segments)
                             refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
                             return Err(());
                         }
+                        // A variant a module bound by a `use` is a value under that
+                        // module: `pub use core::result::Result::Err;` in a private
+                        // module makes `crate::private::Err` the constructor, which
+                        // is the spelling anyhow's macros write.
+                        if let Some((variant_enum, variant)) = self.variant_path_of(segments) {
+                            let (ty, kind) = self.unit_variant_value(variant_enum, variant, &written, span)?;
+                            return Ok(TExpr { ty, span, kind });
+                        }
                         // Nothing at all under a *module*: the name that does not
                         // exist is the last segment, and rustc names it — `cannot
                         // find value `NOPE` in crate `dep``. Printing the
@@ -26253,30 +26332,11 @@ self.function_item_of(segments)
                             }
                             None => (self.locals[local as usize].ty, TExprKind::Local(local)),
                         }
-                    } else if let Some((variant_enum, variant)) = self.glob_variant_of(&name) {
-                        // A variant a glob brought into scope: `use a::E::*;` makes
-                        // a bare `V` a value of `E`, under the same rules the
-                        // qualified spelling follows.
-                        let Some(adt) = self.res.adt(variant_enum) else { return Err(()) };
-                        let declared = adt.variants.get(variant as usize).cloned();
-                        if declared.as_ref().is_some_and(|variant| variant.named) {
-                            self.diags.error(
-                                Code::STRUCT_VARIANT,
-                                span,
-                                format!("expected value, found struct variant `{name}`"),
-                            );
-                            return Err(());
-                        }
-                        let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
-                        if tuple || declared.as_ref().is_some_and(|variant| !variant.fields.is_empty()) {
-                            refusal(
-                                self.diags,
-                                span,
-                                &format!("a variant constructor used as a value (`{name}`, a function pointer)"),
-                            );
-                            return Err(());
-                        }
-                        (Ty::Adt(variant_enum), TExprKind::Struct { def: variant_enum, inst: Vec::new(), variant: Some(variant), fields: Vec::new() })
+                    } else if let Some((variant_enum, variant)) = self.variant_binding_of(&name) {
+                        // A variant a `use` brought into scope: `use a::E::V;` or
+                        // `use a::E::*;` makes a bare `V` a value of `E`, under the
+                        // same rules the qualified spelling follows.
+                        self.unit_variant_value(variant_enum, variant, &name, span)?
                     } else if let Some(adt_def) = self.lookup_type(&name) {
                         // A name in the type namespace with no value under it in
                         // value position is rustc's E0423 whatever the type is:
