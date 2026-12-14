@@ -223,6 +223,48 @@ pub mod core {
         }
     }
 
+    /// `core::any`: the one name in this module a crate reaches for, which is
+    /// `TypeId`.
+    ///
+    /// The type is a number, not a name: it answers "is this the same type" for
+    /// two instantiations that may sit in different crates, which is what
+    /// `anyhow`'s `downcast` family asks before it reads a payload through a raw
+    /// pointer. The identity the number carries is the mangled symbol the def
+    /// already has — `busty_<crate>_<def>` here, the dependency's own spelling
+    /// for a type read out of another crate's metadata — so two crates that name
+    /// one type compute one number for it. A unit struct, or one constant for
+    /// every `T`, would make `Error::is::<A>()` answer `true` for every `A`: a
+    /// silent wrong value in the one crate whose job is telling error types
+    /// apart, so the value is a real function of the type's identity.
+    ///
+    /// `of` is declared `T: 'static` as rustc's is. The bound is recorded and
+    /// nothing checks it — this build enforces no lifetime — so
+    /// `TypeId::of::<&'a str>()` is accepted where rustc refuses it; that is the
+    /// same lifetime divergence every reference in this build carries, stated
+    /// rather than hidden.
+    pub mod any {
+        /// `core::any::TypeId`: one type's identity, as a number.
+        ///
+        /// `PartialEq`/`Eq`/`Hash` are what a crate compares and keys one by; the
+        /// derived impls read the one field. `Debug` is rustc's field name and
+        /// shape; the number it prints is this build's hash and not rustc's, so a
+        /// program that prints one reads a different value here.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub struct TypeId {
+            t: u64,
+        }
+
+        impl TypeId {
+            pub fn of<T: 'static>() -> TypeId {
+                TypeId { t: __busty_type_id::<T>() }
+            }
+        }
+
+        fn __busty_type_id<T>() -> u64 {
+            loop {}
+        }
+    }
+
     /// `core::arch`: the target's intrinsics, one module per architecture.
     ///
     /// The module and the vector types are here so an import of one resolves: a
@@ -1721,7 +1763,38 @@ pub mod core {
                 }
             }
         }
+
+    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
+    /// is rustc's own — the second one is answered when it is strictly less
+    /// than the first, so two equal values give back the *first* — because a
+    /// caller can observe which of two equal-but-not-identical values it got
+    /// (`min(&a, &b)` on two equal strings hands back `a`).
+    ///
+    /// The comparison is a borrow, which is what makes this body expressible
+    /// at all: both parameters are read and one of them is returned, and `T`
+    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
+    /// not here — each takes a closure through a `FnMut` bound whose shape
+    /// this build has no row for, and a name it cannot answer is refused
+    /// rather than approximated.
+    pub fn min<T: Ord>(v1: T, v2: T) -> T {
+        if v2 < v1 {
+            v2
+        } else {
+            v1
+        }
     }
+
+    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
+    /// is answered unless it is strictly less than the second, so two equal
+    /// values give back the *first* here too.
+    pub fn max<T: Ord>(v1: T, v2: T) -> T {
+        if v1 < v2 {
+            v2
+        } else {
+            v1
+        }
+    }
+}
 
     // `core::ops`: the range types and the bound that describes them.
     //
@@ -1936,6 +2009,23 @@ pub mod core {
             type Item;
             type IntoIter;
             fn into_iter(self) -> Self::IntoIter;
+        }
+
+        /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
+        /// is the item and the method is generic over the source iterator, which
+        /// is rustc's own shape — so an `impl FromIterator<T> for Local` written
+        /// against rustc is the impl this build checks, and the required set is
+        /// the single `from_iter`.
+        pub trait FromIterator<A> {
+            fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+        }
+
+        /// `core::iter::Extend`: how a collection absorbs a walk in place — the
+        /// same generic-over-the-source shape and the single required `extend`.
+        /// `proc-macro2` writes six of these on `TokenStream`, one per member
+        /// type, and each hands its walk to the container's own `extend`.
+        pub trait Extend<A> {
+            fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
         }
 
         /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
@@ -5076,6 +5166,19 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// type this image cannot spell is left out rather than written wrong, and its
 /// name is recorded as withheld with the shape that stopped it, so a dependent
 /// that reaches for it is told why instead of "cannot find".
+/// The defs a signature of this walk mentions that the **compiler ships**: the
+/// floor's own types, which the image spells by their canonical path rather than
+/// withholding the row. A signature here names a type or a reference to one, and a
+/// container of a shipped type is left to the ordinary spelling — it is the two
+/// shapes `Debug` needs (`&mut Formatter<'_>`, and `Result<(), Error>` by value)
+/// that this answers.
+fn shipped_defs_in(ty: Ty) -> Vec<busty_store::DefId> {
+    match ty {
+        Ty::Adt(def) | Ty::Ref { def, .. } => vec![def],
+        _ => Vec::new(),
+    }
+}
+
 fn metadata_image(
     inv: &Invocation,
     store: &mut Store,
@@ -5627,6 +5730,41 @@ fn metadata_image(
             Some((header.def, trait_def, header.self_ty, path, self_token(header.self_ty)?))
         })
         .collect();
+    // A signature inside a trait impl may name a type the **compiler ships** —
+    // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
+    // one that matters, and `Formatter` and `Result` are the floor's, not this
+    // crate's. The image spells such a type by the path a program writes
+    // (`core::fmt::Formatter`), which the dependent resolves through its own floor,
+    // so the row is one more `MetaTy::Adt` and no new record kind. Only this walk
+    // uses the fallback: a `fn` record's signatures keep to the surface this crate
+    // owns.
+    //
+    // Read before the rows are spelled: naming a shipped def borrows the resolver
+    // and the store one way, and spelling a row's signature borrows them another.
+    let mut shipped_paths: Vec<(busty_store::DefId, String)> = Vec::new();
+    for (impl_def, trait_def, self_ty, _, _) in &spelled_traits {
+        for method in res.methods.with_head(*self_ty) {
+            if method.impl_def != *impl_def || method.trait_def != Some(*trait_def) || method.provided.is_some() {
+                continue;
+            }
+            for ty in method.sig.params.iter().chain([&method.sig.ret]) {
+                for def in shipped_defs_in(*ty) {
+                    if !shipped_paths.iter().any(|(id, _)| *id == def) {
+                        let Some(name) = store.get_str(store.defs[def as usize].name) else { continue };
+                        let module = res.module_of(def);
+                        let path = match res.module_name(module).as_str() {
+                            "the crate root" => name.to_owned(),
+                            path => format!("{path}::{name}"),
+                        };
+                        shipped_paths.push((def, path));
+                    }
+                }
+            }
+        }
+    }
+    let name_of = |def: busty_store::DefId| {
+        published_name(def).or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+    };
     for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
@@ -5660,7 +5798,7 @@ fn metadata_image(
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &name_of, store)) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -5668,7 +5806,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &name_of, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 trait_path: trait_path.clone(),
