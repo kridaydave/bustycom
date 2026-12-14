@@ -1913,6 +1913,55 @@ pub mod core {
         }
     }
 
+    /// `core::slice`: the borrowed walk of a slice, as a value a program can
+    /// name, hold in a field and step.
+    ///
+    /// `Iter<'a, T>` is the cursor `str::Chars` already is for text — a view and
+    /// an offset — and its `next` is source rather than a lowering, so a `for`
+    /// loop over one is the same call a hand-written `loop { match it.next() }`
+    /// makes. The item is `&'a T`, which is what rustc's answers: a slice's
+    /// iterator copies nothing. `as_slice` and `len` are the two reads
+    /// `proc-macro2`'s `RcVec::iter` and syn's `Punctuated` make of one after
+    /// stepping it; `next_back` needs an end cursor and is not here yet.
+    ///
+    /// The checker builds this value where a sequence's own `.iter()` is written
+    /// (`iter.rs`'s `slice_iter_value`), so `.iter()` on a place names this type
+    /// instead of materialising a copy of the sequence.
+    pub mod slice {
+        /// `core::slice::Iter`: a slice and the offset the next `&T` sits at.
+        pub struct Iter<'a, T> {
+            data: &'a [T],
+            at: usize,
+        }
+
+        impl<'a, T> Iter<'a, T> {
+            /// The rest of the slice: what `as_str` is to `Chars`.
+            pub fn as_slice(&self) -> &'a [T] {
+                &self.data[self.at..]
+            }
+
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.data.len() - self.at
+            }
+        }
+
+        /// The walk a `for` loop drives: each turn is one `next`, and the item is
+        /// the element where it sits rather than a copy.
+        impl<'a, T> core::iter::Iterator for Iter<'a, T> {
+            type Item = &'a T;
+
+            fn next(&mut self) -> Option<&'a T> {
+                if self.at >= self.data.len() {
+                    return None;
+                }
+                let item = &self.data[self.at];
+                self.at += 1;
+                Some(item)
+            }
+        }
+    }
+
     // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
     // `IntoIterator` has an item and an iterator type; this build declares both so a
     // bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding

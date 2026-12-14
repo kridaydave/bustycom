@@ -314,6 +314,16 @@ impl<'a> Checker<'a> {
                 return Err(());
             }
         }
+        // `s.iter()` on a sequence in a place answers the shipped
+        // `core::slice::Iter` rather than a materialised copy of the sequence:
+        // the two are different types, and a caller that names the one rustc's
+        // `.iter()` has (`fn iter(&self) -> slice::Iter<T>`, which syn's
+        // `Punctuated` and proc-macro2's `RcVec` both write) demands it.
+        if name == "iter" {
+            if let Some(value) = self.slice_iter_value(receiver.clone(), span)? {
+                return Ok(Some(value));
+            }
+        }
         let mut prelude = Vec::new();
         let chain = match name {
             "iter" | "into_iter" => match self.sequence_source(&mut prelude, receiver, name == "into_iter", span)? {
@@ -342,6 +352,63 @@ impl<'a> Checker<'a> {
             _ => return Ok(None),
         };
         self.apply_iter(name, chain, args, span, expected).map(Some)
+    }
+
+    /// `s.iter()` where `s` is a sequence in a place: the shipped
+    /// `core::slice::Iter`, built as the two-field value it is — the sequence's
+    /// view and the offset nought.
+    ///
+    /// A slice receiver is already the view. An array or a vector is viewed
+    /// through the place that holds it, which is why a receiver with no place of
+    /// its own is left to the materialising path below: the iterator borrows, so
+    /// it would borrow a temporary that dies with the call.
+    fn slice_iter_value(&mut self, receiver: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.slice_iter else { return Ok(None) };
+        let place_of = |value: &TExpr| -> Option<TPlace> {
+            match &value.kind {
+                TExprKind::Local(local) => Some(place(*local)),
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            }
+        };
+        let sequence = self.representative(receiver.ty);
+        let (elem, view) = match sequence {
+            Ty::Slice { elem, .. } => (elem, receiver),
+            Ty::Array { elem, len } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                };
+                (elem, view)
+            }
+            Ty::Vec { elem } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                };
+                (elem, view)
+            }
+            _ => return Ok(None),
+        };
+        let elem_ty = elem.ty(self.store);
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `.iter()` over `{}` (the iterator's instantiation does not settle)", self.shown(sequence)),
+            );
+            return Err(());
+        };
+        let at = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![view, at] },
+        }))
     }
 
     /// Whether this expression is a chain rooted at a name whose type is a sequence.

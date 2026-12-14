@@ -821,6 +821,10 @@ pub struct Builtins {
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
     pub bytes: Option<DefId>,
+    /// `core::slice::Iter`: the borrowed walk of a slice, built by the checker
+    /// where a sequence's `.iter()` is written (`typeck`'s `slice_iter_value`)
+    /// so `.iter()` names this type rather than a materialised copy.
+    pub slice_iter: Option<DefId>,
     /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
     /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
     /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
@@ -5531,6 +5535,13 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
 pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
         Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+        // `Option<&'a T>`: the pointee is a parameter, so a template keeps it in
+        // the element slot exactly as `Option<__ptr<T>>` does above, and
+        // instantiation substitutes the argument (`subst`'s `OptRef` arm). It is
+        // what a borrowing iterator answers — `slice::Iter::next`, and syn's
+        // `Punctuated` over it — and the shape `Option<&T>` already is for a
+        // concrete `T`, so the payload rule is the same one, one argument late.
+        Ty::ParamRef { index, mutable } => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
         Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
         // `Option<__ptr<T>>`: the payload is an address, which is the one-word
         // shape `Ty::OptRef` is. The pointee's own type is what the reference
@@ -5558,6 +5569,13 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
             Ty::Option { .. } => None,
             other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
         },
+        // `Option<T>` in a template, where `T` is the enclosing item's own
+        // parameter: the tag-and-payload keeps the parameter in the element slot
+        // and instantiation substitutes the argument, exactly as the reference
+        // arm above does. It is what an iterator's `next` answers to a borrowed
+        // or owned item — `alloc::vec::IntoIter<T>::next -> Option<T>` — and no
+        // backend ever sees one: monomorphisation replaces it before MIR.
+        Ty::Param(index) => Some(Ty::Option { elem: ElemTy::Param(index) }),
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),
@@ -10547,6 +10565,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
     let bytes = lookup(res, &["core", "str", "Bytes"]);
+    let slice_iter = lookup(res, &["core", "slice", "Iter"]);
     let char_case = lookup(res, &["core", "fmt", "CaseMap"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
     let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
@@ -10573,6 +10592,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
     res.builtins.bytes = bytes;
+    res.builtins.slice_iter = slice_iter;
     res.builtins.char_case = char_case;
     res.builtins.char_is_lower = char_is_lower;
     res.builtins.char_is_upper = char_is_upper;
