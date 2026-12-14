@@ -4037,6 +4037,17 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// What the splice would cost this crate, taken out of the compile.
+    ///
+    /// `BUSTY_ABLATE_PRELUDE=1` splices neither synthesised source, so a crate
+    /// compiled twice in one interleaved session — once with this set and once
+    /// without — prices the prelude's own per-compile wall and pages as a paired
+    /// delta instead of an attribution model. A crate that names what the prelude
+    /// holds then refuses where it named it, which is the measurement's bound rather
+    /// than a defect: `hello` refuses at its formatting macro. Nothing in a build
+    /// sets it; it is the instrument `scripts/` reads, beside `BUSTY_PHASE_STAMPS`
+    /// and `BUSTY_STOP_AFTER`.
+    pub ablate_prelude: bool,
     /// The files the crate is made of — its root and every file a `mod name;`
     /// named — in the order they were read. A synthesised source is not one of
     /// them: this is the text `names_the_prelude` reads to decide whether the
@@ -4257,6 +4268,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -4589,7 +4601,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
-    if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
+    if !s.ablate_prelude && (inv.test || (!parsed.items.is_empty() && names_the_prelude(s))) {
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
@@ -4628,7 +4640,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
+            let t_floor = std::time::Instant::now();
             let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
+            if std::env::var_os("BUSTY_PRELUDE_REPORT").is_some() {
+                eprintln!(
+                    "busty-prelude: floor {} bytes {} lines parse {:?}",
+                    floor.len(),
+                    floor.lines().count(),
+                    t_floor.elapsed()
+                );
+            }
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -11380,5 +11401,28 @@ mod tests {
         assert!(cache.get(2).is_some(), "the body just parsed was dropped");
         assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
         assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
+    }
+    /// The prelude's own per-compile cost is measurable as a paired delta, and the
+    /// ablation is the instrument that takes it: with it on, a crate that names
+    /// nothing the prelude holds still splices neither synthesised source and carries
+    /// no prelude rows, while a crate that names the formatting floor refuses where
+    /// it named it. Both halves are what a measurement needs — the bound, and the
+    /// refusal that says a `println!` cannot be priced this way.
+    #[test]
+    fn the_ablation_splices_nothing_and_a_crate_that_names_the_prelude_refuses() {
+        let plain = write_crate("fn main() { let mut x = 1u64; x = x.wrapping_add(2u64); if x == 0u64 { x = 1u64; } }\n");
+        let inv = inv_for(&plain, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{}", first_error(&s).message);
+        assert!(s.prelude_file.is_none() && s.core_file.is_none(), "an ablated run spliced a synthesised source");
+        assert!(s.store.prelude.is_none(), "an ablated run recorded a prelude table");
+
+        let hello = write_crate("fn main() { println!(\"hello, rustc\"); }\n");
+        let inv = inv_for(&hello, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "a `println!` compiled with no formatting floor");
+        assert!(first_error(&s).message.contains("core::fmt"), "got: {}", first_error(&s).message);
     }
 }

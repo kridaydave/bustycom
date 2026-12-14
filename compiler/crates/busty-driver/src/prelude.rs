@@ -4812,9 +4812,19 @@ pub fn splice(
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
     };
+    let report = std::env::var_os("BUSTY_PRELUDE_REPORT").is_some();
+    let t_splice = std::time::Instant::now();
     let Some(held) = sources.get_mut(file) else { return None };
     splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
+    if report {
+        eprintln!(
+            "busty-prelude: surface {} bytes {} lines parse {:?}",
+            text.len(),
+            text.lines().count(),
+            t_splice.elapsed()
+        );
+    }
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
         None => return None,
