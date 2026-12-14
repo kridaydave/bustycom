@@ -44,7 +44,7 @@ use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPla
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 9] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied"];
+const ADAPTERS: [&str; 10] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse"];
 /// The calls that end a sequence with a value.
 const CONSUMERS: [&str; 11] = [
     "collect", "count", "sum", "for_each", "last", "next", "find", "fold", "any", "all", "position",
@@ -95,11 +95,20 @@ enum Step {
     /// value, so the copy rustc spells is the read the chain already does.
     Copied,
     Rev,
+    /// `fuse`: no instruction, and no item of its own. A chain here is a sequence
+    /// walked once, so it already answers nothing after the end; the step exists to
+    /// give the value the name rustc gives it — a `for`, `.next()` and a consumer
+    /// walk it exactly like the iterator it was written on.
+    Fuse,
 }
 
 /// A source and the steps written over it.
 struct Chain {
     source: Source,
+    /// The item the source hands the first step: the sequence's own element, or —
+    /// for a borrowed sequence whose element owns a buffer — the address of the
+    /// slot it holds (`ElemTy::Ref`), which is rustc's `&T`.
+    item: ElemTy,
     steps: Vec<Step>,
     /// The statements the source needs before its loop: the binding of a temporary
     /// an array or vector value had to be read out of. They travel with the chain
@@ -113,19 +122,19 @@ struct Chain {
 
 impl Chain {
     fn elem(&self) -> ElemTy {
-        self.elems().last().copied().unwrap_or_else(|| self.source.elem())
+        self.elems().last().copied().unwrap_or(self.item)
     }
 
     /// The item types the chain passes through: one before the first step and one
     /// after each, which is what its loops and the vectors between them are typed by.
     fn elems(&self) -> Vec<ElemTy> {
-        let mut elems = vec![self.source.elem()];
+        let mut elems = vec![self.item];
         for step in &self.steps {
             let next = match step {
                 Step::Map { to, .. } => *to,
                 Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
                 Step::Zip { tuple, .. } => ElemTy::Tuple(*tuple),
-                _ => *elems.last().unwrap_or(&self.source.elem()),
+                _ => *elems.last().unwrap_or(&self.item),
             };
             elems.push(next);
         }
@@ -162,7 +171,10 @@ enum Ask {
 /// One step after the block's declarations are laid down: each closure and each
 /// bound is read from the local that holds it, so neither is evaluated per item.
 enum Prepared {
-    Map { f: LocalId, f_ty: Ty, to: ElemTy },
+    /// `by_ref` is the reference a closure answered when this build copies the
+    /// pointee through it into the element (`|p| &p.x`); a step that keeps the
+    /// reference itself answers `None` and needs no dereference.
+    Map { f: LocalId, f_ty: Ty, to: ElemTy, by_ref: Option<Ty> },
     Filter { f: LocalId, f_ty: Ty },
     Take { n: LocalId, count: LocalId },
     Skip { n: LocalId, count: LocalId },
@@ -175,6 +187,8 @@ enum Prepared {
     /// `cloned`/`copied`: the item is already the value, so the step is empty.
     Copied,
     Rev,
+    /// `fuse`: the item is the item before it, so the step is empty.
+    Fuse,
 }
 
 /// The consumer, once its result has a local.
@@ -261,6 +275,7 @@ impl<'a> Checker<'a> {
         let end = self.coerce(span, start.ty, end)?;
         let chain = Chain {
             source: Source::Range { start, end, inclusive: *inclusive, elem },
+            item: elem,
             steps: Vec::new(),
             prelude: Vec::new(),
             bound: None,
@@ -317,7 +332,10 @@ impl<'a> Checker<'a> {
         let mut prelude = Vec::new();
         let chain = match name {
             "iter" | "into_iter" => match self.sequence_source(&mut prelude, receiver, name == "into_iter", span)? {
-                Some(source) => Chain { source, steps: Vec::new(), prelude, bound: None },
+                Some(source) => {
+                    let item = self.item_of(&source, span)?;
+                    Chain { source, item, steps: Vec::new(), prelude, bound: None }
+                }
                 // Not a sequence: the ordinary method lookup reports whatever it is.
                 None => return Ok(None),
             },
@@ -335,7 +353,8 @@ impl<'a> Checker<'a> {
                         TExprKind::Read { place } => Some(place.clone()),
                         _ => None,
                     };
-                    Chain { source, steps: Vec::new(), prelude, bound }
+                    let item = self.item_of(&source, span)?;
+                    Chain { source, item, steps: Vec::new(), prelude, bound }
                 }
                 _ => return Ok(None),
             },
@@ -387,12 +406,9 @@ match name.as_str() {
             "iter" | "into_iter" => {
                 self.iter_source_args(name, args, *span)?;
                 let source = self.check_sequence(prelude, receiver, name == "into_iter", *span)?;
-                Ok(source.map(|source| Chain {
-                    source,
-                    steps: Vec::new(),
-                    prelude: Vec::new(),
-                    bound: None,
-                }))
+                let Some(source) = source else { return Ok(None) };
+                let item = self.item_of(&source, *span)?;
+                Ok(Some(Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }))
             }
             // A consumer ends a chain: `v.iter().count().map(..)` has an `usize`
             // where an iterator would have to be, so the call above it is checked
@@ -510,6 +526,37 @@ match name.as_str() {
         }
     }
 
+    /// The item a source hands a chain.
+    ///
+    /// A borrowed sequence whose element owns a buffer hands `&T` — rustc's own
+    /// answer — because a value read out of it would be a second owner of the
+    /// buffer the sequence still names: `v.iter()` over a `Vec<OsString>` cannot
+    /// give a closure an `OsString`. That item is [`ElemTy::Ref`], the address of
+    /// the slot, read in place. Every other element keeps this build's value model
+    /// (see this module's note), so a chain over numbers and plain structs is
+    /// unchanged, and `into_iter()` over a vector owns its buffer and hands the
+    /// value itself.
+    fn item_of(&mut self, source: &Source, span: Span) -> Result<ElemTy, ()> {
+        let elem = source.elem();
+        if !matches!(source, Source::Slice { .. }) || !self.copy_is_a_second_owner(elem.ty(self.store), 0) {
+            return Ok(elem);
+        }
+        match elem {
+            ElemTy::Adt(def) => Ok(ElemTy::Ref { def, mutable: false }),
+            other => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an iterator chain over `{}` elements: the item of a chain is a value here, and reading one out of a borrowed sequence would free a buffer it still owns",
+                        self.shown(other.ty(self.store))
+                    ),
+                );
+                Err(())
+            }
+        }
+    }
+
     /// One adapter, checked against the item type the chain hands it.
     fn push_step(&mut self, chain: &mut Chain, name: &str, args: &[ExprTree], span: Span) -> Result<(), ()> {
         let item = chain.elem().ty(self.store);
@@ -528,6 +575,14 @@ match name.as_str() {
                 return Err(());
             }
             chain.steps.push(Step::Rev);
+            return Ok(());
+        }
+        if name == "fuse" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
+                return Err(());
+            }
+            chain.steps.push(Step::Fuse);
             return Ok(());
         }
         if name == "cloned" || name == "copied" {
@@ -576,6 +631,18 @@ match name.as_str() {
                     Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } => Some(answered),
                     _ => None,
                 };
+                // A reference to a value that owns its buffer is the item itself,
+                // not a value copied through it: `v.iter().map(|s| s.as_os_str())`
+                // answers `&OsStr`, and dereferencing that into an owned `OsStr`
+                // would be a second owner of text the sequence still names. It is
+                // the element `ElemTy::Ref` spells, which is the type a `collect`
+                // into `Vec<&OsStr>` lays down.
+                if let Some(Ty::Ref { def, mutable }) = by_ref {
+                    if self.copy_is_a_second_owner(Ty::Adt(def), 0) {
+                        chain.steps.push(Step::Map { f, to: ElemTy::Ref { def, mutable }, by_ref: None });
+                        return Ok(());
+                    }
+                }
                 let to = match by_ref {
                     Some(Ty::Ref { def, .. }) => ElemTy::Adt(def),
                     Some(Ty::AppRef { app, .. }) => match ElemTy::of(self.store, Ty::App(app)) {
@@ -659,7 +726,10 @@ match name.as_str() {
                 let value = self.check_expr(expr, None)?;
                 let mut own = Vec::new();
                 match self.sequence_source(&mut own, value, false, span)? {
-                    Some(source) => Chain { source, steps: Vec::new(), prelude: own, bound: None },
+                    Some(source) => {
+                        let item = self.item_of(&source, span)?;
+                        Chain { source, item, steps: Vec::new(), prelude: own, bound: None }
+                    }
                     None => {
                         refusal(self.diags, span, "a `zip` of something that is not a sequence");
                         return Err(());
@@ -875,7 +945,9 @@ match name.as_str() {
                 self.iter_no_args(args, span)?;
                 // An iterator bound to a name is advanced, not re-read: rustc's
                 // `next` takes an element *out* of it. One written at an expression
-                // has nothing to advance, so its answer is its first item.
+                // has nothing to advance, so its answer is its first item. A `fuse`
+                // never reaches here with a step of its own: a name bound to a chain
+                // holds the chain's vector, and that vector is read with no steps.
                 if chain.steps.is_empty() {
                     if let Some(bound) = chain.bound.clone() {
                         let elem = chain.elem();
@@ -960,26 +1032,6 @@ match name.as_str() {
     /// One chain lowered: the block that walks it and answers with the consumer's
     /// value.
     fn chain_block(&mut self, mut chain: Chain, ask: Ask, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
-        // The item of a chain is a value, and a value cannot be read out of a
-        // sequence that still owns it: `v.iter()` over a `Vec<String>` would take a
-        // copy of the header, and the loop's release of the item would free a
-        // buffer the vector still names. rustc hands the closure a `&String` and
-        // this build has no borrow as an item, so the chain is refused by name
-        // rather than lowered into a second owner.
-        if let Source::Slice { elem, .. } = &chain.source {
-            let elem = *elem;
-            if self.copy_is_a_second_owner(elem.ty(self.store), 0) {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "an iterator chain over `{}` elements: the item of a chain is a value here, and reading one out of a borrowed sequence would free a buffer it still owns",
-                        self.shown(elem.ty(self.store))
-                    ),
-                );
-                return Err(());
-            }
-        }
         // The type the position asks for is what settles an item nothing else did:
         // `let v: Vec<i64> = xs.iter().map(|x| x * 2).collect();` reads the `Vec<i64>`
         // the way rustc's `collect` does, through the elements.
@@ -1167,10 +1219,10 @@ match name.as_str() {
         let mut prepared = Vec::with_capacity(chain.steps.len());
         for step in &chain.steps {
             prepared.push(match step {
-                Step::Map { f, to, .. } => {
+                Step::Map { f, to, by_ref } => {
                     let local = self.mint(f.ty, true, span);
                     block.push(TStmt::Let { local, init: Some(f.clone()) });
-                    Prepared::Map { f: local, f_ty: f.ty, to: *to }
+                    Prepared::Map { f: local, f_ty: f.ty, to: *to, by_ref: *by_ref }
                 }
                 Step::Filter { f } => {
                     let local = self.mint(f.ty, true, span);
@@ -1201,6 +1253,7 @@ match name.as_str() {
                     Prepared::Zip { vec: local, elem: *elem, index }
                 }
                 Step::Rev => Prepared::Rev,
+                Step::Fuse => Prepared::Fuse,
             });
         }
         prepared
@@ -1272,12 +1325,16 @@ match name.as_str() {
         let mut cur_ty = first.ty(self.store);
         for (step, next) in steps.iter().zip(elems.iter().skip(1)) {
             match step {
-                Prepared::Map { f, f_ty, .. } => {
+                Prepared::Map { f, f_ty, by_ref, .. } => {
                     // A closure answering a reference is copied through it
                     // into the element (see `push_step`): the call keeps the
-                    // reference as its answer and this step dereferences it.
+                    // reference as its answer and this step dereferences it. A
+                    // step whose element *is* the reference — `|s| s.as_os_str()`
+                    // over a `Vec<OsString>` — carries none, and dereferencing
+                    // there would read the pointee as a second owner of text the
+                    // sequence still names.
                     let ret_ty = self.callable_sig(*f_ty).map(|sig| sig.ret).unwrap_or_else(|| next.ty(self.store));
-                    let called = if matches!(self.representative(ret_ty), Ty::Ref { .. } | Ty::PrimRef { .. }) {
+                    let called = if by_ref.is_some() && matches!(self.representative(ret_ty), Ty::Ref { .. } | Ty::PrimRef { .. }) {
                         TExpr { ty: next.ty(self.store), span, kind: TExprKind::Deref(Box::new(call(read(*f, *f_ty, span), read(cur, cur_ty, span), ret_ty, span))) }
                     } else {
                         call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(self.store), span)
@@ -1339,6 +1396,9 @@ match name.as_str() {
                     cur_ty = next.ty(self.store);
                 }
                 Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
+                // A fused chain is the chain: the loop already stops at the end and
+                // never resumes, which is the whole promise `Fuse` makes.
+                Prepared::Fuse => {}
                 Prepared::Copied => {}
                 Prepared::Zip { vec, elem: held, index } => {
                     // Both sides are pulled one item per turn, and the loop stops
@@ -1484,8 +1544,14 @@ match name.as_str() {
         }
         let block = TBlock { stmts: body, tail: None, ty: Ty::Unit, diverges: false };
         let kind = match input {
-            Input::Source(Source::Slice { value, .. }) => {
-                TExprKind::ForSlice { var, slice: Box::new(value.clone()), by_ref: false, body: block }
+            Input::Source(Source::Slice { value, elem }) => {
+                // An element that owns a buffer is handed on as its address, the
+                // same shape `for x in &v` binds: the loop reads the value where
+                // the sequence holds it rather than copying it out. The slice
+                // keeps the sequence's own element, so the stride a `getelementptr`
+                // walks is unchanged.
+                let by_ref = matches!(elem, ElemTy::Adt(_)) && matches!(first, ElemTy::Ref { .. });
+                TExprKind::ForSlice { var, slice: Box::new(value.clone()), by_ref, body: block }
             }
             Input::Source(Source::Vec { value, .. }) => {
                 TExprKind::ForVec { var, vec: Box::new(value.clone()), body: block }
