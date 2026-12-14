@@ -974,6 +974,26 @@ match name.as_str() {
                 // `fold<B>` takes `B` from it, so a closure whose second answer is
                 // something else is E0308 rather than a second guess.
                 let init = self.check_expr(&args[0], None)?;
+                // `fold` is the one consumer that hands the closure *two* values, and
+                // the item's borrow does not survive that call: the accumulator and a
+                // pointer are marshalled together and the closure reads a zero. Other
+                // consumers take the item as written (`for_each`, `any`, `all`, `find`,
+                // `position`, `map`, `filter`); until `fold` does too, a reference
+                // there is refused by name rather than answered with a wrong number.
+                let item_by_ref = matches!(args[1].kind, ExprKind::Closure(_))
+                    && self.callable_sig_of_closure_arg(&args[1]).is_some_and(|sig| {
+                        sig.params.get(1).is_some_and(|param| {
+                            matches!(self.representative(*param), Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::RefTo { .. })
+                        })
+                    });
+                if item_by_ref {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `fold` whose closure takes its item by reference (this build passes `fold`'s item by value: the accumulator and the item are marshalled together and a pointer does not survive that call, so `fold(|acc, n| acc + n)` is the spelling here and the reference form is refused rather than answered wrongly)",
+                    );
+                    return Err(());
+                }
                 let want = FnSig { unsafety: false, params: vec![init.ty, elem], ret: init.ty };
                 let (f, _) = self.iter_closure(&args[1], &want, span)?;
                 self.chain_block(chain, Ask::Fold { init, f }, span, expected)
@@ -1269,6 +1289,25 @@ match name.as_str() {
     /// was never an address — a one-word read of two bytes, which crashes or, when
     /// it happens to survive, answers wrongly. The closure's own parameter decides
     /// how the item is passed, and this is the one place that answers it.
+    /// The signature a closure literal written at `expr` would have, read from its
+    /// written parameter types only: `fold` asks this before it checks the closure,
+    /// because a shape it cannot answer is refused rather than checked.
+    fn callable_sig_of_closure_arg(&mut self, expr: &ExprTree) -> Option<FnSig> {
+        let ExprKind::Closure(payload) = &expr.kind else { return None };
+        let mut params = Vec::with_capacity(payload.params.len());
+        for param in &payload.params {
+            // A parameter written without a type (`|acc, n: &u16|`) is not a
+            // refusal: `Unit` here means "nothing written", which no reference
+            // pattern matches.
+            let ty = match &param.ty {
+                Some(ty) => self.ty_of(ty, param.span)?,
+                None => Ty::Unit,
+            };
+            params.push(ty);
+        }
+        Some(FnSig { unsafety: false, params, ret: Ty::Unit })
+    }
+
     fn closure_item(&self, f_ty: Ty, cur: LocalId, cur_ty: Ty, span: Span) -> TExpr {
         let declared = self.callable_sig(f_ty).and_then(|sig| sig.params.first().copied());
         let wanted = declared.map(|ty| self.representative(ty));
@@ -1522,8 +1561,7 @@ match name.as_str() {
             // the accumulator and the item in that order.
             Terminal::Fold { acc, f, f_ty } => {
                 let acc_ty = self.locals[*acc as usize].ty;
-                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
-                let stepped = call2(read(*f, *f_ty, span), read(*acc, acc_ty, span), arg, acc_ty, span);
+                let stepped = call2(read(*f, *f_ty, span), read(*acc, acc_ty, span), value, acc_ty, span);
                 body.push(assign(*acc, stepped, span));
             }
             // `any`/`all`: the answer is only ever turned over, and the loop stops
@@ -1546,7 +1584,8 @@ match name.as_str() {
             Terminal::All { r, f, f_ty } => {
                 // Written as `if hit { } else { r = false; break }` so the build's
                 // negation of a closure's `bool` is never a second construct.
-                let hit = call(read(*f, *f_ty, span), value, Ty::Bool, span);
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                let hit = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
                 body.push(if_stmt(
                     hit,
                     TBlock {
@@ -1563,7 +1602,8 @@ match name.as_str() {
             // matched answers with the number of items before it — and a `filter`
             // above it counts only what it let through.
             Terminal::Position { r, f, f_ty, count } => {
-                let hit = call(read(*f, *f_ty, span), value, Ty::Bool, span);
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                let hit = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
                 let at = some(read(*count, usize_ty(), span), ElemTy::Int(IntTy::Usize), span);
                 body.push(if_stmt(
                     hit,
