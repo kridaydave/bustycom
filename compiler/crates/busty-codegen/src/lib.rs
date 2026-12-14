@@ -2013,6 +2013,15 @@ impl LlvmBackend {
         if !declares.is_empty() {
             ir.push('\n');
         }
+        // A body that starts a thread calls back through the closure's own shim,
+        // whose signature only the instantiation at the call site knows: the
+        // trampoline `pthread_create` starts is written beside the function that
+        // spawns, and its name carries this instantiation's.
+        let trampolines = thread_trampolines(item)?;
+        if !trampolines.is_empty() {
+            ir.push_str(&trampolines);
+            ir.push('\n');
+        }
 
         // The aggregate glues this module emits: seeded with every type the
         // module names and grown by the tuples and arrays the body and the glues
@@ -3827,6 +3836,10 @@ impl LlvmBackend {
                                 | Intrinsic::RawAlloc
                                 | Intrinsic::RawDealloc
                                 | Intrinsic::CurrentDir
+                                | Intrinsic::ThreadStart
+                                | Intrinsic::ThreadJoin
+                                | Intrinsic::ThreadSleep
+                                | Intrinsic::AvailableParallelism
                                 | Intrinsic::RawAllocError),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
@@ -10586,6 +10599,77 @@ fn wrap_option(
 /// The declaration one libc function is called through. The signatures are the
 /// platform's own on x86_64 Linux, which is the only target this backend emits
 /// for; a call passes exactly these.
+/// The C entry points one body's `thread::spawn` calls start their threads on.
+///
+/// The body of a spawned closure is its shim: a function whose first parameter is
+/// the environment and whose answer is the closure's own return type, and two
+/// things only the instantiation that spawns knows. So a trampoline is written per
+/// *closure*, once per spawning function, and its name carries the closure's row
+/// as well as the function's — two spawns in one body are two trampolines, and a
+/// body that spawns nothing emits none. One block carries the answer's slot, the
+/// shim's address and the environment's, in that order; the trampoline loads them,
+/// calls the shim and stores what it answered where `JoinHandle::join` reads it.
+///
+/// `pthread_create`'s start routine answers a `void *`, so it answers null.
+fn thread_trampolines(item: &CodegenItem<'_>) -> Result<String, String> {
+    let mut started: Vec<Ty> = Vec::new();
+    for block in &item.mir.blocks {
+        for statement in &block.statements {
+            let Statement::Assign(_, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::ThreadStart), args }) =
+                statement
+            else {
+                continue;
+            };
+            if let Some(argument) = args.first() {
+                let ty = operand_ty(item, argument).unwrap_or(Ty::Unit);
+                if !started.contains(&ty) {
+                    started.push(ty);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for ty in started {
+        let Ty::Closure(id) = ty else {
+            return Err(format!(
+                "`thread::spawn` of a `{}`, which is not a closure this build can start",
+                ty.name()
+            ));
+        };
+        let Some(row) = item.closures.get(id as usize) else {
+            return Err(format!("a spawned closure of row {id}, which is not declared"));
+        };
+        let ret = item.llvm(row.sig.ret);
+        let mut body = String::new();
+        body.push_str("  %slot = load ptr, ptr %job\n");
+        body.push_str("  %shim_at = getelementptr i8, ptr %job, i64 8\n");
+        body.push_str("  %shim = load ptr, ptr %shim_at\n");
+        let arguments = match row.captures.is_empty() {
+            true => String::new(),
+            false => {
+                body.push_str("  %env_at = getelementptr i8, ptr %job, i64 16\n");
+                body.push_str("  %env = load ptr, ptr %env_at\n");
+                "ptr noundef %env".to_owned()
+            }
+        };
+        if ret == "void" {
+            body.push_str(&format!("  call void %shim({arguments})\n"));
+        } else {
+            body.push_str(&format!("  %answered = call {ret} %shim({arguments})\n"));
+            body.push_str(&format!("  store {ret} %answered, ptr %slot\n"));
+        }
+        body.push_str("  ret ptr null\n");
+        out.push_str(&format!("define ptr @{}(ptr %job) {{\nentry:\n{body}}}\n", thread_symbol(item, id)));
+    }
+    Ok(out)
+}
+
+/// The name one spawned closure's trampoline is written under: this function's
+/// symbol and the closure's row, which together are one instantiation.
+pub(crate) fn thread_symbol(item: &CodegenItem<'_>, closure: u32) -> String {
+    format!("{}$thread{closure}", item.symbol)
+}
+
 fn libc_declaration(name: &str) -> &'static str {
     match name {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
@@ -10617,6 +10701,13 @@ fn libc_declaration(name: &str) -> &'static str {
         "unsetenv" => "declare i32 @unsetenv(ptr noundef)\n",
         "_exit" => "declare void @_exit(i32 noundef)\n",
         "__errno_location" => "declare ptr @__errno_location()\n",
+        // `pthread_t` is a pointer-sized handle on the Linux targets this build
+        // runs on, and every one of these is a C function taking and returning it
+        // at that width.
+        "pthread_create" => "declare i32 @pthread_create(ptr noundef, ptr noundef, ptr noundef, ptr noundef)\n",
+        "pthread_join" => "declare i32 @pthread_join(i64 noundef, ptr noundef)\n",
+        "nanosleep" => "declare i32 @nanosleep(ptr noundef, ptr noundef)\n",
+        "sysconf" => "declare i64 @sysconf(i32 noundef)\n",
         _ => "",
     }
 }
