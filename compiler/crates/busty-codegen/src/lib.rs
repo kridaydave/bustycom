@@ -2664,8 +2664,11 @@ impl LlvmBackend {
                     // is why the copy is guarded rather than sized zero.
                     Rvalue::BoxSliceFrom(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        // `Box<str>` is the same pair over bytes: one element is
+                        // one byte, so the copy is the text's own length.
                         let elem = match dest_ty {
                             Ty::BoxSlice { elem } => elem,
+                            Ty::BoxStr => ElemTy::Int(IntTy::U8),
                             other => return Err(format!("a `Box` of a slice into a `{}`", other.name())),
                         };
                         let data = temps.next();
@@ -9425,6 +9428,18 @@ fn place_address(
                     ty = Ty::Slice { elem, mutable: false };
                     continue;
                 }
+                // A boxed string is the same retype over text: its two words are
+                // the `str` view's, so the deref moves no byte and every reader
+                // below reads the block as the text it owns.
+                if ty == Ty::BoxStr {
+                    ty = Ty::Str;
+                    continue;
+                }
+                // The star on a text view is the same retype: this build's `&str`
+                // is the two words themselves, so the dereference keeps them.
+                if ty == Ty::Str {
+                    continue;
+                }
                 // A box: the local holds the allocation's address, and the value
                 // lives there.
                 if let Ty::Box(id) = ty {
@@ -9488,6 +9503,29 @@ fn place_address(
                     ir.push('\n');
                     pointer = irwrite::ssa(&temp);
                     ty = elements.get(*index as usize).copied().unwrap_or(Ty::Unit);
+                    continue;
+                }
+                // An `Option` is a tag beside its payload — `{ i1, T }` for a
+                // value, `{ i1, ptr }` for a borrowed one — so member one is the
+                // payload and member zero the tag. A pattern binding a payload by
+                // reference takes this field's address, which is the one place a
+                // borrowed option's payload can be borrowed from.
+                if let Ty::Option { elem } = ty {
+                    let temp = temps.next();
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = getelementptr inbounds ");
+                    irwrite::ty(ir, item, ty);
+                    ir.push_str(", ptr ");
+                    ir.push_str(&pointer);
+                    ir.push_str(", i32 0, i32 ");
+                    irwrite::dec(ir, *index as u64);
+                    ir.push('\n');
+                    pointer = irwrite::ssa(&temp);
+                    ty = match *index {
+                        0 => Ty::Bool,
+                        _ => elem_ty(item, elem),
+                    };
                     continue;
                 }
                 let Ty::Adt(def) = ty else {
