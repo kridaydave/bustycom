@@ -890,6 +890,9 @@ pub struct Prelude {
     pub exit_status: DefId,
     /// `std::process::Stdio`: where a child's stream goes.
     pub stdio: DefId,
+    /// `std::thread::spawn`: the one call whose argument's captures are checked
+    /// for `Send`, since a thread is where a shared `Rc` would race.
+    pub thread_spawn: DefId,
     /// `std::ffi::{OsString, OsStr}` and `std::path::{Path, PathBuf}`: the four
     /// text-carrying types a build script's arguments are written in.
     pub os_string: DefId,
