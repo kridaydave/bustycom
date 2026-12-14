@@ -94,13 +94,16 @@ fn main() {
 }
 
 /// A generic `Option` in the return position of a trait method stops the
-/// declaration at that method, after one method has already been read.
+/// declaration at that method, after one method has already been read. The
+/// payload is a reference to the method's parameter rather than the parameter
+/// itself: `Option<T>` became a shape this build lays out, and `Option<&T>` is
+/// the payload beside it that still has no element row.
 #[test]
 fn an_unread_method_stops_the_declaration_at_that_method() {
     let stderr = refuse(
         r#"
 trait Seq {
-    fn next<T>(&mut self) -> Option<T>;
+    fn next<T>(&mut self) -> Option<&T>;
     fn len(&self) -> u64;
 }
 
@@ -109,7 +112,7 @@ struct S {
 }
 
 impl Seq for S {
-    fn next<T>(&mut self) -> Option<T> {
+    fn next<T>(&mut self) -> Option<&T> {
         None
     }
     fn len(&self) -> u64 {
@@ -122,7 +125,7 @@ fn main() {
     println!("{}", s.len());
 }
 "#,
-        "option-parameter",
+        "option-ref-parameter",
     );
     assert_eq!(
         codes(&stderr),

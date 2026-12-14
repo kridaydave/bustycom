@@ -5525,9 +5525,15 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
 /// The `Option` a written payload type names: the tag-and-payload shape
 /// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
 /// payload is an address — `&T`, and the `__ptr<T>` the prelude spells an
-/// address with. `None` when the payload is a shape an option cannot hold: a
-/// bare type parameter stands here for an argument only an instantiation knows,
-/// and no option this build lays out carries one.
+/// address with. `None` when the payload is a shape an option cannot hold.
+///
+/// A bare type parameter is a payload an option *does* hold, in a template:
+/// `fn give<T>(x: T) -> Option<T>` is serde's generated `Some(value)` shape, and
+/// [`ElemTy::Param`] is the element that stands for the argument. The slot is as
+/// wide as the argument at the call — [`busty_store::size_of`] sizes it from the
+/// element, so a template reads one word and an instantiation reads its own
+/// width — and [`Resolution::subst_ty`] replaces the element before any body
+/// reaches MIR, which is the same rule `Vec<T>` already follows.
 pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
         Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
@@ -5558,10 +5564,7 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
             Ty::Option { .. } => None,
             other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
         },
-        other => match ElemTy::of(store, other) {
-            Some(ElemTy::Param(_)) | None => None,
-            Some(elem) => Some(Ty::Option { elem }),
-        },
+        other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
     }
 }
 

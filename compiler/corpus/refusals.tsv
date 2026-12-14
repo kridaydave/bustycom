@@ -240,7 +240,6 @@ static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed
 path_file_name_temporary.rs	BUSTY002	a temporary path
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
-option_type_parameter.rs	BUSTY002	an `Option` of `{type parameter}`
 range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
 negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
