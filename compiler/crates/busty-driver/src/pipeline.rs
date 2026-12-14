@@ -1129,14 +1129,26 @@ pub mod core {
         ///
         /// rustc's trait also has a provided `write_fmt`; this build's `write!`
         /// lowers straight to `Formatter`'s own leaves rather than through this
-        /// trait, so only the two required methods are declared here. A crate that
-        /// implements `Write` for its own type gets method dispatch on that type;
-        /// `write!(my_writer, …)` is still the `&mut Formatter` form the macro
-        /// checks, and `compiler/corpus/README.md` names that divergence.
+        /// trait, so a `write!(my_writer, …)` over a crate's own sink is the
+        /// `&mut Formatter` form the macro checks and is refused
+        /// (`compiler/corpus/README.md` names that divergence). A sink's own
+        /// methods are dispatch on that type, and `write_fmt` is the one method
+        /// rustc provides: an `Arguments` here already holds its formatted text,
+        /// so the body appends it as one string.
+        ///
+        /// The body is only reached through a *method* call. A fully-qualified
+        /// `Write::write_fmt(&mut w, args)` — serde_core's spelling in a trait
+        /// default body — type-checks and then fails to link, because a provided
+        /// body reached that way is never instantiated; that is the trait lane's
+        /// (BUST-313), not this one's.
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
             fn write_char(&mut self, c: char) -> Result;
+
+            fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
+                self.write_str(args.text.as_str())
+            }
         }
 
         /// `impl Write for String`: rustc's sink for text built up in memory, and
