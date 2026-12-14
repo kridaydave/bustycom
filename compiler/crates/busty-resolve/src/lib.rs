@@ -2954,6 +2954,9 @@ impl Resolution {
             return ty;
         }
         match ty {
+            // `Box<str>` names no parameter of its own: both of its words are fixed
+            // by the length of the text, so substitution has nothing to rewrite.
+            Ty::BoxStr => ty,
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             // A const parameter's value, and an array whose length is one, fold the
             // same way they do in `subst_ty`: a literal builds its field types from
@@ -10536,6 +10539,9 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         | Ty::RefTo { mutable: true, .. } => FieldCopy::NotCopy,
         Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } | Ty::RefTo { .. } => FieldCopy::Copy,
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
+        // An owning block is never `Copy`, and `Box<str>` owns one exactly as
+        // `Box<[T]>` does.
+        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -13367,6 +13373,13 @@ fn ty_of(
                     );
                     return None;
                 }
+            }
+            // `Box<str>`: rustc's boxed string, the block's address beside its
+            // length in bytes. `str` is unsized and never a value of its own, so it
+            // is read here rather than through `ty_of`, which refuses a bare `str`
+            // wherever a value would have to sit — a `Box` is the one place it may.
+            if matches!(args[0], TySrc::Str) {
+                return Some(Ty::BoxStr);
             }
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
