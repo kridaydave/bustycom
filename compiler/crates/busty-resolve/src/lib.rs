@@ -6916,6 +6916,144 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
             }
         }
+        // A carried trait impl's methods: `impl ToKebabCase for str` in a
+        // dependency is the body `"FooBar".to_kebab_case()` runs, and the image
+        // carries no impls at all. Each row is bound as a method of the trait the
+        // image already published, so the ordinary method lookup finds it — and
+        // the trait-in-scope rule still applies, because the row's `trait_def` is
+        // the dependency's trait and the caller has to import it, as rustc asks.
+        for method in &krate.trait_methods {
+            let self_ty = match method.self_ty.as_str() {
+                "str" => Ty::StrPointee,
+                "String" => Ty::String,
+                "bool" => Ty::Bool,
+                "char" => Ty::Char,
+                token => match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
+                    Some(ty) => ty,
+                    None => match adts.get(token).copied() {
+                        Some(def) => Ty::Adt(def),
+                        None => {
+                            diags.error(
+                                Code::UNSUPPORTED,
+                                Span::DUMMY,
+                                format!(
+                                    "the metadata of `{}` gives a method to `{}`, which its own records do not carry",
+                                    krate.name, method.self_ty
+                                ),
+                            );
+                            continue;
+                        }
+                    },
+                },
+            };
+            let Some((trait_module_path, trait_name)) = split_item_path(&method.trait_path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` names an implemented trait path with no trait: `{}`",
+                        krate.name, method.trait_path
+                    ),
+                );
+                continue;
+            };
+            let trait_module = ensure_extern_modules(store, res, root, &trait_module_path);
+            let trait_def = res.modules.modules[trait_module as usize]
+                .types
+                .iter()
+                .find(|entry| entry.name == store.intern_str(trait_name))
+                .map(|entry| entry.def)
+                .filter(|def| res.trait_of(*def).is_some());
+            let Some(trait_def) = trait_def else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}::{}` a method of the trait `{}`, which its own trait records do not carry",
+                        krate.name, method.self_ty, method.name, method.trait_path
+                    ),
+                );
+                continue;
+            };
+            let mut params = Vec::with_capacity(method.params.len());
+            let mut failed = None;
+            for param in &method.params {
+                match resolve_meta_ty(store, param, &adts, &mut opaques) {
+                    Some(ty) => params.push(ty),
+                    None => {
+                        failed = Some(param.encode());
+                        break;
+                    }
+                }
+            }
+            let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
+            if failed.is_some() || ret.is_none() {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{trait_name}::{}` a signature this build cannot represent: `{}`",
+                        krate.name,
+                        method.name,
+                        failed.unwrap_or_else(|| method.ret.encode())
+                    ),
+                );
+                continue;
+            }
+            let Some(ret) = ret else { continue };
+            let receiver = match method.receiver {
+                busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                busty_meta::MetaReceiver::None => None,
+            };
+            // The receiver is the self type under the kind the record carries: the
+            // writer leaves it out because `&u32` and `&String` are references this
+            // image has no spelling for, and one of the two spellings would be a
+            // guess.
+            let mut params = params;
+            if let Some(kind) = receiver {
+                let receiver_ty = match (self_ty, kind) {
+                    (ty, ReceiverKind::Value) => Some(ty),
+                    (Ty::Adt(def), _) => Some(Ty::Ref { def, mutable: matches!(kind, ReceiverKind::MutRef) }),
+                    (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
+                    (Ty::StrPointee, _) => Some(Ty::StrMut),
+                    (ty, _) => ElemTy::of(store, ty)
+                        .filter(|elem| matches!(elem, ElemTy::Str | ElemTy::String) || elem.ty(store) == ty)
+                        .map(|elem| Ty::PrimRef { elem, mutable: matches!(kind, ReceiverKind::MutRef) }),
+                };
+                let Some(receiver_ty) = receiver_ty else {
+                    diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "the metadata of `{}` gives `{}::{}` a receiver this build cannot spell",
+                            krate.name, method.self_ty, method.name
+                        ),
+                    );
+                    continue;
+                };
+                params.insert(0, receiver_ty);
+            }
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            let sig = FnSig { unsafety: false, params, ret };
+            res.sigs.push(def, sig.clone());
+            res.extern_symbols.push((def, method.symbol.clone()));
+            res.push_method(Method {
+                self_ty,
+                impl_def: def,
+                self_def: def,
+                vis: Vis::Public,
+                at: trait_module,
+                params: None,
+                trait_def: Some(trait_def),
+                name: method.name.clone(),
+                def,
+                receiver,
+                sig,
+                provided: None,
+            });
+        }
         for (def, adt) in opaques.pending {
             res.set_adt(def, adt);
         }

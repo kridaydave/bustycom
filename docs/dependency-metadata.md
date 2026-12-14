@@ -15,17 +15,19 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA5`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA6`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA5
+BUSTYMETA6
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
 method	Point	new	busty_dep_<hash>_61	-		Point
 method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
+trait-method	Named	Point	title	busty_dep_<hash>_63	&self	String
+trait-method	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
 struct	Slot	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
 struct	Point	Point{+x=i64|+y=i64}
@@ -83,9 +85,43 @@ can reach.
 Two shapes stay out of a `method` record and are recorded as `withheld`: a method
 that declares type parameters of its own, or sits in an `impl` that does — the
 image carries no generics — and one whose signature names a type the image cannot
-spell. A method of a **trait** impl is not carried at all: the rule below (a call
-to a dependency's trait method is refused by name) is unchanged by this record,
-which covers inherent items only.
+spell.
+
+A `trait-method` record is the other half: one method of an `impl` of a trait the
+crate publishes, which is what makes `impl ToKebabCase for str` in a dependency
+answerable. Its fields are the trait's public path, the **self type**, the name,
+the symbol, the receiver, the parameters written after the receiver, and the
+return. Two differences from a `method` record are deliberate:
+
+- The self type is a token, not a type: `str`, a primitive's own name, `String`,
+  `bool`, `char`, or a path the image's `struct` records carry. A `MetaTy` never
+  spells the bare unsized `str` an `impl … for str` names.
+- The parameters start *after* the receiver, because the receiver is the self type
+  under a kind the record already carries and `&u32` / `&String` are references the
+  type grammar has no spelling for. A reader rebuilds the receiver and puts it
+  first, where a call lowers it, so one spelling of the self type serves both.
+
+The trait's path is the one the crate publishes it under: a trait written in a
+private module and re-exported (`mod kebab; pub use kebab::ToKebabCase;`) is carried
+under the re-export, because that is the only path a dependent may name. A dependent
+binds each row as a method of the trait it already published, so the ordinary method
+lookup finds it — including the trait-in-scope rule, because the caller still has to
+import the trait, as rustc asks.
+
+What stays out of a `trait-method` record is what stays out of a `method` one, plus
+three shapes of its own: an `impl` or method with type parameters (a blanket
+`impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an associated
+type the floor cannot answer — `fn to_kebab_case(&self) -> Self::Owned` is carried
+because `<str as ToOwned>::Owned` is `String`, and one nothing answers keeps the
+refusal it had — and a **provided** method, the one a trait declares with a body and
+an impl inherits without writing. Only the method rows an impl block writes are
+carried, because a carried row names the symbol of a body this crate emitted; a
+defaulted method's body is the declaration's, and a call to one through a
+dependency's impl still refuses **by name** — `BUSTY002`, naming the trait and the
+crate — rather than answering `E0599` for a method rustc resolves. (An `impl` of a
+**shipped** trait — `Clone`, `Debug` — is carried by the next commit on this line;
+here it has no path this writer spells yet, so a `#[derive]` in a dependency still
+refuses.)
 
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not
@@ -134,10 +170,27 @@ So a path a dependent wrote into a dependency is answered from what the image
 | exports a macro of that name | `BUSTY002`, naming it as a macro |
 | does not export it at all | `E0432`/`E0425`, the codes rustc gives |
 
-One more shape is named rather than mis-answered: **a call to a method of a
-dependency's trait.** The impl the call would run is the dependency's own, and its
-symbol is not in this image, so the call is refused by name — naming the trait and
-the crate — instead of rustc's `E0599`, which would claim no such method exists.
+**A call to a method of a dependency's trait** resolves through the `trait-method`
+records: the impl the call runs is the dependency's own, and its symbol is the one
+the record names, so the call compiles to that body. Two shapes no record covers and
+the call is still refused **by name**, naming the trait and the crate instead of
+rustc's `E0599`, which would claim no such method exists: a **generic** impl (a
+blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`) and a signature naming an
+associated type the floor cannot answer.
+
+One shape is an honest gap, not a refusal: **an `impl` of a shipped trait** —
+`#[derive(Clone)]` in the dependency, or a hand-written `impl Clone for S`. The
+writer has no path to spell `core::clone::Clone`, so no record is carried, and a
+dependent that calls `s.clone()` gets rustc's bare
+
+    error[E0599]: no method named `clone` found for struct `S` in the current scope
+
+with no trait, no crate and no cause, where rustc compiles the program and prints
+its result. That is measured, not assumed (`cargo_plumbing.rs`,
+`a_derived_impl_of_a_shipped_trait_answers_e0599`), it predates the `trait-method`
+record, and the unit that lifts it is the canonical path of a **shipped** def — the
+same path a derived `Debug` needs. Until then the code for those two shapes is
+`E0599` and not `BUSTY002`, and a corpus case that expects otherwise is wrong.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the
