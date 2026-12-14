@@ -1264,11 +1264,55 @@ const char *busty_str_replace(
     return out;
 }
 
-/* `[T] == [T]`: the lengths first, then every element compared by its kind —
- * `0` the element's own bytes (a number, a `bool`, a `char`), `1` text (the
- * pair of words a `&str` is and the head of a `String`), `2` an `f64` and `3`
- * an `f32`. Floats compare with C's `==`, which is IEEE's: a `NaN` is unequal
- * to itself and the two zeroes are equal, exactly as rustc's `PartialEq` is. */
+/* One element's equality, by kind — `0` the element's own bytes (a number, a
+ * `bool`, a `char`), `1` text (the pair of words a `&str` is and the head of a
+ * `String`), `2` an `f64` and `3` an `f32`. Floats compare with C's `==`, which
+ * is IEEE's: a `NaN` is unequal to itself and the two zeroes are equal, exactly
+ * as rustc's `PartialEq` is.
+ *
+ * This is the one rule for "are these two elements the same value": `[T] == [T]`
+ * walks its two buffers with it, and `Vec::dedup` asks it about two neighbours.
+ * A second copy of this comparison in the generated code is how the two would
+ * come to disagree. */
+int busty_elem_eq(const char *ea, const char *eb, size_t stride, size_t kind) {
+    if (kind == 1) {
+        const char *da;
+        const char *db;
+        size_t la;
+        size_t lb;
+        memcpy(&da, ea, sizeof da);
+        memcpy(&db, eb, sizeof db);
+        memcpy(&la, ea + sizeof da, sizeof la);
+        memcpy(&lb, eb + sizeof db, sizeof lb);
+        if (la != lb) {
+            return 0;
+        }
+        if (la != 0 && memcmp(da, db, la) != 0) {
+            return 0;
+        }
+    } else if (kind == 2) {
+        double va;
+        double vb;
+        memcpy(&va, ea, sizeof va);
+        memcpy(&vb, eb, sizeof vb);
+        if (!(va == vb)) {
+            return 0;
+        }
+    } else if (kind == 3) {
+        float va;
+        float vb;
+        memcpy(&va, ea, sizeof va);
+        memcpy(&vb, eb, sizeof vb);
+        if (!(va == vb)) {
+            return 0;
+        }
+    } else if (memcmp(ea, eb, stride) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/* `[T] == [T]`: the lengths first, then every element compared by `busty_elem_eq`. */
 int busty_vec_eq(
     const char *a,
     size_t a_len,
@@ -1281,40 +1325,7 @@ int busty_vec_eq(
         return 0;
     }
     for (size_t i = 0; i < a_len; i++) {
-        const char *ea = a + i * stride;
-        const char *eb = b + i * stride;
-        if (kind == 1) {
-            const char *da;
-            const char *db;
-            size_t la;
-            size_t lb;
-            memcpy(&da, ea, sizeof da);
-            memcpy(&db, eb, sizeof db);
-            memcpy(&la, ea + sizeof da, sizeof la);
-            memcpy(&lb, eb + sizeof db, sizeof lb);
-            if (la != lb) {
-                return 0;
-            }
-            if (la != 0 && memcmp(da, db, la) != 0) {
-                return 0;
-            }
-        } else if (kind == 2) {
-            double va;
-            double vb;
-            memcpy(&va, ea, sizeof va);
-            memcpy(&vb, eb, sizeof vb);
-            if (!(va == vb)) {
-                return 0;
-            }
-        } else if (kind == 3) {
-            float va;
-            float vb;
-            memcpy(&va, ea, sizeof va);
-            memcpy(&vb, eb, sizeof vb);
-            if (!(va == vb)) {
-                return 0;
-            }
-        } else if (memcmp(ea, eb, stride) != 0) {
+        if (!busty_elem_eq(a + i * stride, b + i * stride, stride, kind)) {
             return 0;
         }
     }
