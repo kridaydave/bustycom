@@ -107,7 +107,8 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
         Intrinsic::ArgsOs => &["malloc", "strlen", "llvm.memcpy"],
         Intrinsic::SplitNext | Intrinsic::SplitPredNext => &[],
-        Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp"],
+        // `StrCmp` clamps the `memcmp` to the shorter of the two with `llvm.umin`.
+        Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp", "llvm.umin"],
         Intrinsic::StrParseInt => &[],
         // The child is one `fork` and one `execvp` behind two `pipe`s, and both
         // streams are drained by `poll` before it is reaped.
@@ -201,6 +202,33 @@ const O_RDONLY: i64 = 0;
 const O_CREAT_TRUNC: i64 = 0o1 | 0o100 | 0o1000;
 const CREATE_MODE: i64 = 0o666;
 const DIR_MODE: i64 = 0o777;
+
+/// Whether this operation fills a path or a name buffer through [`c_path`], which
+/// clamps its copy with `llvm.umin`.
+///
+/// One list, consulted where the declarations are gathered, because an emitter that
+/// calls `c_path` and a declaration table that does not know it is a module LLVM
+/// refuses and the native encoder accepts — `use of undefined value
+/// '@llvm.umin.i64'`. Three arms had that hole before this was written down.
+pub fn uses_path_buffer(intrinsic: Intrinsic) -> bool {
+    matches!(
+        intrinsic,
+        Intrinsic::FsMetadata
+            | Intrinsic::FsCreateDirAll
+            | Intrinsic::FsCreateDir
+            | Intrinsic::FsRemoveDir
+            | Intrinsic::FsRemoveFile
+            | Intrinsic::FsWrite
+            | Intrinsic::FsReadDir
+            | Intrinsic::FileOpen
+            | Intrinsic::FileCreate
+            | Intrinsic::EnvVar
+            | Intrinsic::EnvVarOs
+            | Intrinsic::PathExists
+            | Intrinsic::PathIsDir
+            | Intrinsic::PathIsFile
+    )
+}
 
 /// The stack buffer a path is copied into, NUL-terminated: `PATH_MAX` on Linux.
 const PATH_BUF: u64 = 4096;

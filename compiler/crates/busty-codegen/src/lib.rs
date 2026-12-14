@@ -1521,6 +1521,12 @@ impl LlvmBackend {
                                 needed_libc.push(name);
                             }
                         }
+                        // A path or name buffer is clamped with `llvm.umin` by the
+                        // one helper that fills it, so every operation that uses
+                        // that helper declares it — from one list, not per arm.
+                        if os::uses_path_buffer(*intrinsic) && !needed_libc.contains(&"llvm.umin") {
+                            needed_libc.push("llvm.umin");
+                        }
                         if !used_intrinsics.contains(intrinsic) {
                             used_intrinsics.push(*intrinsic);
                         }
@@ -1624,6 +1630,7 @@ impl LlvmBackend {
                     | IntMethod::OverflowingAdd
                     | IntMethod::OverflowingSub
                     | IntMethod::OverflowingMul
+                    | IntMethod::NextPowerOfTwo
                     | IntMethod::CheckedNextPowerOfTwo
                     | IntMethod::CheckedPow
                     | IntMethod::OverflowingPow
@@ -1635,6 +1642,7 @@ impl LlvmBackend {
                             (IntMethod::CheckedAdd, false)
                             | (IntMethod::SaturatingAdd, false)
                             | (IntMethod::OverflowingAdd, false)
+                            | (IntMethod::NextPowerOfTwo, _)
                             | (IntMethod::CheckedNextPowerOfTwo, _) => "uadd",
                             (IntMethod::CheckedSub, true) | (IntMethod::SaturatingSub, true) | (IntMethod::OverflowingSub, true) => "ssub",
                             (IntMethod::CheckedSub, false) | (IntMethod::SaturatingSub, false) | (IntMethod::OverflowingSub, false) => "usub",
@@ -4174,6 +4182,31 @@ impl LlvmBackend {
             ));
         }
         ir.push_str(&glues.text);
+        // A module that names a symbol it never declares is one this build's own
+        // reader lowers and an LLVM parser refuses — `use of undefined value
+        // '@getcwd'` — so the two backends disagree about a program that compiles
+        // here. Saying so in the module's own terms turns a lane round trip into a
+        // build error, and it costs one scan of the text just written.
+        let missing = undeclared_symbols(&ir);
+        if !missing.is_empty() {
+            // The line that names it, so the refusal says where to look as well as
+            // what is missing.
+            let where_named = ir
+                .lines()
+                .find(|line| missing.iter().any(|symbol| line.contains(symbol.as_str())))
+                .map(|line| line.trim().to_owned())
+                .unwrap_or_default();
+            return Err(format!(
+                "{CODEGEN_REFUSAL}the module for `{}` names {} it never declares: {} (at `{}`)",
+                item.symbol,
+                match missing.len() {
+                    1 => "a symbol".to_owned(),
+                    count => format!("{count} symbols"),
+                },
+                missing.iter().take(3).cloned().collect::<Vec<String>>().join(", "),
+                where_named
+            ));
+        }
         Ok(())
     }
 }
@@ -10931,6 +10964,70 @@ pub(crate) fn thread_symbol(item: &CodegenItem<'_>, closure: u32) -> String {
     format!("{}$thread{closure}", item.symbol)
 }
 
+/// Every symbol a module text names and never names as defined or declared.
+///
+/// The two backends read one text and disagree about a call to a symbol nobody
+/// declared: this build's own reader lowers it and an LLVM parser refuses the
+/// module. That divergence is a `BUSTY001` in the `in-process` lane and nowhere
+/// else, so the census is taken here, where a local gate can see it — the same
+/// shape as the panic-helper scan, one line per symbol the module mentions.
+///
+/// A definition (`define`, `declare`, `@x = global …`, `@x = external …`) names a
+/// symbol; every other mention uses one. Quoted bytes are skipped, since a
+/// string constant may hold an `@` that is not a symbol.
+fn undeclared_symbols(module: &str) -> Vec<String> {
+    let mut named: Vec<&str> = Vec::new();
+    let mut used: Vec<&str> = Vec::new();
+    for line in module.lines() {
+        let mut at = line.trim_start();
+        // A definition or declaration starts its line with the keyword or with
+        // the symbol itself; everything else is an instruction that uses names.
+        let defining = at.starts_with("define ") || at.starts_with("declare ") || {
+            at = line;
+            at.starts_with('@') && at.contains(" = ")
+        };
+        for symbol in at_symbols(line) {
+            let into = match defining {
+                true => &mut named,
+                false => &mut used,
+            };
+            if !into.contains(&symbol) {
+                into.push(symbol);
+            }
+        }
+    }
+    used.into_iter().filter(|symbol| !named.contains(symbol)).map(str::to_owned).collect()
+}
+
+/// The `@name` tokens on one line, outside a quoted string.
+fn at_symbols(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut quoted = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => quoted = !quoted,
+            b'@' if !quoted => {
+                let mut end = at + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$' | b'.' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > at + 1 {
+                    out.push(&line[at..end]);
+                }
+                at = end;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    out
+}
+
 fn libc_declaration(name: &str) -> &'static str {
     match name {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
@@ -12570,6 +12667,22 @@ mod tests {
     use super::*;
     use busty_mir::{BasicBlock, Local};
     use busty_store::{FnSig, IntTy};
+
+    /// The undeclared-symbol census: a call to a symbol the module never named is
+    /// what the two backends disagree about, so it is found here rather than in
+    /// the LLVM lane. The red arm is the `@getcwd` case that took a lane round to
+    /// find: the same module with the declaration put back is clean.
+    #[test]
+    fn a_module_that_calls_a_symbol_it_never_declares_is_found() {
+        let red = "declare ptr @malloc(i64 noundef)\ndefine ptr @f() {\nentry:\n  %a = call ptr @getcwd(ptr null, i64 4096)\n  ret ptr %a\n}\n";
+        assert_eq!(undeclared_symbols(red), vec!["@getcwd".to_owned()]);
+        let green = "declare ptr @malloc(i64 noundef)\ndeclare ptr @getcwd(ptr noundef, i64 noundef)\ndefine ptr @f() {\nentry:\n  %a = call ptr @getcwd(ptr null, i64 4096)\n  ret ptr %a\n}\n";
+        assert!(undeclared_symbols(green).is_empty(), "{:?}", undeclared_symbols(green));
+        // A `@` inside a string constant is bytes, not a symbol, and a global's
+        // own definition counts as naming it.
+        let quoted = "@.s = private unnamed_addr constant [3 x i8] c\"a@b\"\n@argc = global i32 0\ndefine i32 @g() {\nentry:\n  %n = load i32, ptr @argc\n  ret i32 %n\n}\n";
+        assert!(undeclared_symbols(quoted).is_empty(), "{:?}", undeclared_symbols(quoted));
+    }
 
     /// A vector of `i64` filled by one `push` and freed at the end of the body:
     /// the three statements a `Vec`'s whole life lowers to.
