@@ -6481,6 +6481,25 @@ self.is_place(base)
                 Some(self.store.intern_box(pointee))
             }
             TySrc::App { name, args } => {
+                // A builtin written as a path (`std::vec::Vec<u8>`,
+                // `alloc::boxed::Box<u8>`) is the same name the `use` spelling
+                // binds: read it as the bare one and let every arm below answer
+                // it, which is the rewrite registration already does for a
+                // signature.
+                if let Some(bare) = busty_resolve::builtin_path_name(name) {
+                    let rewritten = TySrc::App { name: bare.to_owned(), args: args.clone() };
+                    return self.ty_of(&rewritten, span);
+                }
+                // A qualified name applied to arguments — clap_builder's
+                // `std::marker::PhantomData<E>` written in a body — is the path
+                // walk `TySrc::Path` does, with the arguments applied to what the
+                // walk finds. The item-signature parser keeps one reading of one
+                // type, so a signature and a body must not disagree about it.
+                if name.contains("::") {
+                    let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                    let def = self.type_path_of(&segments, span)?;
+                    return self.app_of_def(def, name, args, span);
+                }
                 // `Result<T, E>` is the prelude's enum, brought into a crate's
                 // scope by the same rule that makes `Option` nameable: rustc's
                 // prelude re-exports it. A crate declaring its own `Result` shadows
@@ -6552,53 +6571,17 @@ self.is_place(base)
                     }
                     return None;
                 };
-                if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
-                    let mut concrete = Vec::with_capacity(args.len());
-                    for arg in args {
-                        concrete.push(self.ty_of(arg, span)?);
-                    }
-                    return self.expand_alias(def, &concrete, name, span);
-                }
-                // The name resolved to the shipped `Option` — an import of it, or
-                // a qualified path such as `std::option::Option<T>`. The type it
-                // names is the one `Some`/`None` build, not a second enum with
-                // the same name.
-                if self.res.is_option_def(def) {
-                    return self.option_ty(args, span);
-                }
-                let expected = self.res.params(def).len();
-                // A trailing parameter the declaration gives a default may be
-                // omitted: `Set<u8>` names the `Set<u8, Mark>` the declaration's
-                // `S = Mark` does. A position with no default is still `E0107`.
-                if args.len() > expected || args.len() + self.res.defaulted_slots(def) < expected {
-                    self.diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!(
-                            "wrong number of type arguments for `{name}`: expected {expected}, found {}",
-                            args.len()
-                        ),
-                    );
-                    return None;
-                }
-                let slots = self.res.params(def).to_vec();
-                let mut concrete = Vec::with_capacity(expected);
-                for (arg, slot) in args.iter().zip(&slots) {
-                    concrete.push(self.arg_of(arg, slot, name, span)?);
-                }
-                self.res.fill_defaults(&mut self.store, def, &mut concrete);
-                if concrete.len() != expected {
-                    self.diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!(
-                            "wrong number of type arguments for `{name}`: expected {expected}, found {}",
-                            args.len()
-                        ),
-                    );
-                    return None;
-                }
-                self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+                self.app_of_def(def, name, args, span)
+            }
+            // A qualified name applied to arguments — clap_builder's
+            // `std::marker::PhantomData<E>` written in a body — is the path walk
+            // `TySrc::Path` does, with the arguments applied to what the walk
+            // finds. The item-signature parser keeps one reading of one type, so
+            // a signature and a body must not disagree about it.
+            TySrc::App { name, args } if name.contains("::") => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                let def = self.type_path_of(&segments, span)?;
+                self.app_of_def(def, name, args, span)
             }
             // A trait object behind `&` or `&mut`: two words, and the same shape
             // however the things it points at differ.
@@ -6756,6 +6739,55 @@ self.is_place(base)
         }
     }
 
+    /// A type constructor's name, already resolved to `def`, applied to the
+    /// arguments written after it: an alias, the shipped `Option`, or a declared
+    /// struct or enum instantiated with them.
+    ///
+    /// Both spellings of an application come here — `Pair<i32>` and
+    /// `q::Pair<i32>` — so the arity rules, the defaulted slots and the alias
+    /// expansion are one reading for the two.
+    fn app_of_def(&mut self, def: DefId, name: &str, args: &[TySrc], span: Span) -> Option<Ty> {
+        if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+            let mut concrete = Vec::with_capacity(args.len());
+            for arg in args {
+                concrete.push(self.ty_of(arg, span)?);
+            }
+            return self.expand_alias(def, &concrete, name, span);
+        }
+        // The name resolved to the shipped `Option` — an import of it, or a
+        // qualified path such as `std::option::Option<T>`. The type it names is
+        // the one `Some`/`None` build, not a second enum with the same name.
+        if self.res.is_option_def(def) {
+            return self.option_ty(args, span);
+        }
+        let expected = self.res.params(def).len();
+        // A trailing parameter the declaration gives a default may be omitted:
+        // `Set<u8>` names the `Set<u8, Mark>` the declaration's `S = Mark` does.
+        // A position with no default is still `E0107`.
+        if args.len() > expected || args.len() + self.res.defaulted_slots(def) < expected {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for `{name}`: expected {expected}, found {}", args.len()),
+            );
+            return None;
+        }
+        let slots = self.res.params(def).to_vec();
+        let mut concrete = Vec::with_capacity(expected);
+        for (arg, slot) in args.iter().zip(&slots) {
+            concrete.push(self.arg_of(arg, slot, name, span)?);
+        }
+        self.res.fill_defaults(&mut self.store, def, &mut concrete);
+        if concrete.len() != expected {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for `{name}`: expected {expected}, found {}", args.len()),
+            );
+            return None;
+        }
+        self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+    }
 
     /// The trait and method rustc dispatches a binary operator to, when the
     /// operator is one of `core::ops`'.
