@@ -103,6 +103,10 @@ pub struct Builtins {
     /// `std::rc::Rc` and `std::rc::Weak`.
     pub rc: Option<DefId>,
     pub rc_weak: Option<DefId>,
+    /// `std::sync::Weak`, the non-owning handle to an `Arc`'s block. The same
+    /// kind as `rc_weak` — one counted block, two spellings — so the two differ
+    /// only in the type their `upgrade` answers.
+    pub arc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
@@ -149,12 +153,13 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 18] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 19] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
             (self.rc, BuiltinKind::Rc),
             (self.rc_weak, BuiltinKind::Weak),
+            (self.arc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
             (self.once_lock, BuiltinKind::OnceLock),

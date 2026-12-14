@@ -12,6 +12,7 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.arc = item(store, res, &["std", "sync", "Arc"]);
     out.mutex = item(store, res, &["std", "sync", "Mutex"]);
     out.mutex_guard = item(store, res, &["std", "sync", "MutexGuard"]);
+    out.arc_weak = item(store, res, &["std", "sync", "Weak"]);
     out.once_lock = item(store, res, &["std", "sync", "OnceLock"]);
     out.poison_error = item(store, res, &["std", "sync", "PoisonError"]);
 }
