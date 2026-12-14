@@ -1691,8 +1691,8 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
     // exactly the rule every other type in the body gets at this point.
     let settled_sig = FnSig {
         unsafety: row.sig.unsafety,
-        params: row.sig.params.iter().map(|param| resolve_ty(store, *param, vars, generic)).collect(),
-        ret: resolve_ty(store, row.sig.ret, vars, generic),
+        params: row.sig.params.iter().map(|param| resolve_ty(store, res, *param, vars, generic)).collect(),
+        ret: resolve_ty(store, res, row.sig.ret, vars, generic),
     };
     if settled_sig.params != row.sig.params || settled_sig.ret != row.sig.ret {
         if let Some(store_row) = store.closures.get_mut(id as usize) {
