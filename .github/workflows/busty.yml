@@ -65,9 +65,24 @@ on:
 # run that climbs the whole memory ladder, which needs 11-30 minutes, and a
 # landing every 6-8 minutes cancelled every one of them while they shared
 # master's group (14 of 14 push runs, 88-1,772 s of ladder each).
+#
+# A **landing** is the second exception, and it is about being observable rather
+# than about time. `cancel-in-progress` reads "the newest run owns the group", and
+# at this wave's landing rate that meant no push run ever finished: on 14 Dec
+# every landing of the hour — `d4d977f`, `5f484fe`, `c832bd1` — was cancelled by
+# the next one before it built anything, so the trunk's own `build` and `selftest`
+# were never seen together. A green pull request is not a green master, and a run
+# that is always cancelled means the trunk has no verdict at all. So a push to
+# master takes a group of its own with cancellation off: the running landing
+# finishes (its `settle` stands it down in one poll if a newer landing owns the
+# tip, which is the decision it already makes), and the newest queued landing
+# verifies the trunk to completion. GitHub keeps one pending run per group, so a
+# burst costs one verifying run at a time, not one per landing — the same shape as
+# the nightly's exception above, for the same reason: a run that is never seen is
+# a gate that is not read.
 concurrency:
-  group: ${{ github.event_name == 'schedule' && format('busty-nightly-{0}', github.run_id) || format('busty-{0}', github.ref) }}
-  cancel-in-progress: true
+  group: ${{ (github.event_name == 'schedule' && format('busty-nightly-{0}', github.run_id)) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'busty-trunk-verify') || format('busty-{0}', github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
 
 permissions:
   contents: read
@@ -366,23 +381,34 @@ jobs:
           # anyway (`No cache found`, run 48110270390 attempt 4). The registry
           # still caches; the tree does not.
           cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
-      - name: Compile the driver, the test binaries and the shipped profile once
+      - name: Compile the debug driver the gates run
         # No incremental: this target tree is one run's, nothing ever compiles into
         # it twice, and rustc wrote 399 MB of `debug/incremental` on run 48274910099
         # that the gate then downloaded and never read.
         #
-        # Three products, because two other jobs used to make them again: the debug
-        # driver every corpus case runs, the test binaries `cargo test --no-run`
-        # leaves behind — the compiler lane runs them rather than building them, which
-        # is the whole reason the handoff carries `debug/deps` — and the release
-        # driver both memory jobs measure. Building the release profile here instead
-        # of in each of them is what "one build" buys: measured on four PR runs,
-        # `memory`'s own build step was 66 s and `memory-comment`'s 41 s.
+        # One product, because this job is the run's serial prefix: `selftest`, the
+        # required check, starts when this job ends and not before, so every second
+        # spent here is a second on the wall of every pull request. Two other
+        # products used to be compiled here and neither is read by anything that
+        # waits for this job — measured step by step on run 49258325265, where this
+        # step was 80 s of a 97 s lane:
+        #
+        # - the `test` profile `cargo test --no-run` left behind, 13.15 s. Its
+        #   `debug/deps` is excluded from the handoff below (shipping it costs
+        #   ~1.9 GB to every consumer), so no lane has ever unpacked a test binary
+        #   from here, and `selftest`'s compiler lane relinks them inside `cargo
+        #   test` either way. It was work whose output was deleted one step later.
+        # - the `release` driver, 52.06 s, which only `memory` and `distance` read:
+        #   neither is behind `selftest`, and `memory` holds a runner for 288 s
+        #   against this lane's 436 s, so building it here bought those jobs the
+        #   transfer and charged the merge path the wall. Both build the profile
+        #   they measure in their own job now, where it lands in parallel with the
+        #   gate instead of in front of it, and `build_manifest.py write` refuses a
+        #   binary older than the checkout there exactly as it did here.
         env:
           CARGO_INCREMENTAL: '0'
         run: |
-          (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
-          (cd compiler && cargo build --release -p busty-driver --bin bustc)
+          cd compiler && cargo build -p busty-driver --bin bustc
 
       - name: Refuse to package a binary older than the checkout, and record what this build is
         # `compiler/target` is restored from a cache keyed on the lockfile, not on the
@@ -405,7 +431,7 @@ jobs:
         run: |
           python3 scripts/build_manifest.py write --target compiler/target \
             --out compiler/target/build-manifest.json \
-            --binary debug/bustc --binary release/bustc
+            --binary debug/bustc
 
       - name: Package this run's build for the gate
         # A tar, not the directory: a tree left for the next job to pick up lost
@@ -447,24 +473,20 @@ jobs:
           # still says the archive holds every path the archive was meant to hold.
           #
           # `debug/deps` stays OUT, and it is the one part of the tree this run
-          # measured both ways: it holds the test binaries and every rlib `cargo test
-          # --no-run` built (924 MB of a 1.6 GB `debug/` on this machine), and the
-          # compiler lane relinks them because they are gone. Shipping it makes the
-          # handoff ~1.9 GB for a lane that is 110 s locally and ~90 s on the runner,
-          # so the transfer costs every consumer more than the relink it saves; the
-          # comment that used to sit here said the full handoff also makes `cargo test`
-          # answer `0 passed`, which is a green lane over no test. `release/deps` and
-          # `release/incremental` stay out for the same reason: nothing downstream
-          # compiles in the release profile, and it only wants `release/bustc`.
+          # measured both ways: it holds every rlib the debug compile linked (924 MB
+          # of a 1.6 GB `debug/` on this machine), and `selftest`'s compiler lane
+          # relinks them because they are gone. Shipping it makes the handoff
+          # ~1.9 GB for a lane that is 110 s locally and ~90 s on the runner, so the
+          # transfer costs every consumer more than the relink it saves; the comment
+          # that used to sit here said the full handoff also makes `cargo test`
+          # answer `0 passed`, which is a green lane over no test. There is no
+          # `release/` half to exclude any more: this lane builds one profile, and a
+          # lane that wants another builds it where it measures it.
           excluded='*/debug/incremental'
-          excluded_release='*/release/incremental'
-          excluded_deps='*/release/deps'
           excluded_debug_deps='*/debug/deps'
           tree_entries=$(find "$target" -mindepth 1 \
-            \( -path "$excluded" -o -path "$excluded_release" -o -path "$excluded_deps" \
-               -o -path "$excluded_debug_deps" \) -prune -o -print | wc -l)
-          tar -cf "$handoff" --exclude="$excluded" --exclude="$excluded_release" \
-            --exclude="$excluded_deps" --exclude="$excluded_debug_deps" \
+            \( -path "$excluded" -o -path "$excluded_debug_deps" \) -prune -o -print | wc -l)
+          tar -cf "$handoff" --exclude="$excluded" --exclude="$excluded_debug_deps" \
             -C "$(dirname "$target")" "$(basename "$target")"
           # A partial archive has to read as partial: `tar -t` exits non-zero on a
           # truncated one (`Unexpected EOF in archive`) and zero only after it has
@@ -481,7 +503,7 @@ jobs:
             echo "::error::the handoff lists $entries entries; $target holds $tree_entries, plus its own root"
             exit 2
           fi
-          for needed in debug/bustc release/bustc build-manifest.json; do
+          for needed in debug/bustc build-manifest.json; do
             grep -qx "$(basename "$target")/$needed" "$listing" \
               || { echo "::error::the handoff carries no $needed"; exit 2; }
           done
@@ -490,7 +512,7 @@ jobs:
           # this line, not a guess, and it belongs beside the size.
           echo "handoff composition (target/debug/*):"
           du -sh "$target"/debug/* 2>/dev/null | sort -h | tail -6 || true
-          echo "handoff excludes: $excluded $excluded_release $excluded_deps"
+          echo "handoff excludes: $excluded $excluded_debug_deps"
           echo "BUSTY_BUILD_TAR=$handoff" >> "$GITHUB_ENV"
 
       - name: Keep the build for the gate that runs it
@@ -1031,9 +1053,11 @@ jobs:
         uses: ./.github/actions/take-build
         with:
           target: ${{ env.BUSTY_TARGET_ROOT }}
-          # The driver the corpus lane runs. The test binaries `build` linked are
-          # `debug/deps`, which the archive carries and `cargo test` below finds: a
-          # handoff that lost the driver fails here rather than being rebuilt quietly.
+          # The driver the corpus lane runs. The test binaries are `debug/deps`,
+          # which the archive does NOT carry — shipping them costs ~1.9 GB to every
+          # consumer of this artifact to save a relink inside the compiler lane — so
+          # `cargo test` below builds them here, and a handoff that lost the driver
+          # fails here rather than being rebuilt quietly.
           binaries: debug/bustc
 
       - name: Gate the published conformance pair against itself
@@ -1496,13 +1520,13 @@ jobs:
     # `always()` for the same reason as `selftest`: `settle` is skipped on everything but a
     # push, and a skipped need two levels up skips this job whatever its own `if` says.
     if: always() && needs.build.result == 'success' && github.event_name != 'push'
-    # `needs: build` since the two profiles this job measures stopped being built
-    # here: the shipped `--release` driver and the `--debug` one both arrive in the
-    # run's handoff (see `Compile the driver, the test binaries and the shipped
-    # profile once`), and the manifest in that handoff is what says the binary is
-    # this head's. It sits behind `build` now rather than beside it — measured at 43 s
-    # of build and 66 s of local compile this replaces, so the dependency is cheaper
-    # than the work.
+    # `needs: build` for the debug driver in the run's handoff, and for nothing
+    # else: the shipped `--release` driver is compiled in this job's own tree, by
+    # the step that measures it. That moved here for the wall — 52 s of `build`
+    # (run 49258325265) is 52 s every pull request's required check waits for,
+    # while this lane runs beside it with a runner and a 288 s job that `selftest`'s
+    # 436 s bounds — and the manifest `build` writes still says which checkout its
+    # half came from, with a second one written beside the release build.
     #
     # Hosted on every event but a push. It was on the box for one
     # round and the ingest failed there: `real_source.py` reads the pinned crates
@@ -1579,21 +1603,37 @@ jobs:
           ./busty doctor --json | tee doctor.json
 
       - name: Take this run's build
-        # The only thing this job needs out of `compiler/`: the two binaries the
-        # ratio is about. Both profiles, because the job publishes both and each
-        # instrument says which one it measures: the ladder and the bar gate are
-        # about the compiler that ships (`--release`), and the shape and phase
-        # instruments are written around debug costs, so they take the debug build.
-        # `head_to_head.py` has no default for `--bustc` any more, so no step can
-        # pick one by silence.
+        # The debug driver, which the shape and phase instruments are written
+        # around. `head_to_head.py` has no default for `--bustc` any more, so no
+        # step can pick one by silence.
         #
-        # `build` compiled both, and the manifest it wrote is verified here: the
-        # commit, a digest over the source bytes the build read, and each binary's
-        # own sha256, which this step prints — so the row below names the binary it
-        # measured rather than the one lying in a tree.
+        # The `release` profile is NOT in the handoff any more: it was 52 s of
+        # `build`, and `build` is the run's serial prefix — `selftest` waits for it
+        # — while this lane is off the merge path with a runner of its own. So the
+        # shipped driver the ladder and the bar gate are about is compiled here, in
+        # the next step, from this checkout: 52 s on a hosted four-core runner
+        # (run 49258325265) inside a lane of 288 s that `selftest`'s 436 s bounds.
+        # `build`'s manifest, verified by this step for the binary it did carry, is
+        # joined by a second one naming the release build this job made.
         uses: ./.github/actions/take-build
         with:
-          binaries: debug/bustc release/bustc
+          binaries: debug/bustc
+
+      - name: Build the shipped profile this row is about
+        # Same command, same profile config, same refusal as `build`'s: a `bustc`
+        # cargo restored or an earlier step left behind is older than a source it
+        # should have read, and `build_manifest.py write` names the source and fails
+        # rather than letting a memory row describe a tree nobody shipped. Its own
+        # manifest, because this job's debug tree came from the artifact and its
+        # release tree did not.
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          (cd compiler && cargo build --release -p busty-driver --bin bustc)
+          python3 scripts/build_manifest.py write --target compiler/target \
+            --out compiler/target/build-manifest-release.json \
+            --binary release/bustc
+          md5sum compiler/target/release/bustc
 
       - name: Measure peak memory head to head, bustc against rustc
         # The number the 10x bar is about, taken on both compilers with one argv,
@@ -2420,14 +2460,23 @@ jobs:
           ir-assembler: true
           cache-targets: "false"
 
-      - name: Take this run's build
-        # `--profile release` below, and the handoff now carries that profile: both
-        # binaries are built once, in `build`. The manifest check is the same trade
-        # the compiler lanes make — a run that measures a tree nobody built from this
-        # head would publish a distance to a compiler that does not exist.
-        uses: ./.github/actions/take-build
-        with:
-          binaries: release/bustc
+      - name: Build the profile this measurement is about
+        # `--profile release` below, and this lane builds that profile itself. It
+        # ran off `build`'s artifact until the handoff stopped carrying a release
+        # driver: 52 s of `build` is 52 s on every pull request's wall, because
+        # `selftest` waits for that job, while this one runs in the nightly and on a
+        # `heavy` pull request and waits for nothing. The manifest write is the same
+        # refusal `build` makes — a binary older than a source it should have read
+        # is a restore and not this checkout's build, and a distance measured with
+        # one would describe a compiler that does not exist — kept where the binary
+        # is now produced.
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          (cd compiler && cargo build --release -p busty-driver --bin bustc)
+          python3 scripts/build_manifest.py write --target compiler/target \
+            --out compiler/target/build-manifest.json \
+            --binary release/bustc
 
       - name: Measure the distance to the tree
         run: |
