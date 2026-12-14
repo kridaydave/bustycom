@@ -5430,7 +5430,7 @@ impl<'a> Checker<'a> {
                 self.res.bound_name(bound, bound_args, params)
             ),
         );
-        false
+        true
     }
 
     fn instantiation_bounds_hold(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
