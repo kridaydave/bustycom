@@ -8490,6 +8490,13 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
             ("on_unimplemented", _) => Verdict::Refused(
                 "`#[diagnostic::on_unimplemented]` on an item that is not a trait declaration",
             ),
+            // A note withheld from one diagnostic: a bound that fails on this impl
+            // is reported without rustc's "consider recommending" hint. This build
+            // recommends no impl, so there is no hint to withhold — the attribute
+            // decides nothing it observes, which is what `Ignored` says.
+            ("do_not_recommend", _) => {
+                Verdict::Ignored("this build suggests no impl, so there is no recommendation to withhold")
+            }
             (_, _) => Verdict::Refused("this attribute of the `diagnostic` namespace"),
         };
     }
