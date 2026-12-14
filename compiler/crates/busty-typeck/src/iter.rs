@@ -44,7 +44,7 @@ use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPla
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 6] = ["map", "filter", "take", "skip", "rev", "enumerate"];
+const ADAPTERS: [&str; 7] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip"];
 /// The calls that end a sequence with a value.
 const CONSUMERS: [&str; 7] = ["collect", "count", "sum", "for_each", "last", "next", "find"];
 
@@ -83,6 +83,11 @@ enum Step {
     /// `enumerate`: the item becomes the pair `(usize, item)`, kept by the row the
     /// store interns for that tuple so every mention of the pair is one type.
     Enumerate { tuple: u32 },
+    /// `zip`: the item becomes the pair `(left, right)`. The second sequence is
+    /// collected into a vector where the adapter is written — this build's chain
+    /// is a sequence, not a cursor — and the loop that walks the first reads that
+    /// vector by an index of its own, stopping when it runs out.
+    Zip { vec: TExpr, elem: ElemTy, tuple: u32 },
     Rev,
 }
 
@@ -113,6 +118,7 @@ impl Chain {
             let next = match step {
                 Step::Map { to, .. } => *to,
                 Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
+                Step::Zip { tuple, .. } => ElemTy::Tuple(*tuple),
                 _ => *elems.last().unwrap_or(&self.source.elem()),
             };
             elems.push(next);
@@ -149,6 +155,9 @@ enum Prepared {
     /// The index this item is about to be paired with, held in a local of the
     /// block so it survives from one turn of the loop to the next.
     Enumerate { count: LocalId },
+    /// `zip`: the collected second sequence and the position in it this item is
+    /// paired with.
+    Zip { vec: LocalId, elem: ElemTy, index: LocalId },
     Rev,
 }
 
@@ -558,8 +567,56 @@ match name.as_str() {
                 });
                 Ok(())
             }
+            "zip" => {
+                let (vec, elem) = self.collect_operand(&args[0], span)?;
+                // The pair is built by reading the second vector by index, which
+                // releases nothing: an element that owns its buffer would be
+                // copied out of a slot it still owns. rustc's `zip` pairs by
+                // reference for the same reason, and the item here is a value.
+                if !self.copies_by_read(elem.ty(self.store)) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `zip` whose right side owns something (`{}`): this build pairs items by value",
+                            self.shown(elem.ty(self.store))
+                        ),
+                    );
+                    return Err(());
+                }
+                let tuple = self.store.intern_tuple(&[item, elem.ty(self.store)]);
+                chain.steps.push(Step::Zip { vec, elem, tuple });
+                Ok(())
+            }
             _ => unreachable!("push_step takes an adapter only"),
         }
+    }
+
+    /// The second sequence of a `zip`, collected into a vector: a chain read from
+    /// the syntax down (`b.iter().map(f)`), or a sequence value (`b`), which
+    /// rustc's `zip` takes through `IntoIterator`.
+    fn collect_operand(&mut self, expr: &ExprTree, span: Span) -> Result<(TExpr, ElemTy), ()> {
+        let mut prelude = Vec::new();
+        let chain = match self.chain_of(&mut prelude, expr)? {
+            Some(mut chain) => {
+                chain.prelude = prelude;
+                chain
+            }
+            None => {
+                let value = self.check_expr(expr, None)?;
+                let mut own = Vec::new();
+                match self.sequence_source(&mut own, value, false, span)? {
+                    Some(source) => Chain { source, steps: Vec::new(), prelude: own, bound: None },
+                    None => {
+                        refusal(self.diags, span, "a `zip` of something that is not a sequence");
+                        return Err(());
+                    }
+                }
+            }
+        };
+        let elem = chain.elem();
+        let vec = self.chain_block(chain, Ask::Collect, span, Some(Ty::Vec { elem }))?;
+        Ok((vec, elem))
     }
 
     /// A closure — or a name, a function item or a function pointer — checked
@@ -975,6 +1032,13 @@ match name.as_str() {
                     block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
                     Prepared::Enumerate { count }
                 }
+                Step::Zip { vec, elem, .. } => {
+                    let local = self.mint(vec.ty, true, span);
+                    block.push(TStmt::Let { local, init: Some(vec.clone()) });
+                    let index = self.mint(usize_ty(), true, span);
+                    block.push(TStmt::Let { local: index, init: Some(int(0, usize_ty(), span)) });
+                    Prepared::Zip { vec: local, elem: *elem, index }
+                }
                 Step::Rev => Prepared::Rev,
             });
         }
@@ -1114,6 +1178,44 @@ match name.as_str() {
                     cur_ty = next.ty(self.store);
                 }
                 Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
+                Prepared::Zip { vec, elem: held, index } => {
+                    // Both sides are pulled one item per turn, and the loop stops
+                    // when the shorter one runs out — read here as the second
+                    // vector's length, because the first is what the loop walks.
+                    let held_ty = Ty::Vec { elem: *held };
+                    let len = TExpr {
+                        ty: usize_ty(),
+                        span,
+                        kind: TExprKind::Len(Box::new(read(*vec, held_ty, span))),
+                    };
+                    let spent = compare(BinOp::Ge, read(*index, usize_ty(), span), len, span);
+                    body.push(if_stmt(
+                        spent,
+                        TBlock {
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Break, span))],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: true,
+                        },
+                        false,
+                        span,
+                    ));
+                    let right = TExpr {
+                        ty: held.ty(self.store),
+                        span,
+                        kind: TExprKind::Index { base: place(*vec), index: Box::new(read(*index, usize_ty(), span)) },
+                    };
+                    let pair = TExpr {
+                        ty: next.ty(self.store),
+                        span,
+                        kind: TExprKind::Tuple(vec![read(cur, cur_ty, span), right]),
+                    };
+                    let y = self.mint(next.ty(self.store), false, span);
+                    body.push(TStmt::Let { local: y, init: Some(pair) });
+                    body.push(assign(*index, add(read(*index, usize_ty(), span), int(1, usize_ty(), span), span), span));
+                    cur = y;
+                    cur_ty = next.ty(self.store);
+                }
             }
         }
         let value = read(cur, cur_ty, span);
