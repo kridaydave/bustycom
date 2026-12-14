@@ -1282,11 +1282,12 @@ fn type_name_text(ty: &TySrc) -> Option<String> {
             let written: Vec<String> = items.iter().map(type_name_text).collect::<Option<_>>()?;
             format!("({})", written.join(", "))
         }
-        TySrc::Fn { params, ret } => {
+        TySrc::Fn { unsafety, params, ret } => {
             let written: Vec<String> = params.iter().map(type_name_text).collect::<Option<_>>()?;
+            let head = if *unsafety { "unsafe fn" } else { "fn" };
             match **ret {
-                TySrc::Unit => format!("fn({})", written.join(", ")),
-                _ => format!("fn({}) -> {}", written.join(", "), type_name_text(ret)?),
+                TySrc::Unit => format!("{head}({})", written.join(", ")),
+                _ => format!("{head}({}) -> {}", written.join(", "), type_name_text(ret)?),
             }
         }
         _ => return None,

@@ -1085,7 +1085,7 @@ pub mod core {
         }
     }
 
-    /// `core::num`: the non-zero integer wrappers and `Wrapping`.
+    /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
     /// `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
     /// build of them is an ordinary value with a field, `get` reads it back, and
@@ -1094,6 +1094,19 @@ pub mod core {
     pub mod num {
         pub struct Wrapping<T> {
             pub value: T,
+        }
+
+        /// `core::num::FpCategory`: the five kinds `f32`/`f64` values fall into,
+        /// in rustc's declaration order because the tag `classify` answers is an
+        /// index into it. A program only ever matches one of these variants; the
+        /// discriminant is written by the backend rather than by a `discriminant`
+        /// attribute this build does not read.
+        pub enum FpCategory {
+            Nan,
+            Infinite,
+            Zero,
+            Subnormal,
+            Normal,
         }
 
         /// rustc's `Saturating<T>` is a tuple struct over its integer: a crate
@@ -1169,6 +1182,15 @@ pub mod core {
                 self.value.trailing_zeros()
             }
         }
+    }
+
+    /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
+    /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
+    /// paths. This build declares the trait once in the `alloc` crate's `borrow`
+    /// module; this is the `core` spelling of that one trait, added because
+    /// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
+    pub mod borrow {
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
     /// `core::ptr`: the non-null pointer wrapper.
@@ -2022,21 +2044,38 @@ const CORE_PRELUDE_TAIL: &str = r#"
         }
 
         /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
-        /// re-exports it here and at `std::borrow`, so `std::borrow::Borrow` is
-        /// the path a crate reads. Its parameter is `Borrowed: ?Sized` there; this
-        /// build has no `?Sized` relaxation, so the parameter is written plain and
-        /// the impls below are the sized ones it can lay out.
-        pub trait Borrow<Borrowed> {
+        /// re-exports it here and at `std::borrow`, so all three spellings are one
+        /// trait. Its parameter is `Borrowed: ?Sized` there, which is what makes
+        /// the `str` impl below legal; the mirror of the declaration is in
+        /// `core::borrow`, and this module is where the impls live so that one
+        /// `Borrow` exists rather than three.
+        pub trait Borrow<Borrowed: ?Sized> {
             fn borrow(&self) -> &Borrowed;
+        }
+
+        /// rustc's blanket `impl<T> Borrow<T> for T`: every value borrows as
+        /// itself. This is what a crate reaches when it calls `.borrow()` through
+        /// a `Borrow` bound and instantiates it at the value's own type.
+        impl<T> Borrow<T> for T {
+            fn borrow(&self) -> &T {
+                self
+            }
+        }
+
+        /// `impl Borrow<str> for String`, the pair serde_json's `Map::get<Q>` bound
+        /// `String: Borrow<Q>` names at `Q = str`. `as_str` is the same buffer view
+        /// the `[u8]` impl below takes.
+        impl Borrow<str> for String {
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
         }
 
         /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
         /// the byte vector: `&self[..]` is the buffer's own view, which is the
         /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
         /// `impl<T>` form is not spellable here because an `impl` header cannot
-        /// name a generic element's slice, and the `str` half
-        /// (`impl Borrow<str> for String`) is refused at its header for the same
-        /// reason rustc's needs `?Sized` on the parameter.
+        /// name a generic element's slice.
         impl Borrow<[u8]> for Vec<u8> {
             fn borrow(&self) -> &[u8] {
                 &self[..]
@@ -6362,7 +6401,7 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
                 ArrayLen::Lit(_) | ArrayLen::Expr(_) => {}
             }
         }
-        TySrc::Fn { params, ret } => {
+        TySrc::Fn { params, ret, .. } => {
             params.shrink_to_fit();
             for param in params.iter_mut() {
                 compact_ty(param);
