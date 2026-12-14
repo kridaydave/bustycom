@@ -4234,6 +4234,21 @@ impl Resolution {
         if bound_args.iter().any(|written| !self.closed_under(*written, subst)) {
             return true;
         }
+        // `Send` and `Sync` are auto traits: rustc implements both for every type
+        // whose fields are likewise, and an `unsafe impl` exists to *withdraw* that
+        // implicit promise rather than add one. This build has one thread of control,
+        // so the promise every value makes is trivially kept and no type here can
+        // break it — the floor's own note on `core::marker` says the same. They are
+        // declared there rather than synthesised beside `Copy`, so the marker
+        // shortcut below cannot name them, and without this arm a crate's bound
+        // (`clap_builder`'s `dyn Any + Send + Sync`, `syn`'s `impl<T: Copy> Send for
+        // ThreadBound<T>`, `memchr`'s `assert_send_sync::<T>`) was an obligation
+        // nothing satisfied — and coherence then read `Plain: Send` as false, so an
+        // `impl<T: Send> Tag for T` beside an `impl Tag for Plain` missed rustc's
+        // E0119.
+        if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.auto) {
+            return true;
+        }
         let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
@@ -14601,23 +14616,6 @@ fn signature_of(
 /// The trait is materialised on first use, not at startup: a def row is a row in
 /// the store the whole budget is priced in, and a program that never mentions one
 /// of these traits should not carry it.
-/// Whether `def` is one of the floor's auto traits, `core::marker::Send` and
-/// `core::marker::Sync`.
-///
-/// The two are declared in this build's own source like any other trait, so the
-/// only fact that separates them from a crate's `trait Send {}` is the path they
-/// were declared at. Whoever implements one of them writes `unsafe impl`: this
-/// build has a single thread of control, so the promise is trivially kept and
-/// nothing here could check it.
-fn auto_trait(res: &Resolution, store: &Store, def: DefId) -> bool {
-    let Some(name) = res.trait_of(def).map(|declared| declared.name.clone()) else { return false };
-    if !matches!(name.as_str(), "Send" | "Sync") {
-        return false;
-    }
-    let path = ["core".to_owned(), "marker".to_owned(), name];
-    res.item_path(store, CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY).ok() == Some(def)
-}
-
 /// The operator traits this build can name, and the method an impl of each writes.
 ///
 /// The rows carry what an `impl` header has to match: the binary operators take
@@ -15022,8 +15020,18 @@ fn register_trait(
     // The declarations go into the trait's row before any method is resolved: a
     // method's signature may name one (`&mut Self::Buffer`), and a name the row
     // does not carry yet would be rustc's E0220 on the declaration's own method.
+    // `core::marker::Send` and `core::marker::Sync` are the floor's two auto
+    // traits, recorded where the declaration is read: an `impl` of one needs
+    // `unsafe` and a bound on one is satisfied by every type, and both questions
+    // are asked before the pass that finds the other builtins, so the fact has to
+    // come from the declaration rather than from a later lookup. A crate's own
+    // `trait Send {}` is declared somewhere else and is not this one.
+    let auto = res.module_name(module) == "core::marker" && matches!(tree.name.as_str(), "Send" | "Sync");
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => declared.assoc_types = assoc_types,
+        Some(declared) => {
+            declared.assoc_types = assoc_types;
+            declared.auto = auto;
+        }
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
@@ -15033,7 +15041,7 @@ fn register_trait(
             supertraits: Vec::new(),
             prelude: false,
             builtin: false,
-            auto: false,
+            auto,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: false,
@@ -15348,7 +15356,7 @@ fn register_impl(
     // only an `unsafe impl` write it. `sync` carries the answer rather than naming
     // the trait by itself: a crate may declare a trait of its own called `Send`.
     if let Some(def) = trait_def {
-        let auto = auto_trait(res, store, def);
+        let auto = res.trait_of(def).is_some_and(|declared| declared.auto);
         if auto && !tree.unsafety {
             diags.error(
                 Code::AUTO_TRAIT_UNSAFE,
