@@ -19590,12 +19590,23 @@ self.is_place(base)
                 bin(BinOp::Div, bin(BinOp::Add, len.clone(), bin(BinOp::Sub, size.clone(), one())), size.clone()),
             ),
         };
+        // The count is a local rather than the loop's own bound, and a clamped end
+        // is a local rather than the slice's own operand: a conditional in either
+        // of those positions is a shape the LLVM-text backend refuses outright
+        // (`BUSTY001` on `windows_walk` and `chunks_walk`, where the same program
+        // is green through the native encoder). In a `let` initializer the
+        // conditional is the ordinary value-if every corpus case already carries.
+        let count_local = self.mint(usize_ty, false, span);
+        before.push(TStmt::Let { local: count_local, init: Some(count) });
         let index = self.open_loop_binding(&None, usize_ty, span, false);
         let at = TExpr { ty: usize_ty, span, kind: TExprKind::Local(index) };
         let start = bin(BinOp::Mul, at, stride);
         let mut end = bin(BinOp::Add, start.clone(), size);
+        let mut prefix: Vec<TStmt> = Vec::new();
         if name == "chunks" {
-            end = at_most(end, len);
+            let end_local = self.mint(usize_ty, false, span);
+            prefix.push(TStmt::Let { local: end_local, init: Some(at_most(end, len)) });
+            end = TExpr { ty: usize_ty, span, kind: TExprKind::Local(end_local) };
         }
         let window = Ty::Slice { elem, mutable: false };
         let piece = TExpr {
@@ -19604,12 +19615,13 @@ self.is_place(base)
             kind: TExprKind::SliceRange { base: place, start: Some(Box::new(start)), end: Some(Box::new(end)), inclusive: false, elem },
         };
         let var = self.open_loop_binding(binding, window, span, false);
-        let prefix = vec![TStmt::Let { local: var, init: Some(piece) }];
+        prefix.push(TStmt::Let { local: var, init: Some(piece) });
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
         // The loop's own bound reads the length of the view, so a view that had to
         // be built (a `Vec`'s slice, a receiver written in place) is declared
         // before the loop rather than inside it, and travels back to the caller
         // that places it there.
+        let count = TExpr { ty: usize_ty, span, kind: TExprKind::Local(count_local) };
         Ok(Some((
             TExprKind::ForRange { var: index, start: Box::new(int(0)), end: Box::new(count), inclusive: false, reversed: false, body },
             prefix,
