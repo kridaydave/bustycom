@@ -6420,8 +6420,8 @@ fn intrinsic_call(
         // A name the splice declares and this backend does not implement is a
         // **surface** this build has not built, not an internal invariant: the
         // `refused: ` prefix is what makes it `BUSTY002` rather than `BUSTY001`.
-        // `Cell::take` is the first such name; the next author to declare one gets
-        // the same wall for free.
+        // `Cell::take` was the first such name, when it named an intrinsic nothing
+        // emitted; the next author to declare one gets the same wall for free.
         other => {
             return Err(format!(
                 "{}the intrinsic `{other}` has no emission in this backend: the operation it names is not implemented in this build",

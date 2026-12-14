@@ -44,7 +44,7 @@ use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPla
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 9] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied"];
+const ADAPTERS: [&str; 10] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse"];
 /// The calls that end a sequence with a value.
 const CONSUMERS: [&str; 11] = [
     "collect", "count", "sum", "for_each", "last", "next", "find", "fold", "any", "all", "position",
@@ -95,6 +95,11 @@ enum Step {
     /// value, so the copy rustc spells is the read the chain already does.
     Copied,
     Rev,
+    /// `fuse`: no instruction, and no item of its own. A chain here is a sequence
+    /// walked once, so it already answers nothing after the end; the step exists to
+    /// give the value the name rustc gives it — a `for`, `.next()` and a consumer
+    /// walk it exactly like the iterator it was written on.
+    Fuse,
 }
 
 /// A source and the steps written over it.
@@ -175,6 +180,8 @@ enum Prepared {
     /// `cloned`/`copied`: the item is already the value, so the step is empty.
     Copied,
     Rev,
+    /// `fuse`: the item is the item before it, so the step is empty.
+    Fuse,
 }
 
 /// The consumer, once its result has a local.
@@ -530,6 +537,14 @@ match name.as_str() {
             chain.steps.push(Step::Rev);
             return Ok(());
         }
+        if name == "fuse" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
+                return Err(());
+            }
+            chain.steps.push(Step::Fuse);
+            return Ok(());
+        }
         if name == "cloned" || name == "copied" {
             if !args.is_empty() {
                 self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
@@ -875,7 +890,9 @@ match name.as_str() {
                 self.iter_no_args(args, span)?;
                 // An iterator bound to a name is advanced, not re-read: rustc's
                 // `next` takes an element *out* of it. One written at an expression
-                // has nothing to advance, so its answer is its first item.
+                // has nothing to advance, so its answer is its first item. A `fuse`
+                // never reaches here with a step of its own: a name bound to a chain
+                // holds the chain's vector, and that vector is read with no steps.
                 if chain.steps.is_empty() {
                     if let Some(bound) = chain.bound.clone() {
                         let elem = chain.elem();
@@ -1201,6 +1218,7 @@ match name.as_str() {
                     Prepared::Zip { vec: local, elem: *elem, index }
                 }
                 Step::Rev => Prepared::Rev,
+                Step::Fuse => Prepared::Fuse,
             });
         }
         prepared
@@ -1339,6 +1357,9 @@ match name.as_str() {
                     cur_ty = next.ty(self.store);
                 }
                 Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
+                // A fused chain is the chain: the loop already stops at the end and
+                // never resumes, which is the whole promise `Fuse` makes.
+                Prepared::Fuse => {}
                 Prepared::Copied => {}
                 Prepared::Zip { vec, elem: held, index } => {
                     // Both sides are pulled one item per turn, and the loop stops

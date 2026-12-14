@@ -812,6 +812,11 @@ pub enum TExprKind {
     /// `a == b` / `a != b` on two `Option`s of the same payload type: the tags
     /// agree and, when they are set, so do the payloads.
     OptionEq { left: Box<TExpr>, right: Box<TExpr>, negated: bool },
+    /// `a < b` on two `Option`s of one payload type — rustc's `PartialOrd`, which
+    /// is the tag first (`None` is below every `Some`) and then the payloads' own
+    /// order. Its own shape for the same reason equality is: an unset tag has no
+    /// payload to compare.
+    OptionOrd { left: Box<TExpr>, right: Box<TExpr>, op: BinOp },
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
@@ -1994,7 +1999,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::TryOption { operand: value }
         | TExprKind::Ok { value }
         | TExprKind::OptionUnwrap { value } => shift_expr(value),
-        TExprKind::OptionEq { left, right, .. } => {
+        TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
             shift_expr(left);
             shift_expr(right);
         }
@@ -5133,73 +5138,19 @@ impl<'a> Checker<'a> {
         }
         let partially_moved = !self.locals[local as usize].moved_paths.is_empty();
         let ty = self.representative(self.locals[local as usize].ty);
-        // `let a = W { v: 5u32 }` leaves the local's own row open — the arguments
-        // inference filled in live beside it — so asking `is_copy` of that row asked
-        // whether an unsettled `T` is `Copy` and answered no. `impl<T: Copy> Copy for
-        // W<T>` therefore made a second use of the value E0382, while the same
-        // program with the annotation written out (`let a: W<u32>`) copied. The
-        // question is asked of the instantiation the arguments name.
-        let settled = match ty {
-            Ty::Adt(_) | Ty::App(_) => self.settled(ty),
-            _ => ty,
-        };
-        let moved = match ty {
-            // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
-            // moves the wrapper exactly as a plain struct's method does. An array
-            // of a struct moves with it — `[P; N]` is not `Copy`, and rustc's
-            // E0382 for a second use of it is the rule `is_copy` already states.
-            // A vector owns its buffer, so a whole-value read of one moves it, and
-            // so does the `Option` holding a bindable payload. An array of a
-            // struct is moved here whatever the struct's own `Copy` impl says — the
-            // one case below is a bare struct or enum.
-            //
-            // A struct or an enum that implements `Copy` is read rather than
-            // moved: `#[derive(Copy)]` is exactly what makes the second use of a
-            // value legal, and this build honours it here.
-            Ty::Adt(_) | Ty::App(_) if self.res.is_copy(settled) => false,
-            Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
-                let decl = &mut self.locals[local as usize];
-                let was = decl.moved;
-                decl.moved = true;
-                was
-            }
-            // An `Option` over a payload that owns a *buffer* — `Option<String>`,
-            // `Option<Vec<T>>` — is move-only for exactly the reason the payload
-            // is: a whole-value read hands the payload's words to a new owner, and
-            // a second read hands them to a second one, which frees the same block
-            // twice. `Option<Adt>` is the arm above; this is the buffer half.
-            Ty::Option { elem } if elem.owns_a_block() => {
-                let decl = &mut self.locals[local as usize];
-                let was = decl.moved;
-                decl.moved = true;
-                was
-            }
-            // A box owns its allocation: moving the value out of it, or passing it
-            // by value, consumes the binding, and a second use is E0382.
-            Ty::Box(_) => {
-                let decl = &mut self.locals[local as usize];
-                let was = decl.moved;
-                decl.moved = true;
-                was
-            }
-            // A `Box<dyn Trait>` owns its allocation exactly as a `Box<T>` does:
-            // it is move-only, and a use after the move reads a pointer the new
-            // owner may already have released.
-            Ty::Dyn { owned: true, .. } => {
-                let decl = &mut self.locals[local as usize];
-                let was = decl.moved;
-                decl.moved = true;
-                was
-            }
-            // A closure that captured a value it cannot copy is consumed by a call,
-            // for the same reason a struct is.
-            Ty::Closure(id) if !self.is_copy_ty(Ty::Closure(id)) => {
-                let decl = &mut self.locals[local as usize];
-                let was = decl.moved;
-                decl.moved = true;
-                was
-            }
-            _ => false,
+        // A whole-value read is a move unless the type is `Copy`, and that is one
+        // question about the type rather than a list of the shapes this build
+        // knows. The list it used to be was wrong in both directions: an array of
+        // a `Copy` struct moved whichever impl existed, so `let a: [One<u8>; 2]`
+        // never read twice; and a tuple or an array that holds a `String` was
+        // nobody's move at all, so two reads freed one buffer twice.
+        let moved = if self.copy_on_read(ty) {
+            false
+        } else {
+            let decl = &mut self.locals[local as usize];
+            let was = decl.moved;
+            decl.moved = true;
+            was
         };
         if moved {
             let name = self.locals[local as usize].name.clone();
@@ -6815,16 +6766,33 @@ self.is_place(base)
             }
             // `<T as Trait>::Item`: the trait is written, and the instantiation is
             // known here, so the binding is read rather than projected.
-            TySrc::Qualified { self_ty: inner, trait_path, name } => {
+            TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
                 let base = self.ty_of(inner, span)?;
-                let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
-                    self.diags.error(
-                        Code::TRAIT_NOT_FOUND,
-                        span,
-                        format!("cannot find trait `{}` in this scope", trait_path.join("::")),
-                    );
+                let written = trait_path.join("::");
+                // A prelude trait named by path is a row synthesised on first
+                // mention, and a body may be the first place it is written.
+                let trait_def = match self.res.trait_path(self.store, self.module, &written) {
+                    Some(def) => Some(def),
+                    None => self
+                        .res
+                        .ensure_builtin_trait(&mut *self.store, trait_path.last().map(String::as_str).unwrap_or("")),
+                };
+                let Some(trait_def) = trait_def else {
+                    self.diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{written}` in this scope"));
                     return None;
                 };
+                // `<T as Tr<u8>>::Out` names one instantiation: the written
+                // arguments select the impl row, as they do in a declaration.
+                if !trait_args.is_empty() {
+                    let mut args = Vec::with_capacity(trait_args.len());
+                    for arg in trait_args {
+                        args.push(self.ty_of(arg, span)?);
+                    }
+                    let base = self.projection(base);
+                    if let Some(ty) = self.res.assoc_binding_for(&mut *self.store, base, trait_def, &args, name) {
+                        return Some(ty);
+                    }
+                }
                 self.assoc_binding_in(base, trait_def, name, span)
             }
             TySrc::Path(segments) => match self.type_path_of(segments, span) {
@@ -9209,6 +9177,30 @@ self.is_place(base)
                 return Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))));
             }
         }
+        // Two `Option`s of one payload type compare by tag and then by payload:
+        // rustc's `PartialEq` and `PartialOrd` for `Option<T>`, equality and all
+        // four orders. The pair is settled here rather than as an arm of the match
+        // below because it is a question about *two* element types: `None` written
+        // on either side is an open element until the other side names it, and a
+        // guard cannot unify what it reads.
+        if op.is_comparison() {
+            if let (Ty::Option { elem: left_elem }, Ty::Option { elem: right_elem }) = (left_ty, right_ty) {
+                if let Some(elem) = self.unify_elem(left_elem, right_elem).filter(|elem| comparable_elem(*elem)) {
+                    let option = Ty::Option { elem };
+                    let left = TExpr { ty: option, span: left.span, kind: left.kind.clone() };
+                    let right = TExpr { ty: option, span: right.span, kind: right.kind.clone() };
+                    let kind = match op {
+                        BinOp::Eq | BinOp::Ne => TExprKind::OptionEq {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            negated: op == BinOp::Ne,
+                        },
+                        _ => TExprKind::OptionOrd { left: Box::new(left), right: Box::new(right), op },
+                    };
+                    return Ok((Ty::Bool, kind));
+                }
+            }
+        }
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
         // types without an annotation on the literal.
@@ -9269,14 +9261,6 @@ self.is_place(base)
                 );
                 self.diags.error(Code::TYPE_MISMATCH, span, message);
                 return Err(());
-            }
-            // Two `Option`s of the same payload type compare by tag and then by
-            // payload: rustc's `PartialEq` for `Option<T>` derives exactly that,
-            // and the corpus pins it against rustc's own answer.
-            (BinOp::Eq | BinOp::Ne, Ty::Option { elem }, Ty::Option { elem: other })
-                if elem == other && comparable_elem(elem) =>
-            {
-                Ty::Option { elem }
             }
             _ => match self.unify(left.ty, right.ty) {
                 // `bool` is `PartialOrd` and `PartialEq`, so `true < false` and
@@ -9360,13 +9344,6 @@ self.is_place(base)
             true => Ty::Bool,
             false => unified,
         };
-        // An `Option` comparison is not one instruction: two tags and, when both
-        // are set, two payloads. It is its own shape for that reason, the way `?`
-        // and a `for` loop are.
-        if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(left_ty, Ty::Option { .. }) {
-            let negated = op == BinOp::Ne;
-            return Ok((ty, TExprKind::OptionEq { left: Box::new(left), right: Box::new(right), negated }));
-        }
         Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))))
     }
 
@@ -13466,7 +13443,7 @@ self.is_place(base)
         if name == "clone"
             && args.is_empty()
             && !matches!(base_ty, Ty::Adt(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::Vec { .. } | Ty::String | Ty::Option { .. } | Ty::Box(_) | Ty::ArrayParam { .. })
-            && self.copies_by_read(base_ty)
+            && self.copy_on_read(base_ty)
         {
             if self.representative(receiver_expr.ty) == base_ty {
                 return Ok(TExpr { ty: base_ty, span, kind: receiver_expr.kind });
@@ -13492,7 +13469,7 @@ self.is_place(base)
         if name == "clone" && args.is_empty() && matches!(base_ty, Ty::Tuple(_)) {
             let Ty::Tuple(index) = base_ty else { unreachable!("guarded above") };
             let members = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
-            if members.iter().all(|member| self.copies_by_read(*member)) {
+            if members.iter().all(|member| self.copy_on_read(*member)) {
                 return Ok(receiver_expr);
             }
             refusal(
@@ -13606,7 +13583,7 @@ self.is_place(base)
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "clear" | "is_empty" | "dedup" => 0,
+                    "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
                     "reserve" | "truncate" | "remove" | "retain" => 1,
                     "swap" | "insert" => 2,
                     _ => usize::MAX,
@@ -13872,6 +13849,17 @@ self.is_place(base)
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
                     }
                     "pop" => {
+                        writer(self)?;
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                    }
+                    // `next_back` on the materialised iterator: the floor's
+                    // `alloc::vec::IntoIter<T>` is the `Vec<T>` a chain materialised
+                    // (an alias, not a second representation), so rustc's walk from
+                    // the end — take the last element out — is the vector's own
+                    // `pop`. A plain `Vec` reaching this name is the same value under
+                    // this build's model, which is the model the alias states.
+                    "next_back" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
@@ -17871,7 +17859,7 @@ self.is_place(base)
     /// a non-`Copy` option records the move.
     fn consume_option_receiver(&mut self, local: Option<LocalId>, ty: Ty, span: Span) -> Result<(), ()> {
         let Some(local) = local else { return Ok(()) };
-        if self.copies_by_read(ty) {
+        if self.copy_on_read(ty) {
             return Ok(());
         }
         let decl = &mut self.locals[local as usize];
@@ -19054,7 +19042,7 @@ self.is_place(base)
     /// every method call; the path decides.
     fn prelude_iterator(&self, trait_def: DefId) -> bool {
         let Some(name) = self.res.trait_of(trait_def).map(|declared| declared.name.clone()) else { return false };
-        matches!(name.as_str(), "Iterator" | "DoubleEndedIterator" | "FusedIterator")
+        matches!(name.as_str(), "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator")
             && self.iteration_trait(&name) == Some(trait_def)
     }
 
@@ -21967,7 +21955,7 @@ self.is_place(base)
         match self.representative(ty) {
             // A box owns an allocation: a copy would free it twice. An object that
             // owns its value is the same box behind two words.
-            Ty::Box(_) | Ty::App(_) | Ty::Dyn { owned: true, .. } => false,
+            Ty::Box(_) | Ty::Dyn { owned: true, .. } => false,
             // A struct or an enum is copyable when an `impl Copy` of it exists —
             // the marker a `#[derive(Copy)]` writes.
             Ty::Adt(_) | Ty::App(_) => self.res.is_copy_with(self.store, ty),
@@ -21993,22 +21981,66 @@ self.is_place(base)
         }
     }
 
-    /// Whether reading a value of `ty` copies it rather than moving it: what a
-    /// tuple's element-wise operation and a destructuring `let` both need, written
-    /// as one predicate because `is_copy_ty` answers a wider question (a closure
-    /// capture's and a `Copy` impl's) and treats an owning type as copyable for
-    /// that one.
-    fn copies_by_read(&self, ty: Ty) -> bool {
-        match self.representative(ty) {
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::Never => true,
-            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::OptRef { .. } => true,
-            Ty::Slice { .. } | Ty::Str | Ty::FnPtr(_) | Ty::FnItem(_) => true,
-            Ty::Array { elem, .. } | Ty::Option { elem } => self.copies_by_read(elem.ty(self.store)),
-            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
-                Some(elements) => elements.iter().all(|element| self.copies_by_read(*element)),
+    /// Whether reading a value of `ty` copies it rather than moving it, answered
+    /// from the whole type rather than from a list of the shapes this build
+    /// happens to know: a container that owns a buffer is not `Copy` whatever it
+    /// holds, an array, an `Option` or a tuple is `Copy` exactly when its members
+    /// are, and a struct or an enum is `Copy` when the impl that covers its
+    /// instantiation exists.
+    ///
+    /// The instantiation is the point of the settling. An aggregate literal's row
+    /// is an open application — `One<?0>` — until inference fills the arguments in
+    /// beside it, and asking the impl table about the open row is not the question
+    /// the program asked: `let a = One { s1: 3, v1: 7u8 }` read twice was `E0382`
+    /// where rustc copies, because `One<?0>: Copy` had no impl to name. Every
+    /// argument is followed first, which is what makes this one answer for a
+    /// literal, an annotated binding and a call's return type at once.
+    fn copy_on_read(&mut self, ty: Ty) -> bool {
+        let ty = self.settled(self.representative(ty));
+        match ty {
+            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never => true,
+            // An unsuffixed literal is open, and it settles on a scalar: `[0; 4]`
+            // is `[i32; 4]` whatever the later use names, and both copy.
+            Ty::IntVar(_) | Ty::FloatVar(_) => true,
+            // A reference, a raw pointer and a slice are a word or a pair of them:
+            // copying one copies the address, not what it points at.
+            Ty::Str
+            | Ty::StrMut
+            | Ty::Ref { .. }
+            | Ty::PrimRef { .. }
+            | Ty::RawPtr { .. }
+            | Ty::OptRef { .. }
+            | Ty::ParamRef { .. }
+            | Ty::GenRef { .. }
+            | Ty::RefTo { .. }
+            | Ty::AssocRef { .. }
+            | Ty::AppRef { .. }
+            | Ty::Slice { .. }
+            | Ty::FnPtr(_)
+            | Ty::FnItem(_)
+            | Ty::Ptr(_) => true,
+            // A trait object is two pointers; the one that owns its value is the
+            // box behind them and moves like a box.
+            Ty::Dyn { owned, .. } => !owned,
+            Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => false,
+            Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => {
+                self.copy_on_read(elem.ty(self.store))
+            }
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|row| row.to_vec()) {
+                Some(members) => members.iter().all(|member| self.copy_on_read(*member)),
                 None => false,
             },
-            Ty::Adt(def) => self.res.is_copy_with(self.store, Ty::Adt(def)),
+            Ty::Adt(_) | Ty::App(_) => self.res.is_copy_with(self.store, ty),
+            // A generic parameter copies when the body's own bound list says so:
+            // `fn f<T: Copy>` reads a `T` twice and `fn f<T>` does not, which is
+            // rustc's rule read off the declaration rather than off a call site.
+            Ty::Param(index) => self.param_copies(index),
+            Ty::Closure(id) => match self.store.closures.get(id as usize).map(|row| row.captures.clone()) {
+                Some(captures) => {
+                    captures.iter().all(|capture| !capture.mutable && (capture.by_ref || self.copy_on_read(capture.ty)))
+                }
+                None => false,
+            },
             _ => false,
         }
     }
@@ -28979,19 +29011,21 @@ self.function_item_of(segments)
                     );
                     return Err(());
                 }
-                // `[v; N]` needs `Copy`, and a struct's copy is a whole store per
-                // element, which the backend emits: only a type that is not `Copy`
-                // is refused, and that is rustc's own `E0277`.
-                if let ElemTy::Adt(def) = elem {
-                    if !self.res.is_copy(Ty::Adt(def)) {
-                        let name = self.shown(elem.ty(self.store));
-                        self.diags.error(
-                            Code::TRAIT_NOT_IMPLEMENTED,
-                            span,
-                            format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value"),
-                        );
-                        return Err(());
-                    }
+                // `[v; N]` needs `Copy`, and that is the same question a second
+                // read asks, of the same type: the element's own, at the
+                // instantiation inference settled. `[One { v1: 7u8 }; 3]` is
+                // `[One<u8>; 3]` and copies; `[One { v1: String::… }; 3]` does
+                // not, and the message names the type that was asked about rather
+                // than the template it was written from.
+                let element_ty = self.settled(value.ty);
+                if !self.copy_on_read(element_ty) {
+                    let name = self.shown(element_ty);
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value"),
+                    );
+                    return Err(());
                 }
                 (Ty::Array { elem, len: count }, TExprKind::Repeat { value: Box::new(value), len: count })
             }
@@ -31557,7 +31591,7 @@ impl Finalize<'_> {
             TExprKind::TryOption { operand: value }
             | TExprKind::Ok { value }
             | TExprKind::OptionUnwrap { value } => self.expr(value, false),
-            TExprKind::OptionEq { left, right, .. } => {
+            TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
                 self.expr(left, false);
                 self.expr(right, false);
             }
