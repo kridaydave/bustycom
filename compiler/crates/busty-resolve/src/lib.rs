@@ -1126,7 +1126,7 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
-    ) || matches!(head, Ty::Array { elem, .. } if elem.is_open())
+    ) || matches!(head, Ty::Array { elem, .. } | Ty::Vec { elem } if elem.is_open())
 }
 
 impl std::ops::Deref for Methods {
@@ -4656,6 +4656,13 @@ impl Resolution {
             // the element binds the impl's parameter exactly as an ADT's argument
             // does. A settled element is the same element: `impl Show for [M; 9]`
             // reaches `[M; 9]` and not `[N; 9]`.
+            // `Vec<T>` against `Vec<M>`: the element binds the impl's parameter
+            // exactly as an ADT's argument does, and a settled element meets only
+            // itself.
+            Ty::Vec { elem } => match actual {
+                Ty::Vec { elem: theirs } => self.match_template_elem(elem, theirs, binds),
+                _ => false,
+            },
             Ty::Array { elem, len } => match actual {
                 Ty::Array { elem: theirs, len: their_len } if their_len == len => {
                     self.match_template_elem(elem, theirs, binds)
@@ -10297,7 +10304,10 @@ fn reference_pointee(ty: Ty) -> bool {
 /// `impl<T> Serialize for Box<T>` — serde's own header — is a block a call settles.
 fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        // `Vec<T>` is not one of these either: a vector's element is inline at the
+        // head, so `impl<A> Mk for Vec<A>` is a header a call settles (see the vector
+        // arm in [`Resolution::match_template_in`]).
+        Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
         // `[T; 9]` is not one of these: its element is inline and its length is
         // part of the type, so the header is a template a call settles (see the
         // array arm in [`Resolution::match_template_in`]). A length that is the

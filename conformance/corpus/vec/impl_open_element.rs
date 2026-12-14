@@ -1,15 +1,17 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "2 1\n"
 // exit = 0
 //
-// A trait impl whose self type is a container naming the impl's own parameter:
-// `impl<A> Mk for Vec<A>`. rustc dispatches the call; this build cannot, because a
-// method is reached through the head of its self type and a container's element is an
-// element type, which holds a parameter but no instantiation slot to key an open
-// shape against. Refused where the header is written, naming the shape — registered
-// silently it would answer every caller with `E0599: no method named `mk`` about a
-// method the source does write. `impl<T: Clone> ToOwned for Vec<T>` is this shape.
+// A trait impl whose self type is a vector naming the impl's own parameter:
+// `impl<A> Mk for Vec<A>`. This was refused by name — a method is reached through the
+// head of its self type, and a container's element is an element type with no
+// instantiation slot to key an open shape against — and is now a header a call
+// settles: the element binds `A` from the receiver. `impl<T: Clone> ToOwned for
+// Vec<T>` is this shape.
+//
+// Both methods are here because the row has to prove the *whole* block is reached,
+// not only its first method: a registration that files one method and drops the rest
+// answers the second call with `E0599` about a method the source writes.
 // ---
 trait Mk {
     fn mk(&self) -> usize;
