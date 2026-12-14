@@ -30,6 +30,106 @@ use busty_syntax::{Frontend, ItemTree, ParsedFile};
 /// it cannot be mistaken for a defect in the program being compiled.
 pub const FILE_NAME: &str = "<std>";
 
+/// Append `text` to `into` with its comment-only lines dropped.
+///
+/// The spliced floor is 122 kB of text and a quarter of its lines are prose that
+/// documents this compiler to itself; a crate parses every one of them on every
+/// compile, and the page peak a compile pays is about 0.45 kB per spliced line.
+/// Comments stay in the source, where they are read by people; the copy a compile
+/// reads leaves them behind.
+///
+/// A line goes only when its first non-whitespace characters are `//` **and** it
+/// starts outside a string literal: `"//"` and a raw string whose body holds a
+/// comment are text the parser needs. The scan tracks raw strings (`r#"…"#` with any
+/// number of hashes) and ordinary strings with escapes, so a line inside either is
+/// kept whole.
+pub fn push_without_comment_lines(into: &mut String, text: &str) {
+    if keep_comment_lines() {
+        into.push_str(text);
+        return;
+    }
+    for_each_kept_line(text, |line| into.push_str(line));
+}
+
+/// The instrument's switch: `BUSTY_KEEP_FLOOR_COMMENTS=1` splices the text as
+/// written, so one binary can measure both arms of this change on one host.
+pub fn keep_comment_lines() -> bool {
+    std::env::var_os("BUSTY_KEEP_FLOOR_COMMENTS").is_some()
+}
+
+/// The length [`push_without_comment_lines`] will write, without writing it: the
+/// splice reserves exactly the text it is about to append, and a reservation taken
+/// from the unstripped length holds a block a quarter larger than the copy.
+pub fn without_comment_lines_len(text: &str) -> usize {
+    if keep_comment_lines() {
+        return text.len();
+    }
+    let mut len = 0usize;
+    for_each_kept_line(text, |line| len += line.len());
+    len
+}
+
+/// Every line of `text` that is not a comment line, in order.
+fn for_each_kept_line(text: &str, mut keep: impl FnMut(&str)) {
+    let mut raw_hashes: Option<usize> = None;
+    let mut in_string = false;
+    for line in text.split_inclusive('\n') {
+        let bytes = line.as_bytes();
+        let mut comment = false;
+        let mut first_code = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(hashes) = raw_hashes {
+                if bytes[i] == b'"' && (1..=hashes).all(|k| bytes.get(i + k) == Some(&b'#')) {
+                    raw_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_string {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        in_string = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            if first_code && !bytes[i].is_ascii_whitespace() {
+                first_code = false;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    comment = true;
+                    break;
+                }
+            }
+            if bytes[i] == b'r' {
+                let mut hashes = 0;
+                let mut k = i + 1;
+                while bytes.get(k) == Some(&b'#') {
+                    hashes += 1;
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'"') {
+                    raw_hashes = Some(hashes);
+                    i = k + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+            }
+            i += 1;
+        }
+        if !comment {
+            keep(line);
+        }
+    }
+}
+
 /// The prelude's source. Every item is `pub`: a program reaches them through
 /// `use std::…`, exactly as it reaches the real library's.
 /// The standard-library surface this build declares, as fragments the splice can
@@ -2251,6 +2351,8 @@ pub mod std {
         use crate::core::fmt::Debug;
         use crate::core::fmt::Display;
         use crate::std::ffi::OsString;
+        use crate::std::io::Error;
+        use crate::std::path::PathBuf;
         use crate::std::result::Result;
 
         /// Why `env::var` has no value: rustc's `std::env::VarError`, both variants
@@ -2354,9 +2456,37 @@ pub mod std {
         /// The process's arguments, as rustc's `ArgsOs` hands them over one
         /// by one. Here there is no iterator protocol to hand over: the
         /// arguments are materialised where they are asked for, the same
-        /// shape a chain's source already is, and the strings point at the
-        /// process's own argument table, which outlives the program.
+        /// shape a chain's source already is.
+        ///
+        /// Each word is copied out of the C runtime's table into a block the
+        /// `OsString` owns. rustc's `OsString` borrows that table and answers an
+        /// `OsStr` view; this build's owns its text, and its release is a `free`
+        /// — so a word that pointed into `argv` would be an invalid free as soon
+        /// as the vector holding it was dropped.
         pub fn args_os() -> Vec<OsString> {
+            loop {}
+        }
+
+        /// The process's arguments, one `String` each — rustc's `args` answers an
+        /// `Args` iterator and this build has no iterator to hand out, so it
+        /// materialises the list the way [`args_os`] does and copies each word into
+        /// a string the caller owns.
+        pub fn args() -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for arg in args_os() {
+                match arg.to_str() {
+                    Some(text) => out.push(String::from(text)),
+                    None => out.push(String::new()),
+                }
+            }
+            out
+        }
+
+        /// The process's working directory — rustc's signature and rustc's answer:
+        /// one `getcwd`, and the path it names owned by the value. The error is
+        /// `getcwd`'s own `errno` (a directory that was removed underneath the
+        /// process is `ENOENT`), with rustc's kind for it.
+        pub fn current_dir() -> Result<PathBuf, Error> {
             loop {}
         }
     }
@@ -3825,6 +3955,116 @@ pub mod time {
         }
     }
 "#),
+    // thread
+    ("thread", r#"    /// `std::thread`: one OS thread, started on a closure's own environment.
+    ///
+    /// `spawn` copies the closure — its shim's address, and the captures it was
+    /// built over — onto the heap, because the frame it was built in is gone by
+    /// the time `pthread_create`'s thread runs. The thread calls the shim with
+    /// that copy and stores the value it answered where [`JoinHandle::join`]
+    /// reads it, so a thread's result crosses back the way rustc's does.
+    ///
+    /// **What this build does not have, stated rather than implied.**
+    /// - **No `Send`/`Sync` bound.** rustc refuses `spawn` a closure that captures a
+    ///   value which is not `Send`, and this checker has no such bound to apply:
+    ///   nothing here stops a program from sharing an `Rc` between two threads,
+    ///   which is a data race rustc rejects at compile time. A program that only
+    ///   shares plain data — integers, `String`s it cloned, a `Command` — behaves
+    ///   as rustc's does.
+    /// - **`Fn`, not `FnOnce`.** The thread body is called through a shared
+    ///   reference to the copied environment, so a closure that moves a capture out
+    ///   is refused by the ordinary `E0277` (`F: Fn() -> T` is not satisfied) where
+    ///   rustc accepts it.
+    /// - **A panic in a thread ends the process.** This build does not unwind, so
+    ///   there is nothing for `join` to catch: the panic path calls `exit`, and
+    ///   `join`'s error arm is unreachable. rustc resumes the panic in the joining
+    ///   thread.
+    /// - **`join`'s error type is [`JoinError`], not `Box<dyn Any + Send>`**, which
+    ///   carries no payload for the same reason: there is no `Any` here to hold one.
+    pub mod thread {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
+        use crate::core::time::Duration;
+        use crate::std::io::Error;
+        use crate::std::num::NonZeroUsize;
+        use crate::std::result::Result;
+
+        /// Why a thread did not answer a value: rustc's is `Box<dyn Any + Send>`
+        /// carrying the panic, and this build cannot receive one — a panicking
+        /// thread ends the process — so it is an empty type, and `is_panic` is
+        /// unreachable in both.
+        pub struct JoinError;
+
+        impl JoinError {
+            pub fn is_panic(&self) -> bool {
+                false
+            }
+        }
+
+        impl Debug for JoinError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JoinError")
+            }
+        }
+
+        impl Display for JoinError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a thread failed to join")
+            }
+        }
+
+        /// One running thread: the kernel's handle, the block its environment lives
+        /// in, and the block its answer is written to.
+        pub struct JoinHandle<T> {
+            tid: usize,
+            job: __ptr<u8>,
+            slot: __ptr<T>,
+        }
+
+        impl<T> JoinHandle<T> {
+            /// Wait for the thread and answer what it answered. `self` is consumed,
+            /// as rustc's is: the two blocks are given back here, and the value is
+            /// moved out of the slot before it is.
+            pub fn join(self) -> Result<T, JoinError> {
+                Result::Ok(__busty_thread_join(&self))
+            }
+        }
+
+        fn __busty_thread_join<T>(handle: &JoinHandle<T>) -> T {
+            loop {}
+        }
+
+        /// Run `f` on a thread of its own and answer the handle that waits for it.
+        /// The bounds are this build's, not rustc's: see the module.
+        pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+        where
+            F: Fn() -> T,
+        {
+            __busty_thread_start(f)
+        }
+
+        fn __busty_thread_start<F, T>(f: F) -> JoinHandle<T>
+        where
+            F: Fn() -> T,
+        {
+            loop {}
+        }
+
+        /// Sleep for `dur`: one `nanosleep`, and a wake that came early is retried
+        /// by the kernel's own remainder, as `std`'s does.
+        pub fn sleep(dur: Duration) {
+            loop {}
+        }
+
+        /// How many threads can run at once — rustc's `io::Result<NonZeroUsize>`,
+        /// answered from `sysconf(_SC_NPROCESSORS_ONLN)`, which is the count of
+        /// processors `std` asks for on Linux.
+        pub fn available_parallelism() -> Result<NonZeroUsize, Error> {
+            loop {}
+        }
+    }
+"#),
 
 ];
 
@@ -3846,8 +4086,9 @@ const STD_ARCH: &str = r#"    pub use crate::core::arch;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 14] = [
-    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace", "text",
+pub const DEMANDED: [&str; 15] = [
+    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc",
+    "backtrace", "text",
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -3864,20 +4105,23 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
     // reservation 82 bytes short costs a doubling that stays resident for the
     // whole compile — 70 kB of the peak for a refactor that was meant to change
     // nothing.
+    // The reservation is the text that is actually written: a splice that reserved
+    // the unstripped length would hold a block a quarter larger than the copy it
+    // fills, and that slack is resident for the whole compile.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum::<usize>()
-        + if with_arch { STD_ARCH.len() } else { 0 }
-        + STD_CLOSE.len();
+    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
+        + if with_arch { without_comment_lines_len(STD_ARCH) } else { 0 }
+        + without_comment_lines_len(STD_CLOSE);
     into.reserve(total);
     for (name, body) in FRAGMENTS {
         if wanted(name) {
-            into.push_str(body);
+            push_without_comment_lines(into, body);
         }
     }
     if with_arch {
-        into.push_str(STD_ARCH);
+        push_without_comment_lines(into, STD_ARCH);
     }
-    into.push_str(STD_CLOSE);
+    push_without_comment_lines(into, STD_CLOSE);
 }
 
 /// The same text as a value, for a caller that has no map to write into.
@@ -3902,18 +4146,71 @@ pub fn every_fragment() -> impl Iterator<Item = &'static str> {
 /// public type without the demand rule learning its name.
 pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
+    let mut push = |name: &'static str, out: &mut Vec<&'static str>| {
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    };
     for line in body.lines() {
         let line = line.trim_start();
+        // A fragment whose public face is a re-export (`pub use
+        // self::core::marker::PhantomData;`) offers the name the re-export
+        // *binds*, not the path it names. Reading only `pub struct`-shaped lines
+        // missed every one of those, so a fragment could be declared, demanded
+        // and dropped by the same scan that was supposed to see what it offers.
+        for name in re_exported_names(line) {
+            push(name, &mut out);
+        }
         let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub fn ", "pub const ", "pub mod "]
             .iter()
             .find_map(|head| line.strip_prefix(head));
         let Some(rest) = rest else { continue };
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if len > 0 {
-            let name = &rest[..len];
-            if !out.contains(&name) {
-                out.push(name);
-            }
+            push(&rest[..len], &mut out);
+        }
+    }
+    out
+}
+
+/// The names one `pub use` line binds, read from the line alone: a fragment's
+/// text is spliced whole or not at all, so this has to be true of a head with no
+/// optional half as much as of the full text, and it must not care about a
+/// `//@optional` comment beside the statement.
+///
+/// Three shapes, which are the three the floor and serde's crate root write: a
+/// bare path (`pub use crate::core::fmt;` declares `fmt`), a brace list
+/// (`pub use crate::core::mem::{size_of, ManuallyDrop};` declares both, and
+/// `{self, X}` declares the module the path names as well), and an alias
+/// (`pub use crate::std::option::Option as UpgradeResult;` declares the alias,
+/// which is the name a crate can actually write).
+fn re_exported_names(line: &'static str) -> Vec<&'static str> {
+    let Some(rest) = line.strip_prefix("pub use ") else { return Vec::new() };
+    let rest = rest.split(';').next().unwrap_or(rest).trim_end();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    let last_segment = |path: &'static str| -> &'static str { path.trim().rsplit("::").next().unwrap_or(path).trim() };
+    if let Some((_, alias)) = rest.rsplit_once(" as ") {
+        let alias = alias.trim();
+        return if alias.is_empty() { Vec::new() } else { vec![alias] };
+    }
+    let Some(open) = rest.find('{') else {
+        return vec![last_segment(rest)];
+    };
+    let Some(close) = rest.rfind('}') else { return Vec::new() };
+    let prefix = rest[..open].trim_end().trim_end_matches("::");
+    let mut out: Vec<&'static str> = Vec::new();
+    for item in rest[open + 1..close].split(',') {
+        let item = item.trim();
+        let named = match item.rsplit_once(" as ") {
+            Some((_, alias)) => alias.trim(),
+            None => item,
+        };
+        // `self` in a brace list is the module the path before the braces names.
+        let name = if named == "self" { last_segment(prefix) } else { last_segment(named) };
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
         }
     }
     out
@@ -4912,6 +5209,8 @@ pub fn splice(
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
     };
+    let report = std::env::var_os("BUSTY_PRELUDE_REPORT").is_some();
+    let t_splice = std::time::Instant::now();
     let Some(held) = sources.get_mut(file) else { return None };
     splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
@@ -4919,6 +5218,16 @@ pub fn splice(
         Some(parsed) => parsed,
         None => return None,
     };
+    if report {
+        // Assembled and parsed, not one of them: the clock starts before `splice_text`,
+        // and a number that measured only the assembly read 11 µs for 256 lines.
+        eprintln!(
+            "busty-prelude: surface {} bytes {} lines assemble+parse {:?}",
+            text.len(),
+            text.lines().count(),
+            t_splice.elapsed()
+        );
+    }
     declared.append(items);
     *items = declared;
     // The demand set travels back with the file: the driver records the modules it
@@ -5019,6 +5328,20 @@ pub fn classify(
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
     let env_args_os = item(env_mod, "args_os", false);
+    let env_current_dir = item(env_mod, "current_dir", false);
+    // The thread surface's three leaves and the free functions over them. A crate
+    // that never names `thread` splices none of it, and every lookup is absent
+    // rather than missing.
+    let thread_mod = spliced("thread").ok().flatten();
+    let (thread_join, thread_start, thread_sleep, parallelism) = match thread_mod {
+        Some(module) => (
+            item(Some(module), "__busty_thread_join", false),
+            item(Some(module), "__busty_thread_start", false),
+            item(Some(module), "sleep", false),
+            item(Some(module), "available_parallelism", false),
+        ),
+        None => (0, 0, 0, 0),
+    };
     let (Ok(process_mod), Ok(ffi_mod), Ok(path_mod)) = (spliced("process"), spliced("ffi"), spliced("path")) else {
         diags.not_built(span, "a prelude module the crate reaches did not register");
         return false;
@@ -5249,6 +5572,11 @@ pub fn classify(
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
         (env_args_os, Intrinsic::ArgsOs.code()),
+        (env_current_dir, Intrinsic::CurrentDir.code()),
+        (thread_join, Intrinsic::ThreadJoin.code()),
+        (thread_start, Intrinsic::ThreadStart.code()),
+        (thread_sleep, Intrinsic::ThreadSleep.code()),
+        (parallelism, Intrinsic::AvailableParallelism.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
         (termination_exit, Intrinsic::ProcessExit.code()),
@@ -5420,6 +5748,45 @@ mod tests {
         assert!(names_debug(std::iter::once("fn f<'a>(x: &'a str) -> core::fmt::Debug { }\n")));
     }
 
+    /// A fragment offers what a `pub use` binds, not the path it names. Read only
+    /// through `pub struct`-shaped lines, a fragment whose public face is
+    /// re-exports declared nothing, so the demand scan that keeps or drops it could
+    /// not see the one name a crate writes.
+    #[test]
+    fn a_re_export_declares_the_name_it_binds() {
+        // The shapes the floor writes: a bare path, a brace list (with `self`), an
+        // alias, and a path with no braces at all.
+        let text: &'static str = "pub use crate::core::marker::PhantomData;\n\
+             pub use crate::core::mem::{align_of, ManuallyDrop, MaybeUninit};\n\
+             pub use crate::std::option::Option as UpgradeResult;\n\
+             pub use crate::core::marker::{self, Copy};\n";
+        let names = declared_names(text);
+        for expected in ["PhantomData", "align_of", "ManuallyDrop", "MaybeUninit", "UpgradeResult", "marker", "Copy"] {
+            assert!(names.contains(&expected), "`{expected}` is bound by the text but not declared: {names:?}");
+        }
+        // A comment is not a declaration, and a `//@optional` marker beside a
+        // statement changes nothing about what that statement binds.
+        let commented: &'static str = "// pub use crate::core::path::Path;\n\
+             pub use crate::core::fmt::Debug; //@optional\n";
+        let names = declared_names(commented);
+        assert!(names.contains(&"Debug"), "a `//@optional` marker hid the statement beside it: {names:?}");
+        assert!(!names.contains(&"Path"), "a commented-out re-export was read as a declaration");
+    }
+
+    /// The demand scan is what the test above protects, in the direction that
+    /// matters: a crate that writes a re-exported name keeps the fragment, and a
+    /// crate that writes something else does not.
+    #[test]
+    fn a_crate_naming_a_re_export_keeps_its_fragment() {
+        let fragment: &'static str = "pub use crate::core::marker::PhantomData;\n";
+        let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        words.insert("PhantomData");
+        assert!(declared_names(fragment).iter().any(|declared| words.contains(declared)));
+        let mut other: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        other.insert("println");
+        assert!(!declared_names(fragment).iter().any(|declared| other.contains(declared)));
+    }
+
     /// A path written in prose is not a reference. The floor explains its
     /// divergences by naming the path they are about — ``// `std::process::exit` is
     /// this build's `__busty_exit` `` — and a scan that read those sentences as
@@ -5464,6 +5831,31 @@ mod tests {
     /// A name in the demand list that no fragment answers would silently splice
     /// nothing; a fragment that is neither always-on nor demandable would splice
     /// always while looking optional.
+    /// The floor's comment strip keeps every line that is code, including a line
+    /// that *looks* like a comment because it sits inside a string.
+    #[test]
+    fn a_comment_strip_keeps_strings_and_drops_prose() {
+        let text = concat!(
+            "// a comment\n",
+            "    /// doc prose\n",
+            "let url = \"http://example.invalid/a//b\"; // trailing\n",
+            "let raw = r#\"line one\n",
+            "// not a comment: it is inside the raw string\n",
+            "line three\"#;\n",
+            "let escaped = \"a quote: \\\" then // still text\";\n",
+            "// last comment\n",
+        );
+        let mut out = String::new();
+        push_without_comment_lines(&mut out, text);
+        assert!(!out.contains("doc prose"), "a doc-comment line survived: {out:?}");
+        assert!(!out.contains("a comment\n"), "a comment line survived: {out:?}");
+        assert!(out.contains("\"http://example.invalid/a//b\""), "a string was cut: {out:?}");
+        assert!(out.contains("// not a comment: it is inside the raw string"), "a raw string line was cut: {out:?}");
+        assert!(out.contains("then // still text"), "an escaped quote broke the scan: {out:?}");
+        assert!(!out.contains("last comment"), "a trailing comment survived: {out:?}");
+        assert_eq!(without_comment_lines_len(text), out.len(), "the length and the append disagree");
+    }
+
     #[test]
     fn every_demand_name_is_a_fragment_and_every_fragment_says_whether_it_is_demanded() {
         for name in DEMANDED {

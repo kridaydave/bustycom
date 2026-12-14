@@ -3294,70 +3294,91 @@ impl Floor {
 /// program wrote them — so each re-export and the module it reaches have to be
 /// decided together, by the same word scan that decides the fragment. A crate that
 /// never names `Rc`, `Weak` or an atomic pays for none of them.
+/// Each part of the floor with its text and whether `wants` splices it, in the order
+/// [`core_prelude`] writes them: the report a floor landing reads its own cost from.
+fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
+    vec![
+        ("core", CORE_PRELUDE, true),
+        ("arch", CORE_ARCH, wants.arch),
+        ("casemap", CORE_CASEMAP, wants.casemap),
+        ("builders", CORE_FMT_BUILDERS, wants.builders),
+        ("str", CORE_STR, wants.text),
+        ("hashers", CORE_HASHERS, wants.hash),
+        ("atomic", CORE_ATOMIC, wants.atomic),
+        ("alloc_rc", ALLOC_CRATE_RC, wants.alloc_rc),
+        ("alloc_sync", ALLOC_CRATE_SYNC, wants.alloc.sync),
+        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, wants.alloc.collections),
+        ("alloc_ffi", ALLOC_CRATE_FFI, wants.alloc.ffi),
+        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+        ("tail", CORE_PRELUDE_TAIL, true),
+    ]
+}
+
 pub(crate) fn core_prelude(wants: Floor) -> String {
+    let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
-        CORE_PRELUDE.len()
-            + CORE_PRELUDE_AFTER_ARCH.len()
-            + CORE_PRELUDE_AFTER_CASEMAP.len()
-            + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_FMT.len()
-            + CORE_PRELUDE_AFTER_STR.len()
-            + if wants.text { CORE_STR.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_HASHES.len()
-            + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
-            + if wants.hash { CORE_HASHERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_SYNC.len()
-            + if wants.arch { CORE_ARCH.len() } else { 0 }
-            + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
-            + if wants.atomic { CORE_ATOMIC.len() } else { 0 }
-            + if wants.alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
-            + if wants.alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
-            + if wants.alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
-            + if wants.proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
-            + CORE_PRELUDE_TAIL.len(),
+        stripped(CORE_PRELUDE)
+            + stripped(CORE_PRELUDE_AFTER_ARCH)
+            + stripped(CORE_PRELUDE_AFTER_CASEMAP)
+            + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_FMT)
+            + stripped(CORE_PRELUDE_AFTER_STR)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_HASHES)
+            + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
+            + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SYNC)
+            + if wants.arch { stripped(CORE_ARCH) } else { 0 }
+            + if wants.alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
+            + if wants.atomic { stripped(CORE_ATOMIC) } else { 0 }
+            + if wants.alloc.sync { stripped(ALLOC_CRATE_SYNC) } else { 0 }
+            + if wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
+            + if wants.alloc.ffi { stripped(ALLOC_CRATE_FFI) } else { 0 }
+            + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 }
+            + stripped(CORE_PRELUDE_TAIL),
     );
-    text.push_str(CORE_PRELUDE);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
     if wants.arch {
-        text.push_str(CORE_ARCH);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ARCH);
     }
-    text.push_str(CORE_PRELUDE_AFTER_ARCH);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ARCH);
     if wants.casemap {
-        text.push_str(CORE_CASEMAP);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_CASEMAP);
     }
-    text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_CASEMAP);
     if wants.builders {
-        text.push_str(CORE_FMT_BUILDERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_FMT_BUILDERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_FMT);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
     if wants.text {
-        text.push_str(CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
     }
-    text.push_str(CORE_PRELUDE_AFTER_STR);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_STR);
     if wants.hash {
-        text.push_str(CORE_HASHERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_HASHES);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
     if wants.atomic {
-        text.push_str(CORE_ATOMIC);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
-    text.push_str(CORE_PRELUDE_AFTER_SYNC);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
     if wants.alloc_rc {
-        text.push_str(ALLOC_CRATE_RC);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
     }
     if wants.alloc.sync {
-        text.push_str(ALLOC_CRATE_SYNC);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_SYNC);
     }
     if wants.alloc.collections {
-        text.push_str(ALLOC_CRATE_COLLECTIONS);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_COLLECTIONS);
     }
     if wants.alloc.ffi {
-        text.push_str(ALLOC_CRATE_FFI);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_FFI);
     }
-    text.push_str(CORE_PRELUDE_TAIL);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_TAIL);
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
-        text.push_str(crate::prelude::PROC_MACRO_CRATE);
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
     }
     text
 }
@@ -4170,6 +4191,17 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// What the splice would cost this crate, taken out of the compile.
+    ///
+    /// `BUSTY_ABLATE_PRELUDE=1` splices neither synthesised source, so a crate
+    /// compiled twice in one interleaved session — once with this set and once
+    /// without — prices the prelude's own per-compile wall and pages as a paired
+    /// delta instead of an attribution model. A crate that names what the prelude
+    /// holds then refuses where it named it, which is the measurement's bound rather
+    /// than a defect: `hello` refuses at its formatting macro. Nothing in a build
+    /// sets it; it is the instrument `scripts/` reads, beside `BUSTY_PHASE_STAMPS`
+    /// and `BUSTY_STOP_AFTER`.
+    pub ablate_prelude: bool,
     /// The files the crate is made of — its root and every file a `mod name;`
     /// named — in the order they were read. A synthesised source is not one of
     /// them: this is the text `names_the_prelude` reads to decide whether the
@@ -4390,6 +4422,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -4722,7 +4755,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
-    if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
+    if !s.ablate_prelude && (inv.test || (!parsed.items.is_empty() && names_the_prelude(s))) {
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
@@ -4783,7 +4816,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
+            let t_floor = std::time::Instant::now();
             let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
+            if std::env::var_os("BUSTY_PRELUDE_REPORT").is_some() {
+                eprintln!(
+                    "busty-prelude: floor {} bytes {} lines parse {:?}",
+                    floor.len(),
+                    floor.lines().count(),
+                    t_floor.elapsed()
+                );
+                // Per fragment, because the floor is the sum of its parts and a landing
+                // adds to one of them: a reader pricing a change needs the part that
+                // grew, not the total it was already paying.
+                for (name, body, spliced) in floor_parts(wants) {
+                    if spliced {
+                        eprintln!("busty-prelude: part {name} {} lines", body.lines().count());
+                    }
+                }
+            }
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -7012,6 +7062,13 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
+            // A union does not cross this boundary. The image carries a struct's
+            // member list and an enum's tag, and a union is neither: its readers
+            // need "every field at offset 0" and the rule that reading one is
+            // unsafe, so a dependent that found it here would lay it out as a
+            // struct. Withholding it makes a use of the type a `cannot find type`,
+            // which is this build's word for a surface it does not have.
+            busty_store::AdtKind::Union => return None,
         },
         variants: Vec::new(),
     };
@@ -7343,6 +7400,7 @@ struct Pending {
 enum PendingShape {
     Struct(Box<busty_syntax::StructTree>),
     Enum(Box<busty_syntax::EnumTree>),
+    Union(Box<busty_syntax::StructTree>),
 }
 
 impl PendingShape {
@@ -7350,6 +7408,7 @@ impl PendingShape {
         match self {
             PendingShape::Struct(structure) => crate::derive::Shape::Struct(structure),
             PendingShape::Enum(enumeration) => crate::derive::Shape::Enum(enumeration),
+            PendingShape::Union(structure) => crate::derive::Shape::Union(structure),
         }
     }
 }
@@ -7380,6 +7439,17 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 derives: structure.derives.clone(),
                 input: Some(structure.input.clone()),
                 shape: PendingShape::Struct(Box::new(structure.clone())),
+                depth: 0,
+            }),
+            // A union carries derives like a struct, and its `Clone`/`Copy` pair
+            // is what memchr's `SearcherKind` writes. `input` is left empty so a
+            // proc-macro derive on a union is refused by name: this build's own
+            // derives read the shape, and a foreign expander is handed a struct's
+            // tokens only.
+            ItemData::Union(structure) if !structure.derives.is_empty() => Some(Pending {
+                derives: structure.derives.clone(),
+                input: None,
+                shape: PendingShape::Union(Box::new(structure.clone())),
                 depth: 0,
             }),
             ItemData::Enum(enumeration) if !enumeration.derives.is_empty() => Some(Pending {
@@ -7595,6 +7665,7 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     match item.kind {
         busty_syntax::ItemKind::Fn
         | busty_syntax::ItemKind::Struct
+        | busty_syntax::ItemKind::Union
         | busty_syntax::ItemKind::Enum
         | busty_syntax::ItemKind::Trait
         | busty_syntax::ItemKind::Impl
@@ -7611,10 +7682,10 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
         ),
     };
     Some((item.span, refused))
@@ -7780,6 +7851,20 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
             }
+            // A union's row is a struct's: registration pairs the two walks by the
+            // item's span, and its def kind is what says the fields share offset 0.
+            ItemData::Union(structure) => {
+                let name = s.store.intern_str(&structure.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::UNION,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
+            }
             ItemData::Enum(enumeration) => {
                 let name = s.store.intern_str(&enumeration.name);
                 let def = s.store.add_def(DefRow {
@@ -7901,6 +7986,17 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
                 compact_attrs(&mut structure.attrs);
                 // What a derive macro was handed, and which derives asked for it:
                 // expansion has already produced their items.
+                structure.derives = Vec::new();
+                structure.input = String::new();
+            }
+            ItemData::Union(structure) => {
+                structure.name.shrink_to_fit();
+                structure.fields.shrink_to_fit();
+                for field in &mut structure.fields {
+                    compact_field(field);
+                }
+                compact_generics(&mut structure.generics);
+                compact_attrs(&mut structure.attrs);
                 structure.derives = Vec::new();
                 structure.input = String::new();
             }
@@ -9107,6 +9203,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => def_kind::FN,
         busty_syntax::ItemKind::Struct => def_kind::STRUCT,
+        busty_syntax::ItemKind::Union => def_kind::UNION,
         _ => def_kind::OTHER,
     }
 }
@@ -9114,7 +9211,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
 fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => hir_kind::FN_ITEM,
-        busty_syntax::ItemKind::Struct => hir_kind::STRUCT_ITEM,
+        busty_syntax::ItemKind::Struct | busty_syntax::ItemKind::Union => hir_kind::STRUCT_ITEM,
         _ => hir_kind::OTHER_ITEM,
     }
 }
@@ -10252,8 +10349,11 @@ mod tests {
 
     /// A refusal about an item a macro produced names the macro and its crate. The
     /// item's span is the invocation's, so the origin is the only record of who
-    /// wrote it — and a program whose refusal says "a `union` item" and nothing
-    /// else sends its reader looking for a `union` in a file that has none.
+    /// wrote it — and a program whose refusal says "an item of a kind this front
+    /// end does not name" and nothing else sends its reader looking for a shape in
+    /// a file that has none. A `union` was the example this was written on; it is a
+    /// surface this build now compiles, so the example is the one kind left that no
+    /// reader can act on without the origin.
     #[test]
     fn a_derive_that_writes_a_module_stamps_the_items_inside_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
@@ -10298,21 +10398,21 @@ mod tests {
             attrs: Default::default(),
             dir: None,
             span: at,
-            kind: busty_syntax::ItemKind::Union,
+            kind: busty_syntax::ItemKind::Opaque,
             tokens: Default::default(),
             data: ItemData::Other,
             origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
             scope: None,
         };
-        let (span, message) = refuse_item(&produced).expect("a `union` item is refused");
+        let (span, message) = refuse_item(&produced).expect("an item of no named kind is refused");
         assert_eq!(span, at);
         assert!(message.contains("`#[derive(Unsupported)]` from crate `mymac`"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
 
         let written = ItemTree { origin: None, ..produced };
-        let (_, message) = refuse_item(&written).expect("a `union` item is refused");
+        let (_, message) = refuse_item(&written).expect("an item of no named kind is refused");
         assert!(!message.contains("produced"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
     }
 
     /// A signature qualifier is carried from the source and refused by name.
@@ -11535,5 +11635,28 @@ mod tests {
         assert!(cache.get(2).is_some(), "the body just parsed was dropped");
         assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
         assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
+    }
+    /// The prelude's own per-compile cost is measurable as a paired delta, and the
+    /// ablation is the instrument that takes it: with it on, a crate that names
+    /// nothing the prelude holds still splices neither synthesised source and carries
+    /// no prelude rows, while a crate that names the formatting floor refuses where
+    /// it named it. Both halves are what a measurement needs — the bound, and the
+    /// refusal that says a `println!` cannot be priced this way.
+    #[test]
+    fn the_ablation_splices_nothing_and_a_crate_that_names_the_prelude_refuses() {
+        let plain = write_crate("fn main() { let mut x = 1u64; x = x.wrapping_add(2u64); if x == 0u64 { x = 1u64; } }\n");
+        let inv = inv_for(&plain, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{}", first_error(&s).message);
+        assert!(s.prelude_file.is_none() && s.core_file.is_none(), "an ablated run spliced a synthesised source");
+        assert!(s.store.prelude.is_none(), "an ablated run recorded a prelude table");
+
+        let hello = write_crate("fn main() { println!(\"hello, rustc\"); }\n");
+        let inv = inv_for(&hello, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "a `println!` compiled with no formatting floor");
+        assert!(first_error(&s).message.contains("core::fmt"), "got: {}", first_error(&s).message);
     }
 }
