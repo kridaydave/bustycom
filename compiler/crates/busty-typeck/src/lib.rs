@@ -2613,6 +2613,58 @@ fn comparable_elem(elem: ElemTy) -> bool {
     matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes)
 }
 
+/// The answer a lexicographic comparison is built from, given one pair per
+/// position: whether the two elements are equal there, and — for an order —
+/// whether the left is below the right.
+///
+/// Equality is the `&&` of the `eq`s. An order is `lt₀ || (eq₀ && (lt₁ || …))`,
+/// walked from the last position backwards because a position decides only if
+/// every earlier one tied. `<=` is that order plus equality and `>` is its
+/// negation, which is how rustc derives the four operators from two; `!=` is
+/// equality against false.
+///
+/// One function for a tuple and an array both: the two shapes differ only in how
+/// a position is addressed, and that is the caller's part.
+fn comparison_chain(op: BinOp, span: Span, pairs: &[(TExpr, Option<TExpr>)]) -> TExpr {
+    let combine = |left: TExpr, op: BinOp, right: TExpr| TExpr {
+        ty: Ty::Bool,
+        span,
+        kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
+    };
+    let trivia = |value: bool| TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(value) };
+    let mut equal: Option<TExpr> = None;
+    let mut less: Option<TExpr> = None;
+    for (same, order) in pairs.iter().rev() {
+        if let Some(order) = order {
+            less = Some(match less {
+                None => order.clone(),
+                Some(rest) => combine(order.clone(), BinOp::Or, combine(same.clone(), BinOp::And, rest)),
+            });
+        }
+        equal = Some(match equal {
+            None => same.clone(),
+            Some(rest) => combine(same.clone(), BinOp::And, rest),
+        });
+    }
+    let equal = equal.unwrap_or_else(|| trivia(true));
+    let tail = match op {
+        BinOp::Eq | BinOp::Ne => equal,
+        _ => {
+            let less = less.unwrap_or_else(|| trivia(false));
+            match op {
+                BinOp::Le | BinOp::Gt => combine(less, BinOp::Or, equal.clone()),
+                _ => less,
+            }
+        }
+    };
+    match op {
+        BinOp::Ne => combine(tail, BinOp::Eq, trivia(false)),
+        // `a > b` is `!(a <= b)`, and `a >= b` is `!(a < b)`.
+        BinOp::Gt | BinOp::Ge => TExpr { ty: Ty::Bool, span, kind: TExprKind::Unary(UnOp::Not, Box::new(tail)) },
+        _ => tail,
+    }
+}
+
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
@@ -7608,6 +7660,9 @@ self.is_place(base)
         if matches!(left_ty, Ty::Tuple(_)) || matches!(right_ty, Ty::Tuple(_)) {
             return self.tuple_comparison(op, left, right, span);
         }
+        if matches!(left_ty, Ty::Array { .. }) || matches!(right_ty, Ty::Array { .. }) {
+            return self.array_comparison(op, left, right, span);
+        }
         // Two vectors of one element type: rustc's `PartialEq for Vec<T>`, which
         // is the lengths and then every element. It is lowered as one kernel call
         // over the two buffers rather than as a loop here, because the elements'
@@ -8642,53 +8697,120 @@ self.is_place(base)
             span,
             kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
         };
-        // The suffix past the field that decides: every field equal so far
-        // (`equal`) and the order those already compare in (`less`). Walked from
-        // the last field, which is a field's own two comparisons and nothing else.
-        let mut equal: Option<TExpr> = None;
-        let mut less: Option<TExpr> = None;
-        for (at, member) in members.iter().enumerate().rev() {
-            let at = at as u32;
-            let same = match self.element_comparison(BinOp::Eq, *member, left_place.clone(), right_place.clone(), at, span) {
+        // Each position answers whether the two are equal there and — when the
+        // operator is an order — whether the left is below the right, and one
+        // shared walk turns those into the answer a tuple and an array alike
+        // need.
+        let ordering = !matches!(op, BinOp::Eq | BinOp::Ne);
+        let mut pairs = Vec::with_capacity(members.len());
+        for (at, member) in members.iter().enumerate() {
+            let same = match self.element_comparison(BinOp::Eq, *member, left_place.clone(), right_place.clone(), at as u32, span) {
                 Ok(same) => same,
                 Err(()) => return Some(Err(())),
             };
-            if !matches!(op, BinOp::Eq | BinOp::Ne) {
-                let order = match self.element_comparison(BinOp::Lt, *member, left_place.clone(), right_place.clone(), at, span) {
-                    Ok(order) => order,
+            let order = if ordering {
+                match self.element_comparison(BinOp::Lt, *member, left_place.clone(), right_place.clone(), at as u32, span) {
+                    Ok(order) => Some(order),
                     Err(()) => return Some(Err(())),
-                };
-                less = Some(match less {
-                    None => order,
-                    Some(rest) => combine(order, BinOp::Or, combine(same.clone(), BinOp::And, rest)),
-                });
-            }
-            equal = Some(match equal {
-                None => same,
-                Some(rest) => combine(same, BinOp::And, rest),
-            });
-        }
-        let trivia = |value: bool| TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(value) };
-        let equal = equal.unwrap_or_else(|| trivia(true));
-        let tail = match op {
-            BinOp::Eq | BinOp::Ne => equal,
-            _ => {
-                let less = less.unwrap_or_else(|| trivia(false));
-                match op {
-                    BinOp::Lt => less,
-                    BinOp::Le => combine(less, BinOp::Or, equal.clone()),
-                    // `a > b` is `!(a <= b)`, and `a >= b` is `!(a < b)`.
-                    BinOp::Gt => combine(less, BinOp::Or, equal.clone()),
-                    _ => less,
                 }
-            }
+            } else {
+                None
+            };
+            pairs.push((same, order));
+        }
+        let tail = comparison_chain(op, span, &pairs);
+        let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
+        Some(Ok((Ty::Bool, TExprKind::Block(block))))
+    }
+
+    /// `a < b` and `a == b` on two arrays: rustc's builtin `PartialOrd`/`PartialEq`
+    /// for `[A; N]`, the same lexicographic walk a tuple does over a count the
+    /// *type* knows. rustc's two arrays of one element type have one length — a
+    /// `[A; 2]` against a `[A; 3]` is a type mismatch, not an order — so the pair
+    /// is answered only when both the element and the count agree.
+    ///
+    /// An array has no field projection here: its positions are addressed, not
+    /// laid out in a struct this build names. Each element is therefore read
+    /// through the same bounds-checked index `a[i]` lowers to, with the index a
+    /// constant and the walk unrolled at the type's count — a loop is not a shape
+    /// this layer has.
+    fn array_comparison(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let left_ty = self.representative(left.ty());
+        let right_ty = self.representative(right.ty());
+        let (Ty::Array { elem: left_elem, len: left_len }, Ty::Array { elem: right_elem, len: right_len }) =
+            (left_ty, right_ty)
+        else {
+            return None;
         };
-        let negated = matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Ne);
-        let tail = match (negated, op) {
-            (true, BinOp::Ne) => combine(tail, BinOp::Eq, trivia(false)),
-            (true, _) => TExpr { ty: Ty::Bool, span, kind: TExprKind::Unary(UnOp::Not, Box::new(tail)) },
-            (false, _) => tail,
+        if left_elem != right_elem || left_len != right_len {
+            return None;
+        }
+        // A position is compared by an instruction this build has for a number, a
+        // `char` and a `bool`. A text or aggregate element's array is refused by
+        // name rather than compared through a representation a `&str` element is
+        // not — `[&str; N]` and `[[u8; 2]; 2]` both land here.
+        if !matches!(left_elem, ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Bool | ElemTy::Char) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "an equality or ordering comparison between two arrays of `{}`",
+                    self.shown(left_elem.ty(self.store))
+                ),
+            );
+            return Some(Err(()));
+        }
+        let elem_ty = left_elem.ty(self.store);
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, left_ty, span, &mut stmts);
+        let right_place = self.materialise_operand(right, right_ty, span, &mut stmts);
+        let element = |place: &TPlace, at: u64| TExpr {
+            ty: elem_ty,
+            span,
+            kind: TExprKind::Deref(Box::new(TExpr {
+                ty: Ty::PrimRef { elem: left_elem, mutable: false },
+                span,
+                kind: TExprKind::IndexRef {
+                    base: place.clone(),
+                    index: Box::new(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(at as i128) }),
+                    mutable: false,
+                },
+            })),
         };
+        let ordering = !matches!(op, BinOp::Eq | BinOp::Ne);
+        let mut pairs = Vec::with_capacity(left_len as usize);
+        for at in 0..left_len {
+            // Each element is read once into a slot of its own: the equal and the
+            // less-than check of one position look at the same two values, and a
+            // second read would be a second bounds check.
+            let left_slot = self.materialise_operand(
+                ComparisonOperand::Value(element(&left_place, at), elem_ty),
+                elem_ty,
+                span,
+                &mut stmts,
+            );
+            let right_slot = self.materialise_operand(
+                ComparisonOperand::Value(element(&right_place, at), elem_ty),
+                elem_ty,
+                span,
+                &mut stmts,
+            );
+            let read = |place: TPlace| TExpr { ty: elem_ty, span, kind: TExprKind::Read { place } };
+            let (one, other) = (read(left_slot), read(right_slot));
+            let compare = |op: BinOp| TExpr {
+                ty: Ty::Bool,
+                span,
+                kind: TExprKind::Binary(op, Box::new(one.clone()), Box::new(other.clone())),
+            };
+            pairs.push((compare(BinOp::Eq), ordering.then(|| compare(BinOp::Lt))));
+        }
+        let tail = comparison_chain(op, span, &pairs);
         let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
         Some(Ok((Ty::Bool, TExprKind::Block(block))))
     }
@@ -8949,6 +9071,18 @@ self.is_place(base)
         // the block this returns binds them — so a call on either side runs once.
         if op.is_comparison() && (matches!(left_ty, Ty::Tuple(_)) || matches!(right_ty, Ty::Tuple(_))) {
             if let Some(made) = self.tuple_comparison(
+                op,
+                ComparisonOperand::Value(left.clone(), left_ty),
+                ComparisonOperand::Value(right.clone(), right_ty),
+                span,
+            ) {
+                return made;
+            }
+        }
+        // The same for an array: two literals or two call results are read into a
+        // slot of their own and compared position by position.
+        if op.is_comparison() && (matches!(left_ty, Ty::Array { .. }) || matches!(right_ty, Ty::Array { .. })) {
+            if let Some(made) = self.array_comparison(
                 op,
                 ComparisonOperand::Value(left.clone(), left_ty),
                 ComparisonOperand::Value(right.clone(), right_ty),
