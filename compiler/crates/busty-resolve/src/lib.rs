@@ -790,6 +790,10 @@ pub struct Builtins {
     /// `std::rc::Rc` and `std::rc::Weak`.
     pub rc: Option<DefId>,
     pub rc_weak: Option<DefId>,
+    /// `std::sync::Weak`, the non-owning handle to an `Arc`'s block. The same
+    /// kind as `rc_weak` — one counted block, two spellings — so the two differ
+    /// only in the type their `upgrade` answers.
+    pub arc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
@@ -836,12 +840,13 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 18] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 19] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
             (self.rc, BuiltinKind::Rc),
             (self.rc_weak, BuiltinKind::Weak),
+            (self.arc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
             (self.once_lock, BuiltinKind::OnceLock),
@@ -10150,7 +10155,7 @@ pub fn register(
                     header.span,
                     format!(
                         "the trait bound `{}: {}` is not satisfied: `{}` requires it",
-                        obligation_name(&res, header.self_ty, &header.params()),
+                        obligation_name(store, &res, header.self_ty, &header.params()),
                         bound,
                         decl.name
                     ),
@@ -10179,7 +10184,7 @@ pub fn register(
                         header.span,
                         format!(
                             "type mismatch resolving `<{} as {}>::{} == {}`",
-                            obligation_name(&res, header.self_ty, &header.params()),
+                            obligation_name(store, &res, header.self_ty, &header.params()),
                             bound,
                             name,
                             res.ty_name(*wanted)
@@ -10198,7 +10203,7 @@ pub fn register(
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: nothing binds `{}` for this instantiation",
-                            obligation_name(&res, header.self_ty, &header.params()),
+                            obligation_name(store, &res, header.self_ty, &header.params()),
                             bound,
                             name
                         ),
@@ -10209,13 +10214,13 @@ pub fn register(
         for (name, binding) in header.assoc() {
             let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
             for bound in &declared.bounds {
-                if !obligation_holds(&res, *binding, *bound, &header.params()) {
+                if !obligation_holds(store, &res, *binding, *bound, &header.params()) {
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
-                            obligation_name(&res, *binding, &header.params()),
+                            obligation_name(store, &res, *binding, &header.params()),
                             res.trait_name(store, *bound),
                             name
                         ),
@@ -10571,6 +10576,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let arc = lookup(res, &["std", "sync", "Arc"]);
     let rc = lookup(res, &["std", "rc", "Rc"]);
     let rc_weak = lookup(res, &["std", "rc", "Weak"]);
+    let arc_weak = lookup(res, &["std", "sync", "Weak"]);
     let mutex = lookup(res, &["std", "sync", "Mutex"]);
     let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
     let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
@@ -10597,6 +10603,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.arc = arc;
     res.builtins.rc = rc;
     res.builtins.rc_weak = rc_weak;
+    res.builtins.arc_weak = arc_weak;
     res.builtins.mutex = mutex;
     res.builtins.mutex_guard = mutex_guard;
     res.builtins.once_lock = once_lock;
@@ -16742,12 +16749,54 @@ fn implies_unargued(res: &Resolution, declared: DefId, wanted: DefId) -> bool {
     false
 }
 
-fn obligation_holds(res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
+/// Whether a trait's own declaration answers a bound on one of its associated
+/// types: serde's delegation impls bind `type Error = A::Error` under
+/// `where A: SeqAccess<'de>`, which owes `A::Error: Error`, and no impl of `Error`
+/// keeps that promise — `trait SeqAccess<'de> { type Error: Error; }` is the
+/// sentence that does. The subject has to be a projection over a parameter that
+/// names the declaring trait, directly or through a supertrait, and the
+/// declaration has to put the asked bound, or one implying it, on that same name:
+/// `type Raw;` with no bound answers nothing, and a bound on a different name is
+/// about a different projection.
+fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: DefId, own: &[GenericParam]) -> bool {
+    let (self_ty, trait_def, name) = match subject {
+        Ty::Assoc(id) => match res.projection_row(id) {
+            Some(row) => (row.self_ty, row.trait_def, row.name),
+            None => return false,
+        },
+        Ty::AssocRef { assoc, .. } => match res.projection_row(assoc) {
+            Some(row) => (row.self_ty, row.trait_def, row.name),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let index = match self_ty {
+        Ty::Param(index) => index,
+        Ty::ParamRef { index, .. } => index,
+        _ => return false,
+    };
+    let Some(mine) = own.get(index as usize) else { return false };
+    let carries = Resolution::bounds_written(&mine.bounds, &mine.applied)
+        .iter()
+        .any(|(declared, _)| *declared == trait_def || res.implies(*declared, trait_def));
+    if !carries {
+        return false;
+    }
+    let Some(decl) = res.trait_of(trait_def) else { return false };
+    let Some(written) = store.get_str(name) else { return false };
+    let Some(assoc) = decl.assoc_types.iter().find(|assoc| assoc.name == written) else { return false };
+    assoc.bounds.iter().any(|declared| res.implies(*declared, wanted))
+}
+
+fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
     // Only a subject that *is* the impl's parameter is discharged by its header:
     // `impl<T: Sealed> Encode for T` says so itself. `impl<T: Sealed> Encode for
     // Wrap<T>` owes `Wrap<T>: Sealed`, which is a claim about the wrapper and only
     // an impl of `Sealed` for `Wrap` can answer it. A bound that names a supertrait
     // of the obligation discharges it too (`T: Sub`, `Sub: Sealed`).
+    if assoc_bound_declared(store, res, subject, bound, own) {
+        return true;
+    }
     if let Ty::Param(index) = subject {
         if let Some(mine) = own.get(index as usize) {
             if mine.bounds.iter().any(|declared| res.implies(*declared, bound)) {
@@ -16774,7 +16823,23 @@ fn first_param(res: &Resolution, ty: Ty) -> Option<u32> {
 
 /// How an obligation names its subject: a parameter by the name the impl gave it,
 /// anything else by the type's own spelling.
-fn obligation_name(res: &Resolution, subject: Ty, own: &[GenericParam]) -> String {
+fn obligation_name(store: &Store, res: &Resolution, subject: Ty, own: &[GenericParam]) -> String {
+    // rustc names a projection instead of its shape: `A::Error` is the binding
+    // that failed, and `{associated type}` names no type the program wrote.
+    let (projection, suffix) = match subject {
+        Ty::Assoc(id) => (Some(id), ""),
+        Ty::AssocRef { assoc, mutable: false } => (Some(assoc), "&"),
+        Ty::AssocRef { assoc, mutable: true } => (Some(assoc), "&mut "),
+        _ => (None, ""),
+    };
+    if let Some(row) = projection.and_then(|id| res.projection_row(id)) {
+        let name = store.get_str(row.name).unwrap_or_default();
+        let head = match row.self_ty {
+            Ty::Param(_) | Ty::ParamRef { .. } => obligation_name(store, res, row.self_ty, own),
+            other => format!("<{} as {}>", res.ty_name(other), res.trait_name(store, row.trait_def)),
+        };
+        return format!("{suffix}{head}::{name}");
+    }
     match first_param(res, subject) {
         Some(index) if matches!(subject, Ty::Param(_)) => own
             .get(index as usize)
