@@ -9530,6 +9530,29 @@ fn place_address(
                     ty = elements.get(*index as usize).copied().unwrap_or(Ty::Unit);
                     continue;
                 }
+                // An `Option` is a tag beside its payload — `{ i1, T }` for a
+                // value, `{ i1, ptr }` for a borrowed one — so member one is the
+                // payload and member zero the tag. A pattern binding a payload by
+                // reference takes this field's address, which is the one place a
+                // borrowed option's payload can be borrowed from.
+                if let Ty::Option { elem } = ty {
+                    let temp = temps.next();
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = getelementptr inbounds ");
+                    irwrite::ty(ir, item, ty);
+                    ir.push_str(", ptr ");
+                    ir.push_str(&pointer);
+                    ir.push_str(", i32 0, i32 ");
+                    irwrite::dec(ir, *index as u64);
+                    ir.push('\n');
+                    pointer = irwrite::ssa(&temp);
+                    ty = match *index {
+                        0 => Ty::Bool,
+                        _ => elem_ty(item, elem),
+                    };
+                    continue;
+                }
                 let Ty::Adt(def) = ty else {
                     return Err(format!("a field of a `{}`", ty.name()));
                 };
