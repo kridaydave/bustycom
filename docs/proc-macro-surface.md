@@ -53,7 +53,11 @@ proc_macro;`, one operation per process:
 | `Ident::new`, `Ident::new_raw` | panic, exit 101 | panic, exit 101 |
 | `Literal::from_str`, `Literal::string`, every numeric constructor | panic, exit 101 | panic, exit 101 |
 | `Punct::new`, `Group::new`, `Span::call_site`, `Span::mixed_site` | panic, exit 101 | panic, exit 101 |
-| `"...".parse::<TokenStream>()`, `TokenStream::from_str_checked` | panic, exit 101 | panic, exit 101 |
+| `"...".parse::<TokenStream>()` (`FromStr`) | compiles, panics at runtime, exit 101 | **refused at compile time, `E0308`** — this build has no `impl FromStr for TokenStream` |
+| `TokenStream::from_str_checked`, `Literal::from_str_checked` | **`E0599`: not nameable from a plain program** | accepted — §4 |
+
+The last two rows are the surface's two divergences, and they point in opposite
+directions; §4 states both.
 
 The panic's message is rustc's own: `procedural macro API is used outside of a
 procedural macro`. That is not a stand-in for the behaviour of a working client — **it is
@@ -68,11 +72,11 @@ compiled here and never executed, and the code that runs is `proc-macro2`'s own 
 — which is a complete, tested token model in plain Rust. That is the whole reason a
 surface of panics is sufficient for the crates that consume it.
 
-Three corpus cases hold the surface to that table on every gate:
-`conformance/corpus/proc_macro/available.rs`, `.../empty_stream.rs`, `.../outside_a_macro.rs`
-(exit 101), and `.../surface.rs` names every member at its signature in a body that is
-never called, so a name or an arity that drifts is a failing case rather than a wall
-found later by a crate.
+The corpus holds the surface to that table on every gate:
+`conformance/corpus/proc_macro/available.rs`, `.../empty_stream.rs` and
+`.../outside_a_macro.rs` (exit 101) pin the rows that answer, and `.../surface.rs` names
+every member at its signature in a body that is never called, so a name or an arity that
+drifts is a failing case rather than a wall found later by a crate.
 
 ## 4. What is absent, and why each is not this unit's
 
@@ -88,13 +92,21 @@ found later by a crate.
   build has no source map to answer them from. `Span::join` is nightly.
 - **`Diagnostic`, `SourceFile`, `bridge`.** Unstable internals of rustc's crate; a crate
   that is not a proc-macro build cannot name them on the stable channel either.
-- **`TokenStream::from_str_checked` / `Literal::from_str_checked`.** These are rustc's
-  hidden parse entry points, and `proc-macro2` calls them. A plain program cannot name
-  `TokenStream::from_str_checked` under rustc 1.99 (measured: `E0599`), while
-  `proc-macro2` compiles against it — so this build declares them `pub`, which is the
-  only visibility it has. That is the one place the surface **accepts what stable rustc
-  refuses from a plain program**. It is the direction to be wrong in: the crate that
-  needs the name gets it, and a program that writes it is a program nobody writes.
+- **`TokenStream::from_str_checked` and `Literal::from_str_checked`.** These are rustc's
+  hidden parse entry points, and `proc-macro2` calls both. Neither is nameable from a plain
+  program under rustc 1.99 (measured: `E0599` for each), while `proc-macro2` compiles
+  against both — so this build declares both `pub`, which is the only visibility a
+  crate-root module member has. That is the one place the surface **accepts what stable
+  rustc refuses from a plain program**. It is the smallest form the fact has: there is no
+  narrower visibility to give a member of a crate-root module, and `proc-macro2`'s call
+  sites have to typecheck even though no runtime path reaches them. It is also the
+  direction to be wrong in — the crate that needs the names gets them, and a program that
+  writes one is a program nobody writes.
+- **`impl FromStr for TokenStream` is not written**, and that divergence points the other
+  way: rustc builds a program that parses a stream and panics when it runs (exit 101),
+  this build refuses it at compile time with `E0308`. Stricter where rustc is laxer, which
+  is the direction this build takes when it cannot do both (the same rule `UnwindSafe`'s
+  missing blanket impl carries).
 
 ## 5. Where the representation boundary sits
 
@@ -180,4 +192,6 @@ that does not name `proc_macro` parses none of the fragment, which the unit test
 What a partial surface *would* be a trap for: claiming a working client, returning
 plausible values for bridge calls, or letting a `bustc`-built dylib load. None of the
 three happens here, and §5's two text seams plus the missing decls symbol are what make
-the claim bounded.
+the claim bounded. The two divergences §4 names are the price of the crate compiling at
+all: two hidden parse entry points accepted where stable rustc hides them, and `FromStr`
+absent where rustc has it.
