@@ -3995,6 +3995,58 @@ pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     words.contains("Rc") || words.contains("Weak")
 }
 
+/// The names a region of the floor declares for a *caller* to write: the trait an
+/// `impl` row is for and the methods it defines.
+///
+/// `declared_names` reads `pub` items, which is what a fragment of types and
+/// traits offers; a block of `impl Clone for i8 { fn clone(..) }` declares no
+/// `pub` name and is still reached by name — `x.clone()`, `u8::default()`,
+/// `#[derive(Clone)]`. Read out of the text rather than listed, so a row added to
+/// the block is a key the same day it is added.
+pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("impl ") {
+            // `impl Trait for Type` names the trait; `impl Type { .. }` names the
+            // type. Either way the first word is what a caller writes — and the
+            // header ends at ` for ` or the body's `{`, so a path *inside* the body
+            // (`String::new()`, `hash::Hasher`) cannot answer for it.
+            let header = rest.split(" for ").next().unwrap_or(rest);
+            let header = header.split('{').next().unwrap_or(header);
+            let rest = header.trim().trim_start_matches("crate::");
+            let rest = rest.rsplit("::").next().unwrap_or(rest);
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if len > 0 && !out.contains(&&rest[..len]) {
+                out.push(&rest[..len]);
+            }
+        }
+        let before = line.split("fn ").nth(1);
+        if let Some(rest) = before {
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if len > 0 && !out.contains(&&rest[..len]) {
+                out.push(&rest[..len]);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the crate writes a name the scalar rows answer.
+///
+/// The rows are 70 lines of `impl Clone`/`Default`/`Hash` over the primitives, and
+/// a crate that writes none of the names they define — `hello` is one — has no
+/// call they could answer. Eager in the safe direction: a crate with a local
+/// called `hash` keeps them, which costs memory and never costs a resolution.
+pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    keys.iter().any(|key| words.contains(key))
+}
+
 /// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
 /// module words, or the mention alone.
 ///
@@ -5030,6 +5082,25 @@ mod tests {
     /// wrote. Asked by text and not by file name: the stdin root is `<stdin>`, so a
     /// scan that filtered names read nothing at all for a crate piped in, and `Rc`
     /// was invisible to it.
+    #[test]
+    fn names_scalar_rows_reads_the_names_its_rows_answer() {
+        // The keys come out of the text, so a row added to the block is a key the
+        // same day: `Clone`, `Default` and `Hash` are the three trait positions.
+        let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+        for key in ["Clone", "Default", "Hash", "clone", "default", "hash"] {
+            assert!(keys.contains(&key), "the scalar rows define `{key}` and it is not a key");
+        }
+        // A crate that writes one of them keeps the rows; one that writes none is
+        // `hello`, which is why the block is spliced conditionally at all.
+        assert!(names_scalar_rows(std::iter::once("#[derive(Clone)]\nstruct S;\n")));
+        assert!(names_scalar_rows(std::iter::once("fn f() -> u8 { u8::default() }\n")));
+        assert!(names_scalar_rows(std::iter::once("use std::hash::Hasher;\nfn g(s: &mut u8) {}\n")));
+        assert!(!names_scalar_rows(std::iter::once("fn main() { println!(\"hello\"); }\n")));
+        // Eager the safe way: a local that happens to be called `hash` keeps them.
+        assert!(names_scalar_rows(std::iter::once("fn main() { let hash = 1; println!(\"{}\", hash); }\n")));
+        assert!(!names_scalar_rows(Vec::new().into_iter()));
+    }
+
     #[test]
     fn names_rc_reads_the_crate_text_whatever_the_file_is_called() {
         assert!(names_rc(std::iter::once("use std::rc::Rc;\nfn main() {}\n")));
