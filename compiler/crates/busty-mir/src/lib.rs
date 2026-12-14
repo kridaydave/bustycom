@@ -5157,6 +5157,17 @@ impl Builder<'_> {
                 self.assign(value, Rvalue::MakeStr(checked_bytes.ok_or(())?));
                 Operand::Copy(value)
             }
+            // The count `sysconf` answered is the `NonZeroUsize` the source
+            // declares: a plain struct over its integer, built here the way the
+            // backend's own aggregate would be, and only on the arm where the
+            // count is positive.
+            Intrinsic::AvailableParallelism => {
+                let count = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(count, Rvalue::Cast { value: Operand::Copy(raw), to: Ty::Int(IntTy::Usize) });
+                let value = self.temp(payload);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(count)] });
+                Operand::Copy(value)
+            }
             // The digits are read at a `u64`'s width and narrowed here: the
             // payload is the `u32`, `u8` or `i16` the source's expectation named.
             Intrinsic::StrParseInt => {

@@ -599,6 +599,17 @@ pub enum Intrinsic {
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
     SetClear,
+    /// `thread::spawn(f)`: the closure's environment copied onto the heap, a
+    /// `pthread_create` on it, and the `JoinHandle` the two blocks make. Appended
+    /// so no existing id moves.
+    ThreadStart,
+    /// `JoinHandle::join()`: `pthread_join`, the value the thread stored, and both
+    /// blocks given back. Appended last for the same reason.
+    ThreadJoin,
+    /// `thread::sleep(d)`: one `nanosleep` over the `Duration`'s two fields.
+    ThreadSleep,
+    /// `thread::available_parallelism()`: one `sysconf(_SC_NPROCESSORS_ONLN)`.
+    AvailableParallelism,
 }
 
 impl Intrinsic {
@@ -785,6 +796,12 @@ impl Intrinsic {
             98 => Intrinsic::WriteF64Spec,
             99 => Intrinsic::WriteStrSpec,
             100 => Intrinsic::WriteBoolSpec,
+            // The thread surface, appended after `SetClear`: 127 is `ThreadStart`,
+            // 128 `ThreadJoin`, 129 `ThreadSleep` and 130 `AvailableParallelism`.
+            127 => Intrinsic::ThreadStart,
+            128 => Intrinsic::ThreadJoin,
+            129 => Intrinsic::ThreadSleep,
+            130 => Intrinsic::AvailableParallelism,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -2659,5 +2676,7 @@ mod tests {
         // above them, and this is the line that would have caught it.
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
+        assert_eq!(Intrinsic::ThreadStart.code(), 127);
+        assert_eq!(Intrinsic::AvailableParallelism.code(), 130);
     }
 }

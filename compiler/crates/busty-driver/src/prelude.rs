@@ -3669,14 +3669,124 @@ pub mod time {
         }
     }
 "#),
+    // thread
+    ("thread", r#"    /// `std::thread`: one OS thread, started on a closure's own environment.
+    ///
+    /// `spawn` copies the closure — its shim's address, and the captures it was
+    /// built over — onto the heap, because the frame it was built in is gone by
+    /// the time `pthread_create`'s thread runs. The thread calls the shim with
+    /// that copy and stores the value it answered where [`JoinHandle::join`]
+    /// reads it, so a thread's result crosses back the way rustc's does.
+    ///
+    /// **What this build does not have, stated rather than implied.**
+    /// - **No `Send`/`Sync` bound.** rustc refuses `spawn` a closure that captures a
+    ///   value which is not `Send`, and this checker has no such bound to apply:
+    ///   nothing here stops a program from sharing an `Rc` between two threads,
+    ///   which is a data race rustc rejects at compile time. A program that only
+    ///   shares plain data — integers, `String`s it cloned, a `Command` — behaves
+    ///   as rustc's does.
+    /// - **`Fn`, not `FnOnce`.** The thread body is called through a shared
+    ///   reference to the copied environment, so a closure that moves a capture out
+    ///   is refused by the ordinary `E0277` (`F: Fn() -> T` is not satisfied) where
+    ///   rustc accepts it.
+    /// - **A panic in a thread ends the process.** This build does not unwind, so
+    ///   there is nothing for `join` to catch: the panic path calls `exit`, and
+    ///   `join`'s error arm is unreachable. rustc resumes the panic in the joining
+    ///   thread.
+    /// - **`join`'s error type is [`JoinError`], not `Box<dyn Any + Send>`**, which
+    ///   carries no payload for the same reason: there is no `Any` here to hold one.
+    pub mod thread {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
+        use crate::core::time::Duration;
+        use crate::std::io::Error;
+        use crate::std::num::NonZeroUsize;
+        use crate::std::result::Result;
+
+        /// Why a thread did not answer a value: rustc's is `Box<dyn Any + Send>`
+        /// carrying the panic, and this build cannot receive one — a panicking
+        /// thread ends the process — so it is an empty type, and `is_panic` is
+        /// unreachable in both.
+        pub struct JoinError;
+
+        impl JoinError {
+            pub fn is_panic(&self) -> bool {
+                false
+            }
+        }
+
+        impl Debug for JoinError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JoinError")
+            }
+        }
+
+        impl Display for JoinError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a thread failed to join")
+            }
+        }
+
+        /// One running thread: the kernel's handle, the block its environment lives
+        /// in, and the block its answer is written to.
+        pub struct JoinHandle<T> {
+            tid: usize,
+            job: __ptr<u8>,
+            slot: __ptr<T>,
+        }
+
+        impl<T> JoinHandle<T> {
+            /// Wait for the thread and answer what it answered. `self` is consumed,
+            /// as rustc's is: the two blocks are given back here, and the value is
+            /// moved out of the slot before it is.
+            pub fn join(self) -> Result<T, JoinError> {
+                Result::Ok(__busty_thread_join(&self))
+            }
+        }
+
+        fn __busty_thread_join<T>(handle: &JoinHandle<T>) -> T {
+            loop {}
+        }
+
+        /// Run `f` on a thread of its own and answer the handle that waits for it.
+        /// The bounds are this build's, not rustc's: see the module.
+        pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+        where
+            F: Fn() -> T,
+        {
+            __busty_thread_start(f)
+        }
+
+        fn __busty_thread_start<F, T>(f: F) -> JoinHandle<T>
+        where
+            F: Fn() -> T,
+        {
+            loop {}
+        }
+
+        /// Sleep for `dur`: one `nanosleep`, and a wake that came early is retried
+        /// by the kernel's own remainder, as `std`'s does.
+        pub fn sleep(dur: Duration) {
+            loop {}
+        }
+
+        /// How many threads can run at once — rustc's `io::Result<NonZeroUsize>`,
+        /// answered from `sysconf(_SC_NPROCESSORS_ONLN)`, which is the count of
+        /// processors `std` asks for on Linux.
+        pub fn available_parallelism() -> Result<NonZeroUsize, Error> {
+            loop {}
+        }
+    }
+"#),
     ("", "}"),
 
 ];
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 13] =
-    ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace"];
+pub const DEMANDED: [&str; 14] =
+    ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -4589,6 +4699,19 @@ pub fn classify(
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
     let env_args_os = item(env_mod, "args_os", false);
+    // The thread surface's three leaves and the free functions over them. A crate
+    // that never names `thread` splices none of it, and every lookup is absent
+    // rather than missing.
+    let thread_mod = spliced("thread").ok().flatten();
+    let (thread_join, thread_start, thread_sleep, parallelism) = match thread_mod {
+        Some(module) => (
+            item(Some(module), "__busty_thread_join", false),
+            item(Some(module), "__busty_thread_start", false),
+            item(Some(module), "sleep", false),
+            item(Some(module), "available_parallelism", false),
+        ),
+        None => (0, 0, 0, 0),
+    };
     let (Ok(process_mod), Ok(ffi_mod), Ok(path_mod)) = (spliced("process"), spliced("ffi"), spliced("path")) else {
         diags.not_built(span, "a prelude module the crate reaches did not register");
         return false;
@@ -4831,6 +4954,10 @@ pub fn classify(
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
         (env_args_os, Intrinsic::ArgsOs.code()),
+        (thread_join, Intrinsic::ThreadJoin.code()),
+        (thread_start, Intrinsic::ThreadStart.code()),
+        (thread_sleep, Intrinsic::ThreadSleep.code()),
+        (parallelism, Intrinsic::AvailableParallelism.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
         (termination_exit, Intrinsic::ProcessExit.code()),
