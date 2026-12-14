@@ -1017,6 +1017,32 @@ pub mod core {
             }
         }
 
+        /// `core::str::Bytes`: the UTF-8 bytes of a text, one per step — rustc's
+        /// return type for `str::bytes`, which `proc-macro2`'s parser names
+        /// (`src/parse.rs: use core::str::{Bytes, CharIndices, Chars};`) and builds
+        /// as a value rather than a `for` head. One byte per step is the whole
+        /// contract: a byte reader never decodes, so a text's bytes are its bytes.
+        #[derive(Clone, Debug)]
+        pub struct Bytes<'a> {
+            text: &'a str,
+            index: usize,
+        }
+
+        impl<'a> Bytes<'a> {
+            pub fn as_str(&self) -> &'a str {
+                &self.text[self.index..]
+            }
+
+            pub fn next(&mut self) -> Option<u8> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let byte = self.text.as_bytes()[self.index];
+                self.index += 1;
+                Some(byte)
+            }
+        }
+
         /// A one-step lookahead over char indices: `peek` caches the next
         /// item by value (a borrowed peek cannot be spelled here), `next`
         /// hands the cache back first.
@@ -1083,14 +1109,26 @@ pub mod core {
                 Chars { text, index: 0 }
             }
         }
+
+        /// The constructor a `&str`'s own `bytes()` reads, spelled by the checker
+        /// the way `chars()` reads `Chars::from_text` (an inherent `impl str` is not
+        /// a shape registration accepts).
+        impl<'a> Bytes<'a> {
+            pub fn from_text(text: &'a str) -> Bytes<'a> {
+                Bytes { text, index: 0 }
+            }
+        }
     }
 
     /// `core::num`: the non-zero integer wrappers and `Wrapping`.
     ///
-    /// `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
+    /// `NonZeroU8`, `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
     /// build of them is an ordinary value with a field, `get` reads it back, and
     /// `new` answers `None` for zero. rustc's versions carry a niche optimisation
     /// this build's layouts do not; `compiler/corpus/README.md` names that.
+    /// `NonZeroU8` is the one `proc-macro2`'s literal escaper reaches
+    /// (`src/rustc_literal_escaper.rs`: the byte half of an escape comes back as
+    /// `NonZeroU8::new(byte)` and is read with `get()`).
     pub mod num {
         pub struct Wrapping<T> {
             pub value: T,
@@ -1105,6 +1143,37 @@ pub mod core {
         /// `E0277 no implementation for Saturating<u8>: Add` rather than a
         /// wrapping add that quietly answers the wrong number.
         pub struct Saturating<T>(pub T);
+
+        #[derive(Copy, Clone)]
+        pub struct NonZeroU8 {
+            value: u8,
+        }
+
+        impl NonZeroU8 {
+            pub fn new_unchecked(value: u8) -> NonZeroU8 {
+                NonZeroU8 { value }
+            }
+
+            pub fn new(value: u8) -> Option<NonZeroU8> {
+                if value == 0 {
+                    None
+                } else {
+                    Some(NonZeroU8 { value })
+                }
+            }
+
+            pub fn get(&self) -> u8 {
+                self.value
+            }
+
+            pub fn leading_zeros(&self) -> u32 {
+                self.value.leading_zeros()
+            }
+
+            pub fn trailing_zeros(&self) -> u32 {
+                self.value.trailing_zeros()
+            }
+        }
 
         #[derive(Copy, Clone)]
         pub struct NonZeroU64 {
@@ -1169,6 +1238,20 @@ pub mod core {
                 self.value.trailing_zeros()
             }
         }
+    }
+
+    /// `core::convert`: the infallible conversion's empty type.
+    ///
+    /// `Infallible` has no values, so it is declared as an empty enum and nothing
+    /// else: a crate names it as a type and never matches on one. `anyhow` is the
+    /// demand — `src/context.rs: use core::convert::Infallible;` and
+    /// `impl<T> Context<T, Infallible> for Option<T>` — and that impl reads the
+    /// type and no trait of it. rustc's own `Display`, `Debug`, `Ord` and `Error`
+    /// impls are not declared, because no crate in the tree reaches one and an
+    /// unimplemented trait is a `E0277` this build would have to answer for a
+    /// method it had invented rather than one it had not built.
+    pub mod convert {
+        pub enum Infallible {}
     }
 
     /// `core::ptr`: the non-null pointer wrapper.

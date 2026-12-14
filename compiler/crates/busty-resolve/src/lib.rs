@@ -779,12 +779,13 @@ pub struct Builtins {
     pub std_result: Option<DefId>,
     pub option: Option<DefId>,
     pub poison_error: Option<DefId>,
-    /// `core::str::{CharIndices, Chars}`: the text iterators a `&str`'s own
-    /// `char_indices()`/`chars()` answers, constructed by the checker through
-    /// their `from_text` constructors (an inherent `impl str` is not a shape
-    /// registration accepts).
+    /// `core::str::{CharIndices, Chars, Bytes}`: the text iterators a `&str`'s own
+    /// `char_indices()`/`chars()`/`bytes()` answers, constructed by the checker
+    /// through their `from_text` constructors (an inherent `impl str` is not a
+    /// shape registration accepts).
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
+    pub bytes: Option<DefId>,
     /// `core::fmt::{lower_char, upper_char}`: the floor's one-scalar case
     /// mappings, called by the checker for `char::to_lowercase` /
     /// `char::to_uppercase`, whose rustc iterators also carry the
@@ -9879,6 +9880,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
+    let bytes = lookup(res, &["core", "str", "Bytes"]);
     let char_lower = lookup_value(res, &["core", "fmt", "lower_char"]);
     let char_upper = lookup_value(res, &["core", "fmt", "upper_char"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
@@ -9904,6 +9906,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
+    res.builtins.bytes = bytes;
     res.builtins.char_lower = char_lower;
     res.builtins.char_upper = char_upper;
     res.builtins.char_is_lower = char_is_lower;

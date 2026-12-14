@@ -12188,7 +12188,7 @@ self.is_place(base)
                 return Ok(call);
             }
         }
-        if matches!(name, "char_indices" | "chars") && args.is_empty() {
+        if matches!(name, "char_indices" | "chars" | "bytes") && args.is_empty() {
             if let Some(call) = self.probe_borrowing(|c| c.str_iter_call(receiver, name, span))? {
                 return Ok(call);
             }
@@ -13158,10 +13158,11 @@ self.is_place(base)
                         kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
                     });
                 }
-                // `chars` and `bytes` are the `for` heads `check_for` reads.
-                // Reaching one here means it was written as a value, which this
-                // build has no iterator type to hand back.
-                if let ("chars" | "bytes", 0) = (name, args.len()) {
+                // `chars` is the `for` head `check_for` reads. Reaching one here
+                // means it was written as a value, which this build has no
+                // iterator type to hand back — `bytes` has one, and
+                // `str_iter_call` answers it before this arm.
+                if let ("chars", 0) = (name, args.len()) {
                     refusal(
                         self.diags,
                         span,
@@ -16014,6 +16015,7 @@ self.is_place(base)
     ) -> Result<Option<TExpr>, ()> {
         let def = match name {
             "char_indices" => self.res.builtins.char_indices,
+            "bytes" => self.res.builtins.bytes,
             _ => self.res.builtins.chars,
         };
         let Some(def) = def else { return Ok(None) };
