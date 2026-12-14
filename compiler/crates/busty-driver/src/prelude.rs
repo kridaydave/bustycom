@@ -1031,9 +1031,14 @@ pub mod std {
         /// count readers. A reader takes the word from `s` to `s + 1` and a
         /// writer takes it from `0` to the top bit, so neither can be taken
         /// while the other is held.
+        /// The `poison` word is rustc's and carries nothing here — nothing in
+        /// this build unwinds, so nothing poisons — but it is part of the
+        /// layout, and a program that prints `size_of::<RwLock<i64>>()` reads
+        /// the same 24 that rustc prints only if the word is there.
         pub struct RwLock<T> {
             p: __ptr<T>,
             w: atomic::AtomicUsize,
+            poison: atomic::AtomicU32,
         }
 
         impl<T> RwLock<T> {
@@ -1106,28 +1111,33 @@ pub mod std {
         /// `static` this build accepted would be materialised per body rather
         /// than given one address. So a `Once` here is exactly what a `OnceLock`
         /// here is: a value a program holds, not a cell two functions share.
+        /// The state word is rustc's: `0` incomplete, `1` running, `2` complete,
+        /// one `u32`, which is the word rustc's `Once` is made of on this target.
         pub struct Once {
-            done: bool,
+            state: u32,
         }
 
         impl Once {
             pub fn new() -> Once {
-                Once { done: false }
+                Once { state: 0 }
             }
 
             pub fn is_completed(&self) -> bool {
-                __busty_once_done(self)
+                __busty_once_state(self) == 2
             }
 
             // rustc's takes `F: FnOnce()`; this build's closures are not generic
             // over that trait, so the closure is the `fn()` a call site coerces a
-            // captureless one to. The flag is set before the call, not after: an
-            // initialiser that read its own `Once` again would re-enter a lock
-            // rustc holds, and marking first makes that re-entry a no-op instead.
+            // captureless one to. The word goes to `running` before the call and
+            // `complete` after it, which is rustc's encoding: an initialiser that
+            // read its own `Once` again sees `running` and returns rather than
+            // re-entering (rustc blocks on its own lock there), and the flag is
+            // never `complete` while the closure is still running.
             pub fn call_once(&self, f: fn()) {
-                if !__busty_once_done(self) {
-                    __busty_once_mark(self);
+                if __busty_once_state(self) == 0 {
+                    __busty_once_set(self, 1);
                     f();
+                    __busty_once_set(self, 2);
                 }
             }
         }
@@ -1156,11 +1166,11 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_once_done(this: &Once) -> bool {
+        fn __busty_once_state(this: &Once) -> u32 {
             loop {}
         }
 
-        fn __busty_once_mark(this: &Once) {
+        fn __busty_once_set(this: &Once, state: u32) {
             loop {}
         }
 

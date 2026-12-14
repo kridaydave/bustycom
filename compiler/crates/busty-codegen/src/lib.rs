@@ -5960,22 +5960,36 @@ fn intrinsic_call(
             let taken = temps.next();
             ir.push_str(&format!("  %{empty} = insertvalue {mutex_ty} undef, ptr %{block}, 0\n"));
             ir.push_str(&format!("  %{taken} = insertvalue {mutex_ty} %{empty}, {word_llvm} zeroinitializer, 1\n"));
-            store_result(ir, &mutex_ty, &format!("%{taken}"));
+            // `RwLock` carries rustc's poison word third; the other handle has
+            // two fields, so the aggregate stops where its layout does.
+            let mut lock = taken;
+            let fields = layout.variants.first().map(|variant| variant.fields.len()).unwrap_or(0);
+            if fields > 2 {
+                let Some(poison_ty) = layout.variants.first().and_then(|variant| variant.fields.get(2).copied()) else {
+                    return Err("a lock's third field has no type".to_owned());
+                };
+                let poison_llvm = item.llvm(poison_ty);
+                let poisoned = temps.next();
+                ir.push_str(&format!("  %{poisoned} = insertvalue {mutex_ty} %{lock}, {poison_llvm} zeroinitializer, 2\n"));
+                lock = poisoned;
+            }
+            store_result(ir, &mutex_ty, &format!("%{lock}"));
         }
-        // `Once` is one flag in the value's own storage, read and written through
-        // `&self` for the same reason `OnceLock`'s is: the primitive is where
-        // interior mutability lives in this build.
-        "__busty_once_done" | "__busty_once_mark" => {
+        // `Once` is one state word in the value's own storage, read and written
+        // through `&self` for the same reason `OnceLock`'s flag is: the primitive
+        // is where interior mutability lives in this build.
+        "__busty_once_state" | "__busty_once_set" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let adt_ty = behind_ref(item, this_ty);
             let slot = temps.next();
             ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
-            if name == "__busty_once_done" {
+            if name == "__busty_once_state" {
                 let value = temps.next();
-                ir.push_str(&format!("  %{value} = load i1, ptr %{slot}\n"));
-                store_result(ir, "i1", &format!("%{value}"));
+                ir.push_str(&format!("  %{value} = load i32, ptr %{slot}\n"));
+                store_result(ir, "i32", &format!("%{value}"));
             } else {
-                ir.push_str(&format!("  store i1 true, ptr %{slot}\n"));
+                let (state, _) = argument(1, temps, ir)?;
+                ir.push_str(&format!("  store i32 {state}, ptr %{slot}\n"));
             }
         }
         // A `OnceLock` is the address of a value (null until it has one) beside a
