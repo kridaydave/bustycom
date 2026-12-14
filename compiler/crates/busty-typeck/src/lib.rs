@@ -5732,7 +5732,7 @@ impl<'a> Checker<'a> {
     /// instance, which a call to a function never does.
     fn report_broken_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
         let params = self.res.params(template).to_vec();
-        let broken = self.res.broken_bounds(template, args);
+        let broken = self.res.broken_bounds_with(self.store, template, args);
         let found = broken.into_iter().find(|(arg, bound, _)| bound_really_broken(self.res, self.store, *arg, *bound));
         let Some((arg, bound, bound_args)) = found else {
             return true;
@@ -12867,7 +12867,7 @@ self.is_place(base)
             'params: for (index, param) in method.impl_params().iter().enumerate() {
                 let arg = resolved.get(index).copied().unwrap_or(Ty::Unit);
                 for (bound, bound_args) in self.res.param_bounds(param) {
-                    if !self.res.bound_holds_in(arg, bound, bound_args, &resolved) {
+                    if !self.res.bound_holds_in_with(&self.store, arg, bound, bound_args, &resolved) {
                         self.bound_failure = Some((
                             method.name.clone(),
                             self.res.ty_name(arg),
@@ -32111,7 +32111,7 @@ impl Finalize<'_> {
                     self.ok = false;
                     continue;
                 }
-                if !self.res.bound_holds_in(*arg, bound, bound_args, &args)
+                if !self.res.bound_holds_in_with(&self.store, *arg, bound, bound_args, &args)
                     && bound_really_broken(self.res, self.store, *arg, bound)
                 {
                                 report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
