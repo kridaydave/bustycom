@@ -42,7 +42,6 @@ deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep
 overflow_after_if.rs	BUSTY003	this arithmetic operation will overflow `i8`
 deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
 deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators
-match_guard.rs	BUSTY002	a `match` arm with a guard
 recursive_type.rs	E0072	recursive type `Node` has infinite size
 unknown_type.rs	E0425	cannot find type `Nope` in this scope
 missing_field.rs	E0063	missing field `y` in initializer of `P`
@@ -159,7 +158,6 @@ dyn_not_object_safe.rs	E0038	cannot be made into an object
 dyn_self_return.rs	E0038	cannot be made into an object
 dyn_supertrait_missing.rs	E0277	the trait bound `Square: Named` is not satisfied
 dyn_self_by_value_call.rs	E0161	cannot move a value of type
-dyn_two_bounds.rs	BUSTY002	dyn Shape + Send
 dyn_wrong_type.rs	E0308	mismatched types
 dyn_use_after_move.rs	E0382	borrow of moved value
 dyn_self_param.rs	E0038	cannot be made into an object

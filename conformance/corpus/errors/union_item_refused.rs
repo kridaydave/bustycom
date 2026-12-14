@@ -1,14 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = ""
 // exit = 0
 //
-// A `union` is an item kind this build does not implement, and the refusal is the
-// sentence the program gets — even though the union here is *named* by another
-// item. That name is what used to win: registration failed on `read`'s parameter
-// with `E0425 cannot find type `Bits`` and the compile stopped there, so the
-// refusal was never printed and the diagnostic described a consequence rather than
-// the cause. The item kinds are decided on the tree, before registration.
+// A `union` named by another item's signature and read through a reference: the
+// name resolves, the `unsafe` block is honoured and the field read is the value.
+// This began as a refusal case — the union item was unimplemented, and the refusal
+// was the sentence the program got even though the union was only *named* here —
+// and the item is a compiled surface now, so it is a `pass` row: a build that
+// dropped the item again would fail on `read`'s parameter with `E0425 cannot find
+// type `Bits`` and print nothing, which this row can see.
 // ---
 union Bits {
     whole: u64,
