@@ -2251,8 +2251,16 @@ impl Resolution {
         }
         parts.reverse();
         let mut out = parts.join("::");
-        if let Some(rest) = out.strip_prefix("__busty_alloc_crate") {
-            out = format!("alloc{rest}");
+        // Each shipped sysroot crate is a root module under an internal name, and
+        // each is spelled here the way a program spells it. `proc_macro` is bound by
+        // `extern crate proc_macro;` and never reached by a bare path (rustc keeps it
+        // out of the extern prelude), but a member this build does not implement is
+        // still reported against the crate the program wrote.
+        for (internal, spelled) in [("__busty_alloc_crate", "alloc"), ("__busty_proc_macro_crate", "proc_macro")] {
+            if let Some(rest) = out.strip_prefix(internal) {
+                out = format!("{spelled}{rest}");
+                break;
+            }
         }
         out
     }
@@ -6309,6 +6317,12 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
 /// sysroot crate this build ships as [`__busty_alloc_crate`]: the item binds its
 /// name to that module, and the module joins the floor roots so `alloc::…` starts
 /// a path from any module, exactly as rustc's extern prelude does.
+///
+/// `proc_macro` is the same shape with one difference that is rustc's rule and not
+/// a choice here: it is **not** in the extern prelude of a crate that is not itself
+/// a proc-macro build, so `proc_macro::TokenStream` written without the item is
+/// `E0433` under rustc and is refused here for the same reason. Only the item binds
+/// the name, and the module stays out of the floor roots.
 fn bind_extern_crates(
     store: &mut Store,
     res: &mut Resolution,
@@ -6321,6 +6335,7 @@ fn bind_extern_crates(
         }
         let target = match krate.as_str() {
             "alloc" => res.child(store, CRATE_ROOT, "__busty_alloc_crate").map(|child| child.module),
+            "proc_macro" => res.child(store, CRATE_ROOT, "__busty_proc_macro_crate").map(|child| child.module),
             _ => None,
         };
         let Some(target) = target else {
@@ -6328,7 +6343,7 @@ fn bind_extern_crates(
                 Code::RESOLVE_FAILED,
                 Span::DUMMY,
                 format!(
-                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`)"
+                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`, `proc_macro`)"
                 ),
             );
             continue;
