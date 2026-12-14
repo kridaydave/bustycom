@@ -905,7 +905,8 @@ pub struct ConstTree {
     pub attrs: Attrs,
     pub name_span: Span,
     pub ty: TySrc,
-    /// The initialiser, `None` for a declaration inside a `trait`.
+    /// The initialiser: `None` for a declaration inside a `trait` that wrote no
+    /// default, `Some` for a constant and for a trait constant that did.
     pub value: Option<ExprTree>,
     pub span: Span,
     /// `static K: T = …` rather than `const K: T = …`: one value with an
@@ -5237,6 +5238,13 @@ fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
                     }
                 }
             }
+            // A `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is
+            // dropped from a non-test build the same way a top-level one is.
+            "test" | "bench" => {
+                if !lines.cfg_holds(&Cfg::Name("test".to_owned())) {
+                    return false;
+                }
+            }
             _ => {}
         }
     }
@@ -5310,6 +5318,16 @@ fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> O
                 // Unreadable: carried so the judgement refuses it by name.
                 Err(_) => list.push(attr_of_meta(&attr.meta)),
             },
+            // `#[test]` and `#[bench]` are rustc's `#[cfg(test)]` in disguise: the
+            // item exists only in a test build, which is why a library built as a
+            // dependency never lowers a `#[test]` body (anstyle's tests call `dbg!`).
+            // In a test build the attribute is carried so the harness finds it.
+            "test" | "bench" => {
+                if !cfg.holds(&Cfg::Name("test".to_owned())) {
+                    return None;
+                }
+                list.push(attr_of_meta(&attr.meta));
+            }
             "cfg_attr" => {
                 let parsed = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
                 let Ok(args) = parsed else {
@@ -6333,7 +6351,7 @@ fn trait_tree<S: SpanSource>(
                     attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
                     name_span: lines.span_of(constant.ident.span(), file),
                     ty: ty_src(&constant.ty),
-                    value: None,
+                    value: constant.default.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
                     span: lines.span_of(constant.span(), file),
                     is_static: false,
                     mutable: false,
@@ -7308,6 +7326,28 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     }
 }
 
+/// `cfg!(predicate)`'s answer for one invocation, when the invocation names
+/// `cfg!` and its predicate is one this build reads: the `true`/`false` rustc's
+/// expansion puts in its place. Both front ends make this fold, from the tokens
+/// text rather than from a parsed node, because a `cfg!` in a body is parsed by
+/// the fast body parser and a `cfg!` in a constant's initialiser by [`macro_expr`]
+/// — and `fast_body_diff` holds the two trees to each other.
+///
+/// The predicate is decided against the same [`CfgSet`] a `#[cfg]` on an item is,
+/// so an item and a constant cannot disagree about one build. `None` sends the
+/// invocation back as written: a predicate this build cannot read is refused by
+/// name downstream, never folded to `false`, because a wrong `false` compiles the
+/// other arm of the program.
+#[cfg(feature = "syn-frontend")]
+pub(crate) fn cfg_bang_answer(path: &[String], leading_colon: bool, tokens: &str, cfg: &CfgSet) -> Option<bool> {
+    if leading_colon || path.len() != 1 || path[0] != "cfg" {
+        return None;
+    }
+    let meta = syn::parse_str::<syn::Meta>(tokens).ok()?;
+    let predicate = cfg_expr(&meta).ok()?;
+    Some(cfg.holds(&predicate))
+}
+
 /// A macro invocation, with its token stream read as `"format", args…`.
 #[cfg(feature = "syn-frontend")]
 fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprKind {
@@ -7317,6 +7357,20 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
     let leading_colon = mac.path.leading_colon.is_some();
     let span = lines.span_of(mac.span(), file);
     let _ = span;
+    // `cfg!(predicate)` is a `bool` literal wherever rustc expands it, and a
+    // constant's initialiser is one of those places: `zmij` writes
+    // `const COMPRESS: bool = cfg!(opt_level = "s");`, and every
+    // `[u64; if Self::COMPRESS { … } else { … }]` that reads it refuses until the
+    // constant has a value. [`cfg_bang_answer`] is the fold both front ends make,
+    // so the tree this builds and the tree the body parser builds for one
+    // invocation cannot disagree. A predicate this build cannot read is left as
+    // the invocation it was written as, which the expansion pass refuses by name —
+    // never folded to `false`, because a wrong `false` compiles the other arm.
+    if let Some(cfg) = lines.cfg_set() {
+        if let Some(answer) = cfg_bang_answer(&path, leading_colon, &mac.tokens.to_string(), cfg) {
+            return ExprKind::Bool(answer);
+        }
+    }
     let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
     let parsed = match parser.parse2(mac.tokens.clone()) {
         Ok(parsed) => parsed,
