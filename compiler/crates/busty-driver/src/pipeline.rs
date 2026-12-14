@@ -1394,7 +1394,18 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `cha
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
-            fn write_char(&mut self, c: char) -> Result;
+            /// rustc's provided `write_char`: one scalar, encoded as UTF-8 by
+            /// appending it to a string, then handed to `write_str`. A sink that
+            /// writes only `write_str` — which is every sink in rustc's own tree —
+            /// omits this method, and a call to it on such a sink runs this body
+            /// instantiated at that type (`anyhow`'s `Indented` is one). The
+            /// declaration has to carry the body for that to hold: an impl owes
+            /// only what the declaration did not provide.
+            fn write_char(&mut self, c: char) -> Result {
+                let mut text = String::new();
+                text.push(c);
+                self.write_str(text.as_str())
+            }
 
             fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
                 self.write_str(args.text.as_str())
@@ -1404,8 +1415,9 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `cha
         /// `impl Write for String`: rustc's sink for text built up in memory, and
         /// the receiver a crate renders into before it hands the bytes on. Both
         /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
-        /// after the call propagates; rustc provides `write_char` on the trait and
-        /// this build declares it required, so the impl writes it.
+        /// after the call propagates. `write_char` is provided by the declaration
+        /// above, but this impl writes it anyway: `push` appends a scalar without
+        /// the intermediate string the provided body builds.
         impl Write for String {
             fn write_str(&mut self, s: &str) -> Result {
                 self.push_str(s);
@@ -2762,7 +2774,33 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         pub trait DoubleEndedIterator: Iterator {
             fn next_back(&mut self) -> Option<Self::Item>;
         }
+"#;
 
+/// `core::iter::ExactSizeIterator`, spliced only for a crate that names it.
+///
+/// It sits between `DoubleEndedIterator` and `FusedIterator` in `core::iter`, so
+/// the two halves of that module are one const on either side of this one: the
+/// splice point is a place the text may be cut, never a change of what a crate
+/// that names the trait sees. `hello` names neither this trait nor the iterator
+/// type below, and always-spliced the pair cost it **+38 kB** of page peak over 40
+/// paired reps (8/40 negative) plus two rows in `prelude_rows` — which is most of
+/// the margin this row has.
+const CORE_EXACT_SIZE_ITER: &str = r#"
+        /// `core::iter::ExactSizeIterator`: the iterator that knows its remaining
+        /// length, with `len` as the required method and `Iterator` as rustc's
+        /// supertrait — an `impl ExactSizeIterator for T` with no `impl Iterator for
+        /// T` beside it is the bound failure rustc reports. `anyhow`'s `Chain`
+        /// answers `len` by counting its linked chain or handing it to the buffered
+        /// vector's own, which is what makes it the crate that names this trait.
+        ///
+        /// rustc provides `len`'s body (`self.size_hint().0`); this build refuses a
+        /// trait method with a body, so an impl writes it — which is what anyhow
+        /// writes, so both compilers accept the same source.
+        pub trait ExactSizeIterator: Iterator {
+            fn len(&self) -> usize;
+        }
+"#;
+const CORE_PRELUDE_AFTER_EXACT_SIZE_ITER: &str = r#"
         /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
         /// that a spent iterator keeps answering `None`; this build makes no use of
         /// the promise, and a bound on it is satisfied by an `impl` that writes
@@ -2873,6 +2911,7 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         }
 
 "#;
+
 
 /// The concrete hashers `core::hash` carries — `SipHasher13` (rustc's
 /// `DefaultHasher`), `Fnv`, their `BuildHasher`s and the `DefaultHasher` alias —
@@ -3252,6 +3291,20 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
         }
     }
 
+"#;
+
+/// The scalar leaves' own `Clone`, `Default` and `Hash` rows, spliced only for a crate
+/// that names one of them.
+///
+/// They are the impls rustc's core writes one by one, and what a generic body
+/// dispatches to when its parameter settles on a number — a derived `Clone` over
+/// `T` clones through `T`'s impl at the instantiation. A crate that writes none of
+/// `Clone`, `Default`, `Hash`, `clone`, `default` or `hash` has no call a row here
+/// could answer, and paid for 70 lines of them on every compile: `hello` is that
+/// crate. The keys are the names this text declares
+/// ([`crate::prelude::declared_row_names`]), read out of it rather than written
+/// down, so a row added here cannot go unlisted.
+pub(crate) const CORE_SCALAR_ROWS: &str = r#"
     // The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
     // core writes one by one. They are what a generic body dispatches to when
     // its parameter settles on a number — a derived `Clone` over `T` clones
@@ -3314,6 +3367,9 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
     impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
     impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 
+"#;
+
+const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
     // `core::error::Error`: the trait an error type is, and the one a program
     // names when it returns `Box<dyn Error>`. Its `description` is rustc's own
     // pre-1.42 method — the superseded spelling of `source` — kept because it is
@@ -3405,8 +3461,29 @@ pub mod __busty_alloc_crate {
     /// `String` and `Box` are imported from. The three types are builtins of this
     /// compiler rather than declarations here, so a `use` of one binds the name the
     /// prelude already provides.
-    pub mod vec {}
+"#;
 
+/// `alloc::vec::IntoIter`, the owned walk of a vector, spliced only for a crate
+/// that names the type: `hello` names no iterator type and must not parse the
+/// alias. The empty module is what a crate that names only `Vec` reaches, and it
+/// is the module `use alloc::vec::Vec;` needs to exist.
+const ALLOC_VEC_MODULE: &str = r#"    pub mod vec {}
+"#;
+
+const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
+        /// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
+        /// iterator *is* the sequence it materialised — a chain carries a `Vec`,
+        /// not a cursor — so the name is an alias to that vector rather than a
+        /// second representation of it: `Vec::into_iter()` already answers a
+        /// `Vec`, and `next`/`next_back`/`len` on the value are the vector's own
+        /// takes from the front and the back and its own length. `anyhow` writes
+        /// the type in a field (`ChainState::Buffered`), which is why the name has
+        /// to resolve rather than only the methods.
+        pub type IntoIter<T> = Vec<T>;
+    }
+"#;
+
+const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
     pub mod string {
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
@@ -3420,6 +3497,7 @@ pub mod __busty_alloc_crate {
 
     pub mod boxed {}
 "#;
+
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
 const ALLOC_CRATE_RC: &str = r#"
@@ -3521,7 +3599,18 @@ pub(crate) struct Floor {
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
+    /// The scalar `Clone`/`Default`/`Hash` rows, which a call reaches by name:
+    /// `x.clone()`, `u8::default()`, a `#[derive(Hash)]`.
+    pub scalar_rows: bool,
     pub proc_macro: bool,
+    /// `core::iter::ExactSizeIterator`: a trait a crate names, not one every compile
+    /// should parse. Always spliced, the pair cost `hello` +38 kB of page peak over
+    /// 40 paired reps (8/40 negative) and two floor rows in the phase stamps; the
+    /// splice takes both back.
+    pub exact_size: bool,
+    /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
+    /// the type parses it.
+    pub vec_into_iter: bool,
     pub alloc: crate::prelude::AllocModules,
 }
 
@@ -3536,8 +3625,11 @@ impl Floor {
             casemap: true,
             hash: true,
             builders: true,
+            scalar_rows: true,
             text: true,
             proc_macro: true,
+            exact_size: true,
+            vec_into_iter: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
     }
@@ -3581,11 +3673,17 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
             + stripped(CORE_PRELUDE_AFTER_STR)
+            + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
             + if wants.text { stripped(CORE_STR) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_HASHES)
+            + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
             + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SYNC)
+            + if wants.vec_into_iter { stripped(ALLOC_VEC_INTO_ITER) } else { stripped(ALLOC_VEC_MODULE) }
+            + stripped(CORE_PRELUDE_AFTER_ALLOC_VEC)
             + if wants.arch { stripped(CORE_ARCH) } else { 0 }
             + if wants.alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
             + if wants.atomic { stripped(CORE_ATOMIC) } else { 0 }
@@ -3612,14 +3710,33 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_STR);
+    if wants.exact_size {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_EXACT_SIZE_ITER);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_EXACT_SIZE_ITER);
     if wants.hash {
         crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
+    // The scalar rows sit where the one floor text had them, between the trait and
+    // `str` impl above and the rest of the floor below, so the splice order is the
+    // text order a crate saw before the split. They go through the same
+    // comment-stripping push every other block does: a block spliced with its
+    // comments costs the pages the strip was landed to save.
+    if wants.scalar_rows {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_SCALAR_ROWS);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SCALARS);
     if wants.atomic {
         crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
+    if wants.vec_into_iter {
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_VEC_INTO_ITER);
+    } else {
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_VEC_MODULE);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ALLOC_VEC);
     if wants.alloc_rc {
         crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
     }
@@ -5036,9 +5153,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
+                    scalar_rows: crate::prelude::names_scalar_rows(texts.clone()),
                     // Decided once the surface demand is known, just below: the floor's
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
+                    exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
@@ -5053,7 +5173,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,
-        } || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
+        }
+            // The `proc_macro` surface declares `impl FromStr for TokenStream` and
+            // `for Literal`, so a crate that names `proc_macro` is spliced with the
+            // one floor module that trait lives in — the fragment's own text names
+            // `core::str::FromStr`, and a floor fragment may not name a module the
+            // demand rule can elide. `proc-macro2` is the crate that needs both, and
+            // it reads text everywhere, so this costs it nothing.
+            || wants.proc_macro
+            || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
         let demanded_now = crate::prelude::close_text(named, text);
         wants.text = text;
         let floor = core_prelude(wants);
@@ -7397,6 +7525,7 @@ fn ty_to_meta(
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
+            ElemTy::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
             ElemTy::Str => Some(MetaTy::Str),
             ElemTy::String => Some(MetaTy::String),
             // A byte-slice payload is written as the slice it is, so a cross-crate
@@ -11164,8 +11293,12 @@ mod tests {
     /// (`HashMap` written, so `collections` came with the surface), declared and left
     /// out (the same module in a crate that never names it), never declared at all
     /// (`std::nosuchmod`, whose answer is the ordinary `E0433`), and a shipped name
-    /// no fragment declares (`std::net`, which the floor answers as the surface this
-    /// build owes so a crate is told the truth about a typo).
+    /// no fragment declares — which the floor answers as the surface this build owes,
+    /// so a crate is told the truth about a typo. That row's example is **derived**,
+    /// not written down: it was `std::net` until the net surface landed and
+    /// `std::thread` until #764 gave it one, and a hardcoded name is stale the moment
+    /// the next fragment lands. The candidate is the first shipped module the prelude
+    /// has no text for.
     #[test]
     fn a_module_the_splice_left_out_does_not_resolve() {
         let inv = inv_for(&write_crate("fn main() {}\n"), "--emit=metadata");
@@ -11186,8 +11319,14 @@ mod tests {
         assert_eq!(missing.message, "could not find `nosuchmod` in `std`");
         // A shipped name no fragment declares is still walkable: naming it is how a
         // crate asks what this build has, and the answer is the surface it owes.
-        let owed = path(&s.store, &res, &["std", "net"]).expect("`net` is a surface this build owes");
-        assert_eq!(res.module_name(owed), "std::net");
+        let declared: Vec<&str> = crate::prelude::omitted(&[]).into_iter().map(|(module, _)| module).collect();
+        let owed_name = ["task", "prelude", "alloc", "ascii", "char", "hint", "marker", "ptr"]
+            .into_iter()
+            .find(|name| !declared.contains(name))
+            .expect("every candidate shipped module has a fragment, so this row has no example");
+        let owed = path(&s.store, &res, &["std", owed_name])
+            .unwrap_or_else(|miss| panic!("`std::{owed_name}` is a surface this build owes: {}", miss.message));
+        assert_eq!(res.module_name(owed), format!("std::{owed_name}"));
 
         // The same module in a crate that names it: one module, spliced, and the
         // question above answers with it.
@@ -11234,6 +11373,21 @@ mod tests {
     /// ships, and an item inside one of them that has not been built yet is refused
     /// by its full path instead of the class refusal that stopped every crate that
     /// imported anything at all.
+    #[test]
+    fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
+        let with = core_prelude(Floor { scalar_rows: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_SCALAR_ROWS));
+        // The rest of the floor is the same text on both sides: the rows are one
+        // contiguous block, so removing them cannot have shifted anything else.
+        // (Both sides push with their comment lines stripped, so the comparison is
+        // against content, not against the raw const.)
+        assert!(with.contains("impl Clone for i8") && !without.contains("impl Clone for i8"));
+        assert!(with.contains("pub trait Hash") == without.contains("pub trait Hash"));
+        assert!(!without.contains("impl Clone for i8"));
+        assert!(!without.contains("impl crate::core::hash::Hash for u8"));
+    }
+
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
         let path = write_crate(

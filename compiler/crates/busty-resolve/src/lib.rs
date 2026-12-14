@@ -2478,6 +2478,25 @@ impl Resolution {
         }
     }
 
+    /// The element a range *value* iterates, when `ty` is one of the floor's range
+    /// types rustc walks: `Range<T>`, `RangeFrom<T>` and `RangeInclusive<T>`. The
+    /// two shapes with an unwritten end (`RangeTo`, `RangeToInclusive`) and
+    /// `RangeFull` are not iterators in rustc and name no element here. A range is
+    /// an application in this build rather than a builtin kind, so it is read by
+    /// the def the floor declares and not by a shape the `for` lowering knows.
+    pub fn range_iter_item(&self, ty: Ty) -> Option<Ty> {
+        let (def, args) = self.decompose(ty)?;
+        if args.len() != 1 || !self.is_floor(self.module_of(def)) {
+            return None;
+        }
+        match self.adt_name(def)? {
+            "Range" | "RangeFrom" | "RangeInclusive" => args.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of `ty` is copied rather than moved: the `Copy` marker's
+    /// impl *for this instantiation*.
     /// Whether a value of `ty` is *copied* rather than *moved*: one recursion over
     /// `Ty`, and the only answer to that question in the compiler.
     ///
@@ -3870,6 +3889,24 @@ impl Resolution {
         self.assoc_bindings_at(store, self_ty, trait_def, name, None)
     }
 
+    /// The `Output` a primitive's own operator impl binds: rustc writes
+    /// `impl Add for u32 { type Output = u32; … }` for every number, and this build
+    /// has no row for any of them, so the projection over a primitive subject
+    /// selects the subject itself. `None` for every other trait, name and subject.
+    ///
+    /// Both readers of a projection ask this one question, and the answer is
+    /// rustc's library rather than a row: neither `assoc_bindings_at`, which
+    /// collects every binding at an instantiation, nor `assoc_binding_for`, which
+    /// answers at named arguments, can find it in the crate's impls.
+    fn primitive_operator_output(&self, self_ty: Ty, trait_def: DefId, name: &str) -> Option<Ty> {
+        if name != "Output" {
+            return None;
+        }
+        let decl = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name))?;
+        let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name);
+        primitive_operator(stem, self_ty).then_some(self_ty)
+    }
+
     /// [`Resolution::assoc_bindings`] for a binding asked about one instantiation
     /// of the trait: `args` selects the impl rows keyed with those arguments.
     pub fn assoc_bindings_at(
@@ -3900,13 +3937,8 @@ impl Resolution {
         if let Some(trait_def) = trait_def {
             // A primitive answers its own type for every operator trait's
             // `Output`: `u32: BitOr<Output = u32>` is the impl rustc ships.
-            if name == "Output" {
-                if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
-                    let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
-                    if primitive_operator(&stem, self_ty) {
-                        return vec![self_ty];
-                    }
-                }
+            if let Some(output) = self.primitive_operator_output(self_ty, trait_def, name) {
+                return vec![output];
             }
             // The materialised iterator a chain builds is the vector it
             // collected into, so `Iterator` on that vector carries the same
@@ -3915,6 +3947,12 @@ impl Resolution {
             let is_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator");
             if (is_into_iter || is_iter) && name == "Item" {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
+                    return vec![item];
+                }
+                // A range's item is its bound: rustc's `Range<i64>` walks `i64`,
+                // and the same sibling shapes `range_iter_item` names are the
+                // iterators of the same element.
+                if let Some(item) = self.range_iter_item(self_ty) {
                     return vec![item];
                 }
             }
@@ -3995,6 +4033,14 @@ impl Resolution {
     /// whose binding names its own parameter — every blanket and wrapper impl, which
     /// is the shape operator traits are written for.
     pub fn assoc_binding_for(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
+        // The primitive operator impls bind their own type and no row spells them,
+        // so the answer is the same one `assoc_bindings_at` reads. Walking only
+        // the crate's impls here refused `<u32 as Add>::Output` — as `nothing binds
+        // Output for this instantiation` — as soon as any user `impl Add` existed
+        // anywhere in the crate, which is a program rustc accepts.
+        if let Some(output) = self.primitive_operator_output(self_ty, trait_def, name) {
+            return Some(output);
+        }
         // The row that answers is the one whose subject *and* arguments match, so
         // a row that matches the trait but not the instantiation is passed over
         // rather than ending the search.
@@ -4123,6 +4169,14 @@ impl Resolution {
     }
 
     fn implements_args_inner(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+        // A reference is a type of its own, and the question is asked of it first:
+        // `where &'a Bag: IntoIterator` is answered by `impl IntoIterator for
+        // &'a Bag`, and the erasure below reads the same obligation as one about
+        // the pointee — an approximation that made every implementation written for
+        // a reference invisible to a bound.
+        if matches!(ty, Ty::Ref { .. }) && self.impls_answer(ty, trait_def, args, own, subst) {
+            return true;
+        }
         let ty = ty_matched(self, ty);
         // A bare marker bound on a scalar, which is a builtin impl rustc ships and
         // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
@@ -4155,11 +4209,18 @@ impl Resolution {
                 }
             }
         }
-        // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
-        // `for` lowering walks are the ones the trait is implemented for, and this
-        // is the same list `builtin_iter_item` yields items for.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
-            return self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. } | Ty::Array { .. });
+        // `IntoIterator` for the shapes its `for` lowering walks needs no `impl`
+        // block, and this is the same list `builtin_iter_item` yields items for —
+        // plus the floor's ranges, which are one type apiece rather than a shape
+        // the lowering recognises. The answer is a *yes*, never a no: a type the
+        // crate writes `impl IntoIterator for &Bag` for is a reference no builtin
+        // shape names, and it is answered by the impl rows at the bottom like any
+        // other trait. Refusing here closed the bound to every implementation a
+        // reference carries.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
+            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. } | Ty::Array { .. }) || self.range_iter_item(ty).is_some())
+        {
+            return true;
         }
         // `Iterator` likewise: the vector a chain collects into is this
         // build's materialised iterator, so it implements the trait its
@@ -4289,6 +4350,15 @@ impl Resolution {
                 _ => {}
             }
         }
+        self.impls_answer(ty, trait_def, args, own, subst)
+    }
+
+    /// The impl rows of this crate against one question: does a header whose self
+    /// type is `ty` bind every parameter to something that keeps the header's own
+    /// bounds? The bottom of [`implements_args_inner`], split out because a
+    /// reference subject is asked this question as written before the pointee's
+    /// answer is tried.
+    fn impls_answer(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         self.implementers_of(ty, trait_def).any(|header| {
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             // The answering impl is generic over the subject: unifying its header
@@ -5051,7 +5121,13 @@ impl Resolution {
             return;
         }
         for binding in bindings {
-            let found = self.assoc_unique(store, self.representative_arg(carrier), binding.trait_def, &binding.name);
+            // The carrier is asked as written first: `where &'a Bag:
+            // IntoIterator<Item = u32>` is a question about the reference, and the
+            // impl written for it is the one that binds the item. The erased
+            // carrier below is the older reading of the same bound.
+            let found = self
+                .assoc_unique(store, carrier, binding.trait_def, &binding.name)
+                .or_else(|| self.assoc_unique(store, self.representative_arg(carrier), binding.trait_def, &binding.name));
             // The binding's type is written in the template's own parameter space
             // (`Item = T`): judged under the instantiation's arguments, not as
             // spelled.
@@ -5925,6 +6001,7 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
         ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
+        ElemTy::Ref { def, mutable } => comparable_shape(store, res, Ty::Ref { def, mutable }),
         ElemTy::Tuple(id) => store
             .tuples
             .get(id as usize)
@@ -12139,6 +12216,30 @@ fn arg_of(
                 &format!("the const parameter `{name}` written where the type parameter `{}` of `{owner}` expects a type: {what}", slot.name),
             );
             None
+        }
+        // `str` is a type without a size. A type parameter promises `Sized` unless
+        // it relaxes the bound to `?Sized`, so `str` is a legal argument exactly at
+        // a relaxed slot — `Cow<'a, str>`, `Wrapper<str>`, `Box<str>`'s pointee —
+        // and rustc's `E0277` at every other. This is the one place the answer is
+        // decided: `ty_of` refuses a bare `str` wherever a *value* would have to
+        // sit, and a `?Sized` slot is the one place no sized value sits. `str`
+        // reaches here only as an argument, so its own type — `Ty::StrPointee` —
+        // is what the relaxed slot carries, and the field that borrows it
+        // (`borrowed: &B`) reads back as the two-word `&str`.
+        TySrc::Str => {
+            if slot.markers.iter().any(|marker| marker == "?Sized") {
+                Some(Ty::StrPointee)
+            } else {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the size for values of type `str` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and `str` is not",
+                        slot.name
+                    ),
+                );
+                None
+            }
         }
         other => ty_of(store, res, module, other, scope, what, span, diags),
     }
