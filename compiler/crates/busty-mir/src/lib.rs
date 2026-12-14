@@ -3969,14 +3969,30 @@ impl Builder<'_> {
                             Ty::Adt(def) | Ty::Ref { def, .. } => Ty::Ref { def, mutable },
                             // A method reached through a box borrows the value on
                             // the heap: the receiver place walks the box's address
-                            // before it is borrowed.
-                            Ty::Box(id) => match self.store.pointee_of(id) {
-                                Some(Ty::Adt(def)) => {
-                                    place.projections.push(Projection::Deref);
-                                    Ty::Ref { def, mutable }
+                            // before it is borrowed. A method the box itself
+                            // implements — `impl<T> Trait for Box<T>`, whose own
+                            // `self` is `&Box<T>` — borrows the box instead, and
+                            // what it points at is whatever that impl's parameter
+                            // was instantiated with.
+                            Ty::Box(id) => {
+                                let owner = self.res.instantiation_of(*callee).unwrap_or(*callee);
+                                let on_the_box =
+                                    self.res.method_by_def(owner).is_some_and(|method| matches!(method.self_ty, Ty::Box(_)));
+                                if on_the_box {
+                                    match self.store.pointee_index(receiver.ty) {
+                                        Some(pointee) => Ty::RefTo { pointee, mutable },
+                                        None => return Err(()),
+                                    }
+                                } else {
+                                    match self.store.pointee_of(id) {
+                                        Some(Ty::Adt(def)) => {
+                                            place.projections.push(Projection::Deref);
+                                            Ty::Ref { def, mutable }
+                                        }
+                                        _ => return Err(()),
+                                    }
                                 }
-                                _ => return Err(()),
-                            },
+                            }
                             other => match self.elem_of(other) {
                                 Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
                                 // `impl Mk for String` with `fn mk(&self)`: the
