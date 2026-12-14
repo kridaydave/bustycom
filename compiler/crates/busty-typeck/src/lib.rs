@@ -10272,6 +10272,11 @@ self.is_place(base)
         if let Some(rw) = self.check_iter_once(def, args, span)? {
             return Ok(rw);
         }
+        // A call is unsafe when the function's own declaration says so, and this is
+        // the path a bare name takes: the multi-segment path and the method path
+        // each asked, and this one did not, so `unsafe fn f() {}` called as `f()`
+        // compiled with no block anywhere — in a closure or not.
+        self.require_unsafe_callee(def, span)?;
         let Some(sig) = self.sig_of(def) else {
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
@@ -21480,13 +21485,20 @@ self.is_place(base)
                 }
                 sig
             }
-            Ty::FnItem(def) => match self.res.sig(def).cloned() {
-                Some(sig) => sig,
-                None => {
-                    self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
-                    return Err(());
+            Ty::FnItem(def) => {
+                // A call through a function item *value* is a call to that function,
+                // and the `unsafe` it needs is the declaration's — the question the
+                // named paths ask, asked here because a function reached as a value
+                // passes through neither of them.
+                self.require_unsafe_callee(def, span)?;
+                match self.res.sig(def).cloned() {
+                    Some(sig) => sig,
+                    None => {
+                        self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
+                        return Err(());
+                    }
                 }
-            },
+            }
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
             Ty::Param(index) => match self.res.params(self.param_owner).get(index as usize).and_then(|param| param.call.clone()) {
