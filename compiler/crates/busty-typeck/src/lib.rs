@@ -1189,12 +1189,14 @@ enum TextKind {
 }
 
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
-/// reinterpretation, `abs` the magnitude; the arithmetic a float method
-/// would name (`fract`, `sqrt`, …) is refused by name where it is written.
+/// reinterpretation, `abs` the magnitude, `classify` the kind the value falls
+/// into; the arithmetic a float method would name (`fract`, `sqrt`, …) is
+/// refused by name where it is written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FloatMethod {
     ToBits,
     Abs,
+    Classify,
 }
 
 impl FloatMethod {
@@ -1202,6 +1204,7 @@ impl FloatMethod {
         Some(match name {
             "to_bits" => FloatMethod::ToBits,
             "abs" => FloatMethod::Abs,
+            "classify" => FloatMethod::Classify,
             _ => return None,
         })
     }
@@ -13909,6 +13912,13 @@ self.is_place(base)
                             busty_store::FloatTy::F64 => IntTy::U64,
                         }),
                         FloatMethod::Abs => Ty::Float(float),
+                        FloatMethod::Classify => {
+                            let Some(prelude) = self.store.prelude.filter(|prelude| prelude.fp_category != 0) else {
+                                refusal(self.diags, span, "`classify` answers a `core::num::FpCategory` this build does not declare");
+                                return Err(());
+                            };
+                            Ty::Adt(prelude.fp_category)
+                        }
                     };
                     return Ok(TExpr { ty, span, kind: TExprKind::FloatMethod { op, value: Box::new(receiver_expr) } });
                 }
