@@ -1394,7 +1394,18 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `cha
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
-            fn write_char(&mut self, c: char) -> Result;
+            /// rustc's provided `write_char`: one scalar, encoded as UTF-8 by
+            /// appending it to a string, then handed to `write_str`. A sink that
+            /// writes only `write_str` — which is every sink in rustc's own tree —
+            /// omits this method, and a call to it on such a sink runs this body
+            /// instantiated at that type (`anyhow`'s `Indented` is one). The
+            /// declaration has to carry the body for that to hold: an impl owes
+            /// only what the declaration did not provide.
+            fn write_char(&mut self, c: char) -> Result {
+                let mut text = String::new();
+                text.push(c);
+                self.write_str(text.as_str())
+            }
 
             fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
                 self.write_str(args.text.as_str())
@@ -1404,8 +1415,9 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `cha
         /// `impl Write for String`: rustc's sink for text built up in memory, and
         /// the receiver a crate renders into before it hands the bytes on. Both
         /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
-        /// after the call propagates; rustc provides `write_char` on the trait and
-        /// this build declares it required, so the impl writes it.
+        /// after the call propagates. `write_char` is provided by the declaration
+        /// above, but this impl writes it anyway: `push` appends a scalar without
+        /// the intermediate string the provided body builds.
         impl Write for String {
             fn write_str(&mut self, s: &str) -> Result {
                 self.push_str(s);
@@ -3279,6 +3291,20 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
         }
     }
 
+"#;
+
+/// The scalar leaves' own `Clone`, `Default` and `Hash` rows, spliced only for a crate
+/// that names one of them.
+///
+/// They are the impls rustc's core writes one by one, and what a generic body
+/// dispatches to when its parameter settles on a number — a derived `Clone` over
+/// `T` clones through `T`'s impl at the instantiation. A crate that writes none of
+/// `Clone`, `Default`, `Hash`, `clone`, `default` or `hash` has no call a row here
+/// could answer, and paid for 70 lines of them on every compile: `hello` is that
+/// crate. The keys are the names this text declares
+/// ([`crate::prelude::declared_row_names`]), read out of it rather than written
+/// down, so a row added here cannot go unlisted.
+pub(crate) const CORE_SCALAR_ROWS: &str = r#"
     // The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
     // core writes one by one. They are what a generic body dispatches to when
     // its parameter settles on a number — a derived `Clone` over `T` clones
@@ -3341,6 +3367,9 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
     impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
     impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 
+"#;
+
+const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
     // `core::error::Error`: the trait an error type is, and the one a program
     // names when it returns `Box<dyn Error>`. Its `description` is rustc's own
     // pre-1.42 method — the superseded spelling of `source` — kept because it is
@@ -3570,6 +3599,9 @@ pub(crate) struct Floor {
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
+    /// The scalar `Clone`/`Default`/`Hash` rows, which a call reaches by name:
+    /// `x.clone()`, `u8::default()`, a `#[derive(Hash)]`.
+    pub scalar_rows: bool,
     pub proc_macro: bool,
     /// `core::iter::ExactSizeIterator`: a trait a crate names, not one every compile
     /// should parse. Always spliced, the pair cost `hello` +38 kB of page peak over
@@ -3593,6 +3625,7 @@ impl Floor {
             casemap: true,
             hash: true,
             builders: true,
+            scalar_rows: true,
             text: true,
             proc_macro: true,
             exact_size: true,
@@ -3644,6 +3677,8 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
             + if wants.text { stripped(CORE_STR) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_HASHES)
+            + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
             + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SYNC)
@@ -3683,6 +3718,15 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
+    // The scalar rows sit where the one floor text had them, between the trait and
+    // `str` impl above and the rest of the floor below, so the splice order is the
+    // text order a crate saw before the split. They go through the same
+    // comment-stripping push every other block does: a block spliced with its
+    // comments costs the pages the strip was landed to save.
+    if wants.scalar_rows {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_SCALAR_ROWS);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SCALARS);
     if wants.atomic {
         crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
@@ -5109,6 +5153,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
+                    scalar_rows: crate::prelude::names_scalar_rows(texts.clone()),
                     // Decided once the surface demand is known, just below: the floor's
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
@@ -5128,7 +5173,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,
-        } || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
+        }
+            // The `proc_macro` surface declares `impl FromStr for TokenStream` and
+            // `for Literal`, so a crate that names `proc_macro` is spliced with the
+            // one floor module that trait lives in — the fragment's own text names
+            // `core::str::FromStr`, and a floor fragment may not name a module the
+            // demand rule can elide. `proc-macro2` is the crate that needs both, and
+            // it reads text everywhere, so this costs it nothing.
+            || wants.proc_macro
+            || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
         let demanded_now = crate::prelude::close_text(named, text);
         wants.text = text;
         let floor = core_prelude(wants);
@@ -7472,6 +7525,7 @@ fn ty_to_meta(
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
+            ElemTy::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
             ElemTy::Str => Some(MetaTy::Str),
             ElemTy::String => Some(MetaTy::String),
             // A byte-slice payload is written as the slice it is, so a cross-crate
@@ -7491,6 +7545,10 @@ fn ty_to_meta(
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
             ElemTy::Vec(_) => None,
+            // A trait object names the method table a dependent cannot read and a
+            // private field of one is carried by its size and alignment like every
+            // other opaque field.
+            ElemTy::Dyn { .. } => None,
         }
     };
     match ty {
@@ -8607,10 +8665,22 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             name.shrink_to_fit();
         }
-        TySrc::Dyn(path) => {
+        TySrc::Dyn { path, bounds } => {
             path.shrink_to_fit();
             for segment in path.iter_mut() {
                 segment.shrink_to_fit();
+            }
+            bounds.shrink_to_fit();
+            for bound in bounds.iter_mut() {
+                match bound {
+                    busty_syntax::DynBound::Lifetime(name) => name.shrink_to_fit(),
+                    busty_syntax::DynBound::Trait(segments) => {
+                        segments.shrink_to_fit();
+                        for segment in segments.iter_mut() {
+                            segment.shrink_to_fit();
+                        }
+                    }
+                }
             }
         }
         TySrc::Tuple(elements) => {
@@ -11239,8 +11309,12 @@ mod tests {
     /// (`HashMap` written, so `collections` came with the surface), declared and left
     /// out (the same module in a crate that never names it), never declared at all
     /// (`std::nosuchmod`, whose answer is the ordinary `E0433`), and a shipped name
-    /// no fragment declares (`std::net`, which the floor answers as the surface this
-    /// build owes so a crate is told the truth about a typo).
+    /// no fragment declares — which the floor answers as the surface this build owes,
+    /// so a crate is told the truth about a typo. That row's example is **derived**,
+    /// not written down: it was `std::net` until the net surface landed and
+    /// `std::thread` until #764 gave it one, and a hardcoded name is stale the moment
+    /// the next fragment lands. The candidate is the first shipped module the prelude
+    /// has no text for.
     #[test]
     fn a_module_the_splice_left_out_does_not_resolve() {
         let inv = inv_for(&write_crate("fn main() {}\n"), "--emit=metadata");
@@ -11261,8 +11335,14 @@ mod tests {
         assert_eq!(missing.message, "could not find `nosuchmod` in `std`");
         // A shipped name no fragment declares is still walkable: naming it is how a
         // crate asks what this build has, and the answer is the surface it owes.
-        let owed = path(&s.store, &res, &["std", "net"]).expect("`net` is a surface this build owes");
-        assert_eq!(res.module_name(owed), "std::net");
+        let declared: Vec<&str> = crate::prelude::omitted(&[]).into_iter().map(|(module, _)| module).collect();
+        let owed_name = ["task", "prelude", "alloc", "ascii", "char", "hint", "marker", "ptr"]
+            .into_iter()
+            .find(|name| !declared.contains(name))
+            .expect("every candidate shipped module has a fragment, so this row has no example");
+        let owed = path(&s.store, &res, &["std", owed_name])
+            .unwrap_or_else(|miss| panic!("`std::{owed_name}` is a surface this build owes: {}", miss.message));
+        assert_eq!(res.module_name(owed), format!("std::{owed_name}"));
 
         // The same module in a crate that names it: one module, spliced, and the
         // question above answers with it.
@@ -11309,6 +11389,21 @@ mod tests {
     /// ships, and an item inside one of them that has not been built yet is refused
     /// by its full path instead of the class refusal that stopped every crate that
     /// imported anything at all.
+    #[test]
+    fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
+        let with = core_prelude(Floor { scalar_rows: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_SCALAR_ROWS));
+        // The rest of the floor is the same text on both sides: the rows are one
+        // contiguous block, so removing them cannot have shifted anything else.
+        // (Both sides push with their comment lines stripped, so the comparison is
+        // against content, not against the raw const.)
+        assert!(with.contains("impl Clone for i8") && !without.contains("impl Clone for i8"));
+        assert!(with.contains("pub trait Hash") == without.contains("pub trait Hash"));
+        assert!(!without.contains("impl Clone for i8"));
+        assert!(!without.contains("impl crate::core::hash::Hash for u8"));
+    }
+
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
         let path = write_crate(

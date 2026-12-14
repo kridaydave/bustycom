@@ -272,7 +272,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   `Layout` is a `(size, align)` pair, `alloc`/`dealloc` are one `malloc`/`free`,
   and `handle_alloc_error` ends the process at 101 where rustc aborts.
   `core::fmt::Alignment` is an ordinary three-variant enum and `core::fmt::Write`
-  declares `write_str`/`write_char`, with `String` implementing it; `write!` still
+  declares `write_str`, with `write_char` and `write_fmt` provided beside it —
+  an impl owes `write_str` alone, which is what `anyhow`'s three sinks write —
+  and `String` implementing it; `write!` still
   lowers to a `&mut Formatter`, so `write!` on a crate's own `Write` impl is
   refused where rustc accepts it, and `p43_alloc_surface` sinks through the
   trait's methods directly.
@@ -738,7 +740,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   its text before handing it on. `writeln!(&mut s, …)` is still refused, for the
   macro's reason rather than the trait's — `write!` lowers to a `&mut Formatter`,
   and this build has no reference to a `String` to make that borrow. The trait
-  also carries rustc's provided `write_fmt`, which appends the `Arguments`' own
+  carries rustc's provided `write_char`, which encodes one scalar as UTF-8 and
+  hands it to `write_str`, so a sink that writes `write_str` alone answers a
+  `write_char` call (`conformance/corpus/fmt/write_char_provided.rs`), and its
+  provided `write_fmt`, which appends the `Arguments`' own
   text, so a sink's `w.write_fmt(format_args!(…))` runs
   (`conformance/corpus/fmt/write_fmt_methods.rs`); a fully-qualified
   `Write::write_fmt(&mut w, args)` — serde_core's spelling inside a trait default
@@ -1709,6 +1714,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `u8` where rustc hands `&u8`, so a closure written for rustc as `|c| *c == b' '`
     is `|c| c == b' '` here and `*x` on an item is `E0614`. The corpus writes only
     closures valid in both — `x * 2` over an item is an operator both define.
+    The exception is an element that owns a buffer: `v.iter()` over a
+    `Vec<OsString>` (or a `Vec<String>`) cannot hand on a copy without making a
+    second owner of the vector's allocation, so the item there is rustc's `&T` —
+    the address of the slot, `ElemTy::Ref` — and `|s| s.as_os_str()` collects into
+    a `Vec<&OsStr>` as it does in rustc. `iter_mut` and an element read that
+    *moves* are still refused by name.
   - **Three things are materialised: a binding, a `rev`, and anything after one.**
     `let it = v.iter().map(f);` runs `f` over the whole sequence there, so a later
     `take` (or a `break` out of a `for` over it) has already run the closures on
@@ -1840,14 +1851,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   A table is a private constant in the module that builds the object, and the
   dropper it names is `internal` to that module, so two modules building the same
   object each emit a copy and the linker sees no conflict. `Ty::Dyn` carries
-  `(trait, mutable, owned)`: `&dyn`, `&mut dyn` and `Box<dyn>` are one shape that
-  differs in who releases it, exactly as `&T` and `Box<T>` do.
+  `(trait, mutable, owned, markers)`: `&dyn`, `&mut dyn` and `Box<dyn>` are one shape
+  that differs in who releases it, exactly as `&T` and `Box<T>` do, and the markers
+  are the auto-trait bounds written beside the trait.
 
   What is narrower than rustc, and why:
-  - **A `dyn` object is one trait.** `dyn Trait + Send` is refused by name
-    (`refusals/dyn_two_bounds.rs`): this build has no `Send` or `Sync` trait, and
-    accepting the bound as a no-op would claim a thread-safety property nothing
-    here checks. rustc accepts the shape.
+  - **A `dyn` object is one trait, with the auto-trait bounds an error payload
+    writes.** `dyn Trait + Send + Sync + 'a` is accepted (`src/bin/p_dyn_two_bounds.rs`):
+    an auto trait names no method, every type this build names holds it, and the
+    markers are carried in the type's identity so `Box<dyn Error + Send>` and
+    `Box<dyn Error + Send + Sync>` stay distinct for coherence and a `TypeId`. A
+    *trait* in that position is `E0225`, rustc's own code, because it asks for a
+    second table's methods. A `&`/`&mut`/`Box` of an object is a field type like any
+    other, `Option<&dyn Trait>` and `Option<Box<dyn Trait>>` included; what this
+    build still refuses is an *alias* to the bare object type
+    (`type Target = dyn Trait;`), because `Ty::Dyn` is always a pointer beside an
+    object and no row here names the object alone.
   - **Only a struct or an enum this crate declares has a table.** The coercion
     refuses any other concrete type by name — "a `&i64` as a trait object (only a
     struct or an enum this crate declares has a vtable here)" — because
