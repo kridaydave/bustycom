@@ -5194,6 +5194,7 @@ pub fn classify(
     // that never names `thread` splices none of it, and every lookup is absent
     // rather than missing.
     let thread_mod = spliced("thread").ok().flatten();
+    let thread_spawn = thread_mod.map(|module| item(Some(module), "spawn", false)).unwrap_or(0);
     let (thread_join, thread_start, thread_sleep, parallelism) = match thread_mod {
         Some(module) => (
             item(Some(module), "__busty_thread_join", false),
@@ -5491,6 +5492,7 @@ pub fn classify(
         output,
         exit_status,
         stdio,
+        thread_spawn,
         os_string,
         os_str,
         path,

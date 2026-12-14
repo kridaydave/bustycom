@@ -5759,6 +5759,99 @@ impl<'a> Checker<'a> {
         self.res.adt(def).cloned()
     }
 
+    /// The check itself: `spawn`'s argument is a closure, and its environment is
+    /// what rustc's `F: Send` bound would look inside.
+    fn check_spawn_captures(&mut self, args: &[TExpr], span: Span) -> Result<(), ()> {
+        let Some(first) = args.first() else { return Ok(()) };
+        let Ty::Closure(id) = first.ty else { return Ok(()) };
+        let Some(env) = self.store.closures.get(id as usize).map(|row| row.env) else { return Ok(()) };
+        let Some(name) = self.spawn_capture_not_send(Ty::Adt(env)) else { return Ok(()) };
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!(
+                "`{name}<..>` cannot be sent between threads safely: `thread::spawn` takes a closure whose captures are `Send`, and this build refuses `Rc`, `Weak` and `RefCell` because two threads holding one is a race rustc's `Send` bound prevents"
+            ),
+        );
+        Err(())
+    }
+
+    /// The first type a `thread::spawn` closure captures that this build's threads
+    /// cannot share, named the way rustc names it in the `E0277` it answers.
+    ///
+    /// rustc's `spawn` requires `F: Send`; this build has no `Send` trait to bound
+    /// with, so the one call it matters for is checked directly and only over the
+    /// floor types whose sharing is a data race: `Rc`, its `Weak`, and `RefCell`.
+    /// `Cell` is `Send` and is deliberately absent — a `Cell` moved into one thread
+    /// is not shared with another.
+    ///
+    /// One recursive walk over `Ty`, because a container hides what it holds: an
+    /// `Rc` inside a `Vec` inside a struct is the same race as a bare one. The
+    /// `seen` list is what stops a type that holds itself from walking forever.
+    fn spawn_capture_not_send(&self, captured: Ty) -> Option<String> {
+        fn walk(check: &Checker<'_>, ty: Ty, seen: &mut Vec<DefId>) -> Option<String> {
+            match ty {
+                Ty::Adt(def) => {
+                    if let Some(name) = check.store.def_name(def) {
+                        if matches!(name, "Rc" | "Weak" | "RefCell") {
+                            return Some(name.to_owned());
+                        }
+                    }
+                    if seen.contains(&def) {
+                        return None;
+                    }
+                    seen.push(def);
+                    let found = check.adt(def).and_then(|adt| {
+                        adt.variants
+                            .iter()
+                            .flat_map(|variant| variant.fields.iter())
+                            .find_map(|field| walk(check, field.ty, seen))
+                    });
+                    seen.pop();
+                    found
+                }
+                // An applied type whose arguments are not settled yet: `Rc<i32>` is
+                // this row until finalisation replaces it with the `Ty::Adt` the
+                // same `Rc` applied to a concrete argument. Its *base* is the type
+                // that decides `Send`, so the base is read here and the arguments
+                // are walked for a container of their own.
+                Ty::App(row) => {
+                    let Some((base, args)) = check.res.apps.get(row as usize).cloned() else { return None };
+                    if let Some(name) = check.store.def_name(base) {
+                        if matches!(name, "Rc" | "Weak" | "RefCell") {
+                            return Some(name.to_owned());
+                        }
+                    }
+                    if seen.contains(&base) {
+                        return None;
+                    }
+                    seen.push(base);
+                    let found = args.iter().find_map(|arg| walk(check, *arg, seen)).or_else(|| {
+                        check.adt(base).and_then(|adt| {
+                            adt.variants
+                                .iter()
+                                .flat_map(|variant| variant.fields.iter())
+                                .find_map(|field| walk(check, field.ty, seen))
+                        })
+                    });
+                    seen.pop();
+                    found
+                }
+                Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
+                    walk(check, elem.ty(check.store), seen)
+                }
+                Ty::Option { elem } => walk(check, elem.ty(check.store), seen),
+                Ty::Tuple(row) => check
+                    .store
+                    .tuples
+                    .get(row as usize)
+                    .and_then(|items| items.iter().find_map(|item| walk(check, *item, seen))),
+                _ => None,
+            }
+        }
+        walk(self, captured, &mut Vec::new())
+    }
+
     fn sig_of(&self, def: DefId) -> Option<FnSig> {
         self.res.sig(def).cloned()
     }
@@ -9853,6 +9946,9 @@ self.is_place(base)
                 }
                 self.require_unsafe_callee(def, span)?;
                 let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
+                if Some(def) == self.store.prelude.map(|prelude| prelude.thread_spawn) {
+                    self.check_spawn_captures(&checked, span)?;
+                }
                 let ty = self.call_answer(def, shape.ret);
                 return Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
