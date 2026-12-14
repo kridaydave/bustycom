@@ -3474,7 +3474,21 @@ impl Resolution {
     /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
     /// the trait matches the type.
     pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
-        self.impl_method_where(ty, trait_def, name, |_| true)
+        if let Some(found) = self.impl_method_where(ty, trait_def, name, |_| true) {
+            return Some(found);
+        }
+        // An impl that came from a dependency's image is a **method row** and not
+        // an `impl` header: the block is in the other crate. So the lookup that
+        // answers "which body runs for `ty: Trait`" reads the rows as well, with no
+        // instantiation — the row is one body for one concrete self type. This is
+        // what lets `println!("{:?}", s)` reach a dependency's derived `Debug`.
+        let head = self.head(ty);
+        self.methods
+            .with_head(head)
+            .find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && self.head(method.self_ty) == head
+            })
+            .map(|method| (method.def, Vec::new()))
     }
 
     /// The method an operator names: the impl whose written trait arguments are the
@@ -6916,6 +6930,23 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
             }
         }
+        // A signature inside a carried trait impl may name a type the **compiler
+        // ships** (`Debug`'s `&mut Formatter<'_>` and its `Result`), spelled by the
+        // path a program writes. Those resolve through this crate's own floor, so
+        // the type table gets them before any row is read — which is what lets a
+        // `MetaTy::Ref` to `core::fmt::Formatter` decode with no new record kind.
+        for method in &krate.trait_methods {
+            let paths = method.params.iter().chain([&method.ret]).flat_map(shipped_paths_in);
+            for path in paths {
+                if adts.contains_key(&path) {
+                    continue;
+                }
+                let Some(segments) = path_segments(&path) else { continue };
+                if let Ok(def) = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY) {
+                    adts.insert(path, def);
+                }
+            }
+        }
         // A carried trait impl's methods: `impl ToKebabCase for str` in a
         // dependency is the body `"FooBar".to_kebab_case()` runs, and the image
         // carries no impls at all. Each row is bound as a method of the trait the
@@ -7216,6 +7247,17 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
+/// The paths a [`busty_meta::MetaTy`] may need resolved through the floor: a type by
+/// value and the target of a reference. Every other spelling already resolves
+/// through the published surface the image carries.
+fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
+    match ty {
+        busty_meta::MetaTy::Adt(path) => vec![path.clone()],
+        busty_meta::MetaTy::Ref { path, .. } => vec![path.clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn resolve_meta_ty(
     store: &mut Store,
     ty: &busty_meta::MetaTy,
