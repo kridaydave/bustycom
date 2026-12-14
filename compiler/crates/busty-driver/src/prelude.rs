@@ -140,20 +140,26 @@ fn for_each_kept_line(text: &str, mut keep: impl FnMut(&str)) {
 /// text is the same text one string used to hold: joined in this order it is the
 /// surface this build shipped before the split, so a fragment boundary is a place
 /// the splice may cut, never a change of what a crate sees.
-pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
-    // always
-    ("", r#"
+const ALWAYS_0: &str = r#"
 pub mod std {
     // The `core::fmt` floor is its own synthesised source; a program reaches it
     // through `std::fmt` exactly as it reaches rustc's.
     pub use crate::core::fmt;
-    pub use crate::core::cmp;
-    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
+"#;
+
+const CMP_REEXPORT: &str = r#"    pub use crate::core::cmp;
+"#;
+
+const ALWAYS_1: &str = r#"    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
     // `Bound` live there: without it `std::ops::Range` resolved to a floor module
     // with nothing in it while `core::ops::Range` worked, which is a wall no
     // crate can see the shape of (`serde_core` asks for `Bound` through it).
-    pub use crate::core::ops;
-    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
+"#;
+
+const OPS_REEXPORT: &str = r#"    pub use crate::core::ops;
+"#;
+
+const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
     // `core::any::TypeId` are one type at two spellings. The module is declared in
     // `core`'s own source; re-exporting it keeps the two paths one def.
     pub use crate::core::any;
@@ -241,13 +247,26 @@ pub mod std {
         // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
         // the same function. `drop` stays declared above rather than re-exported
         // because its body is this module's own.
-        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
-    }
+"#;
+
+const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
+"#;
+
+const ALWAYS_3: &str = r#"    }
     /// `std::hint`: rustc re-exports `core::hint`, which is where this build
     /// declares `unreachable_unchecked`.
     pub use crate::core::hint;
 
-"#),
+"#;
+
+pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
+    ("", ALWAYS_0),
+    ("cmp", CMP_REEXPORT),
+    ("", ALWAYS_1),
+    ("ops", OPS_REEXPORT),
+    ("", ALWAYS_2),
+    ("mem", MEM_REEXPORT),
+    ("", ALWAYS_3),
     // sync
     ("sync", r#"    pub mod sync {
         /// The shipped `Option`, under a name that is not the word `Option`, for
@@ -5286,9 +5305,8 @@ const STD_ARCH: &str = r#"    pub use crate::core::arch;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 16] = [
-    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc",
-    "backtrace", "text", "net",
+pub const DEMANDED: [&str; 19] = [
+    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace", "text", "net", "mem", "cmp", "ops"
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -5449,6 +5467,30 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
             kept.push(module);
         }
     }
+    // The three small `core` modules have no text of their own in the fragments —
+    // it lives in `pipeline`'s floor — so the names that keep them are read from
+    // that text, and a kept fragment that names one (`ffi`'s `OsString::cmp`
+    // answers `core::cmp::Ordering`) keeps it the same way.
+    for (module, body) in SMALL_MODULE_ITEMS {
+        if kept.contains(module) {
+            continue;
+        }
+        let written = declared_names(body).iter().any(|declared| words.contains(declared));
+        let named = FRAGMENTS
+            .iter()
+            .filter(|(name, _)| name.is_empty() || kept.contains(name))
+            .any(|(_, body)| names_module(body, module));
+        if written || named {
+            kept.push(module);
+        }
+    }
+    // `#[derive(Ord)]`/`#[derive(PartialOrd)]` synthesises a `cmp` whose return
+    // type the checker reads as `Ordering` in the crate's scope, and the crate
+    // never spells that name: `compiler/corpus`'s `p54_str_order` refused with
+    // `E0425: cannot find type Ordering` until this row existed.
+    if !kept.contains(&"cmp") && (words.contains("Ord") || words.contains("PartialOrd")) {
+        kept.push("cmp");
+    }
     loop {
         let mut grew = false;
         for (name, body) in FRAGMENTS {
@@ -5491,10 +5533,21 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
     out
 }
 
-/// The module a fragment's text declares: the first `pub mod` in it.
+/// The module a fragment's text declares: the first `pub mod` in it, or — for a
+/// fragment that is a path re-export rather than a declaration — the last segment
+/// of the path it re-exports.
+///
+/// A re-exported module whose fragment is elided leaves a node the resolver has to
+/// answer as "the surface does not carry it"; without the row the resolver instead
+/// reported a missing `MaybeUninit` for every crate.
 fn declared_module(body: &'static str) -> Option<&'static str> {
     body.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("pub mod ")?;
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("pub mod ") {
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            return (len > 0).then(|| &rest[..len]);
+        }
+        let rest = line.strip_prefix("pub use crate::core::")?;
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         (len > 0).then(|| &rest[..len])
     })
@@ -5517,40 +5570,7 @@ fn names_module(body: &str, module: &str) -> bool {
 /// Whether one line's code names `module`, skipping comments and the inside of a
 /// literal: neither is something a compile resolves.
 fn line_names_module(line: &str, module: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    let mut quote = 0u8;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quote != 0 {
-            if byte == b'\\' {
-                index += 1;
-            } else if byte == quote {
-                quote = 0;
-            }
-            index += 1;
-            continue;
-        }
-        let lifetime = byte == b'\''
-            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
-            && bytes.get(index + 2) != Some(&b'\'');
-        if byte == b'"' || (byte == b'\'' && !lifetime) {
-            quote = byte;
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            return false;
-        }
-        if line[index..].starts_with(module) {
-            let after = index + module.len();
-            if line[..index].ends_with("::") && line[after..].starts_with("::") {
-                return true;
-            }
-        }
-        index += 1;
-    }
-    false
+    walk_code(line, |word, between, after| word == module && between && after)
 }
 
 /// Which of the `alloc` crate's re-exported modules this crate names something from.
@@ -5597,6 +5617,39 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
 /// program wrote, not of every file the source map holds. A file's *name* is not a
 /// crate, and the stdin root is named `<stdin>`, so a scan that skipped names
 /// starting with `<` read nothing at all for a crate piped in on standard input.
+/// The three small `core` modules the floor used to splice into every parse:
+/// `core::{mem, cmp, ops}`. Together they are 12.7 kB, and a `fn main()` names
+/// none of them.
+///
+/// A module is kept when the crate writes one of the names its text declares
+/// (`size_of`, `Ordering`, `Range`) — the rule [`demanded_by`] applies to the `std`
+/// fragments — plus two things no crate text can say: `#[derive(Ord)]` writes a
+/// `cmp` that answers `Ordering`, and a test build wraps the crate in this
+/// compiler's harness. The `std` facade's re-exports of these modules are fragments
+/// keyed by the same names, so the module and the re-export are one decision.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SmallModules {
+    pub mem: bool,
+    pub cmp: bool,
+    pub ops: bool,
+}
+
+/// The names that keep each module, read from `pipeline`'s copy of it.
+const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
+    ("mem", crate::pipeline::CORE_MEM),
+    ("cmp", crate::pipeline::CORE_CMP),
+    ("ops", crate::pipeline::CORE_OPS),
+];
+
+/// Whether any of these texts writes a range (`..`): a `for` loop over a range
+/// *value* reaches `impl IntoIterator for Range<T>`, which lives in `core::ops`,
+/// and `0..4` spells no identifier for a word scan to see. Read from the text
+/// rather than the word set, and eager — a `..` in a comment keeps a module the
+/// crate may not need, which costs peak and never a resolution.
+pub fn names_range_syntax<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| text.contains(".."))
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
@@ -6389,21 +6442,85 @@ pub const PROC_MACRO_CRATE: &str = r#"
 
 "#;
 
-/// Every identifier in one file's text, borrowed from it.
+/// Every identifier one file's **code** writes, borrowed from it.
+///
+/// A comment and the inside of a literal are not code, and a compile resolves
+/// nothing in either: a doc comment that says "``// `std::process::exit` is this
+/// build's `__busty_exit` ``" names no path, and `let s = "process io fs";` names no
+/// module. Counting them was two bugs in one — 1,190 of the corpus's 1,441 cases
+/// carried a demand set their program did not have, because a case's `//` header is
+/// prose about the item the case depends on, and every real crate's doc comments
+/// pull in the surface they mention. The scan is still deliberately eager about
+/// *identifiers* (`names_module`'s note): a program with a local called `exit` keeps
+/// a module it did not need, which costs memory and never costs a resolution.
 pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a str>) {
-    let bytes = text.as_bytes();
+    for line in text.lines() {
+        walk_code(line, |word, _, _| {
+            out.insert(word);
+            false
+        });
+    }
+}
+
+/// Walk one line's code, handing each identifier and whether it is written between
+/// `::` on either side to `visit`; `visit` answers whether to stop.
+///
+/// One scanner for both questions the demand rule asks of a line — "which
+/// identifiers does it write" and "does it name `::module::`" — so a construct that
+/// stops being code (a comment, a literal, and in a bigger walk a block comment)
+/// stops being either, and cannot be one and not the other.
+fn walk_code<'a>(line: &'a str, mut visit: impl FnMut(&'a str, bool, bool) -> bool) -> bool {
+    let bytes = line.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' {
+        let byte = bytes[index];
+        if byte == b'"' || (byte == b'\'' && !starts_a_lifetime(bytes, index)) {
+            index = skip_literal(bytes, index);
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            return false;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
             let start = index;
             while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
                 index += 1;
             }
-            out.insert(&text[start..index]);
+            let before = line[..start].ends_with("::");
+            let after = line[index..].starts_with("::");
+            if visit(&line[start..index], before, after) {
+                return true;
+            }
             continue;
         }
         index += 1;
     }
+    false
+}
+
+/// Whether the quote at `at` opens a lifetime (`&'a str`) rather than a char
+/// literal, which the two bytes after it decide: a `'` followed by an identifier
+/// that is not closed by a second `'` is a lifetime.
+fn starts_a_lifetime(bytes: &[u8], at: usize) -> bool {
+    let named = bytes.get(at + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_');
+    named && bytes.get(at + 2) != Some(&b'\'')
+}
+
+/// The index just past the literal that opens at `at`, escapes included.
+fn skip_literal(bytes: &[u8], at: usize) -> usize {
+    let quote = bytes[at];
+    let mut index = at + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            return index + 1;
+        }
+        index += 1;
+    }
+    index
 }
 
 /// Every word the crate's own files write, or `None` when one of their texts can
@@ -6650,17 +6767,15 @@ pub fn classify(
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
-    let maybe_uninit = module(0, "core")
-        .and_then(|core| module(core, "mem"))
-        .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
-        .unwrap_or(0);
+    // `core::mem` is spliced only when the crate reaches it (see
+    // [`SmallModules`]), so its node can exist and hold nothing: a name looked up
+    // in it then answers like a module the splice never stood up.
+    let mem_mod = module(0, "core").and_then(|core| module(core, "mem")).filter(|found| !res.is_unspliced(*found));
+    let maybe_uninit = item(mem_mod, "MaybeUninit", true);
     // `core::mem::ManuallyDrop` is a declared type the backend gives one rule to —
     // no release through it, whatever the payload owns — and the one method it does
     // not build is named in the table below.
-    let manually_drop = module(0, "core")
-        .and_then(|core| module(core, "mem"))
-        .map(|mem_mod| item(Some(mem_mod), "ManuallyDrop", true))
-        .unwrap_or(0);
+    let manually_drop = item(mem_mod, "ManuallyDrop", true);
     // `core::num::FpCategory`: declared under `core::num` and re-exported at
     // `std::num`, so the two spellings are one enum. `classify` answers it, which
     // is why the checker needs the def and not just the name.
@@ -7106,6 +7221,33 @@ mod tests {
     /// references kept `process` (and the `ffi` import `process` itself writes)
     /// spliced into every crate: 551 lines of surface that a three-line `fn main()`
     /// parsed and laid out on every compile because a comment talked about them.
+    #[test]
+    fn a_comment_or_a_literal_names_no_module_and_keeps_no_fragment() {
+        // The two-line repro (BUST-352): one program, and the same program with a
+        // comment that names five modules. The comment is prose about the code, and a
+        // case's `//` header is the same prose — which is how a header kept the
+        // fragment its program needed and a corpus case read green by hand and red
+        // through the rig. A literal is prose for the same reason: nothing in either
+        // is something a compile resolves.
+        let mut words = std::collections::HashSet::new();
+        collect_words(
+            "// process io fs, and `std::path::Path` in a sentence\nfn main() { println!(\"x\"); }\n",
+            &mut words,
+        );
+        assert!(demanded_by(&words, "").is_empty(), "{words:?}");
+
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { let s = \"process io fs\"; println!(\"{}\", s); }\n", &mut words);
+        assert!(!words.contains("process"), "{words:?}");
+        assert!(demanded_by(&words, "").is_empty(), "{words:?}");
+
+        // The same word written as code is the reference the rule is about, and the
+        // scan stays eager about it: a local named `process` keeps `process`.
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { let process = 1; println!(\"{}\", process); }\n", &mut words);
+        assert!(demanded_by(&words, "").contains(&"process"), "{words:?}");
+    }
+
     #[test]
     fn a_path_in_a_comment_keeps_no_module() {
         assert!(!names_module("// `std::process::exit` is a sentence\n", "process"));
