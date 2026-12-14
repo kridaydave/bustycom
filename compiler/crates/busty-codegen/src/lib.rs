@@ -7162,6 +7162,18 @@ fn sequence_parts(
                 ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
                 Ok((format!("%{data}"), len.to_string(), elem_ty(item, elem)))
             }
+            // `&Vec<T>`, `&[T]` and `&String` name their two words one step away,
+            // exactly as `&[T; N]` names its data one step away: the reference
+            // holds the address of the value that holds them, so the walk steps
+            // through the deref and reads the pointee's own shape. A call's answer
+            // is the place this reaches — `pass_through(&v).len()` over a binding
+            // already went through the vector's own row, because a named `let`
+            // materialises it.
+            Some(Ty::Vec { .. } | Ty::Slice { .. } | Ty::BoxSlice { .. } | Ty::String) => {
+                let mut pointee_place = Place { local: place.local, projections: place.projections.clone() };
+                pointee_place.projections.push(Projection::Deref);
+                sequence_parts(item, &pointee_place, temps, ir)
+            }
             _ => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", ty.name())),
         },
         other => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", other.name())),
