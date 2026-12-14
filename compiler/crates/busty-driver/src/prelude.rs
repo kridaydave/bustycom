@@ -2563,6 +2563,13 @@ pub mod std {
                 OsString { s: String::new() }
             }
 
+            /// rustc's takes `impl AsRef<OsStr>` and appends the bytes; this
+            /// build appends the text a `&str` carries, which is the one spelling
+            /// every caller in this tree writes.
+            pub fn push(&mut self, value: &str) {
+                self.s.push_str(value);
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2579,6 +2586,13 @@ pub mod std {
         }
 
         impl OsStr {
+            /// rustc's borrows the text it is handed and answers `&OsStr`; this
+            /// build's `OsStr` owns its text, so the answer is a value that copies
+            /// the text — the same divergence `Path::new` carries.
+            pub fn new(value: &str) -> OsStr {
+                OsStr { s: String::from(value) }
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2655,6 +2669,25 @@ pub mod std {
                 OsString { s: String::from(value) }
             }
         }
+
+        // rustc reaches this through `From<String>`; clap's derive writes the
+        // bound `T: Into<OsString>` over the values a user passes
+        // (`Command::new`, `#[arg(env = …)]`), and a `String` is one of them.
+        // rustc's `impl<T: AsRef<OsStr>> From<&T> for OsString` is deliberately
+        // not declared: this build coerces a `&OsStr` to `&str` at an argument
+        // position, so the two impls would answer one call and
+        // `OsString::from(both)` is `E0034` — the borrowed spelling is reached
+        // through `to_owned` instead.
+        impl From<String> for OsString {
+            pub fn from(value: String) -> OsString {
+                // The text is copied rather than the buffer moved: moving a
+                // value out of a parameter into a field is the shape this
+                // build's destructor does not yet prove, and `CString::into_bytes`
+                // names the same limit.
+                OsString { s: String::from(value.as_str()) }
+            }
+        }
+
 
         // `PartialOrd`/`Ord`/`Hash` for both spellings, in rustc's byte order:
         // clap_lex's `ParsedArg` derives all three over a `&OsStr` field, and a
@@ -3046,6 +3079,13 @@ pub mod std {
         impl PathBuf {
             pub fn new() -> PathBuf {
                 PathBuf { s: String::new() }
+            }
+
+            /// rustc's takes `impl AsRef<Path>` and appends it the way `join`
+            /// does, in place: `b` absolute replaces the path, a separator goes
+            /// between them when there is none, and nothing is trimmed.
+            pub fn push(&mut self, other: &str) {
+                self.s = joined(self.s.as_str(), other);
             }
 
             pub fn join(&self, other: &str) -> PathBuf {

@@ -163,7 +163,7 @@ const UNIMPLEMENTED_COMMAND_METHODS: [&str; 5] = [
 /// the reader no such method exists on a type that has it in rustc's library: a
 /// call to one is `BUSTY002`, "not built yet", which is what a build system reads
 /// as a gap rather than a mistake.
-const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
+const UNIMPLEMENTED_TEXT_METHODS: [&str; 16] = [
     "as_os_str",
     "to_path_buf",
     "components",
@@ -171,7 +171,6 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
     "ancestors",
     "set_extension",
     "with_file_name",
-    "push",
     "pop",
     "starts_with",
     "ends_with",
@@ -180,7 +179,6 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
     "read_dir",
     "metadata",
     "into_string",
-    "to_string_lossy",
     "as_bytes",
 ];
 
@@ -13267,15 +13265,30 @@ self.is_place(base)
                 }
             }
         }
-        // `to_string_lossy` on an `OsStr`/`OsString`: rustc's `Cow<str>`
-        // borrowed half. Every `OsStr` here holds UTF-8 (the prelude's own
-        // divergence), so the lossy half never happens and the answer is
+        // `as_path` on a `PathBuf`: rustc's `Deref<Target = Path>`, which this
+        // build does not declare. `PathBuf` and `Path` have one layout — a single
+        // `String` — so the receiver's own borrow, retyped, is the answer, exactly
+        // the retyping `as_os_str` above answers with.
+        if name == "as_path" && args.is_empty() {
+            if let Some(prelude) = self.store.prelude {
+                if matches!(base_ty, Ty::Adt(def) if def == prelude.path_buf) {
+                    if let Some(place) = self.receiver_place(&receiver_expr) {
+                        let borrowed = Ty::Ref { def: prelude.path, mutable: false };
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: false } });
+                    }
+                }
+            }
+        }
+        // `to_string_lossy` on an `OsStr`/`OsString`/`Path`/`PathBuf`: rustc's
+        // `Cow<str>` borrowed half. Every `OsStr` here holds UTF-8 (the prelude's
+        // own divergence), so the lossy half never happens and the answer is
         // always `Cow::Borrowed` of the text view — the struct the floor's
         // `Cow` already spells, built field by field because the borrowed
         // half's default is the one value no source body can write.
         if name == "to_string_lossy" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
-                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string) {
+                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
                     if let Some(cow) = self.res.builtins.cow {
                         let view_place = match &receiver_expr.kind {
                             TExprKind::Local(local) => {
