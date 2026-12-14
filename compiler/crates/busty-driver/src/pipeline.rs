@@ -2004,21 +2004,12 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
     pub mod borrow {
         pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
+"#;
 
-    /// `core::ptr`: the non-null wrapper and the module's free functions.
-    ///
-    /// A `NonNull<T>` is one address pointing at a `T`, so its field is the
-    /// `*mut T` it is, exactly as rustc's is: the layout is the pointer's (one
-    /// word, the alignment of an address), and `as_ptr` hands back the pointer
-    /// the wrapper was built from rather than a `*mut u8` the caller must cast.
-    /// `null`/`null_mut` are the zero address by construction, and `eq` compares
-    /// two addresses — on a sized `T` that is rustc's whole comparison.
-    ///
-    /// `ptr::read`, `ptr::write` and `ptr::copy[_nonoverlapping]` are not here:
-    /// the checker reads those spellings as the deref, the store and the block
-    /// copy they lower to, so a signature in this module would be a second
-    /// answer to a question already answered.
-    pub mod ptr {
+/// `core::ptr`: the non-null wrapper and the module's free functions, spliced for a
+/// crate that names `ptr` or `NonNull` (see `names_ptr`).
+///
+const CORE_PTR: &str = r#"pub mod ptr {
         pub struct NonNull<T> {
             pointer: *mut T,
         }
@@ -2130,7 +2121,10 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
             a as usize == b as usize
         }
     }
+"#;
 
+/// The floor, from `core::usize` on.
+const CORE_PRELUDE_AFTER_PTR: &str = r#"
     /// `core::usize` and `core::isize`: the modules rustc re-exports the
     /// primitives' constants under, so `use core::usize;` names one.
     pub mod usize {}
@@ -3212,6 +3206,8 @@ pub(crate) struct Floor {
     pub casemap: bool,
     /// The concrete hashers `core::hash` carries.
     pub hash: bool,
+    /// `core::ptr`'s `NonNull` and free functions, and `std::ptr`'s re-export.
+    pub ptr: bool,
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
@@ -3229,6 +3225,7 @@ impl Floor {
             arch: true,
             casemap: true,
             hash: true,
+            ptr: true,
             builders: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
@@ -3257,6 +3254,8 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + if wants.hash { CORE_HASHERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_SYNC.len()
             + if wants.arch { CORE_ARCH.len() } else { 0 }
+            + if wants.ptr { CORE_PTR.len() } else { 0 }
+            + CORE_PRELUDE_AFTER_PTR.len()
             + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
             + if wants.atomic { CORE_ATOMIC.len() } else { 0 }
             + if wants.alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
@@ -3278,6 +3277,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_FMT_BUILDERS);
     }
     text.push_str(CORE_PRELUDE_AFTER_FMT);
+    if wants.ptr {
+        text.push_str(CORE_PTR);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_PTR);
     if wants.hash {
         text.push_str(CORE_HASHERS);
     }
@@ -4689,6 +4692,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
+                    ptr: crate::prelude::names_ptr(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
@@ -4739,7 +4743,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
         let spliced =
-            crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor, wants.arch);
+            crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor, wants.arch, wants.ptr);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -8437,6 +8441,7 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
             .chain(std::iter::once(CORE_FMT_BUILDERS))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
             .chain(std::iter::once(CORE_HASHERS))
+            .chain(std::iter::once(CORE_PTR))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
             .chain(crate::prelude::every_fragment());
