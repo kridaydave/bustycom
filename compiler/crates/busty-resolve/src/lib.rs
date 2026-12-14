@@ -10303,10 +10303,18 @@ fn reference_pointee(ty: Ty) -> bool {
 /// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
 /// such a self type cannot be keyed against a concrete receiver (see the refusal in
 /// [`register_impl`]).
-fn open_container_element(ty: Ty) -> bool {
+fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
         Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        // A box whose pointee is still the impl's own parameter — `impl<T> Serialize
+        // for Box<T>`, serde's own header. A method is reached through the head of
+        // its self type, and an open `Box<T>` is not a row a call settles either:
+        // left unrefused, the call carried no emission this backend has and the
+        // program left with an internal error instead of a named surface.
+        Ty::Box(pointee) => store.pointee_of(pointee).is_some_and(|row| {
+            matches!(row, Ty::Param(_)) || matches!(row, Ty::App(_)) || matches!(row, Ty::GenVar(_))
+        }),
         _ => false,
     }
 }
@@ -12926,11 +12934,12 @@ fn ty_of(
                 return Some(store.intern_box_slice(elem));
             }
             let pointee = match pointee {
-                // Monomorphisation substitutes a parameter in a signature; a
-                // pointee row is a type the substitution rewrites, and this build
-                // has not learned that rewrite yet, so a box of a generic is
-                // refused by name rather than mis-lowered.
-                Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
+                // A box of an *open application* — `Box<T::Buffer>`, a projection
+                // this build cannot name a layout through — is refused by name.
+                // A box of the bare parameter is not: `Box<T>` is one address
+                // whatever `T` turns out to be, so the pointee row carries the
+                // parameter and `subst_shape` rewrites it at each instantiation.
+                Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
                     refusal(diags, span, "a `Box` whose pointee is a generic argument (`Box<T>`)");
                     return None;
                 }
@@ -15122,8 +15131,18 @@ fn register_impl(
     // told the method does not exist (`E0599`). Refused at the header, naming the
     // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
     // this build cannot answer.
-    if trait_def.is_some() && open_container_element(self_ty) {
-        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
+    if trait_def.is_some() && open_container_element(store, self_ty) {
+        // A box is named by what it points at, which needs the pointee row this
+        // module's `ty_name` cannot see: `Box<{type parameter}>` is the header serde
+        // writes, and a reader is owed the parameter rather than `{struct}`.
+        let named = match self_ty {
+            Ty::Box(pointee) => match store.pointee_of(pointee) {
+                Some(row) => format!("Box<{}>", res.ty_name(row)),
+                None => "Box<{struct}>".to_owned(),
+            },
+            other => res.ty_name(other),
+        };
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {named}"));
         return;
     }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in

@@ -4273,7 +4273,18 @@ impl<'a> Checker<'a> {
             (Ty::FnPtr(a), Ty::FnPtr(b)) if a == b => Some(Ty::FnPtr(a)),
             (Ty::FnItem(a), Ty::FnItem(b)) if a == b => Some(Ty::FnItem(a)),
             (Ty::Ptr(a), Ty::Ptr(b)) if a == b => Some(Ty::Ptr(a)),
-            (Ty::Box(a), Ty::Box(b)) if a == b => Some(Ty::Box(a)),
+            // A box agrees with a box when its pointee does, on the same rule as
+            // the `RefTo` arm below: `fn take<T>(b: Box<T>)` called with a
+            // `Box<i64>` meets `Box<{generic}>`, and the pointee position is where
+            // the open argument settles. A pointee is interned per type, so two
+            // boxes of one type have two rows and the id comparison above only
+            // catches the same row twice.
+            (Ty::Box(a), Ty::Box(b)) => {
+                let one = self.store.pointee_of(a)?;
+                let other = self.store.pointee_of(b)?;
+                let joined = self.unify(one, other)?;
+                Some(Ty::Box(self.store.intern_pointee(joined)))
+            }
             (Ty::Ref { def: a, mutable: m }, Ty::Ref { def: b, mutable: n }) if a == b && m == n => Some(Ty::Ref { def: a, mutable: m }),
             // `&0` against `&u8`, or a `get`'s `Option<&u8>` against the same: the
             // element is what settles, and the reference the two agree on.
@@ -19953,7 +19964,12 @@ self.is_place(base)
         // with a layout, and a `Ty::App` is neither.
         let ty = self.settle_app(self.representative(value.ty), span);
         let pointee = match (pointee, ty) {
-            (Some(pointee), _) => pointee,
+            // The expected pointee can still be an open variable — a generic
+            // struct's `Box<T>` field, or a callee's `Box<T>` parameter — and the
+            // value being boxed is what settles it: `Holder { v: Box::new(7i64) }`
+            // is a `Holder<i64>`, and `Box::new` stores a value the pointee has to
+            // describe byte for byte.
+            (Some(expected), actual) => self.unify(expected, actual).unwrap_or(expected),
             // An unsuffixed literal with nothing to unify against falls back the
             // way rustc's integer and float fallback does.
             (None, Ty::IntVar(_)) => Ty::Int(IntTy::I32),
@@ -26203,6 +26219,20 @@ self.function_item_of(segments)
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
                     }
+                    // `&boxed` on a `Box<T>` is a reference to the box: one word over
+                    // the address it holds, which is the row `&mut a` for a box
+                    // parameter already had. The box is not a scalar this build lays
+                    // out, so nothing below names it, and `&mut Box<T>` written in a
+                    // signature was refused rather than carried to the call that
+                    // settles `T`.
+                    Ty::Box(_) => {
+                        if *mutable {
+                            self.check_place_can_write(&place, inner.span, false)?;
+                        }
+                        let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
+                        let ty = self.expect(span, borrowed, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
+                    }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
                     // known, which is why it is carried as an applied reference.
@@ -26764,13 +26794,22 @@ self.function_item_of(segments)
                     // owner is the new binding now, so the box is released without
                     // the pointee's glue. Anything `Copy` is an ordinary copy and
                     // the box keeps its value.
-                    if !self.is_copy_ty(ty) {
-                        // Only a box can give its value away. The box is the type
-                        // the star is applied *to*, which is the whole place only
-                        // when the star is the first projection: `*h.b` stars a
-                        // field and `**b` stars another box.
-                        let starred = self.place_type_before_last_deref(&place);
-                        let starred_is_box = starred.is_some_and(|ty| matches!(self.representative(ty), Ty::Box(_)));
+                    //
+                    // "Copy" is asked of the type *and* of what it holds: `String`
+                    // and `Vec` read by value everywhere else in this build, so the
+                    // type-level question alone calls them copyable, and copying a
+                    // header out of the allocation while the box still drops the
+                    // pointee is one buffer with two owners — `fn f(b:
+                    // Box<String>) -> String { *b }` freed the text, printed it and
+                    // freed it again.
+                    //
+                    // Only a box can give its value away. The box is the type the
+                    // star is applied *to*, which is the whole place only when the
+                    // star is the first projection: `*h.b` stars a field and `**b`
+                    // stars another box.
+                    let starred = self.place_type_before_last_deref(&place);
+                    let starred_is_box = starred.is_some_and(|ty| matches!(self.representative(ty), Ty::Box(_)));
+                    if !self.is_copy_ty(ty) || (starred_is_box && self.owns_a_read_value(ty)) {
                         // A smart pointer hands out a copy through its own `Deref`,
                         // which is a read and not a move, so it falls through to
                         // the copy below.
