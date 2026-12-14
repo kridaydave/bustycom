@@ -1220,12 +1220,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     lowered directly to one entry per turn; `.next()` on it does not exist, so
     the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets
     the entry out. `.` and `..` are skipped, which is `read_dir`'s own contract.
-  - **`str::from_utf8`'s validation is structural.** A lead byte decides how many
-    continuation bytes follow it and a lone continuation fails, so every
-    well-formed UTF-8 string is accepted; overlong forms and surrogate halves are
-    accepted too, which rustc refuses. `valid_up_to` is the offset of the first
-    byte of the sequence that failed, which is also where a string cut off
-    mid-sequence reports: the lead byte that wanted more bytes than it got.
+  - **`str::from_utf8` validates exactly what rustc validates.** A lead byte
+    decides the width of the sequence and the range its second byte must fall in
+    (`E0` needs `A0..=BF`, `ED` needs `80..=9F`, `F0` needs `90..=BF`, `F4` needs
+    `80..=8F`, every other lead `80..=BF`), so an overlong form, a surrogate half
+    and a scalar past `U+10FFFF` are refused exactly where rustc refuses them.
+    `valid_up_to` is the offset of the first byte of the sequence that failed, and
+    `error_len` is `Some(n)` for a sequence whose `n`th byte is the first that
+    cannot belong to it — the pair rule is checked before the third byte is read,
+    as rustc does — and `None` for a string cut off inside a sequence that was
+    well-formed so far. `conformance/corpus/str/str_from_utf8_validation.rs` is
+    the table.
   - **`Error` carries a kind and an `errno`.** `io::Error::kind` maps `errno`
     (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, `ENOTEMPTY`,
     anything else is `Other`), and `raw_os_error` answers the number itself —

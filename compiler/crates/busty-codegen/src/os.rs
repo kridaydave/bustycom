@@ -746,8 +746,14 @@ pub fn emit(
             let problem = pointer_arg(item, args, 0, temps, ir)?;
             let ty = operand_ty(item, &args[0]).ok_or("a UTF-8 error with no type")?;
             let slot = field_pointer(item, ty, 0, &problem, temps, ir)?;
+            // The error keeps the validator's one word — `((valid_up_to + 1) << 3)
+            // | error_len` — so the offset is the answer shifted back down.
+            let packed = temps.next();
+            ir.push_str(&format!("  %{packed} = load i64, ptr {slot}\n"));
+            let scaled = temps.next();
+            ir.push_str(&format!("  %{scaled} = ashr i64 %{packed}, 3\n"));
             let valid = temps.next();
-            ir.push_str(&format!("  %{valid} = load i64, ptr {slot}\n"));
+            ir.push_str(&format!("  %{valid} = sub i64 %{scaled}, 1\n"));
             store_raw(item, dest, dest_ty, &valid, ir);
             Ok(())
         }
@@ -927,8 +933,14 @@ pub fn emit(
             let problem = pointer_arg(item, args, 0, temps, ir)?;
             let ty = operand_ty(item, &args[0]).ok_or("a UTF-8 error with no type")?;
             let slot = field_pointer(item, ty, 0, &problem, temps, ir)?;
+            // The error keeps the validator's one word — `((valid_up_to + 1) << 3)
+            // | error_len` — so the offset is the answer shifted back down.
+            let packed = temps.next();
+            ir.push_str(&format!("  %{packed} = load i64, ptr {slot}\n"));
+            let scaled = temps.next();
+            ir.push_str(&format!("  %{scaled} = ashr i64 %{packed}, 3\n"));
             let valid = temps.next();
-            ir.push_str(&format!("  %{valid} = load i64, ptr {slot}\n"));
+            ir.push_str(&format!("  %{valid} = sub i64 %{scaled}, 1\n"));
             store_raw(item, dest, dest_ty, &valid, ir);
             Ok(())
         }
@@ -1936,28 +1948,125 @@ fn file_descriptor(
     Ok(format!("%{fd}"))
 }
 
-/// The UTF-8 check: `0` for a well-formed byte string, and otherwise one past the
-/// offset of the first byte that is not — which is the `valid_up_to` an
-/// `Utf8Error` carries.
+/// A `char` separator's own UTF-8 bytes, laid in a four-byte frame slot, and how
+/// many of them there are: `split` breaks between whole chars, so the walk
+/// compares the sequence the scalar encodes rather than one byte — `"aéb".split
+/// ('é')` is two parts, and a byte compare would answer three.
+fn utf8_separator(sep: &str, temps: &mut TempCounter, ir: &mut String) -> (String, String) {
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = alloca [4 x i8]\n"));
+    let lead_bits = temps.next();
+    ir.push_str(&format!("  %{lead_bits} = ashr i32 %{sep}, 18\n"));
+    let third = temps.next();
+    ir.push_str(&format!("  %{third} = ashr i32 %{sep}, 12\n"));
+    let third_bits = temps.next();
+    ir.push_str(&format!("  %{third_bits} = and i32 %{third}, 63\n"));
+    let second = temps.next();
+    ir.push_str(&format!("  %{second} = ashr i32 %{sep}, 6\n"));
+    let second_bits = temps.next();
+    ir.push_str(&format!("  %{second_bits} = and i32 %{second}, 63\n"));
+    let last_bits = temps.next();
+    ir.push_str(&format!("  %{last_bits} = and i32 %{sep}, 63\n"));
+    let ascii = temps.next();
+    ir.push_str(&format!("  %{ascii} = icmp ult i32 %{sep}, 128\n"));
+    let two = temps.next();
+    ir.push_str(&format!("  %{two} = icmp slt i32 %{sep}, 2048\n"));
+    let three = temps.next();
+    ir.push_str(&format!("  %{three} = icmp slt i32 %{sep}, 65536\n"));
+    // The lead byte each width carries, picked from the width itself: `0xxxxxxx`
+    // for one byte, `110xxxxx`/`1110xxxx`/`11110xxx` above it.
+    let lead_two = temps.next();
+    ir.push_str(&format!("  %{lead_two} = or i32 %{second_bits}, 192\n"));
+    let lead_three = temps.next();
+    ir.push_str(&format!("  %{lead_three} = or i32 %{third_bits}, 224\n"));
+    let lead_four = temps.next();
+    ir.push_str(&format!("  %{lead_four} = or i32 %{lead_bits}, 240\n"));
+    let wide_lead = temps.next();
+    ir.push_str(&format!("  %{wide_lead} = select i1 %{three}, i32 %{lead_three}, i32 %{lead_four}\n"));
+    let narrower = temps.next();
+    ir.push_str(&format!("  %{narrower} = select i1 %{two}, i32 %{lead_two}, i32 %{wide_lead}\n"));
+    let lead = temps.next();
+    ir.push_str(&format!("  %{lead} = select i1 %{ascii}, i32 %{sep}, i32 %{narrower}\n"));
+    let lead_byte = temps.next();
+    ir.push_str(&format!("  %{lead_byte} = trunc i32 %{lead} to i8\n"));
+    ir.push_str(&format!("  store i8 %{lead_byte}, ptr %{buffer}\n"));
+    // The second byte is the last one for a two-byte sequence, the middle one for
+    // three and the first payload byte for four; the third is the last one for
+    // three and the middle one for four; the fourth is always last.
+    let inside = temps.next();
+    ir.push_str(&format!("  %{inside} = select i1 %{three}, i32 %{second_bits}, i32 %{third_bits}\n"));
+    let early = temps.next();
+    ir.push_str(&format!("  %{early} = select i1 %{two}, i32 %{last_bits}, i32 %{inside}\n"));
+    let second_byte = temps.next();
+    ir.push_str(&format!("  %{second_byte} = or i32 %{early}, 128\n"));
+    let second_slot = temps.next();
+    ir.push_str(&format!("  %{second_slot} = getelementptr i8, ptr %{buffer}, i64 1\n"));
+    let second_narrow = temps.next();
+    ir.push_str(&format!("  %{second_narrow} = trunc i32 %{second_byte} to i8\n"));
+    ir.push_str(&format!("  store i8 %{second_narrow}, ptr %{second_slot}\n"));
+    let late = temps.next();
+    ir.push_str(&format!("  %{late} = select i1 %{three}, i32 %{last_bits}, i32 %{second_bits}\n"));
+    let third_byte = temps.next();
+    ir.push_str(&format!("  %{third_byte} = or i32 %{late}, 128\n"));
+    let third_slot = temps.next();
+    ir.push_str(&format!("  %{third_slot} = getelementptr i8, ptr %{buffer}, i64 2\n"));
+    let third_narrow = temps.next();
+    ir.push_str(&format!("  %{third_narrow} = trunc i32 %{third_byte} to i8\n"));
+    ir.push_str(&format!("  store i8 %{third_narrow}, ptr %{third_slot}\n"));
+    let fourth_byte = temps.next();
+    ir.push_str(&format!("  %{fourth_byte} = or i32 %{last_bits}, 128\n"));
+    let fourth_slot = temps.next();
+    ir.push_str(&format!("  %{fourth_slot} = getelementptr i8, ptr %{buffer}, i64 3\n"));
+    let fourth_narrow = temps.next();
+    ir.push_str(&format!("  %{fourth_narrow} = trunc i32 %{fourth_byte} to i8\n"));
+    ir.push_str(&format!("  store i8 %{fourth_narrow}, ptr %{fourth_slot}\n"));
+    let width3 = temps.next();
+    ir.push_str(&format!("  %{width3} = select i1 %{three}, i64 3, i64 4\n"));
+    let width2 = temps.next();
+    ir.push_str(&format!("  %{width2} = select i1 %{two}, i64 2, i64 %{width3}\n"));
+    let width = temps.next();
+    ir.push_str(&format!("  %{width} = select i1 %{ascii}, i64 1, i64 %{width2}\n"));
+    (format!("%{buffer}"), format!("%{width}"))
+}
+
+/// The UTF-8 check: `0` for a well-formed byte string, and otherwise the two
+/// numbers an `Utf8Error` carries packed into one word,
+/// `((valid_up_to + 1) << 3) | error_len` — `valid_up_to` is the offset of the
+/// first byte that starts nothing valid, and `error_len` is `0` when the input
+/// ended inside a sequence that was well-formed so far, and `n` when the
+/// sequence's `n`th byte is the first that cannot belong to it (which is the
+/// `Option<usize>` rustc's `Utf8Error::error_len` answers, `None` for the `0`).
 ///
-/// The walk is structural: a lead byte decides how many continuation bytes follow
-/// it, and a lone continuation byte or a wrong count fails. Overlong forms and
-/// surrogates pass, which `compiler/corpus/README.md` names beside the surface.
+/// The walk is rustc's own (`core::str::validations`): a lead byte picks the
+/// width of the sequence *and* the range its second byte must fall in, and that
+/// pair is what separates text from a byte string a structural check would call
+/// text — an overlong form (`E0 80 80`), a surrogate half (`ED A0 80`) and a
+/// scalar past `U+10FFFF` (`F4 90 80 80`) are each well-shaped and each decodes
+/// to a different scalar than the bytes spell. The pair check runs before the
+/// third byte is read, because rustc reports `error_len = 1` for `E0 80 28`
+/// (the pair is invalid) where the same bytes read left to right would blame
+/// the third.
 fn utf8_prefix(data: &str, len: &str, temps: &mut TempCounter, ir: &mut String) -> Result<String, String> {
     let index = temps.slot("i64");
-    let position = temps.slot("i64");
-    // Where the sequence being read started: `valid_up_to` is the offset of the
-    // first byte of the invalid sequence, not the byte the walk stopped on.
     let sequence = temps.slot("i64");
+    let lead = temps.slot("i32");
+    let width = temps.slot("i32");
     let owed = temps.slot("i32");
+    let cursor = temps.slot("i64");
     ir.push_str(&format!("  store i64 0, ptr %{index}\n"));
     let head = temps.next();
     let body = temps.next();
-    let walk = temps.next();
-    let cont = temps.next();
+    let next_byte = temps.next();
+    let check = temps.next();
+    let read = temps.next();
+    let pair = temps.next();
+    let step = temps.next();
     let advance = temps.next();
-    let reject = temps.next();
-    let ok_bb = temps.next();
+    let fail_lead = temps.next();
+    let fail_byte = temps.next();
+    let fail_pair = temps.next();
+    let incomplete = temps.next();
+    let done = temps.next();
     let end = temps.next();
     ir.push_str(&format!("  br label %{head}\n"));
 
@@ -1966,101 +2075,216 @@ fn utf8_prefix(data: &str, len: &str, temps: &mut TempCounter, ir: &mut String) 
     ir.push_str(&format!("  %{at} = load i64, ptr %{index}\n"));
     let more = temps.next();
     ir.push_str(&format!("  %{more} = icmp ult i64 %{at}, {len}\n"));
-    ir.push_str(&format!("  br i1 %{more}, label %{body}, label %{ok_bb}\n"));
+    ir.push_str(&format!("  br i1 %{more}, label %{body}, label %{done}\n"));
 
+    // The lead byte's width: 1 below 0x80, 2 for C2..=DF, 3 for E0..=EF, 4 for
+    // F0..=F4, and nothing else — C0 and C1 are the two-byte encodings of ASCII
+    // (overlong), and F5..=FD start scalars past U+10FFFF.
     ir.push_str(&format!("{body}:\n"));
-    ir.push_str(&format!("  store i64 %{at}, ptr %{position}\n"));
     ir.push_str(&format!("  store i64 %{at}, ptr %{sequence}\n"));
     let here = temps.next();
     ir.push_str(&format!("  %{here} = getelementptr i8, ptr {data}, i64 %{at}\n"));
-    let byte = temps.next();
-    ir.push_str(&format!("  %{byte} = load i8, ptr %{here}\n"));
-    let wide = temps.next();
-    ir.push_str(&format!("  %{wide} = zext i8 %{byte} to i32\n"));
+    let raw_lead = temps.next();
+    ir.push_str(&format!("  %{raw_lead} = load i8, ptr %{here}\n"));
+    let b0 = temps.next();
+    ir.push_str(&format!("  %{b0} = zext i8 %{raw_lead} to i32\n"));
+    ir.push_str(&format!("  store i32 %{b0}, ptr %{lead}\n"));
     let ascii = temps.next();
-    ir.push_str(&format!("  %{ascii} = icmp ult i32 %{wide}, 128\n"));
-    let two = temps.next();
-    ir.push_str(&format!("  %{two} = and i32 %{wide}, 224\n"));
-    let is_two = temps.next();
-    ir.push_str(&format!("  %{is_two} = icmp eq i32 %{two}, 192\n"));
-    let three = temps.next();
-    ir.push_str(&format!("  %{three} = and i32 %{wide}, 240\n"));
-    let is_three = temps.next();
-    ir.push_str(&format!("  %{is_three} = icmp eq i32 %{three}, 224\n"));
-    let four = temps.next();
-    ir.push_str(&format!("  %{four} = and i32 %{wide}, 248\n"));
-    let is_four = temps.next();
-    ir.push_str(&format!("  %{is_four} = icmp eq i32 %{four}, 240\n"));
-    let wanted2 = temps.next();
-    ir.push_str(&format!("  %{wanted2} = select i1 %{is_two}, i32 1, i32 -1\n"));
-    let wanted3 = temps.next();
-    ir.push_str(&format!("  %{wanted3} = select i1 %{is_three}, i32 2, i32 %{wanted2}\n"));
-    let wanted4 = temps.next();
-    ir.push_str(&format!("  %{wanted4} = select i1 %{is_four}, i32 3, i32 %{wanted3}\n"));
-    let wanted = temps.next();
-    ir.push_str(&format!("  %{wanted} = select i1 %{ascii}, i32 0, i32 %{wanted4}\n"));
-    ir.push_str(&format!("  store i32 %{wanted}, ptr %{owed}\n"));
-    let bad_lead = temps.next();
-    ir.push_str(&format!("  %{bad_lead} = icmp slt i32 %{wanted}, 0\n"));
-    ir.push_str(&format!("  br i1 %{bad_lead}, label %{reject}, label %{walk}\n"));
-
-    ir.push_str(&format!("{walk}:\n"));
+    ir.push_str(&format!("  %{ascii} = icmp ult i32 %{b0}, 128\n"));
+    let ge2 = temps.next();
+    ir.push_str(&format!("  %{ge2} = icmp uge i32 %{b0}, 194\n"));
+    let le2 = temps.next();
+    ir.push_str(&format!("  %{le2} = icmp ule i32 %{b0}, 223\n"));
+    let is2 = temps.next();
+    ir.push_str(&format!("  %{is2} = and i1 %{ge2}, %{le2}\n"));
+    let ge3 = temps.next();
+    ir.push_str(&format!("  %{ge3} = icmp uge i32 %{b0}, 224\n"));
+    let le3 = temps.next();
+    ir.push_str(&format!("  %{le3} = icmp ule i32 %{b0}, 239\n"));
+    let is3 = temps.next();
+    ir.push_str(&format!("  %{is3} = and i1 %{ge3}, %{le3}\n"));
+    let ge4 = temps.next();
+    ir.push_str(&format!("  %{ge4} = icmp uge i32 %{b0}, 240\n"));
+    let le4 = temps.next();
+    ir.push_str(&format!("  %{le4} = icmp ule i32 %{b0}, 244\n"));
+    let is4 = temps.next();
+    ir.push_str(&format!("  %{is4} = and i1 %{ge4}, %{le4}\n"));
+    let w2 = temps.next();
+    ir.push_str(&format!("  %{w2} = select i1 %{is2}, i32 2, i32 0\n"));
+    let w3 = temps.next();
+    ir.push_str(&format!("  %{w3} = select i1 %{is3}, i32 3, i32 %{w2}\n"));
+    let w4 = temps.next();
+    ir.push_str(&format!("  %{w4} = select i1 %{is4}, i32 4, i32 %{w3}\n"));
+    let w = temps.next();
+    ir.push_str(&format!("  %{w} = select i1 %{ascii}, i32 1, i32 %{w4}\n"));
+    ir.push_str(&format!("  store i32 %{w}, ptr %{width}\n"));
+    let leadless = temps.next();
+    ir.push_str(&format!("  %{leadless} = icmp eq i32 %{w}, 0\n"));
+    let start = temps.next();
+    ir.push_str(&format!("  %{start} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{start}, ptr %{cursor}\n"));
     let left = temps.next();
-    ir.push_str(&format!("  %{left} = load i32, ptr %{owed}\n"));
-    let owing = temps.next();
-    ir.push_str(&format!("  %{owing} = icmp sgt i32 %{left}, 0\n"));
-    ir.push_str(&format!("  br i1 %{owing}, label %{cont}, label %{advance}\n"));
+    ir.push_str(&format!("  %{left} = sub i32 %{w}, 1\n"));
+    ir.push_str(&format!("  store i32 %{left}, ptr %{owed}\n"));
+    ir.push_str(&format!("  br i1 %{leadless}, label %{fail_lead}, label %{next_byte}\n"));
 
-    ir.push_str(&format!("{cont}:\n"));
-    let cursor = temps.next();
-    ir.push_str(&format!("  %{cursor} = load i64, ptr %{position}\n"));
-    let following = temps.next();
-    ir.push_str(&format!("  %{following} = add i64 %{cursor}, 1\n"));
-    ir.push_str(&format!("  store i64 %{following}, ptr %{position}\n"));
-    let past = temps.next();
-    ir.push_str(&format!("  %{past} = icmp uge i64 %{following}, {len}\n"));
-    let check = temps.next();
-    ir.push_str(&format!("  br i1 %{past}, label %{reject}, label %{check}\n"));
+    ir.push_str(&format!("{next_byte}:\n"));
+    let owing = temps.next();
+    ir.push_str(&format!("  %{owing} = load i32, ptr %{owed}\n"));
+    let wants = temps.next();
+    ir.push_str(&format!("  %{wants} = icmp sgt i32 %{owing}, 0\n"));
+    ir.push_str(&format!("  br i1 %{wants}, label %{check}, label %{advance}\n"));
+
     ir.push_str(&format!("{check}:\n"));
+    let cur = temps.next();
+    ir.push_str(&format!("  %{cur} = load i64, ptr %{cursor}\n"));
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp uge i64 %{cur}, {len}\n"));
+    ir.push_str(&format!("  br i1 %{past}, label %{incomplete}, label %{read}\n"));
+
+    ir.push_str(&format!("{read}:\n"));
     let address = temps.next();
-    ir.push_str(&format!("  %{address} = getelementptr i8, ptr {data}, i64 %{following}\n"));
-    let next_byte = temps.next();
-    ir.push_str(&format!("  %{next_byte} = load i8, ptr %{address}\n"));
-    let next_wide = temps.next();
-    ir.push_str(&format!("  %{next_wide} = zext i8 %{next_byte} to i32\n"));
+    ir.push_str(&format!("  %{address} = getelementptr i8, ptr {data}, i64 %{cur}\n"));
+    let raw_next = temps.next();
+    ir.push_str(&format!("  %{raw_next} = load i8, ptr %{address}\n"));
+    let nb = temps.next();
+    ir.push_str(&format!("  %{nb} = zext i8 %{raw_next} to i32\n"));
     let top = temps.next();
-    ir.push_str(&format!("  %{top} = and i32 %{next_wide}, 192\n"));
+    ir.push_str(&format!("  %{top} = and i32 %{nb}, 192\n"));
     let continuation = temps.next();
     ir.push_str(&format!("  %{continuation} = icmp eq i32 %{top}, 128\n"));
+    ir.push_str(&format!("  br i1 %{continuation}, label %{pair}, label %{fail_byte}\n"));
+
+    // The second byte of a three- or four-byte sequence carries the pair rule
+    // that no later byte can repair: `E0` must be followed by `A0..=BF` (below it
+    // is an overlong form), `ED` by `80..=9F` (above it is a surrogate), `F0` by
+    // `90..=BF` (below it is an overlong form) and `F4` by `80..=8F` (above it is
+    // past U+10FFFF). Every other second byte in a sequence is 0x80..=0xBF.
+    ir.push_str(&format!("{pair}:\n"));
+    let seq = temps.next();
+    ir.push_str(&format!("  %{seq} = load i64, ptr %{sequence}\n"));
+    let second_at = temps.next();
+    ir.push_str(&format!("  %{second_at} = add i64 %{seq}, 1\n"));
+    let second = temps.next();
+    ir.push_str(&format!("  %{second} = icmp eq i64 %{cur}, %{second_at}\n"));
+    let wide = temps.next();
+    ir.push_str(&format!("  %{wide} = load i32, ptr %{width}\n"));
+    let three_or_four = temps.next();
+    ir.push_str(&format!("  %{three_or_four} = icmp uge i32 %{wide}, 3\n"));
+    let tested = temps.next();
+    ir.push_str(&format!("  %{tested} = and i1 %{second}, %{three_or_four}\n"));
+    let rule = temps.next();
+    let checked = temps.next();
+    ir.push_str(&format!("  br i1 %{tested}, label %{rule}, label %{step}\n"));
+
+    ir.push_str(&format!("{rule}:\n"));
+    let lead_again = temps.next();
+    ir.push_str(&format!("  %{lead_again} = load i32, ptr %{lead}\n"));
+    // E0 A0..=BF, ED 80..=9F
+    let e0 = temps.next();
+    ir.push_str(&format!("  %{e0} = icmp eq i32 %{lead_again}, 224\n"));
+    let below_a0 = temps.next();
+    ir.push_str(&format!("  %{below_a0} = icmp ult i32 %{nb}, 160\n"));
+    let e0_bad = temps.next();
+    ir.push_str(&format!("  %{e0_bad} = and i1 %{e0}, %{below_a0}\n"));
+    let ed = temps.next();
+    ir.push_str(&format!("  %{ed} = icmp eq i32 %{lead_again}, 237\n"));
+    let above_9f = temps.next();
+    ir.push_str(&format!("  %{above_9f} = icmp ugt i32 %{nb}, 159\n"));
+    let ed_bad = temps.next();
+    ir.push_str(&format!("  %{ed_bad} = and i1 %{ed}, %{above_9f}\n"));
+    // F0 90..=BF, F4 80..=8F
+    let f0 = temps.next();
+    ir.push_str(&format!("  %{f0} = icmp eq i32 %{lead_again}, 240\n"));
+    let below_90 = temps.next();
+    ir.push_str(&format!("  %{below_90} = icmp ult i32 %{nb}, 144\n"));
+    let f0_bad = temps.next();
+    ir.push_str(&format!("  %{f0_bad} = and i1 %{f0}, %{below_90}\n"));
+    let f4 = temps.next();
+    ir.push_str(&format!("  %{f4} = icmp eq i32 %{lead_again}, 244\n"));
+    let above_8f = temps.next();
+    ir.push_str(&format!("  %{above_8f} = icmp ugt i32 %{nb}, 143\n"));
+    let f4_bad = temps.next();
+    ir.push_str(&format!("  %{f4_bad} = and i1 %{f4}, %{above_8f}\n"));
+    let bad_three = temps.next();
+    ir.push_str(&format!("  %{bad_three} = or i1 %{e0_bad}, %{ed_bad}\n"));
+    let bad_four = temps.next();
+    ir.push_str(&format!("  %{bad_four} = or i1 %{f0_bad}, %{f4_bad}\n"));
+    ir.push_str(&format!("  %{checked} = or i1 %{bad_three}, %{bad_four}\n"));
+    ir.push_str(&format!("  br i1 %{checked}, label %{fail_pair}, label %{step}\n"));
+
+    ir.push_str(&format!("{step}:\n"));
     let fewer = temps.next();
-    ir.push_str(&format!("  %{fewer} = sub i32 %{left}, 1\n"));
-    ir.push_str(&format!("  store i32 %{fewer}, ptr %{owed}\n"));
-    ir.push_str(&format!("  br i1 %{continuation}, label %{walk}, label %{reject}\n"));
+    ir.push_str(&format!("  %{fewer} = load i32, ptr %{owed}\n"));
+    let reduced = temps.next();
+    ir.push_str(&format!("  %{reduced} = sub i32 %{fewer}, 1\n"));
+    ir.push_str(&format!("  store i32 %{reduced}, ptr %{owed}\n"));
+    let following = temps.next();
+    ir.push_str(&format!("  %{following} = add i64 %{cur}, 1\n"));
+    ir.push_str(&format!("  store i64 %{following}, ptr %{cursor}\n"));
+    ir.push_str(&format!("  br label %{next_byte}\n"));
 
     ir.push_str(&format!("{advance}:\n"));
-    let cursor = temps.next();
-    ir.push_str(&format!("  %{cursor} = load i64, ptr %{position}\n"));
-    let stepped = temps.next();
-    ir.push_str(&format!("  %{stepped} = add i64 %{cursor}, 1\n"));
-    ir.push_str(&format!("  store i64 %{stepped}, ptr %{index}\n"));
+    let span = temps.next();
+    ir.push_str(&format!("  %{span} = load i32, ptr %{width}\n"));
+    let widened = temps.next();
+    ir.push_str(&format!("  %{widened} = sext i32 %{span} to i64\n"));
+    let forward = temps.next();
+    ir.push_str(&format!("  %{forward} = add i64 %{at}, %{widened}\n"));
+    ir.push_str(&format!("  store i64 %{forward}, ptr %{index}\n"));
     ir.push_str(&format!("  br label %{head}\n"));
 
-    ir.push_str(&format!("{reject}:\n"));
-    let failed_at = temps.next();
-    ir.push_str(&format!("  %{failed_at} = load i64, ptr %{sequence}\n"));
-    let bad = temps.next();
-    ir.push_str(&format!("  %{bad} = add i64 %{failed_at}, 1\n"));
+    // Each failure answers `((valid_up_to + 1) << 3) | error_len` from the
+    // sequence's own start, so the walk's cursor never has to be undone.
+    let answer = temps.next();
+    ir.push_str(&format!("{fail_lead}:\n"));
+    let lead_word = temps.next();
+    ir.push_str(&format!("  %{lead_word} = load i64, ptr %{sequence}\n"));
+    let lead_answer = packed_answer(&lead_word, "1", temps, ir);
     ir.push_str(&format!("  br label %{end}\n"));
 
-    ir.push_str(&format!("{ok_bb}:\n"));
+    ir.push_str(&format!("{fail_pair}:\n"));
+    let pair_word = temps.next();
+    ir.push_str(&format!("  %{pair_word} = load i64, ptr %{sequence}\n"));
+    let pair_answer = packed_answer(&pair_word, "1", temps, ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+
+    ir.push_str(&format!("{fail_byte}:\n"));
+    let byte_word = temps.next();
+    ir.push_str(&format!("  %{byte_word} = load i64, ptr %{sequence}\n"));
+    let offset = temps.next();
+    ir.push_str(&format!("  %{offset} = sub i64 %{cur}, %{byte_word}\n"));
+    let byte_answer = packed_answer(&byte_word, &format!("%{offset}"), temps, ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+
+    ir.push_str(&format!("{incomplete}:\n"));
+    let short_word = temps.next();
+    ir.push_str(&format!("  %{short_word} = load i64, ptr %{sequence}\n"));
+    let short_answer = packed_answer(&short_word, "0", temps, ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+
+    ir.push_str(&format!("{done}:\n"));
     ir.push_str(&format!("  br label %{end}\n"));
 
     ir.push_str(&format!("{end}:\n"));
-    let answer = temps.next();
-    ir.push_str(&format!("  %{answer} = phi i64 [ %{bad}, %{reject} ], [ 0, %{ok_bb} ]\n"));
+    ir.push_str(&format!(
+        "  %{answer} = phi i64 [ %{lead_answer}, %{fail_lead} ], [ %{pair_answer}, %{fail_pair} ], [ %{byte_answer}, %{fail_byte} ], [ %{short_answer}, %{incomplete} ], [ 0, %{done} ]\n"
+    ));
     Ok(format!("%{answer}"))
 }
 
+/// The packed `Utf8Error` word for a failure whose sequence starts at
+/// `valid_up_to` (`%sequence`): `((valid_up_to + 1) << 3) | error_len`. The
+/// `+ 1` keeps a failure at offset 0 from reading as the success `0`.
+fn packed_answer(valid_up_to: &str, error_len: &str, temps: &mut TempCounter, ir: &mut String) -> String {
+    let ended = temps.next();
+    ir.push_str(&format!("  %{ended} = add i64 %{valid_up_to}, 1\n"));
+    let shifted = temps.next();
+    ir.push_str(&format!("  %{shifted} = shl i64 %{ended}, 3\n"));
+    let answer = temps.next();
+    ir.push_str(&format!("  %{answer} = or i64 %{shifted}, {error_len}\n"));
+    answer
+}
 /// The raw value into the destination local, at the width the MIR asked for.
 fn store_raw(item: &CodegenItem<'_>, dest: Local, dest_ty: Ty, value: &str, ir: &mut String) {
     if item.llvm(dest_ty) == "void" {
