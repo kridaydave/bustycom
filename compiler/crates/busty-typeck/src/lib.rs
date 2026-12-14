@@ -10462,7 +10462,7 @@ self.is_place(base)
                     let declared_type = self.res.lookup_type(self.store, self.module, "String").is_some();
                     !declared_type && matches!(item.as_str(), "new" | "from" | "with_capacity")
                 }
-                "Vec" => matches!(item.as_str(), "new" | "with_capacity"),
+                "Vec" => matches!(item.as_str(), "new" | "with_capacity" | "from"),
                 "BTreeMap" => item == "new",
                 "Box" => item == "new",
                 _ => false,
@@ -14091,6 +14091,36 @@ self.is_place(base)
                             return Err(());
                         }
                         return self.whole_sequence_call(name, place, elem, receiver_expr.ty, span);
+                    }
+                    // `v.clone()`: rustc's `impl<T: Clone> Clone for Vec<T>`
+                    // allocates a fresh buffer and clones each element into it. An
+                    // element whose bytes are its whole value — a number, a `bool`,
+                    // a `char`, a float, a `&str` or a shared reference — is a byte
+                    // copy of the block, exactly what `to_vec` makes, so that copy
+                    // is the clone. An element that owns storage (a `String`, a
+                    // struct or an enum holding one) needs its own `Clone` run per
+                    // element, which this build does not reach through a container,
+                    // and is refused by name rather than byte-copied into two owners
+                    // of one buffer.
+                    "clone" => {
+                        if !args.is_empty() {
+                            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+                            return Err(());
+                        }
+                        let held = self.representative(elem.ty(self.store));
+                        if self.owns_a_read_value(held) || elem.is_open() {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "`clone` on a `Vec` of `{}` (a clone of an element that owns storage is not implemented in this build; a byte copy of it would be two owners of one buffer)",
+                                    self.shown(held)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        let view = self.sequence_view(place, receiver_expr.ty, elem, None, None, false, span);
+                        return self.copied_sequence(elem, view, span);
                     }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
@@ -27360,13 +27390,16 @@ self.is_place(base)
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
         let [head, item] = callee else { return None };
-        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity") {
+        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity" | "from") {
             return None;
         }
         // A crate's own `Vec` — a type or a binding — shadows the built-in one,
         // exactly as it shadows a prelude name of rustc's.
         if self.lookup_local("Vec").is_some() || self.res.lookup_type(self.store, self.module, "Vec").is_some() {
             return None;
+        }
+        if item == "from" {
+            return Some(self.check_vec_from(args, expected, span));
         }
         let elem = match expected.map(|ty| self.representative(ty)) {
             Some(Ty::Vec { elem }) => elem,
@@ -27418,6 +27451,79 @@ self.is_place(base)
             }
         };
         Some(Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecNew { elem, capacity } }))
+    }
+
+    /// `Vec::from(source)`: rustc's `From` family for `Vec<T>`. The sources this
+    /// build answers are the ones it can build a vector from without cloning an
+    /// owning element:
+    ///
+    ///   * a `Vec<T>` — the reflexive `impl<T> From<T> for T`, the same vector
+    ///     moved through;
+    ///   * an array `[T; N]` or a slice `&[T]` whose element is a plain value
+    ///     (a number, a `bool`, a `char`, a float, a `&str`, or a struct/enum
+    ///     that owns nothing) — a byte copy of the elements into a fresh block,
+    ///     the same copy `to_vec` makes.
+    ///
+    /// A source that would need to clone an owning element is refused by name
+    /// rather than byte-copied into two owners of one buffer, and any other
+    /// source is rustc's `E0277` — the trait bound `Vec<T>: From<S>` is not
+    /// satisfied.
+    fn check_vec_from(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        let source = self.check_expr(&args[0], None)?;
+        let source_ty = self.representative(source.ty);
+        let elem = match source_ty {
+            // The reflexive `From<T> for T`: `Vec::from(v)` is `v`, moved through.
+            Ty::Vec { elem } => {
+                let ty = self.expect(span, Ty::Vec { elem }, expected)?;
+                return Ok(TExpr { ty, ..source });
+            }
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem,
+            other => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `Vec<_>: From<{}>` is not satisfied", self.shown(other)),
+                );
+                return Err(());
+            }
+        };
+        // An array *literal* is its element values, not a block to copy: move
+        // (or copy) each into a fresh vector exactly as `vec![…]` does, which is
+        // what rustc's `From<[T; N]>` does with the array it is handed. This is
+        // the one array shape whose element may own storage, because the elements
+        // are moved, not copied.
+        if let TExprKind::Array(items) = &source.kind {
+            let ty = self.expect(span, Ty::Vec { elem }, expected)?;
+            return Ok(TExpr { ty, span, kind: TExprKind::VecLit { elem, items: items.clone(), repeat: None } });
+        }
+        let Some((place, start, end, inclusive, _)) = self.slice_parts_of(&source) else {
+            refusal(self.diags, span, "a `Vec::from` of an array or slice that is not a place (bind it to a `let` first)");
+            return Err(());
+        };
+        let held = self.representative(elem.ty(self.store));
+        if self.owns_a_read_value(held) || elem.is_open() {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "`Vec::from` of a sequence of `{}` (a conversion of an element that owns storage is not implemented in this build; a byte copy of it would be two owners of one buffer)",
+                    self.shown(held)
+                ),
+            );
+            return Err(());
+        }
+        let view = self.sequence_view(place, source_ty, elem, start, end, inclusive, span);
+        let made = self.copied_sequence(elem, view, span)?;
+        let ty = self.expect(span, made.ty, expected)?;
+        Ok(TExpr { ty, ..made })
     }
 
     /// A method argument, checked where a borrow of a literal is admitted: a
