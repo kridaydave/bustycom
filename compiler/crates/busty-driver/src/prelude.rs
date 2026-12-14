@@ -7535,13 +7535,42 @@ mod tests {
             }
         }
         let kept = source_for(&DEMANDED, &words);
-        let whole: String = every_fragment().collect();
-        // The splice closes the `std` module after the fragments; that line is the
-        // only text the fragments themselves do not hold.
-        assert_eq!(kept.len(), whole.len() + STD_CLOSE.len(), "the marker changed the text's length");
+        // The comparison is against the fragments this demand set keeps, each with its
+        // optional half in place: `every_fragment` is every fragment, and the corpus
+        // has demand-only ones that `DEMANDED` does not name.
+        let mut whole = String::new();
+        for (name, body) in FRAGMENTS {
+            if !(name.is_empty() || DEMANDED.contains(name)) {
+                continue;
+            }
+            match body.find(OPTIONAL_ANCHOR) {
+                Some(line) => {
+                    let head_end = body[..line].rfind('\n').map_or(0, |at| at + 1);
+                    let tail_start = body[line..].find('\n').map_or(body.len(), |at| line + at + 1);
+                    let half = OPTIONAL_BODIES.iter().find(|(fragment, _, _)| fragment == name).map_or("", |(_, _, body)| *body);
+                    whole.push_str(&body[..head_end]);
+                    whole.push_str(half);
+                    whole.push_str(&body[tail_start..]);
+                }
+                None => whole.push_str(body),
+            }
+        }
+        // The splice writes the text without its comment lines and closes the `std`
+        // module after the fragments; those are the only two differences the marker is
+        // allowed to leave.
+        assert_eq!(
+            kept.len(),
+            without_comment_lines_len(&whole) + without_comment_lines_len(STD_CLOSE),
+            "the marker changed the text's length"
+        );
         assert!(!kept.contains(OPTIONAL_ANCHOR), "the marker reached the parsed source");
-        for (_, _, body) in OPTIONAL_BODIES {
-            assert!(kept.contains(body), "an optional half its key holds is missing from the splice");
+        for (fragment, _, body) in OPTIONAL_BODIES {
+            // The splice strips comment lines, so the check is against the stripped body
+            // of the fragment this key kept, asked of that fragment alone.
+            let one = source_for(&[*fragment], &words);
+            let mut stripped = String::new();
+            push_without_comment_lines(&mut stripped, body);
+            assert!(one.contains(&stripped), "an optional half its key holds is missing from the splice");
         }
     }
 
