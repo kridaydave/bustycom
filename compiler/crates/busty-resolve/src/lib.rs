@@ -6282,6 +6282,104 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
     }
 }
 
+/// The floor items rustc declares at one path and this build declares at the
+/// other. `Duration` is `core::time`'s in rustc and `std::time`'s here, and a
+/// crate writes either spelling of one item; both have to answer, and with the
+/// same def — a second declaration would be a second type under a second path.
+///
+/// Each row is (the path this build declares the names at, another path rustc
+/// answers them at, the names both paths answer). The names are listed rather
+/// than copied from the module whole: a name that lands in `std::str` tomorrow
+/// is not thereby a name rustc answers at `core::str`.
+const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
+    ("std::cell", "core::cell", &["BorrowError", "BorrowMutError", "Cell", "Ref", "RefCell", "RefMut"]),
+    ("std::time", "core::time", &["Duration"]),
+    ("std::panic", "core::panic", &["Location"]),
+    ("std::str", "core::str", &["Split", "from_utf8"]),
+    // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,
+    // and the re-export is one of the imports this pass runs before — so the row
+    // names the module that holds the item rather than the one that will.
+    ("std::io", "core::str", &["Utf8Error"]),
+    ("core::str", "alloc::str", &["CharIndices", "Chars", "FromStr"]),
+    ("std::str", "alloc::str", &["Split", "from_utf8", "from_utf8_unchecked"]),
+    ("std::io", "alloc::str", &["Utf8Error"]),
+    ("std::ffi", "alloc::ffi", &["NulError"]),
+    // `Display`, `Formatter` and `Result` are the three `alloc::fmt` names the
+    // floor's own text re-exports from `core::fmt`; these five are the rest of what
+    // rustc's `alloc::fmt` carries.
+    ("core::fmt", "alloc::fmt", &["Alignment", "Arguments", "Debug", "Error", "Write"]),
+];
+
+/// Bind [`FLOOR_MIRRORS`]' names at the second path, so one item answers to both
+/// spellings rustc gives it.
+///
+/// A binding, not a declaration: the name resolves to the def the first path
+/// holds, which is what makes `core::time::Duration` and `std::time::Duration`
+/// one type. The module is created when the floor table stands none up
+/// (`alloc::str`), so the path answers even before its item does; and a row is
+/// skipped when the module holding the item is one this crate's splice left out —
+/// there is no `Cell` for `core::cell` to name in a surface without `std::cell`.
+fn mirror_floor_items(store: &mut Store, res: &mut Resolution) {
+    let segments =
+        |path: &str| -> Vec<String> { path.split("::").map(str::to_owned).collect::<Vec<String>>() };
+    for (declared, spelled, names) in FLOOR_MIRRORS {
+        let Ok(source) = res.module_path(store, CRATE_ROOT, &segments(declared), false, Span::DUMMY) else {
+            continue;
+        };
+        if res.is_unspliced(source) {
+            continue;
+        }
+        let Some(target) = floor_module_or_create(store, res, &segments(spelled)) else { continue };
+        if res.is_unspliced(target) {
+            continue;
+        }
+        for name in *names {
+            for ns in [Namespace::Type, Namespace::Value] {
+                let Some((def, vis)) = res.binding(store, source, name, ns).map(|entry| (entry.def, entry.vis.clone())) else {
+                    continue;
+                };
+                if res.binding(store, target, name, ns).is_some() {
+                    break;
+                }
+                let bound = Name { name: store.intern_str(name), def, vis, imported: true, owner: None };
+                if ns == Namespace::Type {
+                    res.modules.modules[target as usize].types.push(bound);
+                } else {
+                    res.modules.modules[target as usize].values.push(bound);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// The module a floor path names, created below its shipped root when the floor
+/// table has no node for it (`alloc::str`). `None` when the root itself is not
+/// bound — an `alloc::` path in a crate with no `extern crate alloc;` is not a
+/// module this crate has, and standing one up would answer a path the crate
+/// cannot write.
+fn floor_module_or_create(store: &mut Store, res: &mut Resolution, segments: &[String]) -> Option<ModuleId> {
+    let (root_name, rest) = segments.split_first()?;
+    let mut module = res.floor_roots.iter().find(|(name, _)| name == root_name).map(|(_, id)| *id)?;
+    for name in rest {
+        module = match res.child(store, module, name) {
+            Some(child) => child.module,
+            None => {
+                let child = push_floor_module(res, module, name);
+                res.modules.modules[module as usize].children.push(Child {
+                    name: store.intern_str(name),
+                    module: child,
+                    vis: Vis::Public,
+                    imported: false,
+                });
+                mark_floor(res, child);
+                child
+            }
+        };
+    }
+    Some(module)
+}
+
 /// Bind the name an `extern crate` item introduces.
 ///
 /// A `--extern` dependency is already a module at the crate root and a spliced
@@ -6852,11 +6950,6 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
             false => pending.push((module, vis, leaf)),
         }
     }
-    // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
-    // `use core::str::FromStr;`) is not declared in the crate, so the import has to
-    // find a row before it can bind a name. Materialise those rows first, and bind
-    // each name in the module the path walks through.
-    materialise_imported_traits(store, res, &pending);
     // A `use` may name a name another `use` binds — `pub use crate::shapes::Point;`
     // in one module and `use crate::shapes::Point;` in another, in either order — so
     // the pass runs to a fixpoint: a full round that binds nothing leaves only
@@ -6865,7 +6958,15 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     // it brings in may be the first segment of another `use`'s path.
     let mut ledger = GlobLedger::default();
     loop {
-        let mut progress = 0usize;
+        // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
+        // `use core::str::FromStr;`) is not declared in the crate, so the import has to
+        // find a row before it can bind a name. Materialise those rows first, and bind
+        // each name in the module the path walks through — every round, because the
+        // module a `std::…` spelling walks through is itself another import's answer:
+        // `std::ops` is the floor's `pub use crate::core::ops;`, so `use std::ops::Deref;`
+        // written alone had no module to bind into on the first round and was refused
+        // as an item `core::ops` does not build.
+        let mut progress = materialise_imported_traits(store, res, &pending);
         let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
         for (module, vis, leaf) in std::mem::take(&mut pending) {
             match resolve_leaf(res, store, module, &vis, &leaf) {
@@ -7287,7 +7388,8 @@ fn importable_trait_module(name: &str, qualifier: &str) -> bool {
 /// `FromStr`, …) has no def until something mentions it. An `impl` materialises
 /// one at registration; a `use` runs earlier, so it does here: a row, then a name
 /// in the source module, so `resolve_leaf` finds a binding like any other import.
-fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) {
+fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) -> usize {
+    let mut bound = 0usize;
     for (from, _, leaf) in pending {
         let Some((last, path)) = leaf.segments.split_last() else { continue };
         if path.is_empty() {
@@ -7307,7 +7409,13 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
             def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
-            && res.lookup_trait(store, last).is_none()
+            // A trait of this name the crate or the floor *declares* is found in
+            // its own module and must not be bound here. A row this build
+            // synthesises is not a declaration: it is the row the import is for,
+            // and asking `lookup_trait` instead answered on the round a `std::…`
+            // spelling first walked — the row exists from the round before, the
+            // name does not, and the import never bound.
+            && !res.traits.iter().any(|declared| !declared.builtin && declared.name == *last)
         {
             ensure_builtin_trait(store, res, last)
         } else {
@@ -7317,8 +7425,10 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         if res.binding(store, module, last, Namespace::Type).is_none() {
             let name = store.intern_str(last);
             res.modules.modules[module as usize].types.push(Name { name, def, vis: Vis::Public, imported: true, owner: None });
+            bound += 1;
         }
     }
+    bound
 }
 
 /// The row a builtin trait gets when a crate mentions it: its name, and the
@@ -8857,6 +8967,12 @@ pub fn register(
     //     the floor, so a dependency named `std` cannot shadow the shipped one.
     register_externs(store, &mut res, externs, diags);
     bind_extern_crates(store, &mut res, &extern_crates, diags);
+    // 1c. The floor items rustc declares at two paths, bound at the second: they
+    //     are `pub use`s rustc writes and this build's surface does not, so
+    //     `use core::time::Duration;` answered and `use std::time::Duration;` —
+    //     the spelling a crate actually writes — was refused as an item the floor
+    //     had not built. Before the imports, because a `use` is what reads it.
+    mirror_floor_items(store, &mut res);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
