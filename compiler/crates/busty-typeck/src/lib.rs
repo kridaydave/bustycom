@@ -8121,6 +8121,20 @@ self.is_place(base)
         });
         return Ok(out);
     }
+    // `Box<T>`'s own `Debug` and `Display` forward to the pointee: rustc prints
+    // `Box::new(5)` as `5`, and a box of a struct as the struct. The pointee is
+    // read through the box's storage — the deref of a place is that place walked
+    // through the pointer, not a copy of it — so a pointee that owns a buffer is
+    // printed where it lies rather than copied out as a second owner.
+    if let Ty::Box(pointee) = ty {
+        let Some(pointee) = self.store.pointee_of(pointee) else {
+            refusal(self.diags, span, "formatting a box whose pointee this build cannot name");
+            return Err(());
+        };
+        let pointee = self.representative(pointee);
+        let deref = TExpr { ty: pointee, span, kind: TExprKind::Deref(Box::new(arg)) };
+        return self.fmt_parts(deref, pointee, debug, span);
+    }
     // A reference formats as its pointee (`&&str` is a `&str`): read through
     // it and format the value, the way rustc's `Display for &T` forwards.
     let derefed = match ty {
