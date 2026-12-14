@@ -12074,6 +12074,33 @@ self.is_place(base)
                 }
             }
             Lookup::Missing => {
+            let has_receiver = self.res.candidates(self_ty, item).iter().any(|method| method.receiver.is_some());
+            if written.is_empty() && !args.is_empty() && has_receiver {
+                // The qualifier has to be the receiver's own type: `A::go(&b)` for a
+                // `b: B` is rustc's E0599, not a call dispatched on `B`. The type is
+                // read without consuming the argument — a place's own type, or the
+                // borrow a non-place argument would be taken as — so the delegation
+                // below is still the one that moves what a by-value receiver moves.
+                let recv_ty = if self.is_place(&args[0]) {
+                    self.check_place(&args[0]).ok().map(|(_, ty)| ty)
+                } else {
+                    self.check_borrowed(&args[0], None).ok().map(|checked| checked.ty)
+                };
+                // A receiver written `&s` is the record's reference: the type the
+                // method is declared on is what the reference names, the same rule
+                // the method call's own probe applies.
+                let base = |checker: &Self, ty: Ty| match checker.representative(ty) {
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    Ty::AppRef { app, .. } => Ty::App(app),
+                    Ty::PrimRef { elem, .. } => elem.ty(checker.store),
+                    other => other,
+                };
+                let wanted = self.res.decompose(self_ty).map(|(def, _)| def);
+                let found = recv_ty.and_then(|ty| self.res.decompose(base(self, ty)).map(|(def, _)| def));
+                if found.is_some() && found == wanted {
+                    return self.check_method_call(&args[0], item, callee_span, &[], &args[1..], span, hint);
+                }
+            }
             // An associated constant used as a call is not callable, and a name
             // that is not there is rustc's E0599 either way.
             if self.res.const_by_name(self_ty, item).is_some() {
