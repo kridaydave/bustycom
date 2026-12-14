@@ -434,6 +434,8 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+                    Rvalue::StrAsciiCase { base, .. } => vec![base],
+                    Rvalue::StrRepeat { base, count } => vec![base, count],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -1527,6 +1529,8 @@ impl LlvmBackend {
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         let mut uses_str_replace = false;
+        let mut uses_str_ascii_case = false;
+        let mut uses_str_repeat = false;
         let mut uses_str_join = false;
         let mut uses_vec_eq = false;
         // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
@@ -1557,7 +1561,14 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let Statement::Assign(_, rvalue) = statement else { continue };
                 match rvalue {
-                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } | Rvalue::StrReplace { .. } | Rvalue::StrToString(_) | Rvalue::StrTrim(_) | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
+                    Rvalue::StringFrom(_)
+                    | Rvalue::StrPush { .. }
+                    | Rvalue::StrReplace { .. }
+                    | Rvalue::StrToString(_)
+                    | Rvalue::StrTrim(_)
+                    | Rvalue::StrAsciiCase { .. }
+                    | Rvalue::StrRepeat { .. }
+                    | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
                     Rvalue::CharPush { .. } => {
                         uses_string_heap = true;
                         uses_char_encode = true;
@@ -1659,6 +1670,18 @@ impl LlvmBackend {
                     uses_str_replace = true;
                     if !needed_libc.contains(&"memcmp") {
                         needed_libc.push("memcmp");
+                    }
+                }
+                // The two case-mapping leaves and `repeat` are runtime calls for
+                // the same reason: the checker names them as rvalues and nothing
+                // declares them as intrinsics.
+                if matches!(rvalue, Rvalue::StrAsciiCase { .. }) {
+                    uses_str_ascii_case = true;
+                }
+                if matches!(rvalue, Rvalue::StrRepeat { .. }) {
+                    uses_str_repeat = true;
+                    if !needed_libc.contains(&"llvm.memcpy") {
+                        needed_libc.push("llvm.memcpy");
                     }
                 }
                 match rvalue {
@@ -1855,6 +1878,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2038,6 +2062,12 @@ impl LlvmBackend {
         if used_intrinsics.contains(&Intrinsic::StrReplace) || uses_str_replace {
             declares.push_str("declare ptr @busty_str_replace(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
         }
+        if uses_str_ascii_case {
+            declares.push_str("declare ptr @busty_str_ascii_case(ptr noundef, i64 noundef, i32 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_repeat {
+            declares.push_str("declare ptr @busty_str_repeat(ptr noundef, i64 noundef, i64 noundef, ptr noundef, ptr noundef)\n");
+        }
         if used_str_trim {
             declares.push_str("declare ptr @busty_str_trim(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
         }
@@ -2161,6 +2191,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2819,6 +2850,12 @@ impl LlvmBackend {
                     }
                     Rvalue::StrReplace { base, from, to } => {
                         emit_str_replace(item, *dest, base, from, to, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrAsciiCase { base, upper } => {
+                        emit_str_ascii_case(item, *dest, base, *upper, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrRepeat { base, count } => {
+                        emit_str_repeat(item, *dest, base, count, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrJoin { base, sep, stride } => {
                         emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
@@ -4493,6 +4530,11 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(base, site, uses);
             note(from, site, uses);
             note(to, site, uses);
+        }
+        Rvalue::StrAsciiCase { base, .. } => note(base, site, uses),
+        Rvalue::StrRepeat { base, count } => {
+            note(base, site, uses);
+            note(count, site, uses);
         }
         Rvalue::StrTest { base, pat, .. } => {
             note(base, site, uses);
@@ -7688,6 +7730,21 @@ fn emit_str_replace(
     ir.push_str(&format!(
         "  %{buffer} = call ptr @busty_str_replace(ptr noundef {text_data}, i64 {text_len}, ptr noundef {from_data}, i64 {from_len}, ptr noundef {to_data}, i64 {to_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
     ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
+    Ok(())
+}
+
+/// The three words a runtime leaf answered — buffer, length, capacity — stored as
+/// the `String` its caller reads. Every leaf emits the shape through here so a
+/// `String` made by the runtime has one layout and one release path.
+fn store_runtime_string(
+    dest: Local,
+    buffer: &str,
+    len_slot: &str,
+    cap_slot: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) {
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
     let cap = temps.next();
@@ -7699,6 +7756,80 @@ fn emit_str_replace(
     let with_cap = temps.next();
     ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
     ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+}
+
+/// `s.to_ascii_lowercase()` / `s.to_ascii_uppercase()`: one fresh buffer of the
+/// same length, with the ASCII letters folded and every other byte copied. The
+/// fold is the runtime's, so a byte at or above 0x80 is neither decoded nor
+/// rewritten and the answer is rustc's for any UTF-8 text.
+fn emit_str_ascii_case(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    upper: bool,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("a case mapping of a `{}`", text_ty.name()));
+    }
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    let fold = if upper { "1" } else { "0" };
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_ascii_case(ptr noundef {text_data}, i64 {text_len}, i32 {fold}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
+    Ok(())
+}
+
+/// `s.repeat(n)`: `n` copies of the text in one fresh buffer. rustc refuses a byte
+/// count past `isize::MAX` with its `capacity overflow` panic before allocating,
+/// and so does this: the multiply is checked here rather than in the runtime, where
+/// it would wrap and hand back a buffer shorter than the length it announced.
+fn emit_str_repeat(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    count: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("`repeat` on a `{}`", text_ty.name()));
+    }
+    let (count, count_ty) = value_of(item, count, temps, ir)?;
+    if !matches!(count_ty, Ty::Int(busty_store::IntTy::Usize)) {
+        return Err(format!("`repeat` count `{}`", count_ty.name()));
+    }
+    // `count > usize::MAX / len`, and an empty text has no byte count to exceed
+    // (`"".repeat(usize::MAX)` is the empty string, as in rustc). The divisor is
+    // one when the text is empty so the division itself never divides by zero,
+    // and the answer is masked by the empty test rather than by the division.
+    let nonempty = temps.next();
+    ir.push_str(&format!("  %{nonempty} = icmp ne i64 {text_len}, 0\n"));
+    let divisor = temps.next();
+    ir.push_str(&format!("  %{divisor} = select i1 %{nonempty}, i64 {text_len}, i64 1\n"));
+    let limit = temps.next();
+    ir.push_str(&format!("  %{limit} = udiv i64 {}, %{divisor}\n", i64::MAX));
+    let beyond = temps.next();
+    ir.push_str(&format!("  %{beyond} = icmp ugt i64 {count}, %{limit}\n"));
+    let over = temps.next();
+    ir.push_str(&format!("  %{over} = and i1 %{beyond}, %{nonempty}\n"));
+    let (refuse, inside) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{over}, label %{refuse}, label %{inside}\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_capacity()\n  unreachable\n"));
+    ir.push_str(&format!("{inside}:\n"));
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_repeat(ptr noundef {text_data}, i64 {text_len}, i64 {count}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
     Ok(())
 }
 

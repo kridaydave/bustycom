@@ -603,6 +603,13 @@ pub enum TExprKind {
     StrReplace { base: Box<TExpr>, from: Box<TExpr>, to: Box<TExpr> },
     /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
     StrToString(Box<TExpr>),
+    /// `s.to_ascii_lowercase()` / `s.to_ascii_uppercase()`: the same text with
+    /// the ASCII letters folded, in a `String` of its own. Every byte at or
+    /// above 0x80 is copied unchanged, which is what rustc's answer is.
+    StrAsciiCase { value: Box<TExpr>, upper: bool },
+    /// `s.repeat(n)`: `n` copies of the text in one `String`. A byte count this
+    /// build cannot represent is rustc's `capacity overflow` panic.
+    StrRepeat { value: Box<TExpr>, count: Box<TExpr> },
     /// A float's own method (`to_bits`, `abs`): bits out, or the magnitude.
     FloatMethod { op: FloatMethod, value: Box<TExpr> },
     /// `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits name.
@@ -1897,6 +1904,11 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(to);
         }
         TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => shift_expr(inner),
+        TExprKind::StrAsciiCase { value: inner, .. } => shift_expr(inner),
+        TExprKind::StrRepeat { value: inner, count } => {
+            shift_expr(inner);
+            shift_expr(count);
+        }
         TExprKind::CatchUnwind { f, .. } => shift_expr(f),
         TExprKind::BTreeNew { .. } => {}
         TExprKind::BTreeInsert { map, key, value, .. } => {
@@ -12471,7 +12483,10 @@ self.is_place(base)
         // `clone` on a `String` is a copy of its bytes: there is no `&self`
         // receiver on `String` for an impl to spell, so the call is the view
         // and the copy the checker already builds for `&str::to_string`.
-        if name == "clone" && args.is_empty() && base_ty == Ty::String {
+        // `to_owned` and `to_string` are the same copy spelled the two other
+        // ways rustc accepts (`ToOwned` answers `self.clone()`, and a `String`'s
+        // `ToString` is its `Display`), so one condition answers all three.
+        if matches!(name, "clone" | "to_owned" | "to_string") && args.is_empty() && base_ty == Ty::String {
             let text = self.check_method_call(receiver, "as_str", name_span, &[], &[], span, Some(Ty::Str))?;
             return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(text)) });
         }
@@ -13250,6 +13265,30 @@ self.is_place(base)
                     return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(receiver_expr)) });
 
                 }
+                // `to_owned` is `ToOwned::to_owned`, a prelude trait in rustc and
+                // no impl a program has to import here: on text the answer is the
+                // copy `to_string` already builds, so the two are one lowering
+                // rather than a second copy path.
+                if let ("to_owned", 0) = (name, args.len()) {
+                    return Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(receiver_expr)) });
+                }
+                if let ("to_ascii_lowercase" | "to_ascii_uppercase", 0) = (name, args.len()) {
+                    return Ok(TExpr {
+                        ty: Ty::String,
+                        span,
+                        kind: TExprKind::StrAsciiCase { value: Box::new(receiver_expr), upper: name == "to_ascii_uppercase" },
+                    });
+                }
+                if let ("repeat", 1) = (name, args.len()) {
+                    let usize_ty = Ty::Int(IntTy::Usize);
+                    let count = self.check_expr(&args[0], Some(usize_ty))?;
+                    let count = self.coerce(span, usize_ty, count)?;
+                    return Ok(TExpr {
+                        ty: Ty::String,
+                        span,
+                        kind: TExprKind::StrRepeat { value: Box::new(receiver_expr), count: Box::new(count) },
+                    });
+                }
                 // `to_str` on a `&str`: this build spells a borrowed OS name as a
                 // `&str` — `Path::file_name`, `extension` and `file_stem`, where
                 // rustc answers `&OsStr` — so the `name.to_str()` a build script
@@ -13366,6 +13405,16 @@ self.is_place(base)
                         _ => None,
                     }
                 };
+                // The `&str` view a `Deref` hands a `String`'s own methods: the
+                // place's pair of words when the receiver is a place, and the
+                // value's pair read inside the statement when it is a temporary.
+                let str_view = |receiver: TExpr| -> TExpr {
+                    let span = receiver.span;
+                    match view_of(&receiver) {
+                        Some(place) => TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } },
+                        None => TExpr { ty: Ty::Str, span, kind: TExprKind::StrViewOf { value: Box::new(receiver), field: None } },
+                    }
+                };
                 match (name, args.len()) {
                     ("len", 0) => {
                         return Ok(TExpr {
@@ -13430,24 +13479,35 @@ self.is_place(base)
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes } });
                     }
                     ("replace", 2) => {
-                        let view = match view_of(&receiver_expr) {
-                            Some(place) => TExpr {
-                                ty: Ty::Str,
-                                span: receiver_expr.span,
-                                kind: TExprKind::StringView { base: place, bytes: false },
-                            },
-                            None => TExpr {
-                                ty: Ty::Str,
-                                span: receiver_expr.span,
-                                kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
-                            },
-                        };
+                        let view = str_view(receiver_expr);
                         let from = self.str_arg(&args[0], span)?;
                         let to = self.str_arg(&args[1], span)?;
                         return Ok(TExpr {
                             ty: Ty::String,
                             span,
                             kind: TExprKind::StrReplace { base: Box::new(view), from: Box::new(from), to: Box::new(to) },
+                        });
+                    }
+                    // The case mappings and `repeat` are `str`'s own methods, and a
+                    // `String` reaches them through the view rustc's `Deref` hands
+                    // out: the same two words, read inside the statement that uses
+                    // them, exactly as `replace` above reads them.
+                    ("to_ascii_lowercase" | "to_ascii_uppercase", 0) => {
+                        let view = str_view(receiver_expr);
+                        return Ok(TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::StrAsciiCase { value: Box::new(view), upper: name == "to_ascii_uppercase" },
+                        });
+                    }
+                    ("repeat", 1) => {
+                        let view = str_view(receiver_expr);
+                        let count = self.check_expr(&args[0], Some(usize_ty))?;
+                        let count = self.coerce(span, usize_ty, count)?;
+                        return Ok(TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::StrRepeat { value: Box::new(view), count: Box::new(count) },
                         });
                     }
                     ("push_str", 1) | ("push", 1) => {
@@ -28470,6 +28530,11 @@ impl Finalize<'_> {
                 self.expr(to, false);
             }
             TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => self.expr(inner, false),
+            TExprKind::StrAsciiCase { value, .. } => self.expr(value, false),
+            TExprKind::StrRepeat { value, count } => {
+                self.expr(value, false);
+                self.expr(count, false);
+            }
             TExprKind::CatchUnwind { f, .. } => self.expr(f, false),
             TExprKind::BTreeNew { .. } => {}
             TExprKind::BTreeInsert { map, key, value, .. } => {

@@ -1264,6 +1264,68 @@ const char *busty_str_replace(
     return out;
 }
 
+/* `str::to_ascii_lowercase` / `str::to_ascii_uppercase`: the same bytes with the
+ * letters of the ASCII alphabet folded one way or the other. Nothing at or above
+ * 0x80 is decoded, so a non-ASCII scalar passes through unchanged, which is what
+ * rustc's answer is: its ASCII case mapping touches `A`-`Z` and `a`-`z` only. The
+ * result is a fresh buffer of the text's own length (`String`'s capacity is its
+ * length, as `String::from` leaves it), or NULL for empty text. */
+const char *busty_str_ascii_case(
+    const char *text,
+    size_t text_len,
+    int upper,
+    size_t *out_len,
+    size_t *out_cap
+) {
+    if (text_len == 0) {
+        *out_len = 0;
+        *out_cap = 0;
+        return NULL;
+    }
+    char *out = (char *)busty_std_alloc(text_len);
+    for (size_t i = 0; i < text_len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (upper) {
+            if (c >= 'a' && c <= 'z') {
+                c -= 32;
+            }
+        } else if (c >= 'A' && c <= 'Z') {
+            c += 32;
+        }
+        out[i] = (char)c;
+    }
+    *out_len = text_len;
+    *out_cap = text_len;
+    return out;
+}
+
+/* `str::repeat`: `count` copies of the text in one fresh buffer. The emitter has
+ * already refused a byte count past `isize::MAX` with rustc's `capacity overflow`
+ * panic, so `text_len * count` is representable here; an empty text or a zero
+ * count is the empty `String`, which is NULL and no words — rustc's
+ * `"".repeat(usize::MAX)` is empty for the same reason. */
+const char *busty_str_repeat(
+    const char *text,
+    size_t text_len,
+    size_t count,
+    size_t *out_len,
+    size_t *out_cap
+) {
+    size_t total = text_len * count;
+    if (total == 0) {
+        *out_len = 0;
+        *out_cap = 0;
+        return NULL;
+    }
+    char *out = (char *)busty_std_alloc(total);
+    for (size_t i = 0; i < count; i++) {
+        memcpy(out + i * text_len, text, text_len);
+    }
+    *out_len = total;
+    *out_cap = total;
+    return out;
+}
+
 /* `[T] == [T]`: the lengths first, then every element compared by its kind —
  * `0` the element's own bytes (a number, a `bool`, a `char`), `1` text (the
  * pair of words a `&str` is and the head of a `String`), `2` an `f64` and `3`

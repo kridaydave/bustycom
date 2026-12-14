@@ -360,6 +360,13 @@ pub enum Rvalue {
     FloatFromBits { value: Operand, float: busty_store::FloatTy },
     /// `s.replace(from, to)`: the runtime answers the new `String`'s words.
     StrReplace { base: Operand, from: Operand, to: Operand },
+    /// `s.to_ascii_lowercase()` / `s.to_ascii_uppercase()`: the runtime answers
+    /// the folded text's words, and `upper` picks the direction.
+    StrAsciiCase { base: Operand, upper: bool },
+    /// `s.repeat(n)`: the runtime answers `n` copies' words. The count's own
+    /// multiply is checked in the emitter, where rustc's `capacity overflow`
+    /// panic lives.
+    StrRepeat { base: Operand, count: Operand },
     /// `v.join(sep)` over text elements: the sequence's buffer, how many
     /// elements it holds, the stride between them and the separator. The
     /// runtime reads each element's own bytes, so nothing is copied out of the
@@ -542,6 +549,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+        Rvalue::StrAsciiCase { base, .. } => vec![base],
+        Rvalue::StrRepeat { base, count } => vec![base, count],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -3230,6 +3239,19 @@ impl Builder<'_> {
                 let to = self.lower_expr(to)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::StrReplace { base, from, to });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrAsciiCase { value, upper } => {
+                let base = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrAsciiCase { base, upper: *upper });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrRepeat { value, count } => {
+                let base = self.lower_expr(value)?;
+                let count = self.lower_expr(count)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrRepeat { base, count });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrTrim(inner) => {
@@ -6078,6 +6100,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(base));
                             read.extend(operand_local(from));
                             read.extend(operand_local(to));
+                        }
+                        Rvalue::StrAsciiCase { base, .. } => read.extend(operand_local(base)),
+                        Rvalue::StrRepeat { base, count } => {
+                            read.extend(operand_local(base));
+                            read.extend(operand_local(count));
                         }
                         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
