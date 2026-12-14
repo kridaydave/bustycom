@@ -1969,6 +1969,23 @@ pub mod core {
             fn into_iter(self) -> Self::IntoIter;
         }
 
+        /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
+        /// is the item and the method is generic over the source iterator, which
+        /// is rustc's own shape — so an `impl FromIterator<T> for Local` written
+        /// against rustc is the impl this build checks, and the required set is
+        /// the single `from_iter`.
+        pub trait FromIterator<A> {
+            fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+        }
+
+        /// `core::iter::Extend`: how a collection absorbs a walk in place — the
+        /// same generic-over-the-source shape and the single required `extend`.
+        /// `proc-macro2` writes six of these on `TokenStream`, one per member
+        /// type, and each hands its walk to the container's own `extend`.
+        pub trait Extend<A> {
+            fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+        }
+
         /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
         /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
         /// as rustc declares it, so `Self::Item` is the iterator's own item and an
