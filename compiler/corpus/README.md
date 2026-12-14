@@ -1244,12 +1244,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     lowered directly to one entry per turn; `.next()` on it does not exist, so
     the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets
     the entry out. `.` and `..` are skipped, which is `read_dir`'s own contract.
-  - **`str::from_utf8`'s validation is structural.** A lead byte decides how many
-    continuation bytes follow it and a lone continuation fails, so every
-    well-formed UTF-8 string is accepted; overlong forms and surrogate halves are
-    accepted too, which rustc refuses. `valid_up_to` is the offset of the first
-    byte of the sequence that failed, which is also where a string cut off
-    mid-sequence reports: the lead byte that wanted more bytes than it got.
+  - **`str::from_utf8` validates exactly what rustc validates.** A lead byte
+    decides the width of the sequence and the range its second byte must fall in
+    (`E0` needs `A0..=BF`, `ED` needs `80..=9F`, `F0` needs `90..=BF`, `F4` needs
+    `80..=8F`, every other lead `80..=BF`), so an overlong form, a surrogate half
+    and a scalar past `U+10FFFF` are refused exactly where rustc refuses them.
+    `valid_up_to` is the offset of the first byte of the sequence that failed, and
+    `error_len` is `Some(n)` for a sequence whose `n`th byte is the first that
+    cannot belong to it — the pair rule is checked before the third byte is read,
+    as rustc does — and `None` for a string cut off inside a sequence that was
+    well-formed so far. `conformance/corpus/str/str_from_utf8_validation.rs` is
+    the table.
   - **`Error` carries a kind and an `errno`.** `io::Error::kind` maps `errno`
     (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, `ENOTEMPTY`,
     anything else is `Other`), and `raw_os_error` answers the number itself —
@@ -1271,7 +1276,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     writes the `_` arm anyway builds under both.
   - **`&str` has three methods of its own.** `len`, `split(char)` and `parse`
     are built in; `is_empty`, `starts_with`, `trim` and `to_string` are not, so
-    those are `E0599` where rustc has them. There is still no `PartialEq` for
+    those are `E0599` where rustc has them. A `char` pattern is the pattern its
+    own encoding spells, one byte or four: `text.starts_with('é')`,
+    `text.contains('€')`, `text.find('😀')` and `text.strip_prefix('é')` compare
+    that byte sequence, and a lead byte never appears inside another scalar. There is still no `PartialEq` for
     `&str`, so two `&str`s cannot be compared with `==` — `Option<&str>` can,
     because the `Option` comparison is the one shape this build lowers.
   - **`fs::write` takes `&[u8]`.** rustc's parameter is `impl AsRef<[u8]>`, so a
@@ -1374,14 +1382,15 @@ because they are runtime behaviour this layer deliberately does not implement:
     the ones that fitted.** The child's description is one fixed block and its
     bounds are `MAX_ARGS` and `MAX_ENV` in `crates/busty-codegen/src/os.rs`, named
     here as `MAX_ARRAY_LEN` is.
-  - **`str::split` takes one ASCII byte as its separator**, written as a literal:
-    a wider `char` or a separator computed at run time is refused by name
-    (`refusals/split_wide_separator.rs`), because the walk compares one byte per
-    step and answering the wrong segments would be worse than refusing. It is a
-    method on `&str` *and* on a `String` that is a place (the view, which is what
-    rustc's `Deref` gives it), read either with `next()` or as a `for` head —
-    `for part in text.split('.')` is a loop over `Split`, bound to `&str`
-    (`p49_build_script_glue`).
+  - **`str::split` takes any `char` as its separator**, a literal or a value
+    computed at run time: the walk compares the scalar's own UTF-8 bytes at each
+    step, so `"aéb".split('é')` is two parts rather than three, and a lead byte can
+    never match inside another scalar because a `&str` here is always well-formed.
+    It is a method on `&str` *and* on a `String` that is a place (the view, which
+    is what rustc's `Deref` gives it), read either with `next()` or as a `for` head
+    — `for part in text.split('.')` is a loop over `Split`, bound to `&str`
+    (`p49_build_script_glue`), and `p_str_split_wider_separator` is the wide and
+    computed cases (`refusals/split_wide_separator.rs` retired into it).
   - **`str::parse` takes its width from the expectation**, the way an unsuffixed
     literal does, so `let n: u32 = s.parse().unwrap()` and `fn f() -> Option<u32>`
     both work and `"1".parse::<u32>()` is refused (`refusals/parse_turbofish.rs`).

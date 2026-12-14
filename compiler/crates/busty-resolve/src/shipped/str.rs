@@ -3,7 +3,7 @@
 
 use busty_store::Store;
 
-use super::{item, Area, Builtins, TraitRow};
+use super::{item, value, Area, Builtins, TraitRow};
 use crate::Resolution;
 
 pub(super) const AREA: Area = Area {
@@ -17,4 +17,9 @@ fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.char_indices = item(store, res, &["core", "str", "CharIndices"]);
     out.chars = item(store, res, &["core", "str", "Chars"]);
     out.bytes = item(store, res, &["core", "str", "Bytes"]);
+    // The two byte questions a lexer asks are functions rather than types — the
+    // floor's source, reached by the checker the way `chars()` reaches
+    // `Chars::from_text`.
+    out.str_is_char_boundary = value(store, res, &["core", "str", "is_char_boundary"]);
+    out.char_len_utf8 = value(store, res, &["core", "str", "char_len_utf8"]);
 }
