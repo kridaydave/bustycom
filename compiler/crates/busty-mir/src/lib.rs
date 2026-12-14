@@ -219,6 +219,16 @@ pub enum Statement {
     /// `v.dedup()`: a run of equal neighbours keeps its first element and
     /// releases the rest, and the survivors close up in place.
     Dedup { base: Place, elem: ElemTy },
+    /// One element moved into another's slot: `v.retain`'s compaction step. The
+    /// slot it lands in owns nothing — the element there was moved or released
+    /// earlier in the walk — so nothing is dropped over, in either direction.
+    ElementMove { base: Place, from: Operand, to: Operand, elem: ElemTy },
+    /// One element released where it stands: `v.retain`'s other step. Its bytes
+    /// stay in the buffer, past whatever length the walk has written.
+    ElementDrop { base: Place, index: Operand, elem: ElemTy },
+    /// A vector's length written directly: the count a compaction keeps, so a
+    /// destructor that panics leaves the vector describing the survivors alone.
+    SetVecLen { base: Place, value: Operand },
     /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
     /// the allocator as it stands.
     DropVec { base: Place, from: Local },
@@ -634,6 +644,9 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 // it is a local the release reads — so only the count is here.
                 Statement::Truncate { len, .. } => vec![len],
                 Statement::Dedup { .. } => Vec::new(),
+                Statement::ElementMove { from, to, .. } => vec![from, to],
+                Statement::ElementDrop { index, .. } => vec![index],
+                Statement::SetVecLen { value, .. } => vec![value],
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
@@ -1981,6 +1994,94 @@ impl Builder<'_> {
         cursor
     }
 
+    /// `v.retain(f)`: a walk over the live elements in order, the predicate asked
+    /// about a borrowed element, the kept ones closing up behind it and the rest
+    /// released where they stand.
+    ///
+    /// The count the loop compares against is read once, before the walk, and the
+    /// vector's length becomes `kept` at the top of every turn: a destructor that
+    /// panics then leaves a vector that describes the survivors alone, so the
+    /// frame's release frees no duplicate. The elements the walk never reached leak
+    /// in that case, which is the trade rustc's own `BackshiftOnDrop` makes by
+    /// finishing the shift instead.
+    ///
+    /// The element is borrowed unchecked — `get_unchecked`'s address without its
+    /// name — because the length is deliberately *not* the live count while the
+    /// walk runs; the loop's own bound is what makes the index in bounds.
+    fn lower_vec_retain(&mut self, base: &TPlace, predicate: &TExpr, elem: ElemTy) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let callee = self.lower_expr(predicate)?;
+        let callee_ty = predicate.ty;
+        let callee = match callee_ty {
+            Ty::FnItem(def) => Callee::Func(def),
+            Ty::FnPtr(_) => Callee::Ptr(callee),
+            Ty::Closure(_) => Callee::Closure(callee),
+            _ => return Err(()),
+        };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let total = self.temp(usize_ty);
+        self.assign(total, Rvalue::Len(place.clone()));
+        let kept = self.temp(usize_ty);
+        let at = self.temp(usize_ty);
+        let zero = Operand::Int(0, usize_ty);
+        self.assign(kept, Rvalue::Use(zero.clone()));
+        self.assign(at, Rvalue::Use(zero));
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(total)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        self.emit(Statement::SetVecLen { base: place.clone(), value: Operand::Copy(kept) });
+        let seen = match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+            other => Ty::PrimRef { elem: other, mutable: false },
+        };
+        let borrowed = self.temp(seen);
+        self.assign(borrowed, Rvalue::ElementGet { base: place.clone(), index: Operand::Copy(at), checked: false });
+        let keeps = self.temp(Ty::Bool);
+        self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(borrowed)] });
+        let keep_bb = self.new_block();
+        let drop_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(keeps), then_bb: keep_bb, else_bb: drop_bb });
+        self.switch_to(keep_bb);
+        // A kept element is moved down only when the walk has released something:
+        // `kept` and `at` are equal exactly while nothing has been.
+        let apart = self.temp(Ty::Bool);
+        self.assign(apart, Rvalue::Binary(BinOp::Ne, Operand::Copy(kept), Operand::Copy(at)));
+        let move_bb = self.new_block();
+        let counted = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(apart), then_bb: move_bb, else_bb: counted });
+        self.switch_to(move_bb);
+        self.emit(Statement::ElementMove {
+            base: place.clone(),
+            from: Operand::Copy(at),
+            to: Operand::Copy(kept),
+            elem,
+        });
+        self.terminate(Terminator::Goto(counted));
+        self.switch_to(counted);
+        let next = self.temp(usize_ty);
+        self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(kept), Operand::Int(1, usize_ty)));
+        self.assign(kept, Rvalue::Use(Operand::Copy(next)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(drop_bb);
+        self.emit(Statement::ElementDrop { base: place.clone(), index: Operand::Copy(at), elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        let stepped = self.temp(usize_ty);
+        self.assign(stepped, Rvalue::Binary(BinOp::Add, Operand::Copy(at), Operand::Int(1, usize_ty)));
+        self.assign(at, Rvalue::Use(Operand::Copy(stepped)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        self.emit(Statement::SetVecLen { base: place, value: Operand::Copy(kept) });
+        Ok(Operand::Unit)
+    }
+
     /// Point a vector's cursor at the first element its release still owns: 0 for
     /// the whole live length, and the count a by-value `for` had taken when the
     /// release is only its untouched tail.
@@ -2590,6 +2691,7 @@ impl Builder<'_> {
                 self.emit(Statement::Dedup { base: place, elem: *elem });
                 Ok(Operand::Unit)
             }
+            TExprKind::VecRetain { base, predicate, elem } => self.lower_vec_retain(base, predicate, *elem),
             TExprKind::OptionTag { value, negated } => {
                 // `w.upgrade().is_some()` reads the tag of a value this statement
                 // built. Everything but the tag is still here, and when the
@@ -6232,6 +6334,19 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.extend(operand_local(len));
                 }
                 Statement::Dedup { base, .. } => read.push(base.local),
+                Statement::ElementMove { base, from, to, .. } => {
+                    read.push(base.local);
+                    read.extend(operand_local(from));
+                    read.extend(operand_local(to));
+                }
+                Statement::ElementDrop { base, index, .. } => {
+                    read.push(base.local);
+                    read.extend(operand_local(index));
+                }
+                Statement::SetVecLen { base, value } => {
+                    read.push(base.local);
+                    read.extend(operand_local(value));
+                }
             }
             for local in read {
                 if local.0 >= locals {
