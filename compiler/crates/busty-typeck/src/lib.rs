@@ -1413,7 +1413,7 @@ pub enum TPat {
     /// covers the `Some` tag. Without it the exhaustiveness walk would count
     /// `Some(A | B)` as covering every `Some(_)` and compile a `match` that falls
     /// through on the payload it does not name — a crash, not a diagnostic.
-    OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool },
+    OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool, by_ref: bool },
 }
 
 /// One field of a variant matched by a pattern rather than by a binding: the
@@ -13932,7 +13932,15 @@ self.is_place(base)
         // half's default is the one value no source body can write.
         if name == "to_string_lossy" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
-                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
+                // `rustc`'s method is the four text types' own, so a receiver
+                // written `&OsStr`, `&OsString`, `&Path` or `&PathBuf` answers it
+                // too: the reference's pointee is the type the arm reads, and the
+                // place walk below already steps through the borrow.
+                let text_receiver = match self.representative(base_ty) {
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    other => other,
+                };
+                if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
                     if let Some(cow) = self.res.builtins.cow {
                         let view_place = match &receiver_expr.kind {
                             TExprKind::Local(local) => {
@@ -13960,7 +13968,16 @@ self.is_place(base)
                         };
                         if let Some(base) = view_place {
                             let text = TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } };
-                            let inst = vec![Ty::Str];
+                            // The argument is the *unsized* `str`, the same one
+                            // `arg_of` answers for a written `Cow<str>` at a `?Sized`
+                            // slot, not the two-word pair that is its reference.
+                            // With `Ty::Str` here the `borrowed: &B` field substituted
+                            // to `RefTo{Str}` — a thin pointer to the pair — while the
+                            // view inserted below is the pair itself, so the native
+                            // encoder kept the words side by side and the LLVM module
+                            // was `insertvalue operand and field disagree`. One
+                            // argument, one answer, both backends.
+                            let inst = vec![Ty::StrPointee];
                             let ty = self.res.app(cow, inst.clone());
                             return Ok(TExpr {
                                 ty,
@@ -25310,6 +25327,7 @@ self.is_place(base)
                                     payload: payload_local,
                                     inner: Box::new(inner),
                                     covers_all,
+                                    by_ref: false,
                                 });
                             }
                             // The payload of a `Some` read through a reference is
@@ -25329,10 +25347,19 @@ self.is_place(base)
                                     return Err(());
                                 }
                                 nested_arg => {
+                                    // The local holds what the binding mode says it
+                                    // may. Read through a reference it is the
+                                    // payload's *address*: a copy would be a second
+                                    // owner of what the option behind the borrow
+                                    // still owns, and the arm's end would free it —
+                                    // `match &o { Some(P { name }) => .. }` left the
+                                    // option pointing at freed memory.
+                                    let (held_ty, by_ref) =
+                                        self.some_payload_binding(payload, deref, None, false, *path_span).ok_or(())?;
                                     let held = {
                                         self.locals.push(LocalDecl {
                                             name: String::new(),
-                                            ty: payload,
+                                            ty: held_ty,
                                             mutable: false,
                                             param: false,
                                             span: *path_span,
@@ -25345,9 +25372,16 @@ self.is_place(base)
                                         });
                                         (self.locals.len() - 1) as LocalId
                                     };
-                                    let inner = self.check_pattern(nested_arg, payload, payload, held, deref, None)?;
+                                    // The inner pattern sees the payload behind
+                                    // whatever reference the local holds.
+                                    let inner = self.check_pattern(nested_arg, payload, payload, held, by_ref, None)?;
                                     let covers_all = covers_every_value(self.res, &inner, payload);
-                                    return Ok(TPat::OptionNested { payload: held, inner: Box::new(inner), covers_all });
+                                    return Ok(TPat::OptionNested {
+                                        payload: held,
+                                        inner: Box::new(inner),
+                                        covers_all,
+                                        by_ref,
+                                    });
                                 }
                             },
                         };
@@ -29932,14 +29966,16 @@ self.function_item_of(segments)
                         }
                     },
                 };
-                if matches!(borrowed_pointee(borrowed), Some(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to the zero-sized type `{}`", self.shown(ty)),
-                    );
-                    return Err(());
-                }
+                // A reference to a zero-sized type is a word that is never loaded
+                // from and never stored to: rustc guarantees only that it is
+                // non-null and aligned, and hands out a dangling constant rather
+                // than an address of storage. Every consumer of one is a store, a
+                // pass or an identity read, so nothing here has to dereference it
+                // and the borrow needs no refusal. What a `*r` of a non-`Copy`
+                // pointee asks for is a move out of a borrow, which is refused
+                // further up with its own sentence. The other shapes keep their
+                // guards: `Box<Z>`, `Vec<Z>`, `[Z; N]` and a call passing one by
+                // value each need a size this build does not give a ZST.
                 if *mutable {
                     self.check_place_can_write(&place, inner.span, false)?;
                 }
