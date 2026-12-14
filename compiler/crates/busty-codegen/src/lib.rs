@@ -1896,6 +1896,7 @@ impl LlvmBackend {
         }
         if used_str_test {
             declares.push_str("declare i32 @busty_str_test(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef)\n");
+            declares.push_str("declare i32 @busty_char_test(ptr noundef, i64 noundef, i32 noundef, i64 noundef)\n");
         }
         if has_catch {
             // The checkpoint's `setjmp` is called inline here, in the guarded
@@ -8696,6 +8697,21 @@ fn emit_str_test(
     let is_bytes = |ty: Ty| matches!(ty, Ty::Str | Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. });
     if !is_bytes(text_ty) {
         return Err(format!("a text test on a `{}`", text_ty.name()));
+    }
+    // A `char` pattern is a scalar, not a pair: the runtime encodes it to its
+    // UTF-8 bytes so a multi-byte scalar is a two-, three- or four-byte prefix
+    // test exactly as rustc's is.
+    if matches!(operand_ty(item, pat), Some(Ty::Char)) {
+        let (scalar, _) = value_of(item, pat, temps, ir)?;
+        let hit = temps.next();
+        ir.push_str(&format!(
+            "  %{hit} = call i32 @busty_char_test(ptr noundef {text_data}, i64 {text_len}, i32 {scalar}, i64 {kind})
+"
+        ));
+        let flag = temps.next();
+        ir.push_str(&format!("  %{flag} = icmp ne i32 %{hit}, 0\n"));
+        ir.push_str(&format!("  store i1 %{flag}, ptr %l{}\n", dest.0));
+        return Ok(());
     }
     let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
     if !is_bytes(pat_ty) {

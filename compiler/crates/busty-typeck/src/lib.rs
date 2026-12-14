@@ -5690,7 +5690,15 @@ impl<'a> Checker<'a> {
             }
             return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
         }
-        let pat = self.check_expr(arg, Some(Ty::Str))?;
+        // A `char` *variable* as the pattern — `self.rest.starts_with(ch)`, which is
+        // how `proc-macro2` tests a first byte: `char` is a pattern position of its
+        // own in rustc (`Pattern`), so the value is carried as the scalar it is and
+        // the runtime encodes it to its UTF-8 bytes at the test. A literal went
+        // through the arm above, which is the same test with the encoding done here.
+        let pat = self.check_expr(arg, None)?;
+        if matches!(self.representative(pat.ty), Ty::Char) {
+            return Ok(pat);
+        }
         self.coerce(span, Ty::Str, pat)
     }
 

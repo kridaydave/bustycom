@@ -1534,6 +1534,16 @@ int busty_str_test(
     return 0;
 }
 
+/* `str::starts_with(c)`, `ends_with(c)`, `contains(c)` where the pattern is a
+ * `char` rather than text: a `char` is a scalar, so it is encoded to its UTF-8
+ * bytes and the byte-wise test above runs over them. `starts_with('\u{e9}')`
+ * is then a two-byte prefix test, exactly as rustc's is. */
+int busty_char_test(const char *text, size_t text_len, uint32_t scalar, long kind) {
+    char pat[4];
+    size_t pat_len = busty_scalar_utf8(scalar, pat);
+    return busty_str_test(text, text_len, pat, pat_len, kind);
+}
+
 /* ----------------------------------------------------------------- catch_unwind */
 
 /* The checkpoint record `catch_unwind` arms. It is one of the unwind chain's
