@@ -98,11 +98,16 @@ lookup finds it — including the trait-in-scope rule, because the caller still 
 import the trait, as rustc asks.
 
 What stays out of a `trait-method` record is what stays out of a `method` one, plus
-two shapes of its own: an `impl` or method with type parameters (a blanket
-`impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), and a signature naming an
-associated type the floor cannot answer — `fn to_kebab_case(&self) -> Self::Owned`
-is carried because `<str as ToOwned>::Owned` is `String`, and one nothing answers
-keeps the refusal it had. An `impl` of a **shipped** trait (`Clone`, `Debug`) is not
+three shapes of its own: an `impl` or method with type parameters (a blanket
+`impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an associated
+type the floor cannot answer — `fn to_kebab_case(&self) -> Self::Owned` is carried
+because `<str as ToOwned>::Owned` is `String`, and one nothing answers keeps the
+refusal it had — and a **provided** method, the one a trait declares with a body and
+an impl inherits without writing. Only the method rows an impl block writes are
+carried, because a carried row names the symbol of a body this crate emitted; a
+defaulted method's body is the declaration's, and a call to one through a
+dependency's impl still refuses **by name** — `BUSTY002`, naming the trait and the
+crate — rather than answering `E0599` for a method rustc resolves. An `impl` of a **shipped** trait (`Clone`, `Debug`) is not
 carried yet: its trait has no path this writer can spell, so the derived impls a
 `#[derive]` in a dependency writes still refuse.
 
