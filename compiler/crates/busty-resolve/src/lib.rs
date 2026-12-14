@@ -5529,6 +5529,16 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // kind, so one shape answers both spellings. `memchr` asks for this at a
         // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
         Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<&String>`, `Option<&Vec<T>>`: a reference to a builtin
+        // container is `Ty::RefTo` — one word over a named pointee — and its
+        // payload is that pointee read as an element. It is the shape
+        // `Option::as_ref` answers and the one serde_derive writes as a return
+        // type; an `Option<&Option<T>>` has no element row and is refused with
+        // the rest.
+        Ty::RefTo { pointee, mutable } => match *store.pointees.get(pointee as usize)? {
+            Ty::Option { .. } => None,
+            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
+        },
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),

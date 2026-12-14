@@ -381,6 +381,11 @@ pub enum Rvalue {
     OptionUnwrapOr { option: Operand, default: Operand },
     /// `o.is_some()` / `o.is_none()`: the tag of an `Option`, or its negation.
     OptionTag { value: Operand, negated: bool },
+    /// `o.as_ref()`: the option's tag beside the payload's own address, read out
+    /// of the place the option lives in. The result is the `Option<&T>` shape —
+    /// a tag and a pointer — and nothing is copied out of the payload, so a
+    /// borrowed value's heap block stays its own.
+    OptionAsRef(Place),
     /// The payload of an `Option` whose tag is set: the second member of
     /// `{ i1, T }`. A `?` and an `Option`'s `==` both read it, and both have
     /// already branched on the tag when they do.
@@ -567,6 +572,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::SliceDataPtr(operand) => vec![operand],
         Rvalue::VecWithCapacity { cap, .. } => vec![cap],
         Rvalue::OptionTag { value, .. } => vec![value],
+        Rvalue::OptionAsRef(_) => Vec::new(),
         Rvalue::OptionPayload(value) => vec![value],
         Rvalue::OptionSome(operand) => vec![operand],
         Rvalue::StringFrom(operand) => vec![operand],
@@ -2715,6 +2721,14 @@ impl Builder<'_> {
                     self.defer_temp_drop(held);
                 }
                 Ok(Operand::Copy(temp))
+            }
+            // `o.as_ref()`: the tag and the payload's address, read where the
+            // option already lives. The checker has promised a place, so no copy
+            // of the option is made and nothing it owns changes hands.
+            TExprKind::OptionAsRef { place } => {
+                let out = self.temp(expr.ty);
+                self.assign(out, Rvalue::OptionAsRef(self.place(place)));
+                Ok(Operand::Copy(out))
             }
             TExprKind::ForVec { var, vec, body } => self.lower_for_vec(*var, vec, body),
             // `s.as_bytes()`: the same `{ptr, len}` the `&str` already is, read at
@@ -6248,6 +6262,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(index));
                         }
                         Rvalue::OptionTag { value, .. } => read.extend(operand_local(value)),
+                        Rvalue::OptionAsRef(place) => read.push(place.local),
                         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => {
                             read.extend(operand_local(value))
                         }

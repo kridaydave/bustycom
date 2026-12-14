@@ -506,6 +506,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
                     | Rvalue::ListClear { .. }
+                    | Rvalue::OptionAsRef(_)
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -3034,6 +3035,33 @@ impl LlvmBackend {
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{join_bb}:\n"));
                     }
+                    // `o.as_ref()`: the tag where the option keeps it, and the
+                    // address of the payload beside it. Both are read out of the
+                    // place the option lives in — nothing is copied, so a payload
+                    // that owns a buffer stays owned by the option.
+                    Rvalue::OptionAsRef(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        let Ty::Option { elem } = ty else {
+                            return Err(format!("an `as_ref` of a `{}`, which is not an option", ty.name()));
+                        };
+                        let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        let option_ty = format!("{{ i1, {payload_ty} }}");
+                        let tag_at = temps.next();
+                        ir.push_str(&format!(
+                            "  %{tag_at} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 0\n"
+                        ));
+                        let tag = temps.next();
+                        ir.push_str(&format!("  %{tag} = load i1, ptr %{tag_at}\n"));
+                        let payload = temps.next();
+                        ir.push_str(&format!(
+                            "  %{payload} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 1\n"
+                        ));
+                        let tagged = temps.next();
+                        ir.push_str(&format!("  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{tag}, 0\n"));
+                        let full = temps.next();
+                        ir.push_str(&format!("  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{payload}, 1\n"));
+                        ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
+                    }
                     // `v.remove(i)`: the element moves out into the destination and
                     // the tail moves down over the hole it left. What the buffer
                     // keeps above the new length is a stale copy of values that are
@@ -4510,7 +4538,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         }
         Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place)
         | Rvalue::MakeStr(place) | Rvalue::StringView(place) | Rvalue::Capacity(place) | Rvalue::Pop(place)
-        | Rvalue::PopFront(place) => note_place(place, site, uses),
+        | Rvalue::PopFront(place) | Rvalue::OptionAsRef(place) => note_place(place, site, uses),
         Rvalue::StrCharStep { base, at, next } => {
             note_place(base, site, uses);
             note(at, site, uses);
