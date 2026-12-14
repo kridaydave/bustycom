@@ -175,3 +175,4 @@ p_vec_of_vec	a `Vec<Vec<i64>>` and a `Vec<Vec<String>>`: a push of a literal and
 p_system_time_shape	`SystemTime`'s shape with no clock reading: its width, `UNIX_EPOCH` at zero, five seconds added and read back, and both directions of a distance
 p_vec_len_temporary	a vector temporary answering `len`/`is_empty`, released where the statement ends
 p_saturating_shape	`Saturating<T>`: rustc's tuple-struct layout for `u8`/`u32`/`u64`, the field reached through a blanket impl over the parameter, and `std::num`/`core::num` proven to be one type
+p_concat_over_stringify	`stringify!` over a keyword (`self`, `Self`, `crate`), `concat!` folding a `stringify!` argument, and `format!` whose format string is that whole `concat!`

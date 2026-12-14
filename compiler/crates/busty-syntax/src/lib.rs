@@ -9626,6 +9626,11 @@ impl BuiltinExpansion {
                 // failed generic parse is no refusal for either.
                 let reads_its_own_tokens = !*leading_colon
                     && ((path.len() == 1 && path[0] == "vec")
+                        // `stringify!` prints whatever tokens it is given, and its
+                        // argument need not be an expression: `syn` writes
+                        // `stringify!(self)` for the keyword set, which is the shape
+                        // that made this a parse error before the expansion ran.
+                        || (path.len() == 1 && path[0] == "stringify")
                         || (path.len() == 1 && path[0] == "asm")
                         || (path.len() == 3
                             && (path[0] == "core" || path[0] == "std")
@@ -10699,6 +10704,48 @@ fn expand_macro(
     let refuse = |diags: &mut Diags, message: String| {
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     };
+    // A format argument that is itself a literal macro — `format!(concat!("{}",
+    // stringify!($kind)), n)`, which is how `proc-macro2` writes every
+    // suffixed-literal constructor — folds to the same string a literal would
+    // have been. The caller only reads a *literal* as a format, so without this
+    // fold the invocation is refused for a format "that is not one", when in fact
+    // its expansion is one.
+    let folded_format: Option<String> = if format.is_none() && !tokens.is_empty() {
+        let mut first_argument = proc_macro2::TokenStream::new();
+        for tree in tokens.clone() {
+            let comma = matches!(&tree, proc_macro2::TokenTree::Punct(punct)
+                if punct.as_char() == ',' && punct.spacing() == proc_macro2::Spacing::Alone);
+            if comma {
+                break;
+            }
+            first_argument.extend([tree]);
+        }
+        // Only an *invocation* folds here. A bare literal first argument is the
+        // caller's own refusal to make — `println!(1)` is not a format string, and
+        // folding it to `"1"` would print the argument instead of refusing it.
+        let trees: Vec<proc_macro2::TokenTree> = first_argument.clone().into_iter().collect();
+        let invocation = matches!(
+            trees.as_slice(),
+            [
+                proc_macro2::TokenTree::Ident(_),
+                proc_macro2::TokenTree::Punct(punct),
+                proc_macro2::TokenTree::Group(_)
+            ] if punct.as_char() == '!'
+        );
+        match invocation.then(|| fold_value(&first_argument)) {
+            Some(LiteralMacro::Value(value)) => Some(value),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let folded = folded_format.is_some();
+    let format = format.map(str::to_owned).or(folded_format);
+    let format = format.as_deref();
+    // The folded invocation *is* the format, not one of its arguments: the parser
+    // built it as an expression because it was not a literal, so it is dropped
+    // here rather than counted as a placeholder's argument.
+    let args: &[ExprTree] = if folded && !args.is_empty() { &args[1..] } else { args };
     // `asm!`, and the path a crate reaches it by: `zmij` writes
     // `use core::arch::asm;` and then `asm!("/*{0}*/", inout(reg) p)`. The one
     // shape this build lowers is a template that is a comment over a single
@@ -11065,6 +11112,12 @@ fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
                     Err(_) => LiteralMacro::NotLiteral,
                 },
                 "concat" => literal_macro("concat", &group.stream()),
+                // `concat!("{}", stringify!($kind))` is how `proc-macro2` builds
+                // every suffixed-literal constructor: `stringify!` prints its
+                // tokens and the result is a string literal like any other, so it
+                // folds here rather than leaving `concat!` unexpanded and the
+                // `format!` around it with no literal to read.
+                "stringify" => LiteralMacro::Value(stringify_text(&group.stream())),
                 _ => LiteralMacro::NotLiteral,
             }
         }
