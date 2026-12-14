@@ -549,6 +549,17 @@ pub mod core {
             }
         }
 
+        /// `impl Display for str`: rustc's own, and the one a `Display` body
+        /// reaches when it delegates to a `&str` — `anstyle`'s `Style` renders a
+        /// reset code by handing the formatter the `&str` the code is. A `&str`
+        /// receiver autoderefs to `str`, the same path `Hash for str` already
+        /// serves, so the method is found on the pointee and writes the text.
+        impl Display for str {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str(self)
+            }
+        }
+
         // `fmt::Error` is an error type a program carries around: rustc derives
         // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
         // trait whose supertrait is `Error` — every data format's own error trait is
@@ -759,6 +770,16 @@ pub mod core {
             /// space.
             pub fn fill(&self) -> char {
                 ' '
+            }
+
+            /// Whether the `#` flag was written, as a `Display`/`Debug` body reads
+            /// it: `anstyle`'s `Style` picks its reset form under `{:#}`. Like
+            /// `width`, `align` and `fill` above, this build does not carry a
+            /// placeholder's flags down to the sink, so the flag an impl asks about
+            /// here always reads `false` — the same named divergence, where a value's
+            /// own `fmt` cannot see the spec it was written under.
+            pub fn alternate(&self) -> bool {
+                false
             }
 
             /// Append one Unicode scalar, encoded as UTF-8.
@@ -1727,6 +1748,22 @@ pub mod core {
         }
 
         impl BuildHasher for Fnv {
+            type Hasher = Fnv;
+
+            fn build_hasher(&self) -> Fnv {
+                Fnv::new()
+            }
+        }
+
+        /// `core::hash::RandomState`: the state rustc's `HashMap` and `HashSet`
+        /// give their hasher parameter by default. Every table in this build
+        /// hashes with FNV-1a and keeps no state of its own, so this carries
+        /// nothing; it exists because rustc's tables declare that third
+        /// parameter, and a crate writing `HashMap<K, V, S>` or spelling the
+        /// default has to find a type there.
+        pub struct RandomState;
+
+        impl BuildHasher for RandomState {
             type Hasher = Fnv;
 
             fn build_hasher(&self) -> Fnv {

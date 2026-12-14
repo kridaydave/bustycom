@@ -2220,8 +2220,18 @@ impl<'a> Parser<'a> {
             args = Some(list);
         }
         if let Some(args) = args {
-            if segments.len() == 1 && !leading && !args.is_empty() {
-                return Ok(TySrc::App { name: segments[0].clone(), args });
+            // A qualified name applied to arguments (`q::A<u8>`) is the same
+            // shape as a bare one, with the whole path as the name: this is
+            // what the item-signature parser keeps for the same spelling, and
+            // resolution walks it from the module the body is in. A leading
+            // `::` names an external root this build does not walk from an
+            // argument list, so it stays a refusal.
+            if !args.is_empty() && !(leading && segments.len() != 1) {
+                let name = match segments.len() {
+                    1 => segments[0].clone(),
+                    _ => segments.join("::"),
+                };
+                return Ok(TySrc::App { name, args });
             }
             return Ok(TySrc::Unsupported(format!("the type `{}`", segments.join("::"))));
         }
