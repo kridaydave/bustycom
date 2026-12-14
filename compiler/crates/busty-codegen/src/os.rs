@@ -105,9 +105,10 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::StrFromUtf8Unchecked => &[],
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
-        Intrinsic::ArgsOs => &["malloc", "strlen"],
+        Intrinsic::ArgsOs => &["malloc", "strlen", "llvm.memcpy"],
         Intrinsic::SplitNext | Intrinsic::SplitPredNext => &[],
-        Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp"],
+        // `StrCmp` clamps the `memcmp` to the shorter of the two with `llvm.umin`.
+        Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp", "llvm.umin"],
         Intrinsic::StrParseInt => &[],
         // The child is one `fork` and one `execvp` behind two `pipe`s, and both
         // streams are drained by `poll` before it is reaped.
@@ -158,6 +159,19 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::RawAllocError => &["exit"],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
+        // One `getcwd` into a stack buffer, whose bytes are copied out into the
+        // path: the buffer is the process's, the string is the caller's.
+        Intrinsic::CurrentDir => &["getcwd", "strlen", "malloc", "llvm.memcpy"],
+        // Two blocks of the heap are the thread's: one carrying the answer's slot,
+        // the shim and the environment, and the environment's copy of its own; the
+        // `pthread_create` that starts it. A start that fails ends the process as
+        // a panic does, because a `join` on a thread that never started would read
+        // a slot nothing wrote.
+        Intrinsic::ThreadStart => &["malloc", "llvm.memcpy", "pthread_create", "exit"],
+        // The answer is read before either block goes back.
+        Intrinsic::ThreadJoin => &["pthread_join", "free"],
+        Intrinsic::ThreadSleep => &["nanosleep"],
+        Intrinsic::AvailableParallelism => &["sysconf"],
         // The `HashMap` table's calls are the map runtime's own, declared where
         // they are emitted.
         Intrinsic::MapNew
@@ -189,8 +203,41 @@ const O_CREAT_TRUNC: i64 = 0o1 | 0o100 | 0o1000;
 const CREATE_MODE: i64 = 0o666;
 const DIR_MODE: i64 = 0o777;
 
+/// Whether this operation fills a path or a name buffer through [`c_path`], which
+/// clamps its copy with `llvm.umin`.
+///
+/// One list, consulted where the declarations are gathered, because an emitter that
+/// calls `c_path` and a declaration table that does not know it is a module LLVM
+/// refuses and the native encoder accepts — `use of undefined value
+/// '@llvm.umin.i64'`. Three arms had that hole before this was written down.
+pub fn uses_path_buffer(intrinsic: Intrinsic) -> bool {
+    matches!(
+        intrinsic,
+        Intrinsic::FsMetadata
+            | Intrinsic::FsCreateDirAll
+            | Intrinsic::FsCreateDir
+            | Intrinsic::FsRemoveDir
+            | Intrinsic::FsRemoveFile
+            | Intrinsic::FsWrite
+            | Intrinsic::FsReadDir
+            | Intrinsic::FileOpen
+            | Intrinsic::FileCreate
+            | Intrinsic::EnvVar
+            | Intrinsic::EnvVarOs
+            | Intrinsic::PathExists
+            | Intrinsic::PathIsDir
+            | Intrinsic::PathIsFile
+    )
+}
+
 /// The stack buffer a path is copied into, NUL-terminated: `PATH_MAX` on Linux.
 const PATH_BUF: u64 = 4096;
+
+/// `_SC_NPROCESSORS_ONLN` on glibc's Linux: the count of processors that are
+/// online, which is the answer `std::thread::available_parallelism` gives there.
+/// It is a number rather than a name because the call is a plain `sysconf` and
+/// this build carries no header to read the constant out of.
+const SC_NPROCESSORS_ONLN: i32 = 84;
 
 pub fn emit(
     item: &CodegenItem<'_>,
@@ -626,6 +673,10 @@ pub fn emit(
             ir.push_str(&format!("  %{idx} = alloca i64\n"));
             ir.push_str(&format!("  store i64 0, ptr %{idx}\n"));
             let (head, body, exit) = (temps.label(), temps.label(), temps.label());
+            // A block starts at a terminator's branch, never by falling into a
+            // label: without this the module reads under the native encoder and is
+            // `expected instruction opcode` to LLVM.
+            ir.push_str(&format!("  br label %{head}\n"));
             ir.push_str(&format!("{head}:\n"));
             let i = temps.next();
             ir.push_str(&format!("  %{i} = load i64, ptr %{idx}\n"));
@@ -639,17 +690,27 @@ pub fn emit(
             ir.push_str(&format!("  %{arg} = load ptr, ptr %{slot}\n"));
             let len = temps.next();
             ir.push_str(&format!("  %{len} = call i64 @strlen(ptr %{arg})\n"));
+            // Each word is copied into a block of its own. The table `main`
+            // received belongs to the C runtime, not to the allocator, and an
+            // `OsString` here is a `String`: its release is a `free` of the first
+            // word, so a word that pointed at `argv` would be an invalid free the
+            // moment a vector of them was dropped.
+            let len_bytes = temps.next();
+            ir.push_str(&format!("  %{len_bytes} = add i64 %{len}, 1\n"));
+            let word = temps.next();
+            ir.push_str(&format!("  %{word} = call ptr @malloc(i64 %{len_bytes})\n"));
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{word}, ptr %{arg}, i64 %{len_bytes}, i1 false)\n"));
             let off = temps.next();
             ir.push_str(&format!("  %{off} = mul i64 %{i}, 24\n"));
             let elem = temps.next();
             ir.push_str(&format!("  %{elem} = getelementptr i8, ptr %{buf}, i64 %{off}\n"));
-            ir.push_str(&format!("  store ptr %{arg}, ptr %{elem}\n"));
+            ir.push_str(&format!("  store ptr %{word}, ptr %{elem}\n"));
             let len_at = temps.next();
             ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr %{elem}, i64 8\n"));
             ir.push_str(&format!("  store i64 %{len}, ptr %{len_at}\n"));
             let cap_at = temps.next();
             ir.push_str(&format!("  %{cap_at} = getelementptr i8, ptr %{elem}, i64 16\n"));
-            ir.push_str(&format!("  store i64 %{len}, ptr %{cap_at}\n"));
+            ir.push_str(&format!("  store i64 %{len_bytes}, ptr %{cap_at}\n"));
             let next = temps.next();
             ir.push_str(&format!("  %{next} = add i64 %{i}, 1\n"));
             ir.push_str(&format!("  store i64 %{next}, ptr %{idx}\n"));
@@ -662,6 +723,188 @@ pub fn emit(
             let cap_slot = temps.next();
             ir.push_str(&format!("  %{cap_slot} = getelementptr i8, ptr %l{}, i64 16\n", dest.0));
             ir.push_str(&format!("  store i64 %{argc}, ptr %{cap_slot}\n"));
+            Ok(())
+        }
+        // `env::current_dir`: one `getcwd` into a stack buffer, and the bytes
+        // copied out into memory the `PathBuf` owns — one allocation, so the
+        // path is the caller's and nothing points at the stack frame that read
+        // it. The first byte is cleared before the call so a failed `getcwd`
+        // leaves a buffer `strlen` can read; every field is then selected on the
+        // call's own word, and a failure hands back the empty string a `String`
+        // releases as `free(null)`. The word this returns is 0 or -1, which is
+        // what the `Result` the source declared is built from.
+        Intrinsic::CurrentDir => {
+            // The only argument: `env::current_dir` takes none of its own, so the
+            // path this fills is the first, where `fs::metadata`'s is the second.
+            let out = pointer_arg(item, args, 0, temps, ir)?;
+            let buffer = temps.slot(&format!("[{} x i8]", PATH_BUF));
+            let base = temps.next();
+            ir.push_str(&format!("  %{base} = getelementptr inbounds [{} x i8], ptr %{buffer}, i64 0, i64 0\n", PATH_BUF));
+            ir.push_str(&format!("  store i8 0, ptr %{base}\n"));
+            let status = temps.next();
+            ir.push_str(&format!("  %{status} = call ptr @getcwd(ptr %{base}, i64 {PATH_BUF})\n"));
+            let ok = temps.next();
+            ir.push_str(&format!("  %{ok} = icmp ne ptr %{status}, null\n"));
+            let measured = temps.next();
+            ir.push_str(&format!("  %{measured} = call i64 @strlen(ptr %{base})\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = select i1 %{ok}, i64 %{measured}, i64 0\n"));
+            let bytes = temps.next();
+            ir.push_str(&format!("  %{bytes} = add i64 %{len}, 1\n"));
+            let want = temps.next();
+            ir.push_str(&format!("  %{want} = select i1 %{ok}, i64 %{bytes}, i64 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = call ptr @malloc(i64 %{want})\n"));
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{data}, ptr %{base}, i64 %{want}, i1 false)\n"));
+            ir.push_str(&format!("  store ptr %{data}, ptr {out}\n"));
+            let len_at = temps.next();
+            ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr {out}, i64 8\n"));
+            ir.push_str(&format!("  store i64 %{len}, ptr %{len_at}\n"));
+            let cap_at = temps.next();
+            ir.push_str(&format!("  %{cap_at} = getelementptr i8, ptr {out}, i64 16\n"));
+            ir.push_str(&format!("  store i64 %{want}, ptr %{cap_at}\n"));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = select i1 %{ok}, i64 0, i64 -1\n"));
+            store_raw(item, dest, dest_ty, &result, ir);
+            Ok(())
+        }
+        // `thread::spawn`: the closure's environment copied onto the heap, one
+        // `pthread_create` on the shim, and the `JoinHandle` the two blocks make.
+        // The environment is copied and not moved because the pair a closure value
+        // is holds the *address* of the frame it was built in, and that frame is
+        // gone by the time the thread runs.
+        Intrinsic::ThreadStart => {
+            let (value, ty) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let Ty::Closure(id) = ty else {
+                return Err(format!("`thread::spawn` of a `{}`, which is not a closure", ty.name()));
+            };
+            let Some(row) = item.closures.get(id as usize) else {
+                return Err(format!("a spawned closure of row {id}, which is not declared"));
+            };
+            let answer = row.sig.ret;
+            let shim = temps.next();
+            ir.push_str(&format!("  %{shim} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+            let mut environment = "null".to_owned();
+            if !row.captures.is_empty() {
+                let source = temps.next();
+                ir.push_str(&format!("  %{source} = extractvalue {{ ptr, ptr }} {value}, 1\n"));
+                let bytes = crate::size_of(item, Ty::Adt(row.env));
+                let copy = temps.next();
+                ir.push_str(&format!("  %{copy} = call ptr @malloc(i64 {bytes})\n"));
+                ir.push_str(&format!(
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr %{copy}, ptr %{source}, i64 {bytes}, i1 false)\n"
+                ));
+                environment = format!("%{copy}");
+            }
+            // The answer's block is one byte wide at least, so a value with no
+            // bytes still has an address the trampoline can store through and the
+            // joining thread can give back.
+            let slot_bytes = crate::size_of(item, answer).max(1);
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = call ptr @malloc(i64 {slot_bytes})\n"));
+            let job = temps.next();
+            ir.push_str(&format!("  %{job} = call ptr @malloc(i64 24)\n"));
+            ir.push_str(&format!("  store ptr %{slot}, ptr %{job}\n"));
+            let shim_at = temps.next();
+            ir.push_str(&format!("  %{shim_at} = getelementptr i8, ptr %{job}, i64 8\n"));
+            ir.push_str(&format!("  store ptr %{shim}, ptr %{shim_at}\n"));
+            let env_at = temps.next();
+            ir.push_str(&format!("  %{env_at} = getelementptr i8, ptr %{job}, i64 16\n"));
+            ir.push_str(&format!("  store ptr {environment}, ptr %{env_at}\n"));
+            let handle = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{handle}\n"));
+            let created = temps.next();
+            ir.push_str(&format!(
+                "  %{created} = call i32 @pthread_create(ptr %{handle}, ptr null, ptr @{}, ptr %{job})\n",
+                crate::thread_symbol(item, id)
+            ));
+            let failed = temps.next();
+            ir.push_str(&format!("  %{failed} = icmp ne i32 %{created}, 0\n"));
+            let (gone, alive) = (temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 %{failed}, label %{gone}, label %{alive}\n"));
+            ir.push_str(&format!("{gone}:\n  call void @exit(i32 101)\n  unreachable\n"));
+            ir.push_str(&format!("{alive}:\n"));
+            let tid = temps.next();
+            ir.push_str(&format!("  %{tid} = load i64, ptr %{handle}\n"));
+            let handle_ty = item.llvm(dest_ty);
+            let named = temps.next();
+            ir.push_str(&format!("  %{named} = insertvalue {handle_ty} undef, i64 %{tid}, 0\n"));
+            let with_job = temps.next();
+            ir.push_str(&format!("  %{with_job} = insertvalue {handle_ty} %{named}, ptr %{job}, 1\n"));
+            let with_slot = temps.next();
+            ir.push_str(&format!("  %{with_slot} = insertvalue {handle_ty} %{with_job}, ptr %{slot}, 2\n"));
+            ir.push_str(&format!("  store {handle_ty} %{with_slot}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        // `JoinHandle::join`: wait for the thread, read the value it stored, and
+        // give both blocks back. The read happens before the frees, and the value is
+        // the caller's, so nothing it holds points into either block.
+        Intrinsic::ThreadJoin => {
+            let handle = pointer_arg(item, args, 0, temps, ir)?;
+            let tid = temps.next();
+            ir.push_str(&format!("  %{tid} = load i64, ptr {handle}\n"));
+            let job_at = temps.next();
+            ir.push_str(&format!("  %{job_at} = getelementptr i8, ptr {handle}, i64 8\n"));
+            let job = temps.next();
+            ir.push_str(&format!("  %{job} = load ptr, ptr %{job_at}\n"));
+            let slot_at = temps.next();
+            ir.push_str(&format!("  %{slot_at} = getelementptr i8, ptr {handle}, i64 16\n"));
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = load ptr, ptr %{slot_at}\n"));
+            let env_at = temps.next();
+            ir.push_str(&format!("  %{env_at} = getelementptr i8, ptr %{job}, i64 16\n"));
+            let environment = temps.next();
+            ir.push_str(&format!("  %{environment} = load ptr, ptr %{env_at}\n"));
+            ir.push_str(&format!("  call i32 @pthread_join(i64 %{tid}, ptr null)\n"));
+            if item.llvm(dest_ty) == "void" {
+                store_raw(item, dest, dest_ty, "0", ir);
+            } else {
+                let answered = temps.next();
+                ir.push_str(&format!("  %{answered} = load {}, ptr %{slot}\n", item.llvm(dest_ty)));
+                store_raw(item, dest, dest_ty, &format!("%{answered}"), ir);
+            }
+            ir.push_str(&format!("  call void @free(ptr %{slot})\n"));
+            // The environment's copy is a block of its own, and a closure that
+            // captured nothing has none: `free(null)` is what the null it stored
+            // then gets, which is no allocation at all.
+            ir.push_str(&format!("  call void @free(ptr %{environment})\n"));
+            ir.push_str(&format!("  call void @free(ptr %{job})\n"));
+            Ok(())
+        }
+        // `thread::sleep`: the `Duration`'s two fields as a `timespec`, and one
+        // `nanosleep`. A signal that wakes the call early leaves its remainder in
+        // the request, which is what `std` reads and sleeps again for — nothing in
+        // this build catches a signal, so the call either slept or it did not.
+        Intrinsic::ThreadSleep => {
+            let (value, ty) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let shape = item.llvm(ty);
+            let seconds = temps.next();
+            ir.push_str(&format!("  %{seconds} = extractvalue {shape} {value}, 0\n"));
+            let nanos32 = temps.next();
+            ir.push_str(&format!("  %{nanos32} = extractvalue {shape} {value}, 1\n"));
+            let nanos = temps.next();
+            ir.push_str(&format!("  %{nanos} = zext i32 %{nanos32} to i64\n"));
+            let request = temps.slot("[2 x i64]");
+            let secs_at = temps.next();
+            ir.push_str(&format!(
+                "  %{secs_at} = getelementptr inbounds [2 x i64], ptr %{request}, i64 0, i64 0\n"
+            ));
+            ir.push_str(&format!("  store i64 %{seconds}, ptr %{secs_at}\n"));
+            let nanos_at = temps.next();
+            ir.push_str(&format!(
+                "  %{nanos_at} = getelementptr inbounds [2 x i64], ptr %{request}, i64 0, i64 1\n"
+            ));
+            ir.push_str(&format!("  store i64 %{nanos}, ptr %{nanos_at}\n"));
+            ir.push_str(&format!("  call i32 @nanosleep(ptr %{request}, ptr null)\n"));
+            store_raw(item, dest, dest_ty, "0", ir);
+            Ok(())
+        }
+        // `available_parallelism`: `_SC_NPROCESSORS_ONLN`'s own number, and -1
+        // where `sysconf` could not answer, which the `Result` reads as the error.
+        Intrinsic::AvailableParallelism => {
+            let count = temps.next();
+            ir.push_str(&format!("  %{count} = call i64 @sysconf(i32 {SC_NPROCESSORS_ONLN})\n"));
+            store_raw(item, dest, dest_ty, &format!("%{count}"), ir);
             Ok(())
         }
         Intrinsic::ReadDirNext => {
