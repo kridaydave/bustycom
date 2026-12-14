@@ -1137,7 +1137,11 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
-    ) || matches!(head, Ty::Array { elem, .. } if elem.is_open())
+    ) || matches!(head, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open())
+        // Every `Ty::Box` is a blanket head: its pointee is a row in the store, and
+        // this predicate has no store to ask whether that row is still open. A box
+        // impl is a handful per crate, so a by-name list is the right price for not
+        // threading the store through here.
 }
 
 impl std::ops::Deref for Methods {
@@ -4765,6 +4769,18 @@ impl Resolution {
             // the element binds the impl's parameter exactly as an ADT's argument
             // does. A settled element is the same element: `impl Show for [M; 9]`
             // reaches `[M; 9]` and not `[N; 9]`.
+            Ty::Vec { elem } => match actual {
+                Ty::Vec { elem: theirs } => self.match_template_elem(elem, theirs, binds),
+                _ => false,
+            },
+            // `impl<T> Mk for Option<T>` against an `Option<M>` receiver: the
+            // payload binds the impl's parameter exactly as a vector's element
+            // does. The payload is an `ElemTy`, so a written `Option<i64>` meets
+            // only itself and an open one binds whatever the receiver holds.
+            Ty::Option { elem } => match actual {
+                Ty::Option { elem: theirs } => self.match_template_elem(elem, theirs, binds),
+                _ => false,
+            },
             Ty::Array { elem, len } => match actual {
                 Ty::Array { elem: theirs, len: their_len } if their_len == len => {
                     self.match_template_elem(elem, theirs, binds)
@@ -4775,11 +4791,10 @@ impl Resolution {
         }
     }
 
-    /// The element half of [`Self::match_template_in`] for an array, whose element
-    /// is an [`ElemTy`] rather than a type: a parameter binds the subject's
-    /// element, and a written element meets only itself. An element carried out of
-    /// line (a `Vec<T>` element) has no type without the store, and an array of one
-    /// is not a header this build matches.
+    /// The element half of [`Self::match_template_in`] for a container whose
+    /// element is an [`ElemTy`] rather than a type — an array, a vector, an
+    /// option: a parameter binds the subject's element, and a written element
+    /// meets only itself.
     fn match_template_elem(&self, template: ElemTy, actual: ElemTy, binds: &mut [Option<Ty>]) -> bool {
         let ElemTy::Param(index) = template else {
             return template == actual;
@@ -4869,8 +4884,20 @@ impl Resolution {
         }
         let Some((def, _)) = self.shape(template) else {
             // A primitive has no arguments to bind: two impls for it overlap when
-            // they are the same type.
-            return template == other;
+            // they are the same type. A container with an open element is the
+            // exception — `[T; 2]`, `Vec<T>`, `Option<T>` — because the element
+            // binds its parameter the way an ADT's argument does, so the pair is
+            // judged by the same match the call site uses and then by the
+            // parameter's bounds.
+            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) {
+                return template == other;
+            }
+            let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
+            if !self.match_template(template, other, &mut binds) {
+                return false;
+            }
+            let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+            return self.bounds_hold(params, &args);
         };
         let mut binds: Vec<Option<Ty>> = vec![None; self.params(def).len().max(params.len())];
         if !self.match_template(template, other, &mut binds) {
@@ -10561,18 +10588,22 @@ fn reference_pointee(ty: Ty) -> bool {
     )
 }
 
-/// Whether this type is a container whose element is one of the enclosing item's
-/// parameters: `Vec<A>`, `Option<A>` or `[A; N]` written in an `impl<A>` header. The
-/// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
-/// such a self type cannot be keyed against a concrete receiver (see the refusal in
-/// [`register_impl`]).
+/// Whether this type is a container the header cannot key a call against even
+/// though its element is one of the enclosing item's parameters: a slice
+/// (`&[A]`), whose receiver is a two-word view no settled self type equals, or an
+/// array whose length is that parameter (`[A; N]`, which would need one impl to
+/// answer for every length). The element is an [`ElemTy`] and no receiver's head
+/// equals the open shape, so [`register_impl`] refuses the header by name.
 ///
-/// A box is not one of them: its pointee is a `Ty` row rather than an element, so
-/// `Box<A>` is keyed by `candidate_fits` like any other pointer, and
-/// `impl<T> Serialize for Box<T>` — serde's own header — is a block a call settles.
+/// A vector or an option of the parameter is not one of these any more: each has
+/// a template arm in [`Resolution::match_template_in`] and a blanket head in
+/// [`open_head`], so a call settles which impl it means — `impl<T> Serialize for
+/// Option<T>` is serde's own header. A box never was: its pointee is a `Ty` row
+/// rather than an element, so `Box<A>` is keyed by `candidate_fits` like any other
+/// pointer.
 fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Slice { elem, .. } => elem.is_open(),
         // `[T; 9]` is not one of these: its element is inline and its length is
         // part of the type, so the header is a template a call settles (see the
         // array arm in [`Resolution::match_template_in`]). A length that is the
@@ -17372,6 +17403,14 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
     let headers = res.impls.clone();
     let head = |ty: Ty| match ty {
         Ty::Param(_) => ImplHead::Blanket,
+        // A container whose element is the impl's own parameter reaches every
+        // instantiation of itself — `impl<T> Tag for Option<T>` meets
+        // `impl Tag for Option<i64>` — and has no nominal def to bucket under, so
+        // it is a blanket candidate like a bare parameter. Filing it under its own
+        // `Plain` head paired it with nothing, and the conflicting pair was
+        // accepted silently (rustc's E0119) on both the array and the container
+        // arms.
+        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open() => ImplHead::Blanket,
         other => match res.shape_of(other) {
             Some((def, _)) => ImplHead::Nominal(def),
             None => ImplHead::Plain(other),
@@ -17383,9 +17422,11 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
     for (index, row) in headers.iter().enumerate() {
         let Some(trait_def) = row.trait_def else { continue };
         in_trait.entry(trait_def).or_default().push(index);
-        if heads[index] != ImplHead::Blanket {
-            buckets.entry((trait_def, heads[index])).or_default().push(index);
-        }
+        // A blanket impl is filed under its own head too, so an impl declared
+        // *after* one still finds it: the pair was visited only when the blanket
+        // came first, and `impl Tag for Option<i64>` written above
+        // `impl<T> Tag for Option<T>` was accepted silently (rustc's E0119).
+        buckets.entry((trait_def, heads[index])).or_default().push(index);
     }
     let bucket = |trait_def: DefId, head: ImplHead| buckets.get(&(trait_def, head)).map(Vec::as_slice).unwrap_or(&[]);
     for (index, one) in headers.iter().enumerate() {
@@ -17421,13 +17462,22 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
                 continue;
             }
             if res.overlaps_with(one.self_ty, &one.params(), other.self_ty, &other.params()) {
+                // rustc names the container the two impls disagree on, which is the
+                // closed side wherever there is one: `impl<T> Tag for Option<T>`
+                // beside `impl Tag for Option<i64>` is "for type `Option<i64>`",
+                // not for the template that matched it.
+                let named = if matches!(other.self_ty, Ty::Param(_)) || open_head(other.self_ty) {
+                    one.self_ty
+                } else {
+                    other.self_ty
+                };
                 diags.error(
                     Code::CONFLICTING_IMPL,
                     other.span,
                     format!(
                         "conflicting implementations of trait `{}` for type `{}`",
                         res.trait_name(store, trait_def),
-                        res.ty_name(one.self_ty)
+                        res.ty_name(named)
                     ),
                 );
                 break;
