@@ -507,7 +507,7 @@ match name.as_str() {
         }
         match name {
             "map" => {
-                let want = FnSig { params: vec![item], ret: self.fresh_generic(span) };
+                let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
                 let (f, ret) = self.iter_closure(&args[0], &want, span)?;
                 // A closure answering a reference (`|p| &p.x`) hands this build the
                 // pointee by value — the same reading every chain has here (values,
@@ -550,7 +550,7 @@ match name.as_str() {
                 Ok(())
             }
             "filter" => {
-                let want = FnSig { params: vec![item], ret: Ty::Bool };
+                let want = FnSig { unsafety: false, params: vec![item], ret: Ty::Bool };
                 let (f, _) = self.iter_closure(&args[0], &want, span)?;
                 chain.steps.push(Step::Filter { f });
                 Ok(())
@@ -738,7 +738,7 @@ match name.as_str() {
                     );
                     return Err(());
                 }
-                let want = FnSig { params: vec![elem], ret: Ty::Unit };
+                let want = FnSig { unsafety: false, params: vec![elem], ret: Ty::Unit };
                 let (f, _) = self.iter_closure(&args[0], &want, span)?;
                 self.chain_block(chain, Ask::ForEach(f), span, expected)
             }
@@ -755,7 +755,7 @@ match name.as_str() {
                     );
                     return Err(());
                 }
-                let want = FnSig { params: vec![elem], ret: Ty::Bool };
+                let want = FnSig { unsafety: false, params: vec![elem], ret: Ty::Bool };
                 let (f, _) = self.iter_closure(&args[0], &want, span)?;
                 self.chain_block(chain, Ask::Find(f), span, expected)
             }
