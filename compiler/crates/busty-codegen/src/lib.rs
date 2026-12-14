@@ -5065,6 +5065,12 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
         Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } | Ty::OptRef { elem, .. } => Some(elem_ty(item, elem)),
         Ty::Ptr(row) => item.pointees.get(row as usize).copied(),
         Ty::Box(row) => item.pointees.get(row as usize).copied(),
+        // A source-level `&mut T` where `T` is a container (`String`, `Vec<T>`,
+        // `Option<T>`) or an array names its pointee by row in the same table
+        // `Ptr` and `Box` use. Without this arm `mem::swap`/`replace`/`take` on a
+        // `&mut String` read as "handed a reference that is not one" — the pointee
+        // is a real 24-byte struct, so the load/store is the same move.
+        Ty::RefTo { pointee, .. } => item.pointees.get(pointee as usize).copied(),
         _ => None,
     }
 }
