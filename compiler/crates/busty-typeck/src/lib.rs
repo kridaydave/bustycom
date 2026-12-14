@@ -4481,22 +4481,28 @@ impl<'a> Checker<'a> {
             // A reference to an open generic argument settles on the reference it
             // meets: `&p` against `&T`.
             (Ty::GenRef { var, mutable }, other) | (other, Ty::GenRef { var, mutable }) => {
+                // A mutable reference may fill an open *shared* one — rustc's
+                // reborrow, and how `fn show<T>(x: &T)` called with `show(&mut v)`
+                // learns `T = u32`. The other direction is never a fit: a `&T`
+                // promises nothing about the place being writable, so an open
+                // `&mut T` refuses it and rustc's E0308 is the answer.
+                let admits = |mutability: bool| mutability == mutable || !mutable;
                 let pointee = match other {
-                    Ty::Ref { def, mutable: mutability } if mutability == mutable => Ty::Adt(def),
-                    Ty::AppRef { app, mutable: mutability } if mutability == mutable => Ty::App(app),
+                    Ty::Ref { def, mutable: mutability } if admits(mutability) => Ty::Adt(def),
+                    Ty::AppRef { app, mutable: mutability } if admits(mutability) => Ty::App(app),
                     // A reference to a number is what `mem::swap(&mut x, &mut y)`
                     // hands a `&mut T`: the pointee is the number, not the
                     // reference, so `T` settles on it and the instantiation is
                     // `swap::<u64>`. A slice and a `str` have no pointee type of
                     // their own here, so a `&mut T` written for one stays open and
                     // the call is refused rather than instantiated wrongly.
-                    Ty::PrimRef { elem, mutable: mutability } if mutability == mutable => elem.ty(self.store),
+                    Ty::PrimRef { elem, mutable: mutability } if admits(mutability) => elem.ty(self.store),
                     Ty::Ptr(row) => *self.store.pointees.get(row as usize)?,
                     // `&s` for a `String` and `&v` for a `Vec<T>` are references
                     // whose pointee this build names — the `RefTo` row a written
                     // `&String` already has — so `fn need<T>(x: &T)` called with
                     // one binds `T` to the string or the vector, as rustc does.
-                    Ty::RefTo { pointee, mutable: mutability } if mutability == mutable => {
+                    Ty::RefTo { pointee, mutable: mutability } if admits(mutability) => {
                         *self.store.pointees.get(pointee as usize)?
                     }
                     // `&str` and `&mut str` are references to the unsized `str`, so
@@ -4504,17 +4510,17 @@ impl<'a> Checker<'a> {
                     // The mutability has to agree: `&mut str` does not satisfy a
                     // `&T`, which is rustc's E0308.
                     Ty::Str if !mutable => Ty::StrPointee,
-                    Ty::StrMut if mutable => Ty::StrPointee,
+                    Ty::StrMut if admits(true) => Ty::StrPointee,
                     // `&[T]` and `&dyn Trait` are the references to the unsized
                     // `[T]` and `dyn Trait`, which this build names by that same fat
                     // pair — binding `T` to it, and `&T` back through `referenced`,
                     // is the identity `fn need<T: ?Sized>(x: &T)` needs to take a
                     // slice or an object. A `&&str` and the like arrive as a
                     // `RefTo`, whose pointee is the value above.
-                    Ty::Slice { elem, mutable: mutability } if mutability == mutable => {
+                    Ty::Slice { elem, mutable: mutability } if admits(mutability) => {
                         Ty::Slice { elem, mutable: false }
                     }
-                    Ty::Dyn { def, mutable: mutability, owned: false, markers } if mutability == mutable => {
+                    Ty::Dyn { def, mutable: mutability, owned: false, markers } if admits(mutability) => {
                         Ty::Dyn { def, mutable: false, owned: false, markers }
                     }
                     _ => return None,
@@ -4994,13 +5000,13 @@ impl<'a> Checker<'a> {
                         return Ok(self.representative(ty));
                     }
                 }
-                // A `&mut str` where a `&str` is wanted: the same two words and
-                // only the mutability word changes, which is rustc's reborrow —
-                // `let q: &str = r` on a `&mut str` binding, and `fn show(x: &str)`
-                // called with one. The value keeps its own type here so `coerce`
-                // retypes it through the text view; unifying the two would make the
-                // reborrow a property of the check rather than of the position.
-                if matches!(self.representative(ty), Ty::StrMut) && matches!(self.representative(expected), Ty::Str) {
+                // A shared borrow of what the value holds where a mutable one was
+                // built — `let q: &str = r` on a `&mut str` binding, `fn show(x:
+                // &str)` called with one, and the same shape over every reference
+                // spelling. The value keeps its own type here so `coerce` retypes
+                // it; unifying the two would make the reborrow a property of the
+                // check rather than of the position.
+                if self.reborrows_shared(expected, ty) {
                     return Ok(self.representative(ty));
                 }
                 // A borrow of a container where the position wants the view it
@@ -5099,6 +5105,46 @@ impl<'a> Checker<'a> {
                     None => self.mismatch(span, expected, ty),
                 }
             }
+        }
+    }
+
+    /// Whether a value of `have` may stand where `want` is expected by lending
+    /// what it already points at as a *shared* borrow: rustc's reborrow, and the
+    /// one question every position in this build asks about it.
+    ///
+    /// A `&mut T` holds the same word a `&T` does and promises more, so handing it
+    /// to a position that asks for a shared borrow is a change of type and not a
+    /// conversion — `coerce` retypes the value and nothing is copied. The reverse
+    /// is never a coercion and never this predicate's answer: a `&T` cannot
+    /// promise what it does not have, and rustc's `E0308` is what the caller
+    /// reports.
+    ///
+    /// The spellings are the *recursion's*, not a site's: `&mut str` is `Ty::StrMut`
+    /// against `Ty::Str`, a `&mut [T]` is a `Ty::Slice` with `mutable` set, and a
+    /// plain `&T`, `&Vec<T>` or `&Name<T>` is a `Ty::PrimRef`, a `Ty::RefTo` or a
+    /// `Ty::AppRef`. All five answer here so that no position invents a sixth
+    /// spelling: the two that used to be handled one site at a time (`&mut [T]` in
+    /// `coerce`, `&mut str` in `expect`) are arms of this one.
+    ///
+    /// A pointee that is still open is the *inference* question and not this one —
+    /// `Ty::GenRef` in `unify` binds it (`fn show<T>(x: &T)` at `show(&mut v)`
+    /// learns `u32` there), in one direction only.
+    fn reborrows_shared(&mut self, want: Ty, have: Ty) -> bool {
+        match (self.representative(want), self.representative(have)) {
+            (Ty::Str, Ty::StrMut) => true,
+            (Ty::Slice { elem: want, mutable: false }, Ty::Slice { elem: got, mutable: true }) => want == got,
+            (Ty::PrimRef { elem: want, mutable: false }, Ty::PrimRef { elem: got, mutable: true }) => want == got,
+            (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: true }) => want == got,
+            (Ty::AppRef { app: want, mutable: false }, Ty::AppRef { app: got, mutable: true }) => {
+                self.settled(Ty::App(want)) == self.settled(Ty::App(got))
+            }
+            (Ty::RefTo { pointee: want, mutable: false }, Ty::RefTo { pointee: got, mutable: true }) => {
+                match (self.store.pointee_of(want), self.store.pointee_of(got)) {
+                    (Some(want), Some(got)) => self.settled(want) == self.settled(got),
+                    _ => false,
+                }
+            }
+            _ => false,
         }
     }
 
@@ -11021,10 +11067,13 @@ self.is_place(base)
                 return Ok(TExpr { ty: expected, ..found });
             }
         }
+        // A shared borrow where a mutable one was built: one word, one type change —
+        // the arm this used to be, and the four other spellings of the same
+        // question, all answered by `reborrows_shared`.
+        if self.reborrows_shared(expected, found.ty) {
+            return Ok(TExpr { ty: expected, ..found });
+        }
         match (self.representative(expected), self.representative(found.ty)) {
-            (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: true }) if want == got => {
-                Ok(TExpr { ty: Ty::Ref { def: got, mutable: false }, ..found })
-            }
             // A safe function pointer where an `unsafe fn(..)` one is expected:
             // one code pointer, and the block the pointer asks for belongs to the
             // caller.
@@ -11048,13 +11097,6 @@ self.is_place(base)
                     "mismatched types: a closure that captures its environment cannot be used as a function pointer",
                 );
                 Err(())
-            }
-            // `&mut [T]` where `&[T]` is wanted: the fat pointer is the same two
-            // words and mutability is the type's word, not the value's — a
-            // buffer handed to a reader (`slice_buffer_to_str(buf, …)` in
-            // `itoa`, whose `buf` arrives `&mut`).
-            (Ty::Slice { elem: want, mutable: false }, Ty::Slice { elem: got, mutable: true }) if want == got => {
-                Ok(TExpr { ty: expected, ..found })
             }
             // `&[T; N]` / `&mut [T; N]` and `&Vec<T>` where a slice is wanted: a
             // reference is one word and a slice is two, so this is a real
