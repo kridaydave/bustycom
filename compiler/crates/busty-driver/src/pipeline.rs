@@ -5633,14 +5633,10 @@ fn metadata_image(
     // declared in a module, so it has no module path to spell and the name a
     // program writes is the one in the prelude. Everything else the floor declares
     // keeps the path its own module gives it.
-    let shipped_trait_path = |trait_def: busty_store::DefId| -> Option<String> {
-        let name = store.get_str(store.defs[trait_def as usize].name)?;
-        let module = res.module_of(trait_def);
-        match res.module_name(module).as_str() {
-            "the crate root" => Some(name.to_owned()),
-            path => Some(format!("{path}::{name}")),
-        }
-    };
+    // The path a program writes for a trait the floor declares: `Resolution::item_path_of`
+    // keeps the shipped crate's own root name, which `module_name` drops — without it
+    // `core::ops::Add` came back as a bare `Add` a dependent cannot resolve.
+    let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
     let spelled_traits: Vec<(busty_store::DefId, busty_store::DefId, Ty, String, String)> = res
         .impls
         .iter()
@@ -5648,6 +5644,23 @@ fn metadata_image(
         // The floor's own impls — `Clone for i8`, `ToOwned for String` — are the
         // dependent's already, and their symbols are not this crate's.
         .filter(|header| !shipped_def(store, preludes, header.def))
+        // An impl that wrote trait arguments — `impl PartialEq<Mask> for Flag` — is
+        // not carried: the row would lose the argument, and the operand a comparison
+        // selects by would then be a different impl than the one rustc runs. A row
+        // is `impl Tr for T` and nothing else, which is the rule the reader's
+        // operand fallback is built on.
+        // An impl that wrote trait arguments other than its own self type —
+        // `impl PartialEq<Mask> for Flag` — is not carried: the row would lose the
+        // argument, and a comparison selects its impl *by* that operand, so the body
+        // called would be a different impl than the one rustc runs. `impl Add for Q`
+        // writes `Add<Q>` (the declared `Rhs` defaults to `Self`), which is the self
+        // type and carries no such ambiguity. Carrying the others is a
+        // trait-argument field on the record, priced in `docs/dependency-metadata.md`.
+        .filter(|header| match header.trait_args() {
+            [] => true,
+            [written] => *written == header.self_ty,
+            _ => false,
+        })
         .filter_map(|header| {
             let trait_def = header.trait_def?;
             let path = match shipped_def(store, preludes, trait_def) {
@@ -5677,12 +5690,7 @@ fn metadata_image(
             for ty in method.sig.params.iter().chain([&method.sig.ret]) {
                 for def in shipped_defs_in(*ty) {
                     if !shipped_paths.iter().any(|(id, _)| *id == def) {
-                        let Some(name) = store.get_str(store.defs[def as usize].name) else { continue };
-                        let module = res.module_of(def);
-                        let path = match res.module_name(module).as_str() {
-                            "the crate root" => name.to_owned(),
-                            path => format!("{path}::{name}"),
-                        };
+                        let Some(path) = res.item_path_of(store, def) else { continue };
                         shipped_paths.push((def, path));
                     }
                 }

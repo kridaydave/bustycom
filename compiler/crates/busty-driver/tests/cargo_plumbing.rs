@@ -1284,6 +1284,54 @@ fn a_derived_impl_of_a_shipped_trait_crosses() {
 /// proves the dependent's formatter and the dependency's compiled `fmt` agree on the
 /// layout of the pointer they share.
 #[test]
+/// An **operator** through a dependency's impl: `a == b` and `a + b` on two values of
+/// a type whose impl lives in the other crate. The comparison selects its impl by the
+/// right operand, and a carried row wrote only its own self type (`impl Add for Q` is
+/// `Add<Q>`), so the rule the row obeys is "both sides are the same type" — which is
+/// exactly rustc's rule for those impls.
+#[test]
+fn an_operator_of_a_dependency_crosses() {
+    let dir = scratch("operator");
+    compile_dependency(
+        &dir,
+        "#[derive(PartialEq)]\npub struct P { pub x: i64 }\n\
+         pub struct Q { pub y: i64 }\n\
+         impl std::ops::Add for Q {\n\
+             type Output = Q;\n\
+             fn add(self, other: Q) -> Q { Q { y: self.y + other.y } }\n\
+         }\n",
+    );
+    for (what, source, expected) in [
+        ("a derived `PartialEq`", "use dep::P;\nfn main() { let a = P { x: 1 }; let b = P { x: 1 }; println!(\"{}\", a == b); }\n", "true\n"),
+        ("a hand-written `impl Add`", "use dep::Q;\nfn main() { let a = Q { y: 2 }; let b = Q { y: 3 }; println!(\"{}\", (a + b).y); }\n", "5\n"),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_eq!(code, Some(0), "{what} crosses the image:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{what} runs the dependency's body");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The operator boundary, pinned: an impl that wrote a trait argument other than its
+/// own self type (`impl PartialEq<i64> for F`) is **not** carried, because a
+/// comparison selects its impl by that operand and a row that lost it would run a
+/// different body than rustc does. So the comparison refuses — a false refusal, and
+/// never a wrong answer.
+#[test]
+fn an_operator_impl_with_a_written_argument_is_not_carried() {
+    let dir = scratch("operator-argument");
+    compile_dependency(&dir, "pub struct F { pub a: i64 }\nimpl PartialEq<i64> for F { fn eq(&self, other: &i64) -> bool { self.a == *other } }\n");
+    let (code, stderr) = compile_dependent(&dir, "use dep::F;\nfn main() { let f = F { a: 7 }; println!(\"{}\", f == 7); }\n");
+    assert_ne!(code, Some(0), "an impl with a written argument is not carried:\n{stderr}");
+    assert!(
+        stderr.contains("can't compare") || stderr.contains("no `PartialEq` impl"),
+        "the comparison refuses rather than answering wrongly:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 fn a_derived_debug_of_a_dependency_crosses() {
     let dir = scratch("shipped-signature");
     compile_dependency(
