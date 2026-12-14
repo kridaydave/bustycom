@@ -1276,21 +1276,30 @@ fn a_derived_impl_of_a_shipped_trait_crosses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The gap beside it, pinned rather than assumed: `Debug`'s method takes a
-/// `&mut Formatter<'_>` and returns a `Result`, shipped shapes no `MetaTy` spells,
-/// so no record is carried and a `#[derive(Debug)]` in a dependency still refuses at
-/// the formatting site. This test fails the day a shipped-type spelling lands, which
-/// is the signal to promote it.
+/// A signature that names a **shipped** type crosses: `Debug`'s and `Display`'s
+/// `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` are the floor's types,
+/// not the dependency's, and the image spells them by the path a program writes
+/// (`core::fmt::Formatter`, `core::fmt::Result`). So a dependent formats a value
+/// whose impl lives in another crate — and the output is rustc's, which is what
+/// proves the dependent's formatter and the dependency's compiled `fmt` agree on the
+/// layout of the pointer they share.
 #[test]
-fn a_derived_debug_of_a_dependency_still_answers_e0277() {
-    let dir = scratch("shipped-debug");
-    compile_dependency(&dir, "#[derive(Debug)]\npub struct S { pub x: i64 }\n");
-    let (code, stderr) = compile_dependent(&dir, "use dep::S;\nfn main() { let s = S { x: 1 }; println!(\"{:?}\", s); }\n");
-    assert_ne!(code, Some(0), "a `fmt` parameter is not in the image yet:\n{stderr}");
-    assert!(
-        stderr.contains("doesn't implement `Debug`"),
-        "the refusal is at the formatting site, naming the trait:\n{stderr}"
+fn a_derived_debug_of_a_dependency_crosses() {
+    let dir = scratch("shipped-signature");
+    compile_dependency(
+        &dir,
+        "#[derive(Debug, Default)]\npub struct S { pub x: i64 }\n         pub struct T { pub n: i64 }\n         impl std::fmt::Display for T {\n             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n                 write!(f, \"T({})\", self.n)\n             }\n         }\n",
     );
+    for (what, source, expected) in [
+        ("a `#[derive(Debug)]` impl", "use dep::S;\nfn main() { let s = S { x: 1 }; println!(\"{:?}\", s); }\n", "S { x: 1 }\n"),
+        ("a hand-written `impl Display`", "use dep::T;\nfn main() { let t = T { n: 3 }; println!(\"{}\", t); }\n", "T(3)\n"),
+        ("a `#[derive(Default)]` impl", "use dep::S;\nfn main() { let s = S::default(); println!(\"{}\", s.x); }\n", "0\n"),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_eq!(code, Some(0), "{what} crosses the image:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{what} prints what rustc prints");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
