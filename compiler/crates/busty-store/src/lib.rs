@@ -884,6 +884,9 @@ pub struct Prelude {
     pub iter_once: DefId,
     /// `std::str::ParseIntError`: the `Err` arm of an integer `parse`.
     pub parse_error: DefId,
+    /// `core::str::FromStr`: the trait a non-integer `parse` reaches its answer
+    /// through. `None` for a surface that did not splice `std::str`.
+    pub from_str: Option<DefId>,
     /// `std::process::{Command, Output, ExitStatus}`.
     pub command: DefId,
     pub output: DefId,

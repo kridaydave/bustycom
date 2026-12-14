@@ -12139,6 +12139,24 @@ self.is_place(base)
         })
     }
 
+    /// `"…".parse::<T>()` where `T` is not an integer: the call is `T`'s own
+    /// `FromStr` impl, and its answer is the `Result<T, E>` that impl spells —
+    /// the trait declaration leaves the error as `Self::Err`, which is a shape
+    /// this build refuses in a signature, so the impl's own is the one read here.
+    ///
+    /// The impl is found by its trait rather than by a method lookup, because
+    /// `parse` is `str`'s own method and rustc selects the trait instead of
+    /// calling it by name: `FromStr` is not in the prelude and a program that
+    /// never imports it still parses. `None` when no impl exists, so the caller
+    /// keeps the integer diagnostic it already answered with.
+    fn from_str_impl(&self, target: Ty) -> Option<busty_resolve::Method> {
+        let trait_def = self.store.prelude.and_then(|prelude| prelude.from_str)?;
+        self.res
+            .candidates(target, "from_str")
+            .into_iter()
+            .find(|method| method.trait_def == Some(trait_def) && method.receiver.is_none())
+    }
+
     fn applicable_method(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool) -> Lookup {
         // A bound that stops *this* lookup, not one an earlier lookup met: the
         // candidates below may each be rejected for a different reason, and only
@@ -14529,6 +14547,31 @@ self.is_place(base)
                 }
                 if let ("parse", 0) = (name, args.len()) {
                     let Some(prelude) = self.store.prelude else { return Err(()) };
+                    // A type the program names that is not an integer parses through
+                    // its own `FromStr` impl: `"127.0.0.1".parse::<Ipv4Addr>()`, and
+                    // the same call with the type written on the place it goes to.
+                    // rustc reaches that impl by trait selection, which is why no
+                    // `use` of `FromStr` is needed there and none is needed here.
+                    // An integer target is the width path below, unchanged.
+                    let named = match (type_args.len(), expected) {
+                        (1, _) => self.ty_of(&type_args[0], span),
+                        (0, Some(written)) => Some(written),
+                        _ => None,
+                    };
+                    if let Some(written) = named {
+                        let target = self.representative(written);
+                        if !matches!(target, Ty::Int(_)) {
+                            if let Some(method) = self.from_str_impl(target) {
+                                let inst = self.instance_of(&method, target, span);
+                                let sig = self.shape_of_sig(&method.sig, &inst);
+                                let Some(param) = sig.params.first().copied() else { return Err(()) };
+                                let arg = self.coerce(span, param, receiver_expr)?;
+                                self.check_own_bounds(&method, &inst, span)?;
+                                let kind = TExprKind::Call { callee: method.def, inst, args: vec![arg] };
+                                return Ok(TExpr { ty: sig.ret, span, kind });
+                            }
+                        }
+                    }
                     // The width is what the expectation asks for: `…parse().ok()`
                     // returned as an `Option<u32>` is a `u32`. Nothing here names a
                     // width, and nothing but an integer can be one, so the variable
