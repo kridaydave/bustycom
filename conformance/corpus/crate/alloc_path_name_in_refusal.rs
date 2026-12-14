@@ -1,8 +1,6 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = ""
 // exit = 0
-// phrase = "`alloc::string` ships as a module and `FromUtf8Error` is not built in it yet"
 //
 // A name inside the `alloc` crate that this build does not declare is refused at the
 // import, and the sentence names the crate the way the program spelled it: `alloc`.
@@ -14,8 +12,11 @@
 // this sentence is the same on both sides of any change to the crate's other modules;
 // `FromUtf8Error` is the item inside it that is not built.
 //
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it, which is what a `refuse` case records.
+// Promoted 2026-12-14 (BUST-349): `alloc::string::FromUtf8Error` is a declaration in
+// the floor now — the failure `String::from_utf8` answers with — so the import above
+// resolves and this program runs, prints nothing and exits 0 under both compilers.
+// The sentence the case was written for is still the shape of the input: the crate
+// spells the item `alloc::string::…` and this build answers it.
 // ---
 extern crate alloc;
 

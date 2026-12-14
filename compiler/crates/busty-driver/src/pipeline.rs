@@ -1373,6 +1373,8 @@ pub mod core {
     /// `ParseError` below. A parser in a crate answers it with its own error type,
     /// which is how `semver`'s `Version` implements it.
     pub mod str {
+        use crate::std::result::Result;
+
         pub struct ParseError {
             pub code: i64,
         }
@@ -2908,6 +2910,8 @@ pub mod __busty_alloc_crate {
     pub mod vec {}
 
     pub mod string {
+        use crate::std::result::Result;
+
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
         /// a `&self` receiver on a type parameter is refused at resolve in
@@ -2915,6 +2919,51 @@ pub mod __busty_alloc_crate {
         /// remaining gap (heck's wrappers convert through it).
         pub trait ToString {
             fn to_string(&self) -> String;
+        }
+
+        /// `alloc::string::FromUtf8Error`: the buffer that was not text, and
+        /// where its text ran out. rustc moves the buffer out of the failed
+        /// `String` and hands it back here, which is how a caller retries with a
+        /// lossy read.
+        pub struct FromUtf8Error {
+            bytes: Vec<u8>,
+            error: crate::std::str::Utf8Error,
+        }
+
+        impl FromUtf8Error {
+            /// The bytes the conversion was given, back in the caller's hands.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.bytes
+            }
+
+            /// The same bytes, borrowed.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+
+            /// Where inside them the text stopped being UTF-8.
+            pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
+                self.error
+            }
+        }
+
+        /// `String::from_utf8`: the buffer's text, checked. rustc moves the
+        /// allocation into the answer and this build copies its bytes into a
+        /// `String` of its own — the same value and the same failure for every
+        /// program that does not read the allocation by address.
+        pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+            match crate::std::str::from_utf8(&bytes) {
+                Result::Ok(text) => Result::Ok(String::from(text)),
+                Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
+            }
+        }
+
+        /// `String::from_utf8_unchecked`: the caller has vouched that the bytes
+        /// are text. rustc reuses the allocation; this build copies the bytes,
+        /// for the reason `from_utf8` above does.
+        pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
+            let text = crate::std::str::from_utf8_unchecked(&bytes);
+            String::from(text)
         }
     }
 
