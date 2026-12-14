@@ -155,6 +155,12 @@ pub struct Builtins {
     pub char_is_lower: Option<DefId>,
     pub char_is_upper: Option<DefId>,
     pub char_is_alphanumeric: Option<DefId>,
+    /// `core::str::{is_char_boundary, char_len_utf8}`: the floor's byte-boundary
+    /// functions, called by the checker for `text.is_char_boundary(i)` and
+    /// `c.len_utf8()` — no inherent `impl str` can declare them here, the same
+    /// reason `chars()` goes through `Chars::from_text`.
+    pub str_is_char_boundary: Option<DefId>,
+    pub char_len_utf8: Option<DefId>,
     /// `core::slice::Iter` and `alloc::vec::IntoIter`: the two sequence walks a
     /// program can name, hold in a field and step. The checker builds each where
     /// a sequence's own `.iter()` / `.into_iter()` names it (`typeck`'s
