@@ -3544,6 +3544,18 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub struct ParseIntError {
             kind: u8,
         }
+
+        impl ParseIntError {
+            /// The error a radix parse answers: the same kind byte an integer
+            /// `parse` writes, because the field is this module's and the twelve
+            /// `core::num` radix parsers are not. rustc builds these inside
+            /// `core::num::from_str_radix`, whose signature this build cannot
+            /// spell — a `Result<T, ParseIntError>` over a type parameter — so the
+            /// constructor is here and those bodies call it.
+            pub fn radix_error() -> ParseIntError {
+                ParseIntError { kind: 1 }
+            }
+        }
     }
 
 "#),
@@ -4172,6 +4184,211 @@ pub mod time {
     }
 "#),
 
+    // core num ops
+    ("core_num_ops", r#"    /// `core::num`'s wrapper arithmetic: `Wrapping` and `Saturating` per width.
+    ///
+    /// Its own fragment because of what an impl set costs rather than what it
+    /// says: `Wrapping` and `Saturating` take `Add`, `Sub`, `Mul`, `Div`, `Rem` and
+    /// a signed `Neg`, and each of those is a width's own — 84 `impl` blocks and
+    /// ~90 method rows. Spliced into the always-on floor they were paid for by
+    /// every program, `fn main() {}` included, which is a cost no program that
+    /// never writes `Wrapping` should carry. The `pub use` below is what the
+    /// demand rule reads for the wrappers and `SERVES` is what it reads for
+    /// `from_str_radix`, whose bodies live here too: a crate that names `Wrapping`,
+    /// `Saturating` or `from_str_radix` keeps this fragment, and no other does.
+    ///
+    /// The operators are the integer's own method of that meaning — `wrapping_add`
+    /// for `Wrapping`, `saturating_add` for `Saturating` — so neither wrapper can
+    /// answer with the other's arithmetic: `Saturating(250u8) + Saturating(10u8)`
+    /// is 255 and `Wrapping(250u8) + Wrapping(10u8)` is 4. They are written per
+    /// width rather than once over `T: Add` because those methods are on the
+    /// widths and a bound cannot name them.
+    mod core_num_ops {
+        pub use crate::core::num::{Saturating, Wrapping};
+        use crate::std::str::ParseIntError;
+        /// `Wrapping<T>`'s unsigned operators: the integer's `wrapping_*` method of
+        /// the same name. There is no `Deref` — rustc 1.99 has none either, and
+        /// `*w` on a `Wrapping` is E0614 there, so adding one would accept a
+        /// program the reference refuses.
+
+        macro_rules! wrapping_unsigned {
+            ($int:ty) => {
+                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+            };
+        }
+
+        /// The signed half: the same five operators, whose `wrapping_div` and
+        /// `wrapping_rem` answer `MIN / -1` and `MIN % -1` with `MIN` and `0`
+        /// instead of trapping, plus `Neg`.
+        macro_rules! wrapping_signed {
+            ($int:ty) => {
+                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+                impl core::ops::Neg for Wrapping<$int> { type Output = Wrapping<$int>; fn neg(self) -> Wrapping<$int> { Wrapping(self.0.wrapping_neg()) } }
+            };
+        }
+
+        /// `Saturating<T>`'s unsigned operators: the integer's `saturating_*`
+        /// method of the same name, which answers `MAX` where a wrapping add would
+        /// answer `4`.
+        macro_rules! saturating_unsigned {
+            ($int:ty) => {
+                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+            };
+        }
+
+        /// The signed half, plus `Neg`. Negation is `saturating_mul(-1)`: this
+        /// build's integer surface has no `saturating_neg`, and the two agree on
+        /// every value of a two's-complement width, the one that matters being
+        /// `MIN` — negated `MIN` is `MAX`, not `MIN`.
+        macro_rules! saturating_signed {
+            ($int:ty) => {
+                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+                impl core::ops::Neg for Saturating<$int> { type Output = Saturating<$int>; fn neg(self) -> Saturating<$int> { Saturating(self.0.saturating_mul(-1)) } }
+            };
+        }
+
+        wrapping_unsigned!(u8);
+        wrapping_unsigned!(u16);
+        wrapping_unsigned!(u32);
+        wrapping_unsigned!(u64);
+        wrapping_unsigned!(u128);
+        wrapping_unsigned!(usize);
+        wrapping_signed!(i8);
+        wrapping_signed!(i16);
+        wrapping_signed!(i32);
+        wrapping_signed!(i64);
+        wrapping_signed!(i128);
+        wrapping_signed!(isize);
+        saturating_unsigned!(u8);
+        saturating_unsigned!(u16);
+        saturating_unsigned!(u32);
+        saturating_unsigned!(u64);
+        saturating_unsigned!(u128);
+        saturating_unsigned!(usize);
+        saturating_signed!(i8);
+        saturating_signed!(i16);
+        saturating_signed!(i32);
+        saturating_signed!(i64);
+        saturating_signed!(i128);
+        saturating_signed!(isize);
+
+        /// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
+        /// byte that is not a digit of `radix`, an empty digit string, or a value
+        /// past `limit`.
+        ///
+        /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
+        /// below the radix, the accumulator is a `u128` because the widest value a
+        /// parse can read is one, and the width's own limits are the caller's
+        /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
+        /// error, which is what a caller that wrote one meant.
+        fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
+            if radix < 2 || radix > 36 {
+                return None;
+            }
+            let mut acc: u128 = 0;
+            let mut i: usize = from;
+            while i < bytes.len() {
+                let b = bytes[i];
+                let d: u32 = if b >= 48 && b <= 57 {
+                    (b - 48) as u32
+                } else if b >= 65 && b <= 90 {
+                    (b - 65) as u32 + 10
+                } else if b >= 97 && b <= 122 {
+                    (b - 97) as u32 + 10
+                } else {
+                    return None;
+                };
+                if d >= radix {
+                    return None;
+                }
+                let Some(scaled) = acc.checked_mul(radix as u128) else {
+                    return None;
+                };
+                let Some(summed) = scaled.checked_add(d as u128) else {
+                    return None;
+                };
+                if summed > limit {
+                    return None;
+                }
+                acc = summed;
+                i += 1;
+            }
+            if i == from {
+                return None;
+            }
+            Some(acc)
+        }
+
+        /// The twelve `from_str_radix` bodies: one per width, because the limit a
+        /// magnitude is judged against is the width's own, and a negative value's
+        /// magnitude limit is one larger than a positive one's. `$signed` is
+        /// whether the width carries a sign — a `-` read by an unsigned width is
+        /// the error rustc answers.
+        macro_rules! radix_parsers {
+            ($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
+                $(
+                    pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
+                        let bytes = text.as_bytes();
+                        let mut from: usize = 0;
+                        let mut negative = false;
+                        if bytes.len() > 0 {
+                            if bytes[0] == 45 {
+                                negative = true;
+                                from = 1;
+                            } else if bytes[0] == 43 {
+                                from = 1;
+                            }
+                        }
+                        if negative && !$signed {
+                            return Err(ParseIntError::radix_error());
+                        }
+                        let limit: u128 = if negative { $max_neg } else { $max_pos };
+                        let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
+                            return Err(ParseIntError::radix_error());
+                        };
+                        if negative {
+                            Ok((mag as $int).wrapping_neg())
+                        } else {
+                            Ok(mag as $int)
+                        }
+                    }
+                )*
+            };
+        }
+
+        radix_parsers! {
+            radix_u8(u8, false, 255u128, 255u128),
+            radix_u16(u16, false, 65535u128, 65535u128),
+            radix_u32(u32, false, 4294967295u128, 4294967295u128),
+            radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
+            radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_i8(i8, true, 127u128, 128u128),
+            radix_i16(i16, true, 32767u128, 32768u128),
+            radix_i32(i32, true, 2147483647u128, 2147483648u128),
+            radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
+            radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
+            radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
+        }
+    }
+
+"#),
     ("net", r#"
     /// `std::net`: the address types, their parsers and their printing.
     ///
@@ -5327,9 +5544,9 @@ const STD_PTR: &str = r#"    pub use crate::core::ptr;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 20] = [
+pub const DEMANDED: [&str; 21] = [
     "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace",
-    "text", "net", "mem", "cmp", "ops", "alloc",
+    "text", "net", "mem", "cmp", "ops", "core_num_ops", "alloc",
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -5461,6 +5678,21 @@ fn re_exported_names(line: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Names a fragment serves that it does not declare: a *method* a crate's call is
+/// rewritten into, which no `pub use` can spell.
+///
+/// The demand rule reads items, and `from_str_radix` is an associated function of
+/// the integer widths — the checker rewrites `<int>::from_str_radix(digits, radix)`
+/// into the width's body, so the crate's text names a method and the fragment that
+/// holds the bodies declares none. `core_num_ops` serves the wrapper operators
+/// through the `pub use` it carries and the radix bodies through this row.
+const SERVES: &[(&str, &[&str])] = &[("core_num_ops", &["from_str_radix"])];
+
+/// The extra names one fragment serves, or nothing when it declares all it offers.
+fn serves_of(name: &str) -> &'static [&'static str] {
+    SERVES.iter().find(|(fragment, _)| *fragment == name).map(|(_, names)| *names).unwrap_or(&[])
+}
+
 /// The demandable modules this crate's own text names.
 ///
 /// A module is kept when the crate writes one of the names it declares — `Path`
@@ -5487,7 +5719,8 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
             !name.is_empty()
                 && *name != "text"
                 && *name != "alloc"
-                && declared_names(body).iter().any(|declared| words.contains(declared))
+                && (declared_names(body).iter().any(|declared| words.contains(declared))
+                    || serves_of(name).iter().any(|served| words.contains(served)))
         })
         .map(|(name, _)| *name)
         .collect();
@@ -5612,6 +5845,16 @@ fn declared_modules(body: &'static str) -> Vec<&'static str> {
         // A fragment that is a path re-export rather than a declaration: the module
         // it names is the last segment of the path.
         if let Some(rest) = trimmed.strip_prefix("pub use crate::core::") {
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if len > 0 {
+                found.push((0, &rest[..len]));
+            }
+            continue;
+        }
+        // A fragment of `impl` blocks declares a module a crate cannot path to, so
+        // nothing above can see it: `mod core_num_ops` is the shape that carries an
+        // impl set without adding a public name. It is a root module, at no indent.
+        if let Some(rest) = line.strip_prefix("mod ") {
             let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
             if len > 0 {
                 found.push((0, &rest[..len]));
@@ -6131,7 +6374,7 @@ pub const TEXT_NAMES: &[&str] = &[
 /// The fragments whose own text names `std::str`, and which therefore cannot be spliced
 /// without it. `path` reads `crate::std::str::from_utf8` to answer a component's text
 /// without copying it; a test holds this list to the fragments' text.
-pub const TEXT_DEPENDENTS: &[&str] = &["path"];
+pub const TEXT_DEPENDENTS: &[&str] = &["path", "core_num_ops"];
 
 pub fn names_proc_macro<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
@@ -6937,6 +7180,27 @@ pub fn classify(
         .and_then(|core| module(core, "num"))
         .map(|num_mod| item(Some(num_mod), "FpCategory", true))
         .unwrap_or(0);
+    // `core::num`'s twelve radix parsers, in `IntTy::radix_slot`'s order. The
+    // checker rewrites `<int>::from_str_radix(digits, radix)` into a call of the
+    // one the receiver's width names, so each is looked up by name once here
+    // rather than by path at every call site.
+    let from_str_radix = {
+        let names = [
+            "radix_u8", "radix_u16", "radix_u32", "radix_u64", "radix_u128", "radix_usize",
+            "radix_i8", "radix_i16", "radix_i32", "radix_i64", "radix_i128", "radix_isize",
+        ];
+        let mut slots = [0u32; 12];
+        // The bodies live in the `core_num_ops` fragment, so they are looked up
+        // where that fragment declares its module — a crate that never names
+        // `Wrapping`, `Saturating` or `from_str_radix` has no such module and every
+        // slot stays zero, which the checker refuses by name.
+        if let Some(ops_mod) = module(0, "std").and_then(|std| module(std, "core_num_ops")) {
+            for (slot, name) in names.iter().enumerate() {
+                slots[slot] = item(Some(ops_mod), name, false);
+            }
+        }
+        slots
+    };
     // `core::cell`'s two operations are the backend's: a load and a store through a
     // shared reference. The other two names in that module are declared and left
     // unbound on purpose, so calling one refuses by name.
@@ -7198,6 +7462,7 @@ pub fn classify(
         err: err_variant as u32,
         some: some_variant as u32,
         fp_category,
+        from_str_radix,
     });
     store.intrinsics = intrinsics;
     store.not_built = not_built;
@@ -7250,6 +7515,36 @@ mod tests {
         assert!(with.contains("pub struct Rc<T>"), "`rc` is in the demand list but its text did not splice");
         assert!(with.contains("pub struct Weak<T>"), "`rc` spliced without `Weak`");
         assert!(with.len() > without.len());
+    }
+
+    /// A fragment of `impl` blocks has no `pub struct` to declare, so the demand
+    /// rule learns what it serves from its `pub use` line: `core_num_ops` carries
+    /// `Wrapping` and `Saturating` and nothing else, and a crate that names neither
+    /// must not pay its 84 rows.
+    #[test]
+    fn a_fragment_of_impls_is_demanded_by_the_names_its_pub_use_serves() {
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { println!(\"hi\"); }", &mut words);
+        let quiet = demanded_by(&words, "");
+        assert!(!quiet.contains(&"core_num_ops"), "the impl fragment was kept for a crate that names nothing");
+
+        let mut words = std::collections::HashSet::new();
+        collect_words("use std::num::Wrapping;\nfn main() { let _ = Wrapping(1u8); }", &mut words);
+        assert!(demanded_by(&words, "").contains(&"core_num_ops"), "`Wrapping` did not demand its impls");
+
+        // The other half of the pair, through the path a crate writes it by.
+        let mut words = std::collections::HashSet::new();
+        collect_words("use core::num::Saturating;\n", &mut words);
+        assert!(demanded_by(&words, "").contains(&"core_num_ops"), "`Saturating` did not demand its impls");
+
+        // And the fragment really is the one that carries them.
+        let with = source(&["core_num_ops"]);
+        assert!(with.contains("impl core::ops::Add for Wrapping<$int>"), "the operators are not in the fragment");
+        assert!(with.contains("wrapping_unsigned!(u8);"), "the unsigned widths are not instantiated");
+        assert!(with.contains("saturating_signed!(isize);"), "the signed widths are not instantiated");
+        assert!(with.contains("pub use crate::core::num::{Saturating, Wrapping};"), "the fragment does not declare what it serves");
+        let without = source(&[]);
+        assert!(!without.contains("impl core::ops::Add for Wrapping<$int>"), "the operators spliced for a crate that names nothing");
     }
 
     /// The two halves of the `std::rc` decision — the `"rc"` fragment and the

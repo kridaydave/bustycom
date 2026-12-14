@@ -929,6 +929,11 @@ pub struct Prelude {
     /// checker needs the type because the method's answer is this one enum, and
     /// the backend needs the variant order the declaration gave it.
     pub fp_category: DefId,
+    /// The twelve `core::num` radix parsers, one per width, indexed by
+    /// [`IntTy::radix_slot`]: the body `u8::from_str_radix(…)` is rewritten into.
+    /// A width's zero is a body the prelude did not register, which the checker
+    /// refuses by name rather than calling address `0`.
+    pub from_str_radix: [DefId; 12],
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -1043,6 +1048,26 @@ impl IntTy {
 
     pub fn signed(self) -> bool {
         matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Isize)
+    }
+
+    /// This width's index in [`Prelude::from_str_radix`]. The order is the
+    /// declaration's, unsigned first, so the driver's registration and the
+    /// checker's lookup cannot drift apart.
+    pub fn radix_slot(self) -> usize {
+        match self {
+            IntTy::U8 => 0,
+            IntTy::U16 => 1,
+            IntTy::U32 => 2,
+            IntTy::U64 => 3,
+            IntTy::U128 => 4,
+            IntTy::Usize => 5,
+            IntTy::I8 => 6,
+            IntTy::I16 => 7,
+            IntTy::I32 => 8,
+            IntTy::I64 => 9,
+            IntTy::I128 => 10,
+            IntTy::Isize => 11,
+        }
     }
 
     /// The unsigned type of the same width: `i32`'s is `u32`, `isize`'s is
@@ -2895,5 +2920,20 @@ mod tests {
         assert_eq!(Intrinsic::CharEncodeUtf8.code(), 132);
         assert_eq!(Intrinsic::ThreadStart.code(), 128);
         assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
+        // `from_code` is where a moved id goes wrong *quietly*: a call decodes to the
+        // wrong variant and the backend lowers the wrong instruction, which is what
+        // happened when a new pair of variants was inserted above `SetClear` and the
+        // `code == <variant> as u8` arms landed on `CellGet` and `CellSet`'s positions
+        // — a `Cell::get` became a `read(2)`. So the positions that must *not* decode
+        // are pinned as well as the ones that must, and the last variant below the
+        // append point is pinned by id.
+        assert_eq!(Intrinsic::SetClear.code(), 126);
+        assert_eq!(Intrinsic::from_code(101), None, "101 is `CellGet`'s position; an arm here steals an id that is lowered from its method");
+        assert_eq!(Intrinsic::from_code(102), None, "102 is `CellSet`'s position, for the same reason");
+        for code in 0u8..=255 {
+            if let Some(decoded) = Intrinsic::from_code(code) {
+                assert_eq!(decoded.code(), code, "`from_code({code})` answers a variant whose own id is {}", decoded.code());
+            }
+        }
     }
 }
