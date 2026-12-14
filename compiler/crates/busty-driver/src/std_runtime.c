@@ -1299,6 +1299,30 @@ const char *busty_str_ascii_case(
     return out;
 }
 
+/* `str::find`: the byte index of the first occurrence of `pat` in `text`, or -1.
+ * An empty pattern is found at zero, which is rustc's rule; the scan is the same
+ * left-to-right non-overlapping compare `replace` counts with, stopped at the
+ * first hit. A pattern longer than the text never matches. */
+long busty_str_find(
+    const char *text,
+    size_t text_len,
+    const char *pat,
+    size_t pat_len
+) {
+    if (pat_len == 0) {
+        return 0;
+    }
+    if (pat_len > text_len) {
+        return -1;
+    }
+    for (size_t at = 0; at + pat_len <= text_len; at++) {
+        if (memcmp(text + at, pat, pat_len) == 0) {
+            return (long)at;
+        }
+    }
+    return -1;
+}
+
 /* `str::repeat`: `count` copies of the text in one fresh buffer. The emitter has
  * already refused a byte count past `isize::MAX` with rustc's `capacity overflow`
  * panic, so `text_len * count` is representable here; an empty text or a zero

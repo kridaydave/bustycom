@@ -628,6 +628,10 @@ pub enum TExprKind {
     /// `s.repeat(n)`: `n` copies of the text in one `String`. A byte count this
     /// build cannot represent is rustc's `capacity overflow` panic.
     StrRepeat { value: Box<TExpr>, count: Box<TExpr> },
+    /// `s.find(p)`: the byte index of the first occurrence of the pattern, or
+    /// none. `s` is the text and `p` the pattern as the `&str` the byte kernels
+    /// compare (`pattern_arg` has already turned a one-byte `char` into one).
+    StrFind { base: Box<TExpr>, pat: Box<TExpr> },
     /// A float's own method (`to_bits`, `abs`): bits out, or the magnitude.
     FloatMethod { op: FloatMethod, value: Box<TExpr> },
     /// `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits name.
@@ -1980,6 +1984,10 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => shift_expr(inner),
         TExprKind::StrAsciiCase { value: inner, .. } => shift_expr(inner),
+        TExprKind::StrFind { base, pat } => {
+            shift_expr(base);
+            shift_expr(pat);
+        }
         TExprKind::StrRepeat { value: inner, count } => {
             shift_expr(inner);
             shift_expr(count);
@@ -13681,6 +13689,17 @@ self.is_place(base)
                         kind: TExprKind::StrRepeat { value: Box::new(receiver_expr), count: Box::new(count) },
                     });
                 }
+                // `find` answers a byte index, not a view: rustc's
+                // `Option<usize>` is the offset of the first occurrence, and an
+                // empty pattern is found at zero.
+                if let ("find", 1) = (name, args.len()) {
+                    let pat = self.pattern_arg(&args[0], span)?;
+                    return Ok(TExpr {
+                        ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
+                        span,
+                        kind: TExprKind::StrFind { base: Box::new(receiver_expr), pat: Box::new(pat) },
+                    });
+                }
                 // `to_str` on a `&str`: this build spells a borrowed OS name as a
                 // `&str` — `Path::file_name`, `extension` and `file_stem`, where
                 // rustc answers `&OsStr` — so the `name.to_str()` a build script
@@ -13911,6 +13930,26 @@ self.is_place(base)
                             ty: Ty::String,
                             span,
                             kind: TExprKind::StrRepeat { value: Box::new(view), count: Box::new(count) },
+                        });
+                    }
+                    ("find", 1) => {
+                        let view = match view_of(&receiver_expr) {
+                            Some(place) => TExpr {
+                                ty: Ty::Str,
+                                span: receiver_expr.span,
+                                kind: TExprKind::StringView { base: place, bytes: false },
+                            },
+                            None => TExpr {
+                                ty: Ty::Str,
+                                span: receiver_expr.span,
+                                kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
+                            },
+                        };
+                        let pat = self.pattern_arg(&args[0], span)?;
+                        return Ok(TExpr {
+                            ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
+                            span,
+                            kind: TExprKind::StrFind { base: Box::new(view), pat: Box::new(pat) },
                         });
                     }
                     ("push_str", 1) | ("push", 1) => {
@@ -29090,6 +29129,10 @@ impl Finalize<'_> {
             }
             TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => self.expr(inner, false),
             TExprKind::StrAsciiCase { value, .. } => self.expr(value, false),
+            TExprKind::StrFind { base, pat } => {
+                self.expr(base, false);
+                self.expr(pat, false);
+            }
             TExprKind::StrRepeat { value, count } => {
                 self.expr(value, false);
                 self.expr(count, false);

@@ -475,6 +475,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
                     Rvalue::StrAsciiCase { base, .. } => vec![base],
                     Rvalue::StrRepeat { base, count } => vec![base, count],
+                    Rvalue::StrFind { base, pat } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -1358,6 +1359,7 @@ impl LlvmBackend {
         let mut uses_str_replace = false;
         let mut uses_str_ascii_case = false;
         let mut uses_str_repeat = false;
+        let mut uses_str_find = false;
         let mut uses_str_join = false;
         let mut uses_vec_eq = false;
         let mut uses_elem_eq = false;
@@ -1548,6 +1550,9 @@ impl LlvmBackend {
                     if !needed_libc.contains(&"llvm.memcpy") {
                         needed_libc.push("llvm.memcpy");
                     }
+                }
+                if matches!(rvalue, Rvalue::StrFind { .. }) {
+                    uses_str_find = true;
                 }
                 match rvalue {
                     Rvalue::PtrCopy { overlapping: true, .. } if !needed_libc.contains(&"llvm.memmove") => {
@@ -1945,6 +1950,9 @@ impl LlvmBackend {
         }
         if uses_str_repeat {
             declares.push_str("declare ptr @busty_str_repeat(ptr noundef, i64 noundef, i64 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_find {
+            declares.push_str("declare i64 @busty_str_find(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
         }
         if used_str_trim {
             declares.push_str("declare ptr @busty_str_trim(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
@@ -2830,6 +2838,9 @@ impl LlvmBackend {
                     }
                     Rvalue::StrRepeat { base, count } => {
                         emit_str_repeat(item, *dest, base, count, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrFind { base, pat } => {
+                        emit_str_find(item, *dest, base, pat, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrJoin { base, sep, stride } => {
                         emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
@@ -4596,6 +4607,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         Rvalue::StrRepeat { base, count } => {
             note(base, site, uses);
             note(count, site, uses);
+        }
+        Rvalue::StrFind { base, pat } => {
+            note(base, site, uses);
+            note(pat, site, uses);
         }
         Rvalue::StrTest { base, pat, .. } => {
             note(base, site, uses);
@@ -8136,6 +8151,45 @@ fn emit_str_ascii_case(
         "  %{buffer} = call ptr @busty_str_ascii_case(ptr noundef {text_data}, i64 {text_len}, i32 {fold}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
     ));
     store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
+    Ok(())
+}
+
+/// `s.find(p)`: the byte index of the first occurrence of the pattern, or `None`.
+/// The runtime answers `-1` for a miss, and the payload is zeroed on that arm so a
+/// `None` this builds has the same words as one `None` already has: nothing here
+/// reads a payload the tag says is absent, and `Option`'s own equality is not the
+/// place to find out that they differed.
+fn emit_str_find(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    pat: &Operand,
+    dest_ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("`find` on a `{}`", text_ty.name()));
+    }
+    let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
+    if !matches!(pat_ty, Ty::Str) {
+        return Err(format!("`find` pattern `{}`", pat_ty.name()));
+    }
+    let index = temps.next();
+    ir.push_str(&format!(
+        "  %{index} = call i64 @busty_str_find(ptr noundef {text_data}, i64 {text_len}, ptr noundef {pat_data}, i64 {pat_len})\n"
+    ));
+    let found = temps.next();
+    ir.push_str(&format!("  %{found} = icmp sge i64 %{index}, 0\n"));
+    let payload = temps.next();
+    ir.push_str(&format!("  %{payload} = select i1 %{found}, i64 %{index}, i64 0\n"));
+    let option = item.llvm(dest_ty);
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 %{found}, 0\n"));
+    let filled = temps.next();
+    ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, i64 %{payload}, 1\n"));
+    ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
     Ok(())
 }
 
