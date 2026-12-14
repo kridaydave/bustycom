@@ -7895,7 +7895,16 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             // an argument list on an earlier segment (`a::<T>::b()`) is not a
             // shape this build reads.
             let mut type_args = Vec::new();
-            let callee = match call.func.as_ref() {
+            // `(f)(args)` is the same call as `f(args)`: parentheses around a
+            // callee are the call's own syntax, so they are read through before
+            // the shape decides whether this is a call by name or a call through
+            // a value.
+            let func = match call.func.as_ref() {
+                syn::Expr::Paren(paren) => &*paren.expr,
+                syn::Expr::Group(group) => &*group.expr,
+                other => other,
+            };
+            let callee = match func {
                 // A call's callee is any path this layer can resolve: `f`,
                 // `Point::new`, `shapes::area`, `crate::shapes::area`.
                 syn::Expr::Path(path) if path.qself.is_none() && !path.path.segments.is_empty() => {
@@ -7986,16 +7995,24 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     }
                     path_segments(&path.path)
                 }
+                // `(self.call)(args)`: the callee is a value, read as an expression
+                // and called at the signature it has. `expr_tree` strips the
+                // parentheses the call's own syntax allows around it.
                 other => {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!("a call of `{}`", quote::quote!(#other))),
-                    };
+                    let callee = expr_tree(other, lines, file);
+                    let args = call
+                        .args
+                        .iter()
+                        .filter(|arg| cfg_keeps(lines, &expr_attrs(arg)))
+                        .map(|arg| expr_tree(arg, lines, file))
+                        .collect();
+                    return ExprTree { span, kind: ExprKind::CallValue(Box::new(CallValueExpr { callee: Box::new(callee), args })) };
                 }
+
             };
             ExprKind::Call(Box::new(CallExpr {
                 callee,
-                callee_span: lines.span_of(call.func.span(), file),
+                callee_span: lines.span_of(func.span(), file),
                 type_args,
                 args: call
                     .args
@@ -14310,25 +14327,28 @@ fn arena_expr<S: SpanSource>(
             // `f::<T>()`: the turbofish is written on the callee's last segment in
             // this syn version, and a call whose instantiation is named is outside
             // the subset, which carries no type arguments.
-            let (callee, callee_span) = match &*call.func {
+            //
+            // Parentheses around the callee are the call's own syntax: `(f)(args)`
+            // is `f(args)`, and they are read through before the shape decides
+            // between a call by name and a call through a value.
+            let func = match &*call.func {
+                syn::Expr::Paren(paren) => &*paren.expr,
+                syn::Expr::Group(group) => &*group.expr,
+                other => other,
+            };
+            let (callee, callee_span) = match func {
                 syn::Expr::Path(path) if path.qself.is_none() => {
                     if path.path.segments.iter().any(|segment| {
                         !matches!(segment.arguments, syn::PathArguments::None)
                     }) {
                         return Err(refuse("a call with an explicit type argument"));
                     }
-                    (path_segments(&path.path), lines.span_of(call.func.span(), file))
+                    (path_segments(&path.path), lines.span_of(func.span(), file))
                 }
                 // `(self.call)(args)`, `ops[i](args)`: the callee is a value, read
-                // as an expression and called at the signature it has. Its own
-                // parentheses are part of the call's syntax and are dropped.
+                // as an expression and called at the signature it has.
                 other => {
-                    let inner = match other {
-                        syn::Expr::Paren(paren) => &*paren.expr,
-                        syn::Expr::Group(group) => &*group.expr,
-                        other => other,
-                    };
-                    let callee = arena_expr(builder, inner, lines, file)?;
+                    let callee = arena_expr(builder, other, lines, file)?;
                     let mut args = Vec::with_capacity(call.args.len());
                     for arg in &call.args {
                         args.push(arena_expr(builder, arg, lines, file)?);
