@@ -2119,15 +2119,6 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         }
     }
 
-    /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
-    /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
-    /// paths. This build declares the trait once in the `alloc` crate's `borrow`
-    /// module; this is the `core` spelling of that one trait, added because
-    /// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
-    pub mod borrow {
-        pub use crate::__busty_alloc_crate::borrow::Borrow;
-    }
-
     /// `core::ptr`: the non-null pointer wrapper.
     ///
     /// A `NonNull<T>` is one address, which this build stores as `*mut u8` and
@@ -3128,16 +3119,30 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
 /// it always was, in the place `core::sync` has always been declared: the block is
 /// spliced back between these two texts when a crate names an atomic, and left out
 /// of the floor when it does not.
-const CORE_PRELUDE_AFTER_SYNC: &str = r#"
-    /// `core::alloc::Layout`: a size and an alignment, declared beside the
+const CORE_ALLOC_REEXPORTS: &str = r#"    /// `core::alloc::Layout`: a size and an alignment, declared beside the
     /// allocator that allocates with it so one item serves `core::alloc`,
     /// `alloc::alloc` and `std::alloc`.
     pub mod alloc {
         pub use crate::__busty_alloc_crate::alloc::Layout;
     }
+    /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
+    /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
+    /// paths. This build declares the trait once in the `alloc` crate's `borrow`
+    /// module; this is the `core` spelling of that one trait, added because
+    /// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
+    pub mod borrow {
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
+    }
+
+"#;
+/// The `core` module's closing brace: the alloc crate's module is a root of the crate.
+const CORE_PRELUDE_AFTER_SYNC: &str = r#"
 }
 
-/// The `alloc` crate's surface, bound by an `extern crate alloc;` in the crate
+"#;
+/// The `alloc` crate's module, opened; members and closing brace are separate pieces so
+/// the demand-only `rc`, `sync`, `collections` and `ffi` modules can sit between them.
+const ALLOC_CRATE_BASE: &str = r#"/// The `alloc` crate's surface, bound by an `extern crate alloc;` in the crate
 /// being compiled. It is a module of the crate root with an internal name, and the
 /// `extern crate` item binds the name `alloc` to it, so a crate that never writes
 /// the item cannot reach it — rustc's rule for a sysroot crate that is not in the
@@ -3161,6 +3166,13 @@ pub mod __busty_alloc_crate {
     }
 
     pub mod boxed {}
+"#;
+/// What a crate that does not reach the surface gets instead: the module's name and
+/// nothing in it, so `extern crate alloc;` still binds something and a name inside it is
+/// refused by the shipped-module sentence rather than reported unresolved.
+const ALLOC_CRATE_EMPTY: &str = r#"
+pub mod __busty_alloc_crate {}
+
 "#;
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
@@ -3251,6 +3263,9 @@ const CORE_ATOMIC: &str = r#"
 /// of these is spliced exactly when the crate's own words say it is wanted.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Floor {
+    /// The whole `alloc` crate's surface, decided by `prelude::demanded_by` and read off
+    /// the one demand set the splice gets — never by a second scan here.
+    pub alloc_crate: bool,
     pub alloc_rc: bool,
     pub atomic: bool,
     pub arch: bool,
@@ -3272,6 +3287,7 @@ impl Floor {
     /// what such a crate is given rather than a surface an unread file halves.
     fn every() -> Floor {
         Floor {
+            alloc_crate: true,
             alloc_rc: true,
             atomic: true,
             arch: true,
@@ -3305,12 +3321,16 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("str", CORE_STR, wants.text),
         ("hashers", CORE_HASHERS, wants.hash),
         ("atomic", CORE_ATOMIC, wants.atomic),
-        ("alloc_rc", ALLOC_CRATE_RC, wants.alloc_rc),
-        ("alloc_sync", ALLOC_CRATE_SYNC, wants.alloc.sync),
-        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, wants.alloc.collections),
-        ("alloc_ffi", ALLOC_CRATE_FFI, wants.alloc.ffi),
+        ("alloc_reexports", CORE_ALLOC_REEXPORTS, wants.alloc_crate),
+        ("alloc_base", ALLOC_CRATE_BASE, wants.alloc_crate),
+        ("alloc_rc", ALLOC_CRATE_RC, wants.alloc_rc && wants.alloc_crate),
+        ("alloc_sync", ALLOC_CRATE_SYNC, wants.alloc.sync && wants.alloc_crate),
+        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, wants.alloc.collections && wants.alloc_crate),
+        ("alloc_ffi", ALLOC_CRATE_FFI, wants.alloc.ffi && wants.alloc_crate),
         ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
-        ("tail", CORE_PRELUDE_TAIL, true),
+        ("alloc_members", ALLOC_CRATE_MEMBERS, wants.alloc_crate),
+        ("alloc_close", ALLOC_CRATE_CLOSE, wants.alloc_crate),
+        ("alloc_empty", ALLOC_CRATE_EMPTY, !wants.alloc_crate),
     ]
 }
 
@@ -3329,13 +3349,14 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SYNC)
             + if wants.arch { stripped(CORE_ARCH) } else { 0 }
-            + if wants.alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
+            + if wants.alloc_crate { stripped(CORE_ALLOC_REEXPORTS) + stripped(ALLOC_CRATE_BASE) + stripped(ALLOC_CRATE_MEMBERS) + stripped(ALLOC_CRATE_CLOSE) } else { stripped(ALLOC_CRATE_EMPTY) }
+            + if wants.alloc_rc && wants.alloc_crate { stripped(ALLOC_CRATE_RC) } else { 0 }
             + if wants.atomic { stripped(CORE_ATOMIC) } else { 0 }
-            + if wants.alloc.sync { stripped(ALLOC_CRATE_SYNC) } else { 0 }
-            + if wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
-            + if wants.alloc.ffi { stripped(ALLOC_CRATE_FFI) } else { 0 }
+            + if wants.alloc.sync && wants.alloc_crate { stripped(ALLOC_CRATE_SYNC) } else { 0 }
+            + if wants.alloc.collections && wants.alloc_crate { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
+            + if wants.alloc.ffi && wants.alloc_crate { stripped(ALLOC_CRATE_FFI) } else { 0 }
             + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 }
-            + stripped(CORE_PRELUDE_TAIL),
+
     );
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
     if wants.arch {
@@ -3361,20 +3382,31 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
     if wants.atomic {
         crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
+    if wants.alloc_crate {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ALLOC_REEXPORTS);
+    }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
-    if wants.alloc_rc {
+    if wants.alloc_crate {
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_BASE);
+    } else {
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_EMPTY);
+    }
+    if wants.alloc_crate && wants.alloc_rc {
         crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
     }
-    if wants.alloc.sync {
+    if wants.alloc_crate && wants.alloc.sync {
         crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_SYNC);
     }
-    if wants.alloc.collections {
+    if wants.alloc_crate && wants.alloc.collections {
         crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_COLLECTIONS);
     }
-    if wants.alloc.ffi {
+    if wants.alloc_crate && wants.alloc.ffi {
         crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_FFI);
     }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_TAIL);
+    if wants.alloc_crate {
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_MEMBERS);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_CLOSE);
+    }
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
@@ -3384,7 +3416,7 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
 }
 
 /// The rest of the floor, after the `rc` module.
-const CORE_PRELUDE_TAIL: &str = r#"
+const ALLOC_CRATE_MEMBERS: &str = r#"
     /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
     /// is where this build declares it. heck's wrappers write through it.
     pub mod fmt {
@@ -3519,7 +3551,9 @@ const CORE_PRELUDE_TAIL: &str = r#"
         fn __busty_raw_alloc_error(size: usize) {
             loop {}
         }
-    }
+"#;
+/// The two braces that close `alloc::alloc` and the alloc crate's module.
+const ALLOC_CRATE_CLOSE: &str = r#"    }
 }
 
 "#;
@@ -4772,6 +4806,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 Floor {
+                    // Decided from the one demand set, just below, with `text`.
+                    alloc_crate: false,
                     alloc_rc: crate::prelude::names_rc(texts.clone()),
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
@@ -4798,6 +4834,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         } || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
         let demanded_now = crate::prelude::close_text(named, text);
         wants.text = text;
+        // The one demand set decides the floor's `alloc` module as well as the fragment:
+        // a boolean scanned a second time here is a second answer, and the two disagreed
+        // in both directions the first time this unit was cut.
+        wants.alloc_crate = demanded_now.contains(&"alloc");
         let floor = core_prelude(wants);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
@@ -8632,7 +8672,7 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
             .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
             .chain(std::iter::once(CORE_HASHERS))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
-            .chain(std::iter::once(CORE_PRELUDE_TAIL))
+            .chain(std::iter::once(ALLOC_CRATE_MEMBERS))
             .chain(crate::prelude::every_fragment());
         for source in surface {
             let bytes = source.as_bytes();
@@ -9647,7 +9687,7 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(Floor { alloc_rc: true, ..Floor::default() });
+        let with = core_prelude(Floor { alloc_crate: true, alloc_rc: true, ..Floor::default() });
         let without = core_prelude(Floor::default());
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
@@ -9659,7 +9699,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc_rc: true, ..Floor::default() })).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc_crate: true, alloc_rc: true, ..Floor::default() })).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -9828,7 +9868,7 @@ mod tests {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(Floor { alloc: AllocModules { sync: true, collections: true, ffi: true }, ..Floor::default() });
+        let floor = core_prelude(Floor { alloc_crate: true, alloc: AllocModules { sync: true, collections: true, ffi: true }, ..Floor::default() });
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -9842,7 +9882,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc: wanted, ..Floor::default() })).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc_crate: true, alloc: wanted, ..Floor::default() })).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";
@@ -9866,7 +9906,7 @@ mod tests {
             crate::prelude::collect_words(text, &mut in_head);
         }
         let mut in_tail = std::collections::HashSet::new();
-        crate::prelude::collect_words(CORE_PRELUDE_TAIL, &mut in_tail);
+        crate::prelude::collect_words(ALLOC_CRATE_MEMBERS, &mut in_tail);
         let only_tail: Vec<&&str> = in_tail.difference(&in_head).collect();
         assert!(only_tail.len() >= 10, "the tail declares only {} words the head and fragments do not", only_tail.len());
         let words = prelude_words();
