@@ -62,7 +62,14 @@ What cargo then expects to find, and gets: `lib<stem>.rlib`,
 reads), the JSON diagnostics on stderr, and exit 0. Consumption across the
 boundary is proven separately by
 `compiler/crates/busty-driver/tests/hashmap_cross_crate.rs`, which builds a
-library and a binary that depends on it and compares both binaries' stdout.
+library and a binary that depends on it and compares both binaries' stdout. Those
+two crates are this compiler's own, which is a weaker claim than a registry crate:
+`conformance/corpus/crate/real_crate_dependency/` is the registry one. It builds
+`unicode-ident` 1.0.27 — vendored from the tree's lock file — as an rlib with the
+compiler under test, links a binary it also compiles against that rlib, and runs
+it against rustc's answer. The other compiled crates have no such row because
+their public surface is methods on types their metadata image cannot spell
+(`itoa` and `ryu`'s `Buffer`, `heck`'s traits), not because the link failed.
 
 ## 2. The scoreboard
 

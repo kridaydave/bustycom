@@ -174,8 +174,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 11] = [
-    "retain",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 10] = [
     "resize",
     "drain",
     "split_off",
@@ -595,6 +594,10 @@ pub enum TExprKind {
     /// each run stays, and every element a run drops is released where it was.
     /// The element's equality is the one `v == w` uses.
     VecDedup { base: TPlace, elem: ElemTy },
+    /// `v.retain(f)`: the predicate is asked about a borrowed element in order, the
+    /// ones it answers `true` for close up behind the walk, and the rest are
+    /// released where they stand.
+    VecRetain { base: TPlace, predicate: Box<TExpr>, elem: ElemTy },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -1238,7 +1241,9 @@ enum TextKind {
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
 /// reinterpretation, `abs` the magnitude, `classify` the kind the value falls
 /// into; the arithmetic a float method would name (`fract`, `sqrt`, …) is
-/// refused by name where it is written.
+/// refused by name where it is written. An inherent method wins over a trait's,
+/// so this table is read first and a name it does not carry falls through to the
+/// impls in scope — that is how ryu's `Float::is_nonfinite` is reached.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FloatMethod {
     ToBits,
@@ -1873,6 +1878,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(len);
         }
         TExprKind::VecDedup { base, .. } => shift_place(base),
+        TExprKind::VecRetain { base, predicate, .. } => {
+            shift_place(base);
+            shift_expr(predicate);
+        }
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -12497,7 +12506,7 @@ self.is_place(base)
                 return Ok(call);
             }
         }
-        if matches!(name, "char_indices" | "chars") && args.is_empty() {
+        if matches!(name, "char_indices" | "chars" | "bytes") && args.is_empty() {
             if let Some(call) = self.probe_borrowing(|c| c.str_iter_call(receiver, name, span))? {
                 return Ok(call);
             }
@@ -13062,7 +13071,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "clear" | "is_empty" | "dedup" => 0,
-                    "reserve" | "truncate" | "remove" => 1,
+                    "reserve" | "truncate" | "remove" | "retain" => 1,
                     "swap" | "insert" => 2,
                     _ => usize::MAX,
                 };
@@ -13215,6 +13224,48 @@ self.is_place(base)
                     // element by element are the ones it has; an element with a
                     // derived `PartialEq` of its own has no rule here, and is
                     // refused by name rather than compared by its bytes.
+                    // `v.retain(f)`: rustc's bound is `FnMut(&T) -> bool`, and a
+                    // closure written in place is checked against exactly that —
+                    // the same shape `Option::filter` takes. The borrow is the one
+                    // the element's own type gives: a struct element is borrowed as
+                    // the struct, a `String` and a number through the reference the
+                    // pass-by-value rule makes of them.
+                    "retain" => {
+                        writer(self)?;
+                        let seen = match elem {
+                            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+                            other => Ty::PrimRef { elem: other, mutable: false },
+                        };
+                        let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
+                        let predicate = match &args[0].kind {
+                            ExprKind::Closure(payload) => {
+                                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                                self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                            }
+                            _ => self.check_expr(&args[0], None)?,
+                        };
+                        let Some(sig) = self.callable_sig(predicate.ty) else {
+                            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
+                            return Err(());
+                        };
+                        if sig.params.len() != 1 {
+                            self.diags.error(
+                                Code::CLOSURE_WRONG_ARG_COUNT,
+                                span,
+                                format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
+                            );
+                            return Err(());
+                        }
+                        if !self.expr_diverges(&predicate) {
+                            self.expect(span, seen, Some(sig.params[0]))?;
+                            self.expect(span, Ty::Bool, Some(sig.ret))?;
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecRetain { base: place, predicate: Box::new(predicate), elem },
+                        });
+                    }
                     "dedup" => {
                         writer(self)?;
                         let comparable =
@@ -13577,10 +13628,11 @@ self.is_place(base)
                         kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
                     });
                 }
-                // `chars` and `bytes` are the `for` heads `check_for` reads.
-                // Reaching one here means it was written as a value, which this
-                // build has no iterator type to hand back.
-                if let ("chars" | "bytes", 0) = (name, args.len()) {
+                // `chars` is the `for` head `check_for` reads. Reaching one here
+                // means it was written as a value, which this build has no
+                // iterator type to hand back — `bytes` has one, and
+                // `str_iter_call` answers it before this arm.
+                if let ("chars", 0) = (name, args.len()) {
                     refusal(
                         self.diags,
                         span,
@@ -14348,9 +14400,6 @@ self.is_place(base)
                     };
                     return Ok(TExpr { ty, span, kind: TExprKind::FloatMethod { op, value: Box::new(receiver_expr) } });
                 }
-                refusal(self.diags, span, &format!("a float method this build does not implement (`{name}`)"));
-                return Err(());
-
             }
             // A trait object: the method is a slot in its vtable, and nothing here
             // names a concrete type. The table's order is the resolver's
@@ -14692,6 +14741,15 @@ self.is_place(base)
                                 "a call to `{name}`, a method of the trait `{declared}` that `{krate}` declares and implements: the impl such a call runs is that crate's own, so a trait method called across a crate boundary"
                             ),
                         );
+                        return Err(());
+                    }
+                    // A float's own methods are the builtin table read above, which
+                    // is where an inherent method sits in rustc too. A name neither
+                    // the table nor an impl provides is a surface rustc has and this
+                    // build does not — `sqrt`, `is_nan` — so it is named as that
+                    // rather than as a method the program never declared.
+                    if matches!(self.representative(base_ty), Ty::Float(_)) {
+                        refusal(self.diags, name_span, &format!("a float method this build does not implement (`{name}`)"));
                         return Err(());
                     }
                     let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
@@ -16488,6 +16546,7 @@ self.is_place(base)
     ) -> Result<Option<TExpr>, ()> {
         let def = match name {
             "char_indices" => self.res.builtins.char_indices,
+            "bytes" => self.res.builtins.bytes,
             _ => self.res.builtins.chars,
         };
         let Some(def) = def else { return Ok(None) };
@@ -29101,6 +29160,7 @@ impl Finalize<'_> {
             TExprKind::VecRemove { index, .. } => self.expr(index, false),
             TExprKind::VecTruncate { len, .. } => self.expr(len, false),
             TExprKind::VecDedup { .. } => {}
+            TExprKind::VecRetain { predicate, .. } => self.expr(predicate, false),
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);

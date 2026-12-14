@@ -1403,9 +1403,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   Six shapes are refused by name rather than given a type they do not have:
   `&mut String` (this build has no reference to a `String`; `as_str` reads one),
   `Vec<String>` and `Option<String>` (an element and an option payload are a
-  number, a `bool`, a float, a struct or an enum), `chars()`/`bytes()` written as a
-  *value* rather than as a `for` head (the `Iterator` trait the methods would return
-  is not here; `for c in s.chars()` and `for b in s.bytes()` are), `as_str()` and
+  number, a `bool`, a float, a struct or an enum), `chars()` written as a
+  *value* rather than as a `for` head (the `Iterator` trait the method would return
+  is not here; `for c in s.chars()` is, and `bytes()` answers `core::str::Bytes`
+  as a value because a crate demanded it), `as_str()` and
   `as_bytes()` on a `String` that is not a place (the view would outlive the string
   — rustc's `E0716`), and any comparison involving a `String` (`PartialEq<str>` is
   not an impl this build has, so `s == "x"` says *not implemented* rather than
