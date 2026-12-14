@@ -5941,6 +5941,9 @@ impl Builder<'_> {
         for _ in arms {
             arm_blocks.push(self.new_block());
         }
+        // Where a failed test goes: the next arm's own test, and for the last
+        // arm the block that is unreachable in a program the checker passed.
+        let mut arm_entries: Vec<Bb> = Vec::with_capacity(arms.len());
         let fallthrough = self.new_block();
 
         // Each arm is a test and the bindings its pattern makes on the way to the
@@ -5953,6 +5956,7 @@ impl Builder<'_> {
             for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
                 self.switch_to(entry);
                 let next = self.new_block();
+                arm_entries.push(next);
                 self.lower_pattern(&arm.pattern, &scrutinee_place, block, next)?;
                 entry = next;
             }
@@ -5962,7 +5966,7 @@ impl Builder<'_> {
             self.terminate(Terminator::Goto(fallthrough));
         }
 
-        for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
+        for (index, (arm, block)) in arms.iter().zip(arm_blocks.iter().copied()).enumerate() {
             self.switch_to(block);
             // An arm's bindings are locals of the arm: a payload it binds and does
             // not move out of is dropped where the arm ends, exactly as rustc has
@@ -5972,6 +5976,21 @@ impl Builder<'_> {
             // alternative of an or-pattern; the arm's scope owns them from here.
             if let Some(scope) = self.scopes.last_mut() {
                 scope.locals.extend(busty_typeck::pattern_locals(&arm.pattern).into_iter().map(Local));
+            }
+            // `p if cond`: the pattern matched, and the guard decides whether this
+            // is the arm that runs. False is not the pattern-did-not-match edge —
+            // the bindings are already made — so it goes to the next arm's own
+            // test, and the scrutinee keeps the value the next arm will match.
+            if let Some(guard) = &arm.guard {
+                let temps = self.temps.len();
+                let cond = self.lower_expr(guard)?;
+                self.flush_temps_since(temps);
+                if self.open {
+                    let taken = self.new_block();
+                    let next = arm_entries.get(index).copied().unwrap_or(fallthrough);
+                    self.terminate(Terminator::Switch { cond, then_bb: taken, else_bb: next });
+                    self.switch_to(taken);
+                }
             }
             if let Some((place, elem)) = &moved_from {
                 if matches!(

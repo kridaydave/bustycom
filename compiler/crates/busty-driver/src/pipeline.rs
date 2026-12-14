@@ -4762,7 +4762,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,
-        } || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
+        }
+            // The `proc_macro` surface declares `impl FromStr for TokenStream` and
+            // `for Literal`, so a crate that names `proc_macro` is spliced with the
+            // one floor module that trait lives in — the fragment's own text names
+            // `core::str::FromStr`, and a floor fragment may not name a module the
+            // demand rule can elide. `proc-macro2` is the crate that needs both, and
+            // it reads text everywhere, so this costs it nothing.
+            || wants.proc_macro
+            || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
         let demanded_now = crate::prelude::close_text(named, text);
         wants.text = text;
         let floor = core_prelude(wants);

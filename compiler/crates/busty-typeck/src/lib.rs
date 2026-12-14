@@ -1332,11 +1332,16 @@ pub struct ClosureInit {
     pub by_ref: bool,
 }
 
-/// One checked `match` arm: a pattern whose bindings are already locals, and the
-/// body they are visible in.
+/// One checked `match` arm: a pattern whose bindings are already locals, the
+/// guard that decides whether the arm runs at all, and the body those bindings
+/// are visible in.
 #[derive(Clone, Debug)]
 pub struct TArm {
     pub pattern: TPat,
+    /// `p if cond => …`: checked in the arm's own scope, after the pattern has
+    /// bound its names, and `bool`. A false answer moves on to the next arm
+    /// exactly as a pattern that did not match does.
+    pub guard: Option<TExpr>,
     pub body: TExpr,
 }
 
@@ -1831,6 +1836,9 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(scrutinee);
             for arm in arms.iter_mut() {
                 shift_pat(&mut arm.pattern);
+                if let Some(guard) = arm.guard.as_mut() {
+                    shift_expr(guard);
+                }
                 shift_expr(&mut arm.body);
             }
         }
@@ -14345,6 +14353,18 @@ self.is_place(base)
                     });
                 }
             }
+            // `u8::is_ascii`: rustc's one integer `is_ascii`, and the predicate
+            // `proc-macro2`'s lexer writes (`b if b.is_ascii()`). It is the same
+            // value test the `char` arm below is, over a width that cannot hold
+            // more than the limit.
+            Ty::Int(busty_store::IntTy::U8) if name == "is_ascii" && args.is_empty() => {
+                let limit = TExpr { ty: Ty::Int(busty_store::IntTy::U8), span, kind: TExprKind::Int(0x7f) };
+                return Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Le, Box::new(receiver_expr), Box::new(limit)),
+                });
+            }
             // `char::is_ascii`: a Unicode scalar value below 0x80 is ASCII.
             Ty::Char if name == "is_ascii" && args.is_empty() => {
                 let limit = TExpr { ty: Ty::Int(busty_store::IntTy::U32), span, kind: TExprKind::Int(0x7f) };
@@ -23248,7 +23268,24 @@ self.is_place(base)
                 self.scopes.pop();
                 return Err(());
             }
-            note_cover(&mut covered, &pattern);
+            // `p if cond`: the guard is asked after the pattern has bound its
+            // names — that is the scope `b if b.is_ascii()` reads `b` in — and a
+            // false answer sends control on to the next arm, so a guarded arm
+            // covers nothing: the value it names may still reach another arm, or
+            // no arm at all, which is `E0004` rather than a wrong program.
+            let guard = match &arm.guard {
+                Some(expression) => match self.check_expr(expression, Some(Ty::Bool)) {
+                    Ok(guard) => Some(guard),
+                    Err(()) => {
+                        self.scopes.pop();
+                        return Err(());
+                    }
+                },
+                None => None,
+            };
+            if guard.is_none() {
+                note_cover(&mut covered, &pattern);
+            }
             // The arm's body sees the scrutinee whether or not this pattern moved
             // something out of it.
             if !self.pattern_moves(&pattern) {
@@ -23301,7 +23338,7 @@ self.is_place(base)
                 },
             });
             moved_by_an_arm |= self.pattern_moves(&pattern);
-            checked_arms.push(TArm { pattern, body });
+            checked_arms.push(TArm { pattern, guard, body });
             if completes {
                 arm_moves.push(self.move_flags());
                 arm_inits.push(self.init_flags());
@@ -31432,6 +31469,9 @@ impl Finalize<'_> {
                                 self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, span, message);
                             }
                         }
+                    }
+                    if let Some(guard) = arm.guard.as_mut() {
+                        self.expr(guard, false);
                     }
                     self.expr(&mut arm.body, false);
                 }
