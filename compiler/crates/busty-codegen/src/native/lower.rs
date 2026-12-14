@@ -466,7 +466,8 @@ fn parse_define_header(line: &str) -> Result<Define, String> {
         for p in split_top(params_s, ',') {
             let p = p.trim_ascii();
             // form: <ty> [noundef] [%name]
-            let (ty, _, pname) = parse_typed_value(p)?;
+            let (ty, op) = parse_typed_value(p)?;
+            let pname = match op { Operand::Var(v) => v, _ => String::new() };
             params.push((ty, pname));
         }
     }
@@ -515,7 +516,7 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         for seg in segs.iter().skip(skip_n) {
             let seg = seg.trim_ascii();
             if seg.is_empty() { continue; }
-            let (ity, op, _) = parse_typed_value(seg)?;
+            let (ity, op) = parse_typed_value(seg)?;
             indices.push((ity, op));
         }
         let _ = parts;
@@ -527,7 +528,7 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
     if body0.starts_with("ret ") {
         let rest = body0[4..].trim_ascii();
         if rest == "void" { return Ok(Instr::Ret{ ty: Ty::Void, val: None }); }
-        let (ty, op, _) = parse_typed_value(rest)?;
+        let (ty, op) = parse_typed_value(rest)?;
         return Ok(Instr::Ret{ ty, val: Some(op) });
     }
     if body0.starts_with("br ") {
@@ -537,7 +538,7 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         }
         // br i1 %c, label %t, label %f
         let segs = split_top_comma(rest);
-        let (cty, cop, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let (cty, cop) = parse_typed_value(segs[0].trim_ascii())?;
         let _ = cty;
         let t = segs[1].trim_ascii().strip_prefix("label ").map(label_name).unwrap_or_default();
         let f = segs.get(2).and_then(|x| x.trim_ascii().strip_prefix("label ")).map(label_name);
@@ -549,7 +550,7 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         let lb = rest.find('[').ok_or("switch [")?;
         let head = rest[..lb].trim_ascii().trim_end_matches(',');
         let segs = split_top_comma(head);
-        let (ty, op, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let (ty, op) = parse_typed_value(segs[0].trim_ascii())?;
         let def = segs[1].trim_ascii().strip_prefix("label ").map(label_name).ok_or("switch def")?;
         let rb = rest.rfind(']').unwrap_or(rest.len());
         let cases_s = &rest[lb+1..rb];
@@ -599,9 +600,9 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
     if body0.starts_with("select ") {
         let rest = body0[7..].trim_ascii();
         let segs = split_top_comma(rest);
-        let (_, cond, _) = parse_typed_value(segs[0].trim_ascii())?;
-        let (ty, a, _) = parse_typed_value(segs[1].trim_ascii())?;
-        let (_, b, _) = parse_typed_value(segs[2].trim_ascii())?;
+        let (_, cond) = parse_typed_value(segs[0].trim_ascii())?;
+        let (ty, a) = parse_typed_value(segs[1].trim_ascii())?;
+        let (_, b) = parse_typed_value(segs[2].trim_ascii())?;
         return Ok(Instr::Select{ dest: dest.ok_or("select dest")?, cond, ty, a, b });
     }
     if body0.starts_with("extractvalue ") {
@@ -614,8 +615,8 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         let rest = body0[12..].trim_ascii();
         // <ty> <val>, <ins_ty> <ins>, <idx>
         let segs = split_top_comma(rest);
-        let (ty, val, _) = parse_typed_value(segs[0].trim_ascii())?;
-        let (ity, iop, _) = parse_typed_value(segs[1].trim_ascii())?;
+        let (ty, val) = parse_typed_value(segs[0].trim_ascii())?;
+        let (ity, iop) = parse_typed_value(segs[1].trim_ascii())?;
         let idx: u32 = segs[2].trim_ascii().parse().unwrap_or(0);
         return Ok(Instr::Insert{ dest: dest.ok_or("insert dest")?, ty, val, ins: iop, ins_ty: ity, idx });
     }
@@ -628,15 +629,15 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         // comma; a typed-value parse of "ptr %p, ..." fails on the comma.
         let segs = split_top_comma(r2);
         let ptr_op = parse_value_str(segs[0].trim_ascii().trim_start_matches("ptr ").trim_ascii(), &Ty::Ptr)?;
-        let (vty, vop, _) = parse_typed_value(strip_ordering(segs[1].trim_ascii()))?;
+        let (vty, vop) = parse_typed_value(strip_ordering(segs[1].trim_ascii()))?;
         return Ok(Instr::AtomicRmw{ dest, op, ptr: ptr_op, val_ty: vty, val: vop });
     }
     if body0.starts_with("cmpxchg ") {
         let rest = body0[8..].trim_ascii();
         let segs = split_top_comma(rest);
         let ptr_op = parse_value_str(segs[0].trim_ascii().trim_start_matches("ptr ").trim_ascii(), &Ty::Ptr)?;
-        let (ty, cmp_op, _) = parse_typed_value(segs[1].trim_ascii())?;
-        let (_, new_op, _) = parse_typed_value(strip_ordering(segs[2].trim_ascii()))?;
+        let (ty, cmp_op) = parse_typed_value(segs[1].trim_ascii())?;
+        let (_, new_op) = parse_typed_value(strip_ordering(segs[2].trim_ascii()))?;
         let pair_ty = Ty::Struct(vec![ty.clone(), Ty::I1]);
         return Ok(Instr::Cmpxchg{ dest: dest.ok_or("cmpxchg dest")?, ptr: ptr_op, ty, cmp: cmp_op, new: new_op, pair_ty });
     }
@@ -646,7 +647,7 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
     if binops.contains(&opword) {
         let rest = body0[opword.len()..].trim_ascii();
         let segs = split_top_comma(rest);
-        let (ty, a, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let (ty, a) = parse_typed_value(segs[0].trim_ascii())?;
         let b = parse_value_str(segs[1].trim_ascii(), &ty)?;
         return Ok(Instr::BinOp{ dest: dest.ok_or("binop dest")?, op: opword.to_string(), ty, a, b });
     }
@@ -656,7 +657,7 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         let pred = sp.next().unwrap_or("eq").to_string();
         let r2 = sp.next().unwrap_or("").trim_ascii();
         let segs = split_top_comma(r2);
-        let (ty, a, _) = parse_typed_value(segs[0].trim_ascii())?;
+        let (ty, a) = parse_typed_value(segs[0].trim_ascii())?;
         let b = parse_value_str(segs[1].trim_ascii(), &ty)?;
         if opword=="icmp" { return Ok(Instr::ICmp{ dest: dest.ok_or("icmp dest")?, pred, ty, a, b }); }
         return Ok(Instr::FCmp{ dest: dest.ok_or("fcmp dest")?, pred, ty, a, b });
@@ -667,13 +668,13 @@ fn parse_instr(s: &str) -> Result<Instr, String> {
         // <fromty> <val> to <toty>
         let topos = find_to(rest).ok_or("cast no to")?;
         let left = rest[..topos].trim_ascii(); let right = rest[topos+4..].trim_ascii();
-        let (from, val, _) = parse_typed_value(left)?;
+        let (from, val) = parse_typed_value(left)?;
         let to = parse_type_full(right)?;
         return Ok(Instr::Cast{ dest: dest.ok_or("cast dest")?, op: opword.to_string(), from, val, to });
     }
     if opword=="fneg" {
         let rest = body0[5..].trim_ascii();
-        let (ty, a, _) = parse_typed_value(rest)?;
+        let (ty, a) = parse_typed_value(rest)?;
         return Ok(Instr::BinOp{ dest: dest.ok_or("fneg dest")?, op: "fneg".to_string(), ty, a, b: Operand::Float(0.0) });
     }
     Err(format!("unsupported instruction: {s}"))
@@ -716,7 +717,7 @@ fn parse_store_operands(rest: &str) -> Result<(Ty, Operand, Operand), String> {
     let idx = find_ptr_comma(rest).ok_or("store no , ptr")?;
     let left = rest[..idx].trim_ascii();
     let right = rest[idx+2..].trim_ascii(); // "ptr <dst>..."
-    let (ty, val, _) = parse_typed_value(left)?;
+    let (ty, val) = parse_typed_value(left)?;
     let dst_s = right.strip_prefix("ptr ").unwrap_or(right).trim_ascii();
     let dst_tok = dst_s.split(|c| c==',' || c==' ').next().unwrap_or("");
     // atomic store: "store atomic i64 %v, ptr %p seq_cst, align 8" dst token still first
@@ -786,7 +787,7 @@ fn parse_call(dest: Option<String>, body: &str) -> Result<Instr, String> {
             let p = part.trim_ascii();
             if p=="..." { variadic=true; continue; }
             // typed operand: may be "i64 4", "ptr @g", "ptr null", "{ ptr, i64 } { ptr @g, i64 1 }", "i64 ptrtoint (...)"
-            let (ty, op, _) = parse_typed_value(p)?;
+            let (ty, op) = parse_typed_value(p)?;
             args.push((ty, op));
         }
     }
@@ -854,7 +855,7 @@ fn split_top_unicode(s: &str, sep: char) -> Vec<&str> {
 fn split_top_comma(s: &str) -> Vec<&str> { split_top(s, ',') }
 // parse "<ty> <value> [rest]" where value may be: %var, @glob, number, true/false/null/undef/poison/zeroinitializer,
 //   float literal, struct literal "{...}", constexpr "ptrtoint (...)" / "getelementptr (...)"
-fn parse_typed_value(s: &str) -> Result<(Ty, Operand, String), String> {
+fn parse_typed_value(s: &str) -> Result<(Ty, Operand), String> {
     let (ty, rest) = parse_type_prefix(s.trim_ascii())?;
     let mut r = rest.trim_ascii();
     loop {
@@ -867,11 +868,7 @@ fn parse_typed_value(s: &str) -> Result<(Ty, Operand, String), String> {
     // dereferenceable(N) attr
     if r.starts_with("dereferenceable(") { if let Some(cp) = r.find(')') { r = r[cp+1..].trim_ascii_start(); } }
     let op = parse_value_str(r, &ty)?;
-    let nm = match &op { Operand::Var(v) => v.clone(), _ => {
-        // param form "<ty> noundef %name": value_str took %name as Var above after skipping attrs? r may start with "noundef %name": parse_value_str fails on that -> handled by caller stripping. fallback empty.
-        String::new()
-    } };
-    Ok((ty, op, nm))
+    Ok((ty, op))
 }
 fn parse_typed_value_full(s: &str) -> Result<(Ty, Operand, String), String> {
     let (ty, rest) = parse_type_prefix(s.trim_ascii())?;
@@ -914,7 +911,7 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
         let mut fields = Vec::new();
         if !inner.trim_ascii().is_empty() {
             for part in split_top(inner, ',') {
-                let (fty, fop, _) = parse_typed_value(part.trim_ascii())?;
+                let (fty, fop) = parse_typed_value(part.trim_ascii())?;
                 fields.push((fty, fop));
             }
         }
@@ -925,7 +922,7 @@ fn parse_value_str(s: &str, ty: &Ty) -> Result<Operand, String> {
         let e = s.rfind(']').unwrap_or(s.len());
         let inner = &s[1..e];
         let mut fields = Vec::new();
-        if !inner.trim_ascii().is_empty() { for part in split_top(inner, ',') { let (fty,fop,_)=parse_typed_value(part.trim_ascii())?; fields.push((fty,fop)); } }
+        if !inner.trim_ascii().is_empty() { for part in split_top(inner, ',') { let (fty,fop)=parse_typed_value(part.trim_ascii())?; fields.push((fty,fop)); } }
         return Ok(Operand::StructLit(fields));
     }
     if s.starts_with("ptrtoint") || s.starts_with("inttoptr") || s.starts_with("getelementptr") || s.starts_with("bitcast") {
@@ -985,7 +982,7 @@ fn parse_constexpr_gep(inner: &str) -> Result<ConstExpr, String> {
     let ty = parse_type_full(segs[0].trim_ascii())?;
     let mut idxs = Vec::new();
     for seg in segs.iter().skip(2) {
-        let (_, op, _) = parse_typed_value(seg.trim_ascii())?;
+        let (_, op) = parse_typed_value(seg.trim_ascii())?;
         match op { Operand::Int(v) => idxs.push(v), Operand::UInt(v) => idxs.push(v as i128), _ => idxs.push(0), }
     }
     Ok(ConstExpr::Gep(ty, "null".to_string(), idxs))
