@@ -14267,6 +14267,86 @@ self.is_place(base)
                 return Ok(TExpr { ty: base_ty, span, kind: TExprKind::Read { place } });
             }
         }
+        // `x.clone()` on a `Box<T>`: rustc's `impl<T: Clone> Clone for Box<T>`
+        // clones the pointee into a fresh allocation, so the answer is one block of
+        // its own and the original keeps its — `Box::new((*x).clone())`. The
+        // pointee is cloned **where it lies**: a read of it out of the box as a
+        // value would copy an owning header out of storage the box still frees, and
+        // both owners would release the same buffer.
+        if name == "clone" && args.is_empty() {
+            if let Ty::Box(pointee_row) = base_ty {
+                let Some(pointee) = self.store.pointee_of(pointee_row).map(|ty| self.representative(ty)) else {
+                    refusal(self.diags, span, "a `clone` of a box whose pointee this build cannot name");
+                    return Err(());
+                };
+                // The box's own storage, walked through its address: a temporary
+                // box has none, and the clone of what it holds would have to be
+                // bound somewhere first.
+                let place = match &receiver_expr.kind {
+                    TExprKind::Local(local) => {
+                        Some(TPlace { local: *local, projections: vec![TProjection::Deref] })
+                    }
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        Some(place)
+                    }
+                    _ => None,
+                };
+                let Some(place) = place else {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `clone` of a box that is not a place (bind the box to a `let` first, because its pointee is cloned where it lies)",
+                    );
+                    return Err(());
+                };
+                let inner = TExpr { ty: pointee, span, kind: TExprKind::Read { place: place.clone() } };
+                // A pointee that copies by reading it is its own clone, and the read
+                // of it is the bytes the fresh block holds.
+                if self.copies_by_read(pointee) {
+                    return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxNew(Box::new(inner)) });
+                }
+                // `String`'s clone is a copy of its bytes, built from the view of
+                // the pointee where it lies.
+                if pointee == Ty::String {
+                    let view = TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } };
+                    let copied = TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(view)) };
+                    return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxNew(Box::new(copied)) });
+                }
+                // A named type's clone is its own `Clone` impl's, taken through the
+                // pointee's place exactly as `(*x).clone()` takes it.
+                if let Some(clone_def) = self.res.builtin_trait_def("Clone") {
+                    if let Some((method, inst)) = self.conversion_method(pointee, clone_def, &[], "clone", span) {
+                        let sig = self.shape_of_sig(&method.sig, &inst);
+                        if sig.ret == pointee {
+                            self.check_own_bounds(&method, &inst, span)?;
+                            let cloned = TExpr {
+                                ty: pointee,
+                                span,
+                                kind: TExprKind::MethodCall {
+                                    callee: method.def,
+                                    inst,
+                                    receiver: Box::new(inner),
+                                    autoref: Some(true),
+                                    args: Vec::new(),
+                                },
+                            };
+                            return Ok(TExpr { ty: base_ty, span, kind: TExprKind::BoxNew(Box::new(cloned)) });
+                        }
+                    }
+                }
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a `clone` of a box of `{}` (the pointee clones here when it is a number, `bool`, `char`, an array or tuple of those, a `String`, or a type with its own `Clone` impl)",
+                        self.shown(pointee)
+                    ),
+                );
+                return Err(());
+            }
+        }
         // `clone` on a tuple is rustc's builtin `Clone`: element by element, which
         // for a tuple whose elements are all `Copy` is the value itself. A tuple
         // that holds something owning is refused by name, because an element's own
