@@ -6419,12 +6419,21 @@ fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, c
             }
             // `type Target = Point;`: an associated type binding. Registration
             // reads it for the traits whose item it knows (`Deref`'s `Target`) and
-            // refuses the rest by name.
-            syn::ImplItem::Type(item) => read.assoc_types.push(AssocTypeTree {
-                name: item.ident.to_string(),
-                ty: ty_src(&item.ty),
-                span: lines.span_of(item.span(), file),
-            }),
+            // refuses the rest by name. Its `#[cfg]` is decided here like every
+            // other item kind's: `zmij` writes one binding per target and names a
+            // SIMD type in the arm this build is not for, so keeping the dropped
+            // arm registers a binding whose type does not exist — and two
+            // bindings of one name, which rustc never sees.
+            syn::ImplItem::Type(item) => {
+                if attrs_of(&item.attrs, cfg).is_none() {
+                    continue;
+                }
+                read.assoc_types.push(AssocTypeTree {
+                    name: item.ident.to_string(),
+                    ty: ty_src(&item.ty),
+                    span: lines.span_of(item.span(), file),
+                })
+            }
             // `m!(…)` at item position: an associated item a macro writes. Its
             // `#[cfg]` is decided here like any other item's, and the tokens are
             // kept for the expansion pass, which splices what they write into
