@@ -1377,7 +1377,16 @@ pub mod core {
             }
         }
     }
+"#;
 
+/// `core::str`'s module, spliced only into a crate that reaches it.
+///
+/// It is split out of [`CORE_PRELUDE`] the way [`CORE_ATOMIC`] was, and for the same
+/// reason: a block may sit inside `pub mod core` and still be a demand-only part of it,
+/// so the split is where the text already was, never a move. 322 lines of `FromStr`
+/// impls, the scalar iterators and `ParseError` are what a `fn main()` with a
+/// `println!` was paying for on every compile.
+const CORE_STR: &str = r#"
     /// `core::str`: the from-string trait every parser implements.
     ///
     /// rustc's `FromStr` names its error as an associated type (`type Err`), and so
@@ -1739,6 +1748,10 @@ pub mod core {
             }
         }
     }
+"#;
+
+/// [`CORE_PRELUDE`] after the `core::str` module.
+const CORE_PRELUDE_REST: &str = r#"
 
     /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
@@ -3074,8 +3087,21 @@ pub(crate) fn core_prelude(
     with_atomic: bool,
     with_proc_macro: bool,
 ) -> String {
+    core_prelude_reaching(true, with_alloc_rc, alloc, with_atomic, with_proc_macro)
+}
+
+/// The floor with `core::str` spliced only when `with_str` says the crate reaches it.
+pub(crate) fn core_prelude_reaching(
+    with_str: bool,
+    with_alloc_rc: bool,
+    alloc: crate::prelude::AllocModules,
+    with_atomic: bool,
+    with_proc_macro: bool,
+) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
+            + CORE_PRELUDE_REST.len()
+            + if with_str { CORE_STR.len() } else { 0 }
             + CORE_PRELUDE_AFTER_SYNC.len()
             + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
             + if with_atomic { CORE_ATOMIC.len() } else { 0 }
@@ -3086,6 +3112,10 @@ pub(crate) fn core_prelude(
             + CORE_PRELUDE_TAIL.len(),
     );
     text.push_str(CORE_PRELUDE);
+    if with_str {
+        text.push_str(CORE_STR);
+    }
+    text.push_str(CORE_PRELUDE_REST);
     if with_atomic {
         text.push_str(CORE_ATOMIC);
     }
@@ -4484,17 +4514,28 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let (alloc_rc, alloc_modules, atomic, proc_macro) = match crate_texts(s) {
+        let (alloc_rc, alloc_modules, atomic, proc_macro, text) = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 let rc = crate::prelude::names_rc(texts.clone());
                 let atomic = crate::prelude::names_atomic(texts.clone());
                 let proc_macro = crate::prelude::names_proc_macro(texts.clone());
-                (rc, crate::prelude::alloc_modules(texts), atomic, proc_macro)
+                let text = crate::prelude::names_text(texts.clone());
+                (rc, crate::prelude::alloc_modules(texts), atomic, proc_macro, text)
             }
-            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true, true),
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true, true, true),
         };
-        let floor = core_prelude(alloc_rc, alloc_modules, atomic, proc_macro);
+        // The surface demand is computed before the floor, because the floor's
+        // `core::str` and the surface's `std::str` are one decision: a crate that keeps
+        // `path` keeps the surface's copy of `std::str` (its text reads it), so the floor
+        // module has to be there too. The floor used for the scan carries no `core::str`,
+        // whose own text would otherwise demand the surface copy back.
+        let crate_files_now = s.crate_files.clone();
+        let plain = core_prelude_reaching(false, alloc_rc, alloc_modules, atomic, proc_macro);
+        let named = crate::prelude::demand(&s.sources, &crate_files_now, &plain);
+        let text = text || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
+        let demanded_now = crate::prelude::close_text(named, text);
+        let floor = core_prelude_reaching(text, alloc_rc, alloc_modules, atomic, proc_macro);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -4531,12 +4572,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // that named a `mod std` of its own would otherwise shadow it.
         // The crate's files, by id, travel with the map: the splice's demand scan
         // reads them, and its ids say which files are the crate where a name cannot.
-        let crate_files = s.crate_files.clone();
         let Session { sources, frontend, diags, .. } = s;
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor);
+        let spliced = crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -9314,11 +9354,74 @@ mod tests {
             &words,
             &core_prelude(false, crate::prelude::AllocModules::default(), false, false),
         );
-        assert_eq!(demanded, vec!["io"], "`hello` keeps more than the `io` its `println!` reaches");
+        // Nothing: `println!` reaches the formatting floor, which every crate carries, and
+        // the `io` this used to keep came from the `std::str` fragment's
+        // `pub use crate::std::io::Utf8Error` — one re-export dragging 205 lines of `io`
+        // into every crate's parse. The text surface and `io` are both demanded now, and
+        // a `fn main()` names neither.
+        assert!(demanded.is_empty(), "`hello` keeps modules it does not name: {demanded:?}");
         let text = crate::prelude::source(&demanded);
-        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os"] {
+        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os", "io", "str"] {
             assert!(!text.contains(&format!("pub mod {elided} ")), "`{elided}` is spliced into a bare `fn main()`");
         }
+    }
+
+    /// The text surface is spliced only into a crate that reaches it, and the names that
+    /// decide it cover every item the module declares: a name added to `core::str` or to
+    /// the `std::str` fragment without being added to [`crate::prelude::TEXT_NAMES`] would
+    /// leave a crate reaching an item the splice left out, which is a refusal, not a saving.
+    #[test]
+    fn the_text_names_cover_every_item_the_module_declares() {
+        // Items at the module's own level, not the methods inside it: a method is reached
+        // through a value the crate already had to spell a type or a `chars`/`bytes` word
+        // for, so the item names are what a demand rule has to cover. `next`, `peek` and
+        // `as_str` are the iterators' own methods and are demandable only through
+        // `Chars`/`CharIndices`/`Bytes`, which are in the list.
+        let surface = crate::prelude::FRAGMENTS
+            .iter()
+            .find(|(module, _)| *module == "text")
+            .map(|(_, body)| *body)
+            .expect("the `std::str` fragment is a demandable one");
+        for text in [CORE_STR, surface] {
+            let shallowest = text
+                .lines()
+                .filter(|line| line.trim_start().starts_with("pub "))
+                .map(|line| line.len() - line.trim_start().len())
+                .min()
+                .expect("the module declares an item");
+            let mut declared: Vec<&'static str> = crate::prelude::declared_names(text)
+                .into_iter()
+                .filter(|name| {
+                    text.lines().any(|line| {
+                        line.len() - line.trim_start().len() == shallowest
+                            && (line.contains(&format!(" {name} ")) || line.contains(&format!(" {name}(")) || line.contains(&format!(" {name} {{")) || line.ends_with(&format!(" {name}")))
+                    })
+                })
+                .collect();
+            declared.sort_unstable();
+            declared.dedup();
+            // The module's own name is the exception the flag exists for: `pub mod str` is
+            // spelled by every crate that writes `&str`, so it cannot be the demand word.
+            let uncovered: Vec<&&str> = declared
+                .iter()
+                .filter(|name| **name != "str" && !crate::prelude::TEXT_NAMES.contains(name))
+                .collect();
+            assert!(uncovered.is_empty(), "items of the text surface that no name demands: {uncovered:?}");
+        }
+    }
+
+    /// Every fragment that names `std::str` in its own code is listed as a dependent, so a
+    /// crate that keeps it keeps the text surface it borrows from.
+    #[test]
+    fn every_fragment_that_names_the_text_surface_is_listed_as_a_dependent() {
+        let listed: Vec<&&str> = crate::prelude::FRAGMENTS
+            .iter()
+            .filter(|(module, _)| !module.is_empty() && *module != "text")
+            .filter(|(_, body)| body.contains("std::str::") || body.contains("core::str::"))
+            .map(|(module, _)| module)
+            .filter(|module| !crate::prelude::TEXT_DEPENDENTS.contains(module))
+            .collect();
+        assert!(listed.is_empty(), "these fragments name `std::str` without being dependents: {listed:?}");
     }
 
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
@@ -10474,9 +10577,9 @@ mod tests {
     fn registered(s: &mut Session, source: &str) -> busty_resolve::Resolution {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
-        let (_, demanded) =
-            crate::prelude::splice(&mut s.sources, &[file], &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
-                .expect("the prelude splices");
+        let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
+        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand)
+            .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
             &mut s.store,
