@@ -11785,7 +11785,8 @@ self.is_place(base)
             let mut vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
             if !self.is_bare_template(self_ty) {
                 let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-                let _ = self.unify(self_ty, expected);
+                let expected = self.str_pointee_of(expected);
+                let _ = self.unify(self.str_pointee_of(self_ty), expected);
             }
             let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
             let mut inst: Vec<Ty> = provided
@@ -11807,8 +11808,14 @@ self.is_place(base)
         // No early return for a bare template: the method's own parameters are
         // open whatever the receiver is.
         if !self.is_bare_template(self_ty) {
+            // The fit test matched the receiver at the type the impl is for — a
+            // `&str` receiver reaches `impl A for str` — so the instantiation is
+            // settled against that same type. Unifying the reference itself would
+            // bind the impl's parameter to `&str`, and the bound it carries is then
+            // asked of a type the impl was never written for.
             let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
-            let _ = self.unify(self_ty, expected);
+            let expected = self.str_pointee_of(expected);
+            let _ = self.unify(self.str_pointee_of(self_ty), expected);
         }
         vars.extend((0..own).map(|_| self.fresh_generic(span)));
         vars
@@ -12613,6 +12620,24 @@ self.is_place(base)
             }
         }
         let mut receiver_ty = self.representative(receiver_expr.ty);
+        // The receiver the dereference chain started from: a method that is found
+        // nowhere is reported on it rather than on whatever the last `Deref`
+        // produced, which is what rustc's E0599 names.
+        let mut deref_subject: Option<Ty> = None;
+        // `String` derefs to `str`: `s.trim()` and `s.parse()` are the text's own
+        // methods, and every other name written on a `String` is looked up on the
+        // string first and only then on the text it holds. rustc takes that step
+        // through the `Deref<Target = str>` impl `String` carries; `String` is a
+        // builtin type here, so no impl row states it and the view is taken here
+        // and, for a name neither type declares, in the lookup below.
+        if receiver_ty == Ty::String && str_own_method(name, args.len()) {
+            if let Some(view) = self.text_view(span, receiver_expr.clone()) {
+                deref_subject = Some(Ty::String);
+                receiver_ty = view.ty;
+                receiver_expr = view;
+                receiver_local = None;
+            }
+        }
         // The receiver's own type is what the method is looked up on: a reference
         // receiver is the pointee's type, an applied type its template.
         let base_ty = match receiver_ty {
@@ -14279,10 +14304,6 @@ self.is_place(base)
         // the last is the coercion rustc applies, and the only one this build
         // lowers.
         let mut through_user_deref = false;
-        // The receiver the dereference chain started from: a method that is found
-        // nowhere is reported on it rather than on whatever the last `Deref`
-        // produced, which is what rustc's E0599 names.
-        let mut deref_subject: Option<Ty> = None;
         let mut walked_user_deref = false;
         let (method, inst, base_ty) = 'lookup: loop {
             let base_ty = match receiver_ty {
@@ -14420,6 +14441,22 @@ self.is_place(base)
                             if let Some(answered) = self.sequence_len_call(value, name, span) {
                                 return Ok(answered);
                             }
+                        }
+                    }
+                    // A name neither `String` nor the builtin `str` dispatch answers
+                    // is looked for on the text the string holds, which is the one
+                    // `Deref` level rustc walks: a crate's own `impl Trait for str`
+                    // is reached from a `String` this way, and `String` is a builtin
+                    // type here so no impl row states the step.
+                    if matches!(self.representative(receiver_ty), Ty::String) {
+                        if let Some(view) = self.text_view(span, receiver_expr.clone()) {
+                            if deref_subject.is_none() {
+                                deref_subject = Some(Ty::String);
+                            }
+                            receiver_ty = view.ty;
+                            receiver_expr = view;
+                            receiver_local = None;
+                            continue 'lookup;
                         }
                     }
                     // One `Deref`/`DerefMut` level: `w.method()` on a wrapper
@@ -16225,9 +16262,23 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let Some(want) = expected.map(|ty| self.representative(ty)) else { return Ok(None) };
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
+        // The target the view is of: the type this position wants, or — when nothing
+        // here names one — the argument the receiver's own `AsRef` bound was written
+        // at. `fn first<T: AsRef<str>>(t: T)` checked at the caller's `String` asks
+        // for `str` because the bound is the only place the target is written, and
+        // rustc resolves the call from the same declaration. A conversion has no impl
+        // row for the blanket to be found by, so the bound is what supplies it.
+        let wanted = match expected.map(|ty| self.representative(ty)) {
+            Some(want) => Some(want),
+            None => self
+                .res
+                .builtin_trait_def("AsRef")
+                .and_then(|asref_def| self.bound_trait_args(recv_ty, asref_def))
+                .and_then(|args| args.first().copied()),
+        };
+        let Some(want) = wanted else { return Ok(None) };
         if recv_ty == want {
             return Ok(Some(receiver_expr));
         }
@@ -29386,6 +29437,21 @@ fn borrowed_pointee(ty: Ty) -> Option<DefId> {
     match ty {
         Ty::Ref { def, .. } => Some(def),
         _ => None,
+    }
+}
+
+/// The names `str` answers in the builtin method dispatch: a `String` reaches
+/// these through the `Deref<Target = str>` impl rustc's `String` carries, and
+/// no impl row states that step here because `String` is a builtin type.
+fn str_own_method(name: &str, args: usize) -> bool {
+    match (name, args) {
+        // `as_bytes` and `as_bytes_mut` are left to the `String` arm: it answers
+        // the first with the view whose place the tail check refuses when it
+        // outlives its frame, and a `str` view taken here would bypass that check.
+        ("chars" | "bytes" | "trim" | "to_string" | "to_str" | "parse", 0) => true,
+        ("starts_with" | "ends_with" | "contains" | "strip_prefix" | "strip_suffix" | "split_at" | "split", 1) => true,
+        ("replace", 2) => true,
+        _ => false,
     }
 }
 
