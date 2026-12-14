@@ -9879,11 +9879,58 @@ fn cast_value(
             irwrite::cast(ir, &temp, op, &from_llvm, text, &to_llvm);
         }
         (Ty::Float(_), Ty::Int(int)) => {
+            // rustc's `as` from a float **saturates**: a value past the target's
+            // range becomes the target's MAX or MIN and a NaN becomes zero. The
+            // machine conversion alone does not — `cvttsd2si` leaves
+            // `0x8000000000000000` for every out-of-range value and every NaN, so
+            // `1e300 as i64` read `i64::MIN` where rustc answers `i64::MAX`, and
+            // `300.9 as u8` read 44 where rustc answers 255. The guards are written
+            // here, in the one IR both emitters read, so the two encoders cannot
+            // answer differently; the conversion in the middle only ever sees a
+            // value in range, where it truncates toward zero as rustc does.
+            let bits = int.bits();
+            let half = (2f64).powi((bits - 1) as i32);
+            let (upper, lower) = match int.signed() {
+                true => (half, -half),
+                // An unsigned target saturates below at zero, and everything
+                // negative — including `-0.5`, whose truncation is zero anyway —
+                // takes that path.
+                false => (half * 2.0, 0.0),
+            };
+            let hi = match int.signed() {
+                true if bits >= 64 => i64::MAX as i128,
+                true => (1i128 << (bits - 1)) - 1,
+                false if bits >= 64 => u64::MAX as i128,
+                false => (1i128 << bits) - 1,
+            };
+            let lo = match int.signed() {
+                true if bits >= 64 => i64::MIN as i128,
+                true => -(1i128 << (bits - 1)),
+                false => 0,
+            };
+            let above = temps.next();
+            ir.push_str(&format!(
+                "  %{above} = fcmp oge {from_llvm} {text}, {}\n",
+                float_literal(upper, from)
+            ));
+            let below = temps.next();
+            ir.push_str(&format!(
+                "  %{below} = fcmp olt {from_llvm} {text}, {}\n",
+                float_literal(lower, from)
+            ));
+            let nan = temps.next();
+            ir.push_str(&format!("  %{nan} = fcmp uno {from_llvm} {text}, {text}\n"));
             let op = match int.signed() {
                 true => "fptosi",
                 false => "fptoui",
             };
-            irwrite::cast(ir, &temp, op, &from_llvm, text, &to_llvm);
+            let raw = temps.next();
+            irwrite::cast(ir, &raw, op, &from_llvm, text, &to_llvm);
+            let high = temps.next();
+            ir.push_str(&format!("  %{high} = select i1 %{above}, {to_llvm} {hi}, {to_llvm} %{raw}\n"));
+            let low = temps.next();
+            ir.push_str(&format!("  %{low} = select i1 %{below}, {to_llvm} {lo}, {to_llvm} %{high}\n"));
+            ir.push_str(&format!("  %{temp} = select i1 %{nan}, {to_llvm} 0, {to_llvm} %{low}\n"));
         }
         (Ty::Float(a), Ty::Float(b)) => {
             let narrow = |ty: FloatTy| match ty {
