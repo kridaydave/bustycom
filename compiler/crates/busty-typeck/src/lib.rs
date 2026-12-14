@@ -7344,10 +7344,11 @@ self.is_place(base)
                         refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
                         return None;
                     }
-                    Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                        refusal(self.diags, span, "a `Box` of a zero-sized type");
-                        return None;
-                    }
+                    // `Box<Z>` for a zero-sized `Z` is a box of nothing that has an
+                    // address: the value occupies no bytes, so no block is allocated
+                    // and the release frees none either (`Rvalue::Heap`'s zero-sized
+                    // arm and the `Ty::Box` glue). rustc's is the same shape — an
+                    // aligned, non-null address with nothing behind it.
                     // `Box<[T]>`: the block's address beside its length, which is
                     // its own type — the box owns the block and a `&[T]` borrows
                     // one, so the two spellings are two shapes.
@@ -23157,15 +23158,11 @@ self.is_place(base)
             );
             return Err(());
         }
-        // A zero-sized pointee has no storage to allocate: the written form is
-        // refused at registration, and the inferred one (`Box::new(Marker)`) here.
+        // A box of an unsized pointee has no block to own; a box of a *zero-sized*
+        // one is a different shape and is admitted (no allocation, no release).
         if let Ty::Adt(def) = pointee {
             if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
                 refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
-                return Err(());
-            }
-            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                refusal(self.diags, span, "a `Box` of a zero-sized type");
                 return Err(());
             }
         }

@@ -2647,6 +2647,29 @@ impl LlvmBackend {
                     // address is what the box holds.
                     Rvalue::Heap(operand) => {
                         let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        // A zero-sized pointee has no block to allocate: the box
+                        // holds the pointee's alignment as its address, which is
+                        // aligned and non-null like rustc's, and the release skips
+                        // the `free` that would have no allocation behind it. The
+                        // value itself occupies no bytes, so nothing is stored.
+                        // The *pointee* is what decides this, not the operand's
+                        // own type: a zero-sized struct reaches this arm as `()`
+                        // (it has no LLVM value at all), so asking the value would
+                        // see `Box<()>` — refused elsewhere — instead of `Box<Z>`.
+                        let pointee = match dest_ty {
+                            Ty::Box(row) => item.pointees.get(row as usize).copied(),
+                            _ => None,
+                        };
+                        if let Some(align) = pointee.and_then(|pointee| zero_sized_align(item, pointee)) {
+                            // `inttoptr` is an instruction here, not a constant
+                            // expression: a store of a constant `inttoptr` is a
+                            // module LLVM refuses, which is exactly the sort of
+                            // thing the native encoder is lenient about.
+                            let address = temps.next();
+                            ir.push_str(&format!("  %{address} = inttoptr i64 {align} to ptr\n"));
+                            ir.push_str(&format!("  store ptr %{address}, ptr %l{}\n", dest.0));
+                            continue;
+                        }
                         let size = match item.llvm(ty).as_str() {
                             "void" => return Err("a box of a value with no storage".to_owned()),
                             other => format!("ptrtoint (ptr getelementptr ({other}, ptr null, i32 1) to i64)"),
@@ -6366,7 +6389,19 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
     }
 }
 
-pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+/// The alignment of a pointee with no bytes, or `None` when the pointee has storage.
+///
+/// A `Box<Z>` is the one owning pointer whose block does not exist: the value has no
+/// bytes, so the box holds an aligned, non-null address and nothing is allocated or
+/// freed. `alloc`'s own `Dangling` is this shape.
+fn zero_sized_align(item: &CodegenItem<'_>, ty: Ty) -> Option<u64> {
+    match ty {
+        Ty::Adt(def) => item.layout(def).filter(|layout| layout.is_zst()).map(|layout| layout.align.max(1)),
+        _ => None,
+    }
+}
+
+fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
         // A boxed slice owns its block whatever its elements are: the release is a
@@ -6559,6 +6594,12 @@ pub(crate) fn emit_drop(
             let Some(pointee) = item.pointees.get(id as usize).copied() else {
                 return Err(format!("a box of pointee {id}, which is not declared"));
             };
+            // A zero-sized pointee was never allocated, so its release is the `free`
+            // of nothing at all: the address the box holds is the alignment word,
+            // not a block, and freeing it is the one way this goes wrong loudly.
+            if zero_sized_align(item, pointee).is_some() {
+                return Ok(());
+            }
             let loaded = temps.next();
             irwrite::load_ty(ir, &loaded, "ptr", &pointer);
             if needs_glue(item, pointee) {
