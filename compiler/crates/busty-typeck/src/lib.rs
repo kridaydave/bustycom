@@ -3710,6 +3710,26 @@ impl ComparisonOperand {
         }
     }
 
+    /// The operand one dereference in: a box's comparison is its pointee's, so a
+    /// place is walked through the box's address and a value is dereferenced.
+    fn pointee(self, wanted: Ty, span: Span) -> ComparisonOperand {
+        match self {
+            ComparisonOperand::Place(mut place, _) => {
+                place.projections.push(TProjection::Deref);
+                ComparisonOperand::Place(place, wanted)
+            }
+            ComparisonOperand::Value(expr, _) => ComparisonOperand::Value(
+                TExpr { ty: wanted, span, kind: TExprKind::Deref(Box::new(expr)) },
+                wanted,
+            ),
+        }
+    }
+
+    /// Whether the operand names storage rather than building a value.
+    fn is_place(&self) -> bool {
+        matches!(self, ComparisonOperand::Place(..))
+    }
+
     /// The operand as the reference the impl's method takes.
     fn reference(self, borrowed: Ty, span: Span) -> TExpr {
         match self {
@@ -8122,6 +8142,51 @@ self.is_place(base)
         if let (Ty::Vec { elem: left_elem }, Ty::Vec { elem: right_elem }) = (left_ty, right_ty) {
             if left_elem == right_elem {
                 return self.sequence_comparison(op, left_elem, left, right, span);
+            }
+        }
+        // Two boxes of one pointee: rustc's `PartialEq for Box<T>` compares the
+        // pointees, so the box is one dereference in and the pair is compared
+        // there — a `Box<String>` byte for byte through its view, a `Box<i64>` by
+        // its number, a boxed struct by its own impl. A pointee that owns a buffer
+        // is compared through the boxes' own storage, never through a copy of it:
+        // a copy of a `String` header is a second owner the comparison would free.
+        if let (Ty::Box(left_row), Ty::Box(right_row)) = (left_ty, right_ty) {
+            let pointee = match (self.store.pointee_of(left_row), self.store.pointee_of(right_row)) {
+                (Some(left), Some(right)) => {
+                    let left = self.representative(left);
+                    let right = self.representative(right);
+                    (left == right).then_some(left)
+                }
+                _ => None,
+            };
+            if let Some(pointee) = pointee {
+                let copies = self.copies_by_read(pointee);
+                if copies {
+                    let left = left.pointee(pointee, span);
+                    let right = right.pointee(pointee, span);
+                    let kind = TExprKind::Binary(
+                        op,
+                        Box::new(left.value(pointee, span)),
+                        Box::new(right.value(pointee, span)),
+                    );
+                    return Some(Ok((Ty::Bool, kind)));
+                }
+                if left.is_place() && right.is_place() {
+                    let left = left.pointee(pointee, span);
+                    let right = right.pointee(pointee, span);
+                    if let Some(made) = self.comparison_call(op, left, right, span) {
+                        return Some(made);
+                    }
+                }
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a comparison of two boxes of `{}` (the pointee compares here when it is a number, `bool`, `char`, a `String`, or a type with its own `PartialEq` impl)",
+                        self.shown(pointee)
+                    ),
+                );
+                return Some(Err(()));
             }
         }
         if !self.comparable_by_impl(left_ty, right_ty) {
