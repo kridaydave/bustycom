@@ -5473,6 +5473,16 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The type a name written with **no argument list** names: the positions the
+    /// declaration gives a default are filled by `res`'s own rule (`struct Proxy<T
+    /// = ()>` written `Proxy` is `Proxy<()>`), and a list with a position that has
+    /// none is rustc's `E0107`, reported by that same rule so both front ends say
+    /// one thing.
+    fn bare_application(&mut self, def: DefId, name: &str, span: Span) -> Option<Ty> {
+        let concrete = self.res.bare_defaults(&mut self.store, def, name, span, &mut self.diags)?;
+        self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+    }
+
     fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
         if !self.report_unsized_args(template, args, span) {
             return None;
@@ -6767,6 +6777,11 @@ self.is_place(base)
                         let name = segments.join("::");
                         return self.expand_alias(def, &[], &name, span);
                     }
+                    // A path to a generic struct with no argument list takes the
+                    // declaration's defaults, exactly as the bare name does.
+                    if !self.res.params(def).is_empty() {
+                        return self.bare_application(def, &segments.join("::"), span);
+                    }
                     Some(Ty::Adt(def))
                 }
                 None => None,
@@ -6789,14 +6804,8 @@ self.is_place(base)
                         if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
                             return self.expand_alias(def, &[], name, span);
                         }
-                        let expected = self.res.params(def).len();
-                        if expected > 0 {
-                            self.diags.error(
-                                Code::GENERIC_ARGS,
-                                span,
-                                format!("missing generics for struct `{name}`: expected {expected} generic argument, found 0"),
-                            );
-                            return None;
+                        if !self.res.params(def).is_empty() {
+                            return self.bare_application(def, name, span);
                         }
                         Some(Ty::Adt(def))
                     }

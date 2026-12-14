@@ -2595,10 +2595,87 @@ impl Resolution {
         }
     }
 
+    /// The argument list a name written with **no argument list** takes from the
+    /// declaration's own defaults: `struct Proxy<T = ()>` written bare is
+    /// `Proxy<()>`, while `struct Pair<T, S = T>` written bare is still rustc's
+    /// `E0107` because its first position has no default.
+    ///
+    /// A use that writes no arguments writes no parameter scope either, so a
+    /// default naming another parameter substitutes nothing into it; the list is
+    /// the declaration's own, which is where rustc resolves it too. `None` after
+    /// reporting the missing arguments, with the count rustc names: "at least N"
+    /// when a declared default sits behind a required position, the whole list
+    /// otherwise.
+    pub fn bare_defaults(
+        &mut self,
+        store: &mut Store,
+        def: DefId,
+        name: &str,
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<Vec<Ty>> {
+        let expected = self.params(def).len();
+        let mut concrete = Vec::with_capacity(expected);
+        self.fill_defaults(store, def, &mut concrete);
+        if concrete.len() == expected {
+            return Some(concrete);
+        }
+        let required = expected - self.defaulted_slots(def);
+        let count = if required < expected { format!("at least {required}") } else { expected.to_string() };
+        let plural = if required == 1 { "" } else { "s" };
+        diags.error(
+            Code::GENERIC_ARGS,
+            span,
+            format!("missing generics for struct `{name}`: expected {count} generic argument{plural}, found 0"),
+        );
+        None
+    }
+
+    /// The tail every application of a type shares, whether its arguments were
+    /// written by the crate (`Pair<i64>`) or filled from the declaration's own
+    /// defaults (`Proxy`): instantiate the template, record the site the
+    /// instantiation was named at — a declaration names one before the impls that
+    /// answer for it are read, and the bound that breaks is reported there once
+    /// they are — and refuse a value this backend cannot lay out.
+    fn finish_application(
+        &mut self,
+        store: &mut Store,
+        def: DefId,
+        concrete: &[Ty],
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<Ty> {
+        match self.instantiate(store, def, concrete) {
+            Some(clone) => {
+                self.pending_sites.insert(clone, span);
+                // Substitution composes, so the bound is measured on the
+                // instance: `Pair<[i64; 40000]>` is 80000 elements although
+                // every length in the source is small.
+                let elements = aggregate_elements(self, Ty::Adt(clone));
+                if elements > busty_store::MAX_ARRAY_LEN {
+                    refusal(
+                        diags,
+                        span,
+                        &format!(
+                            "an instance holding {} elements in total (more than the {} this backend lays out)",
+                            elements,
+                            busty_store::MAX_ARRAY_LEN
+                        ),
+                    );
+                    return None;
+                }
+                Some(Ty::Adt(clone))
+            }
+            None => {
+                report_instantiation_failure(store, self, def, span, diags);
+                None
+            }
+        }
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
-            return params.as_slice();
-        }
+            return params.as_slice();        }
         // An instantiation has no row of its own: its body is checked against its
         // template's parameters, stripped of the bounds the template's row keeps
         // (those were a promise about the template, not about this argument list).
@@ -12722,14 +12799,12 @@ fn ty_of(
                     if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
                         return expand_alias(store, res, def, &[], name, span, diags);
                     }
-                    let expected = res.params(def).len();
-                    if expected > 0 {
-                        diags.error(
-                            Code::GENERIC_ARGS,
-                            span,
-                            format!("missing generics for struct `{name}`: expected {expected} generic argument, found 0"),
-                        );
-                        return None;
+                    // A name written with no argument list takes the
+                    // declaration's defaults when they complete it, and is
+                    // `E0107` when they do not.
+                    if !res.params(def).is_empty() {
+                        let concrete = res.bare_defaults(store, def, name, span, diags)?;
+                        return res.finish_application(store, def, &concrete, span, diags);
                     }
                     Some(Ty::Adt(def))
                 }
@@ -12840,17 +12915,12 @@ fn ty_of(
                     if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
                         return expand_alias(store, res, def, &[], &segments.join("::"), span, diags);
                     }
-                    let expected = res.params(def).len();
-                    if expected > 0 {
-                        diags.error(
-                            Code::GENERIC_ARGS,
-                            span,
-                            format!(
-                                "missing generics for struct `{}`: expected {expected} generic argument, found 0",
-                                segments.join("::")
-                            ),
-                        );
-                        return None;
+                    // The same rule at a path: `m::Proxy` written bare takes the
+                    // declaration's defaults, and a position without one is
+                    // `E0107` naming the path the crate wrote.
+                    if !res.params(def).is_empty() {
+                        let concrete = res.bare_defaults(store, def, &segments.join("::"), span, diags)?;
+                        return res.finish_application(store, def, &concrete, span, diags);
                     }
                     Some(Ty::Adt(def))
                 }
@@ -13090,35 +13160,7 @@ fn ty_of(
                 );
                 return None;
             }
-            match res.instantiate(store, def, &concrete) {
-                Some(clone) => {
-                    // A declaration names an instantiation before the impls that
-                    // answer for it are read; the site is kept so the bound that
-                    // breaks can be reported there once they are.
-                    res.pending_sites.insert(clone, span);
-                    // Substitution composes, so the bound is measured on the
-                    // instance: `Pair<[i64; 40000]>` is 80000 elements although
-                    // every length in the source is small.
-                    let elements = aggregate_elements(res, Ty::Adt(clone));
-                    if elements > busty_store::MAX_ARRAY_LEN {
-                        refusal(
-                            diags,
-                            span,
-                            &format!(
-                                "an instance holding {} elements in total (more than the {} this backend lays out)",
-                                elements,
-                                busty_store::MAX_ARRAY_LEN
-                            ),
-                        );
-                        return None;
-                    }
-                    Some(Ty::Adt(clone))
-                }
-                None => {
-                    report_instantiation_failure(store, res, def, span, diags);
-                    None
-                }
-            }
+            res.finish_application(store, def, &concrete, span, diags)
         }
         // `&str` is a value of two words — a pointer and a length — and not a
         // reference to a sized pointee, so it is its own type. A `&mut str` is
