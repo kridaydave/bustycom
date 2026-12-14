@@ -1479,6 +1479,18 @@ impl LlvmBackend {
                 if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
                 }
+                // `try_unwrap` moves the payload out of the block, and how many bytes
+                // that is only the instantiation knows: the move is one `memcpy` at
+                // the size this def was compiled for.
+                if let Rvalue::Call { callee: Callee::Func(def), .. } = rvalue {
+                    if matches!(
+                        item.intrinsic(*def),
+                        Some("__busty_rc_try_unwrap" | "__busty_arc_try_unwrap")
+                    ) && !needed_libc.contains(&"llvm.memcpy")
+                    {
+                        needed_libc.push("llvm.memcpy");
+                    }
+                }
                 if matches!(rvalue, Rvalue::VecFromSlice(_)) {
                     needs_allocator = true;
                 }
@@ -6006,6 +6018,100 @@ fn intrinsic_call(
             let empty = temps.next();
             ir.push_str(&format!("  %{empty} = insertvalue {option_ty} zeroinitializer, {none_tag}, 0\n"));
             ir.push_str(&format!("  store {option_ty} %{empty}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{done}:\n"));
+        }
+        // `Rc::try_unwrap` and `Arc::try_unwrap`: the value moved out of the last
+        // strong handle, or the handle handed back untouched. rustc's own body is
+        // "is this the only strong handle": on that arm the strong count is set to
+        // zero first, so a `Weak` that outlives the call can no longer upgrade, and
+        // the implicit weak every strong handle owns comes off — a block with a
+        // live `Weak` stays until that weak handle goes, which is the same release
+        // order the weak count already keeps. The payload's glue does **not** run:
+        // the value moved into the `Ok`, so the caller drops it.
+        "__busty_rc_try_unwrap" | "__busty_arc_try_unwrap" => {
+            let arc = name == "__busty_arc_try_unwrap";
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let (strong_at, weak_at) = refcount_offsets(item, value_ty);
+            let Ty::Adt(result_def) = item.mir.ret else {
+                return Err(format!("`{name}` did not return a `Result`"));
+            };
+            let Some(layout) = item.layout(result_def).cloned() else {
+                return Err(format!("no layout for the `Result` `{name}` returns ({result_def})"));
+            };
+            // The shipped enum declares `Ok` first, so the variants are Ok then Err
+            // and each payload's slot is the layout's own answer.
+            let err_ty = layout.variants.get(1).and_then(|variant| variant.fields.first().copied()).unwrap_or(Ty::Unit);
+            let (Some(ok_slot), Some(err_slot)) = (layout.llvm_index(0, 0), layout.llvm_index(1, 0)) else {
+                return Err(format!("the `Result` `{name}` returns has no payload slot"));
+            };
+            let ret_llvm = item.llvm(item.mir.ret);
+            let err_llvm = item.llvm(err_ty);
+            // The handle arrives by value, so its word is read back out of a slot
+            // this instruction writes: `Rc<T>` is `{ ptr }` and the block is field 0.
+            let handle_llvm = item.llvm(this_ty);
+            let handle_slot = temps.next();
+            let block = temps.next();
+            let strong_slot = temps.next();
+            let weak_slot = temps.next();
+            let strong = temps.next();
+            let unique = temps.next();
+            let shared = temps.label();
+            let moved = temps.label();
+            let freed = temps.label();
+            let settled = temps.label();
+            let done = temps.label();
+            ir.push_str(&format!("  %{handle_slot} = alloca {handle_llvm}, align 8\n"));
+            ir.push_str(&format!("  store {handle_llvm} {this}, ptr %{handle_slot}\n"));
+            ir.push_str(&format!("  %{block} = load ptr, ptr %{handle_slot}\n"));
+            ir.push_str(&format!("  %{strong_slot} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            ir.push_str(&format!("  %{weak_slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            if arc {
+                ir.push_str(&format!("  %{strong} = load atomic i64, ptr %{strong_slot} seq_cst, align 8\n"));
+            } else {
+                ir.push_str(&format!("  %{strong} = load i64, ptr %{strong_slot}\n"));
+            }
+            ir.push_str(&format!("  %{unique} = icmp eq i64 %{strong}, 1\n"));
+            ir.push_str(&format!("  br i1 %{unique}, label %{moved}, label %{shared}\n"));
+            ir.push_str(&format!("{shared}:\n"));
+            let handle = temps.next();
+            ir.push_str(&format!("  %{handle} = insertvalue {err_llvm} undef, ptr %{block}, 0\n"));
+            let tagged = temps.next();
+            ir.push_str(&format!("  %{tagged} = insertvalue {ret_llvm} zeroinitializer, i32 1, 0\n"));
+            let shared_value = temps.next();
+            ir.push_str(&format!("  %{shared_value} = insertvalue {ret_llvm} %{tagged}, {err_llvm} %{handle}, {err_slot}\n"));
+            ir.push_str(&format!("  store {ret_llvm} %{shared_value}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{moved}:\n"));
+            if arc {
+                ir.push_str(&format!("  store atomic i64 0, ptr %{strong_slot} seq_cst, align 8\n"));
+            } else {
+                ir.push_str(&format!("  store i64 0, ptr %{strong_slot}, align 8\n"));
+            }
+            // `Ok`'s tag is zero, so the value starts empty and the payload is
+            // copied into its slot at this instantiation's size.
+            ir.push_str(&format!("  store {ret_llvm} zeroinitializer, ptr %l{}\n", dest.0));
+            let bytes = size_of(item, value_ty);
+            if bytes > 0 {
+                let dst = temps.next();
+                ir.push_str(&format!(
+                    "  %{dst} = getelementptr {ret_llvm}, ptr %l{}, i32 0, i32 {ok_slot}\n",
+                    dest.0
+                ));
+                ir.push_str(&format!(
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr %{dst}, ptr %{block}, i64 {bytes}, i1 false)\n"
+                ));
+            }
+            let weak_previous = temps.next();
+            let weak_last = temps.next();
+            ir.push_str(&format!("  %{weak_previous} = atomicrmw sub ptr %{weak_slot}, i64 1 seq_cst\n"));
+            ir.push_str(&format!("  %{weak_last} = icmp eq i64 %{weak_previous}, 1\n"));
+            ir.push_str(&format!("  br i1 %{weak_last}, label %{freed}, label %{settled}\n"));
+            ir.push_str(&format!("{freed}:\n"));
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            ir.push_str(&format!("  br label %{settled}\n"));
+            ir.push_str(&format!("{settled}:\n"));
             ir.push_str(&format!("  br label %{done}\n"));
             ir.push_str(&format!("{done}:\n"));
         }

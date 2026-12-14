@@ -256,6 +256,9 @@ pub mod std {
         /// name in a type position resolves to the builtin reading.
         pub use crate::std::option::Option as UpgradeResult;
 
+        /// `try_unwrap`'s answer, aliased for `UpgradeResult`'s reason.
+        pub use crate::std::result::Result as TryUnwrapResult;
+
         pub mod atomic {
             pub use crate::std::result::Result;
 
@@ -1047,6 +1050,13 @@ pub mod std {
                 __busty_arc_get_mut(this)
             }
 
+            /// `Arc`'s side of the same move: `Ok` on the last strong handle, the
+            /// handle back otherwise, with the strong count set to zero first so a
+            /// `Weak` that outlives the call cannot upgrade.
+            pub fn try_unwrap(this: Arc<T>) -> TryUnwrapResult<T, Arc<T>> {
+                __busty_arc_try_unwrap(this)
+            }
+
             pub fn downgrade(this: &Arc<T>) -> Weak<T> {
                 __busty_arc_downgrade(this)
             }
@@ -1192,6 +1202,10 @@ pub mod std {
         }
 
         fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+            loop {}
+        }
+
+        fn __busty_arc_try_unwrap<T>(this: Arc<T>) -> TryUnwrapResult<T, Arc<T>> {
             loop {}
         }
 
@@ -1886,6 +1900,10 @@ pub mod std {
         /// constructor two different types.
         pub use crate::std::option::Option as UpgradeResult;
 
+        /// `try_unwrap`'s answer, aliased for the same reason: the `Ok` this build
+        /// builds and the `Ok` a caller matches on have to be one type.
+        pub use crate::std::result::Result as TryUnwrapResult;
+
         pub struct Rc<T> {
             p: __ptr<T>,
         }
@@ -1931,6 +1949,14 @@ pub mod std {
             /// rule and not a choice: it could upgrade and see the write.
             pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
                 __busty_rc_get_mut(this)
+            }
+
+            /// The value moved out of the last strong handle, or the handle handed
+            /// back untouched. `Ok` leaves the block with a strong count of zero, so
+            /// a `Weak` that outlives the call can no longer upgrade and the block
+            /// goes back when that last weak handle does.
+            pub fn try_unwrap(this: Rc<T>) -> TryUnwrapResult<T, Rc<T>> {
+                __busty_rc_try_unwrap(this)
             }
         }
 
@@ -1984,6 +2010,10 @@ pub mod std {
         }
 
         fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+            loop {}
+        }
+
+        fn __busty_rc_try_unwrap<T>(this: Rc<T>) -> TryUnwrapResult<T, Rc<T>> {
             loop {}
         }
 
