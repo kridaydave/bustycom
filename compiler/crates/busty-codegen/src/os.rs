@@ -496,14 +496,23 @@ pub fn emit(
             Ok(())
         }
         Intrinsic::FdRead | Intrinsic::FdWrite => {
-            let (fd, _) = value_of(item, &args[0].clone(), temps, ir)?;
+            // The descriptor travels as an `i64` in the floor's signature and as an
+            // `i32` at the call: `read`/`write` take an `int`, and a module that
+            // passes the wide value assembles under the native encoder and is
+            // rejected by LLVM (`'%t3' defined with type 'i64' but expected 'i32'`).
+            let (fd, fd_ty) = value_of(item, &args[0].clone(), temps, ir)?;
+            let fd32 = temps.next();
+            match item.llvm(fd_ty).as_str() {
+                "i32" => ir.push_str(&format!("  %{fd32} = add i32 {fd}, 0\n")),
+                _ => ir.push_str(&format!("  %{fd32} = trunc i64 {fd} to i32\n")),
+            }
             let (data, len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
             let call = match intrinsic {
                 Intrinsic::FdRead => "read",
                 _ => "write",
             };
             let count = temps.next();
-            ir.push_str(&format!("  %{count} = call i64 @{call}(i32 {fd}, ptr {data}, i64 {len})\n"));
+            ir.push_str(&format!("  %{count} = call i64 @{call}(i32 %{fd32}, ptr {data}, i64 {len})\n"));
             store_raw(item, dest, dest_ty, &count, ir);
             Ok(())
         }
