@@ -10012,11 +10012,48 @@ pub fn register(
                     diags.push(diagnostic.clone());
                 }
             }
-            None => diags.error(
-                Code::NOT_BUILT,
-                Span::DUMMY,
-                format!("the fields of def {def} could not be resolved: a type they name is not available"),
-            ),
+            None => {
+                // Which field, and where. Every route that has a reason of its own
+                // has already reported one by now — this pass runs after the alias
+                // fixpoint — so a field whose type still has nothing is one naming a
+                // refused alias or a type this build cannot lay out. Named at the
+                // field, because `BUSTY001 the fields of def 1849 could not be
+                // resolved` reached the reader as an internal code with no span and
+                // a number that meant nothing to them.
+                let mut named = false;
+                if let PendingItem::Struct(s) = item {
+                    for field in &s.fields {
+                        let mut scratch = Diags::new();
+                        let what = format!("a field of `{}`", s.name);
+                        if ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch).is_none()
+                            && !scratch.has_errors()
+                        {
+                            diags.error(
+                                Code::UNSUPPORTED,
+                                field.span,
+                                format!(
+                                    "the type of field `{}` of `{}` has no layout in this build: the type or alias it names was refused where it was declared",
+                                    field.describe(),
+                                    s.name
+                                ),
+                            );
+                            named = true;
+                        }
+                    }
+                }
+                if !named {
+                    // The guard for a route nobody has found yet: located and named,
+                    // so a reader can act on it rather than on a def number.
+                    let row = store.defs.get(def as usize).cloned();
+                    let span = row.as_ref().map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
+                    let name = row.and_then(|row| store.get_str(row.name)).map(str::to_owned).unwrap_or_default();
+                    diags.error(
+                        Code::NOT_BUILT,
+                        span,
+                        format!("the fields of `{name}` could not be resolved: a type they name has no layout in this build"),
+                    );
+                }
+            }
         }
     }
 
