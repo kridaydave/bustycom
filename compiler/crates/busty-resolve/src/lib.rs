@@ -552,6 +552,18 @@ pub struct TraitDef {
     /// methods it lists are names only, because the impl a call would run lives in
     /// the crate that wrote it, and its symbol is not in this image.
     pub foreign: Option<String>,
+    /// Whether this row's `methods` are the declaration's whole list.
+    ///
+    /// A crate-declared trait gets a row before its methods are read — a field
+    /// written between the two passes may name the trait, and a signature may name
+    /// its associated types — and `register_trait` fills the methods in last. When
+    /// it stops early on a member it cannot read, that placeholder row is what the
+    /// trait keeps for the rest of the compile: no methods, every associated type.
+    /// An `impl` of it is then compared against a list that was never read, so the
+    /// member check would report every method the impl declares as `E0407`. A
+    /// declaration this build could not read whole cannot judge its impls'
+    /// members, and it has already reported the member that stopped it.
+    pub methods_read: bool,
 }
 
 /// The four lists an `impl` header carries, together.
@@ -796,12 +808,13 @@ pub struct Builtins {
     pub std_result: Option<DefId>,
     pub option: Option<DefId>,
     pub poison_error: Option<DefId>,
-    /// `core::str::{CharIndices, Chars}`: the text iterators a `&str`'s own
-    /// `char_indices()`/`chars()` answers, constructed by the checker through
-    /// their `from_text` constructors (an inherent `impl str` is not a shape
-    /// registration accepts).
+    /// `core::str::{CharIndices, Chars, Bytes}`: the text iterators a `&str`'s own
+    /// `char_indices()`/`chars()`/`bytes()` answers, constructed by the checker
+    /// through their `from_text` constructors (an inherent `impl str` is not a
+    /// shape registration accepts).
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
+    pub bytes: Option<DefId>,
     /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
     /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
     /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
@@ -6027,6 +6040,7 @@ fn register_items<'a>(
                         auto: false,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
+                        methods_read: false,
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -6307,6 +6321,104 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
     for child in children {
         mark_floor(res, child);
     }
+}
+
+/// The floor items rustc declares at one path and this build declares at the
+/// other. `Duration` is `core::time`'s in rustc and `std::time`'s here, and a
+/// crate writes either spelling of one item; both have to answer, and with the
+/// same def — a second declaration would be a second type under a second path.
+///
+/// Each row is (the path this build declares the names at, another path rustc
+/// answers them at, the names both paths answer). The names are listed rather
+/// than copied from the module whole: a name that lands in `std::str` tomorrow
+/// is not thereby a name rustc answers at `core::str`.
+const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
+    ("std::cell", "core::cell", &["BorrowError", "BorrowMutError", "Cell", "Ref", "RefCell", "RefMut"]),
+    ("std::time", "core::time", &["Duration"]),
+    ("std::panic", "core::panic", &["Location"]),
+    ("std::str", "core::str", &["Split", "from_utf8"]),
+    // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,
+    // and the re-export is one of the imports this pass runs before — so the row
+    // names the module that holds the item rather than the one that will.
+    ("std::io", "core::str", &["Utf8Error"]),
+    ("core::str", "alloc::str", &["CharIndices", "Chars", "FromStr"]),
+    ("std::str", "alloc::str", &["Split", "from_utf8", "from_utf8_unchecked"]),
+    ("std::io", "alloc::str", &["Utf8Error"]),
+    ("std::ffi", "alloc::ffi", &["NulError"]),
+    // `Display`, `Formatter` and `Result` are the three `alloc::fmt` names the
+    // floor's own text re-exports from `core::fmt`; these five are the rest of what
+    // rustc's `alloc::fmt` carries.
+    ("core::fmt", "alloc::fmt", &["Alignment", "Arguments", "Debug", "Error", "Write"]),
+];
+
+/// Bind [`FLOOR_MIRRORS`]' names at the second path, so one item answers to both
+/// spellings rustc gives it.
+///
+/// A binding, not a declaration: the name resolves to the def the first path
+/// holds, which is what makes `core::time::Duration` and `std::time::Duration`
+/// one type. The module is created when the floor table stands none up
+/// (`alloc::str`), so the path answers even before its item does; and a row is
+/// skipped when the module holding the item is one this crate's splice left out —
+/// there is no `Cell` for `core::cell` to name in a surface without `std::cell`.
+fn mirror_floor_items(store: &mut Store, res: &mut Resolution) {
+    let segments =
+        |path: &str| -> Vec<String> { path.split("::").map(str::to_owned).collect::<Vec<String>>() };
+    for (declared, spelled, names) in FLOOR_MIRRORS {
+        let Ok(source) = res.module_path(store, CRATE_ROOT, &segments(declared), false, Span::DUMMY) else {
+            continue;
+        };
+        if res.is_unspliced(source) {
+            continue;
+        }
+        let Some(target) = floor_module_or_create(store, res, &segments(spelled)) else { continue };
+        if res.is_unspliced(target) {
+            continue;
+        }
+        for name in *names {
+            for ns in [Namespace::Type, Namespace::Value] {
+                let Some((def, vis)) = res.binding(store, source, name, ns).map(|entry| (entry.def, entry.vis.clone())) else {
+                    continue;
+                };
+                if res.binding(store, target, name, ns).is_some() {
+                    break;
+                }
+                let bound = Name { name: store.intern_str(name), def, vis, imported: true, owner: None };
+                if ns == Namespace::Type {
+                    res.modules.modules[target as usize].types.push(bound);
+                } else {
+                    res.modules.modules[target as usize].values.push(bound);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// The module a floor path names, created below its shipped root when the floor
+/// table has no node for it (`alloc::str`). `None` when the root itself is not
+/// bound — an `alloc::` path in a crate with no `extern crate alloc;` is not a
+/// module this crate has, and standing one up would answer a path the crate
+/// cannot write.
+fn floor_module_or_create(store: &mut Store, res: &mut Resolution, segments: &[String]) -> Option<ModuleId> {
+    let (root_name, rest) = segments.split_first()?;
+    let mut module = res.floor_roots.iter().find(|(name, _)| name == root_name).map(|(_, id)| *id)?;
+    for name in rest {
+        module = match res.child(store, module, name) {
+            Some(child) => child.module,
+            None => {
+                let child = push_floor_module(res, module, name);
+                res.modules.modules[module as usize].children.push(Child {
+                    name: store.intern_str(name),
+                    module: child,
+                    vis: Vis::Public,
+                    imported: false,
+                });
+                mark_floor(res, child);
+                child
+            }
+        };
+    }
+    Some(module)
 }
 
 /// Bind the name an `extern crate` item introduces.
@@ -6763,6 +6875,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 auto: false,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
+                methods_read: true,
             });
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
@@ -6960,11 +7073,6 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
             false => pending.push((module, vis, leaf)),
         }
     }
-    // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
-    // `use core::str::FromStr;`) is not declared in the crate, so the import has to
-    // find a row before it can bind a name. Materialise those rows first, and bind
-    // each name in the module the path walks through.
-    materialise_imported_traits(store, res, &pending);
     // A `use` may name a name another `use` binds — `pub use crate::shapes::Point;`
     // in one module and `use crate::shapes::Point;` in another, in either order — so
     // the pass runs to a fixpoint: a full round that binds nothing leaves only
@@ -6973,7 +7081,15 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     // it brings in may be the first segment of another `use`'s path.
     let mut ledger = GlobLedger::default();
     loop {
-        let mut progress = 0usize;
+        // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
+        // `use core::str::FromStr;`) is not declared in the crate, so the import has to
+        // find a row before it can bind a name. Materialise those rows first, and bind
+        // each name in the module the path walks through — every round, because the
+        // module a `std::…` spelling walks through is itself another import's answer:
+        // `std::ops` is the floor's `pub use crate::core::ops;`, so `use std::ops::Deref;`
+        // written alone had no module to bind into on the first round and was refused
+        // as an item `core::ops` does not build.
+        let mut progress = materialise_imported_traits(store, res, &pending);
         let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
         for (module, vis, leaf) in std::mem::take(&mut pending) {
             match resolve_leaf(res, store, module, &vis, &leaf) {
@@ -7395,7 +7511,8 @@ fn importable_trait_module(name: &str, qualifier: &str) -> bool {
 /// `FromStr`, …) has no def until something mentions it. An `impl` materialises
 /// one at registration; a `use` runs earlier, so it does here: a row, then a name
 /// in the source module, so `resolve_leaf` finds a binding like any other import.
-fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) {
+fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) -> usize {
+    let mut bound = 0usize;
     for (from, _, leaf) in pending {
         let Some((last, path)) = leaf.segments.split_last() else { continue };
         if path.is_empty() {
@@ -7415,7 +7532,13 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
             def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
-            && res.lookup_trait(store, last).is_none()
+            // A trait of this name the crate or the floor *declares* is found in
+            // its own module and must not be bound here. A row this build
+            // synthesises is not a declaration: it is the row the import is for,
+            // and asking `lookup_trait` instead answered on the round a `std::…`
+            // spelling first walked — the row exists from the round before, the
+            // name does not, and the import never bound.
+            && !res.traits.iter().any(|declared| !declared.builtin && declared.name == *last)
         {
             ensure_builtin_trait(store, res, last)
         } else {
@@ -7425,8 +7548,10 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         if res.binding(store, module, last, Namespace::Type).is_none() {
             let name = store.intern_str(last);
             res.modules.modules[module as usize].types.push(Name { name, def, vis: Vis::Public, imported: true, owner: None });
+            bound += 1;
         }
     }
+    bound
 }
 
 /// The row a builtin trait gets when a crate mentions it: its name, and the
@@ -7458,6 +7583,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -8965,6 +9091,12 @@ pub fn register(
     //     the floor, so a dependency named `std` cannot shadow the shipped one.
     register_externs(store, &mut res, externs, diags);
     bind_extern_crates(store, &mut res, &extern_crates, diags);
+    // 1c. The floor items rustc declares at two paths, bound at the second: they
+    //     are `pub use`s rustc writes and this build's surface does not, so
+    //     `use core::time::Duration;` answered and `use std::time::Duration;` —
+    //     the spelling a crate actually writes — was refused as an item the floor
+    //     had not built. Before the imports, because a `use` is what reads it.
+    mirror_floor_items(store, &mut res);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
@@ -10079,6 +10211,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
+    let bytes = lookup(res, &["core", "str", "Bytes"]);
     let char_case = lookup(res, &["core", "fmt", "CaseMap"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
     let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
@@ -10103,6 +10236,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
+    res.builtins.bytes = bytes;
     res.builtins.char_case = char_case;
     res.builtins.char_is_lower = char_is_lower;
     res.builtins.char_is_upper = char_is_upper;
@@ -14343,6 +14477,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -14434,6 +14569,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     res.push_params(def, Vec::new());
     Some(def)
@@ -14555,6 +14691,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: false,
         }),
     }
 
@@ -14712,7 +14849,10 @@ fn register_trait(
     // The row was written before the methods were resolved, assoc types and
     // supertraits and all (a signature may name one); here it takes the bodies.
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => declared.methods = methods,
+        Some(declared) => {
+            declared.methods = methods;
+            declared.methods_read = true;
+        }
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
@@ -14725,6 +14865,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: true,
         }),
     }
 }
@@ -15128,8 +15269,16 @@ fn register_impl(
     // method of that name here is a clash between two items rather than a name the
     // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
     // this check leaves it alone rather than claiming the member does not exist.
+    //
+    // A declaration this build stopped reading part way carries no methods at all
+    // ([`TraitDef::methods_read`]), and every method the impl wrote would look like
+    // a name the trait never had: `serde_core`'s `Serializer` loses its member list
+    // to one associated-type bound it cannot read, and 31 impls then report 31
+    // `E0407`s between them for methods the declaration does name. The declaration
+    // has already reported what stopped it, so nothing is judged here against a
+    // list that was never read.
     if let Some(trait_def) = trait_def {
-        if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|declared| declared.methods_read) {
             let mut seen: Vec<&str> = Vec::new();
             for method in &tree.methods {
                 if seen.contains(&method.name.as_str()) {

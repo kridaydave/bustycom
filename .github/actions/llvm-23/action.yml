@@ -229,6 +229,15 @@ runs:
         dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev valgrind
         command -v llvm-config
         llvm-config --version
+        # `apt-get` here runs under `sudo`, so the `lock` and `partial` it leaves
+        # inside the cached directories belong to root — and `actions/cache` saves
+        # them from a post step that runs as the runner user, where `tar` answers
+        # `Cannot open: Permission denied` on both and exits 2. The save then
+        # reports a warning, the entry does not exist, and the next lane misses:
+        # the warmer measured this on run 49213801043 and paid 44 s for nothing.
+        # So the trees are handed back to the runner that is about to save them.
+        sudo chown -R "$(id -u):$(id -g)" "$lists" "$archives"
+        sudo rm -f "$lists/lock" "$archives/lock"
 
     - name: Require LLVM 23 development headers
       shell: bash
