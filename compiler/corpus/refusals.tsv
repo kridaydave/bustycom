@@ -247,3 +247,5 @@ iterator_fold_not_a_place.rs	BUSTY002	`fold` on a `Vec` that is not a place
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
+trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
+trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
