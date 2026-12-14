@@ -2664,8 +2664,11 @@ impl LlvmBackend {
                     // is why the copy is guarded rather than sized zero.
                     Rvalue::BoxSliceFrom(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        // `Box<str>` is the same pair over bytes: one element is
+                        // one byte, so the copy is the text's own length.
                         let elem = match dest_ty {
                             Ty::BoxSlice { elem } => elem,
+                            Ty::BoxStr => ElemTy::Int(IntTy::U8),
                             other => return Err(format!("a `Box` of a slice into a `{}`", other.name())),
                         };
                         let data = temps.next();
@@ -9417,6 +9420,18 @@ fn place_address(
                 // reader below reads it as the slice the box owns.
                 if let Ty::BoxSlice { elem } = ty {
                     ty = Ty::Slice { elem, mutable: false };
+                    continue;
+                }
+                // A boxed string is the same retype over text: its two words are
+                // the `str` view's, so the deref moves no byte and every reader
+                // below reads the block as the text it owns.
+                if ty == Ty::BoxStr {
+                    ty = Ty::Str;
+                    continue;
+                }
+                // The star on a text view is the same retype: this build's `&str`
+                // is the two words themselves, so the dereference keeps them.
+                if ty == Ty::Str {
                     continue;
                 }
                 // A box: the local holds the allocation's address, and the value
