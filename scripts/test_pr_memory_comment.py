@@ -195,34 +195,47 @@ class Rendering(unittest.TestCase):
         self.assertIn("spawns no child", body)
         self.assertIn("second decimal", body)
 
-    def test_the_wall_row_names_both_time_bases_and_claims_neither_blindly(self):
-        body = self.render(_payload([_row()]))
-        self.assertIn("ratio (own)", body)
-        self.assertIn("Which time is which", body)
-        self.assertIn("own CPU", body)
-        self.assertIn("elapsed time", body)
-        self.assertIn("**2.00x**", body)
-        self.assertIn("1.85x", body)
+    def test_no_time_ratio_is_published_and_the_reason_is_named(self):
+        """A figure that can be 3x wrong is not printable.
 
-    def test_a_time_ratio_inside_its_floor_is_not_quoted(self):
+        `head_to_head.py` reads its peak by stopping the child, so its clock carries the
+        sampler: the same `tier:10k` compile reads 740 ms plain and 1,742-2,308 ms through
+        it. The comment therefore carries the harness's refusal sentence and no time
+        table at all -- and still carries the memory ratio, which is the claim it is for.
+        """
+        reason = ("this instrument freezes the child to read its page tables, so its clock "
+                  "is not the compiler's")
         row = _row()
-        row["cpu_ratio"] = {"value": 1.02, "range": [1.01, 1.03], "claimable": False,
-                            "refused": "inside the run-to-run floor"}
+        row["wall_ratio"] = {"value": None, "claimable": False, "resolved": False,
+                             "publishing": "refused", "refused": reason}
+        row["cpu_ratio"] = row["wall_ratio"]
         body = self.render(_payload([row]))
-        self.assertIn("inside the floor", body)
-        self.assertNotIn("**1.02x**", body)
+        self.assertIn("ratio (own)", body)
+        self.assertIn("**Time**: not published from this sweep", body)
+        self.assertIn("freezes the child to read its page tables", body)
+        self.assertNotIn("1.85x", body)
+        self.assertNotIn("2.00x", body)
+        self.assertNotIn("| rustc wall |", body)
+
+    def test_an_artifact_without_the_refusal_still_publishes_no_time(self):
+        """An older artifact has ratio-shaped time fields and no `publishing` key. The
+        writer must not fall back to printing them: the instrument's defect is in the
+        harvest, and a comment cannot tell which sweep produced a given artifact."""
+        body = self.render(_payload([_row()]))
+        self.assertIn("**Time**: not published from this sweep", body)
+        self.assertNotIn("1.85x", body)
+        self.assertNotIn("2.00x", body)
 
     def test_a_resolved_difference_against_bustc_is_never_called_noise(self):
         """The repository has already paid for this one once: a difference bigger than
         the floor, going the wrong way, is a measurement -- not an unresolvable one."""
-        for key, word in (("own_ratio", "rustc lower"), ("cpu_ratio", "rustc faster")):
-            row = _row()
-            row[key] = {"value": 0.82, "range": [0.81, 0.84], "claimable": False,
-                        "resolved": True, "refused": "the difference is resolved, and it "
-                                                     "is the wrong way"}
-            body = self.render(_payload([row]))
-            self.assertIn("0.82x (%s)" % word, body)
-            self.assertNotIn("inside the floor", body)
+        row = _row()
+        row["own_ratio"] = {"value": 0.82, "range": [0.81, 0.84], "claimable": False,
+                            "resolved": True, "refused": "the difference is resolved, and "
+                                                         "it is the wrong way"}
+        body = self.render(_payload([row]))
+        self.assertIn("0.82x (rustc lower)", body)
+        self.assertNotIn("inside the floor", body)
 
     def test_a_peak_that_was_not_read_is_an_em_dash_not_none(self):
         row = _row()

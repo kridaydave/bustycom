@@ -1196,9 +1196,10 @@ impl Default for Methods {
 }
 
 /// Whether `head` is one of the open self types `impl_head` never files an impl
-/// under — a parameter, a variable still being settled, or a projection. A method
-/// of such an impl is a blanket candidate: no receiver's head finds it, so the
-/// call site asks [`Methods::blanket_named`] by name instead.
+/// under — a parameter, a variable still being settled, a projection, or an array
+/// whose element is one of those. A method of such an impl is a blanket
+/// candidate: no receiver's head finds it, so the call site asks
+/// [`Methods::blanket_named`] by name instead.
 fn open_head(head: Ty) -> bool {
     matches!(
         head,
@@ -1211,7 +1212,7 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
-    )
+    ) || matches!(head, Ty::Array { elem, .. } if elem.is_open())
 }
 
 impl std::ops::Deref for Methods {
@@ -2700,18 +2701,10 @@ impl Resolution {
     /// can be answered by an impl of any head — a parameter, a variable still
     /// being settled, or a projection that has not resolved.
     fn impl_head(&self, ty: Ty) -> Option<Ty> {
-        match ty {
-            Ty::IntVar(_)
-            | Ty::FloatVar(_)
-            | Ty::Param(_)
-            | Ty::ParamRef { .. }
-            | Ty::GenVar(_)
-            | Ty::GenRef { .. }
-            | Ty::Assoc(_)
-            | Ty::AssocRef { .. }
-            | Ty::ConstParam(_) => None,
-            other => Some(self.head(other)),
+        if open_head(ty) {
+            return None;
         }
+        Some(self.head(ty))
     }
 
     /// Record an impl header under the trait it implements and the head of the
@@ -4253,6 +4246,21 @@ impl Resolution {
         if bound_args.iter().any(|written| !self.closed_under(*written, subst)) {
             return true;
         }
+        // `Send` and `Sync` are auto traits: rustc implements both for every type
+        // whose fields are likewise, and an `unsafe impl` exists to *withdraw* that
+        // implicit promise rather than add one. This build has one thread of control,
+        // so the promise every value makes is trivially kept and no type here can
+        // break it — the floor's own note on `core::marker` says the same. They are
+        // declared there rather than synthesised beside `Copy`, so the marker
+        // shortcut below cannot name them, and without this arm a crate's bound
+        // (`clap_builder`'s `dyn Any + Send + Sync`, `syn`'s `impl<T: Copy> Send for
+        // ThreadBound<T>`, `memchr`'s `assert_send_sync::<T>`) was an obligation
+        // nothing satisfied — and coherence then read `Plain: Send` as false, so an
+        // `impl<T: Send> Tag for T` beside an `impl Tag for Plain` missed rustc's
+        // E0119.
+        if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.auto) {
+            return true;
+        }
         let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
@@ -4597,7 +4605,40 @@ impl Resolution {
                 }
                 _ => false,
             },
+            // `[T; 9]` against `[M; 9]`: the length is written on both sides and
+            // has to be the same one (`[T; 9]` and `[T; 8]` are two headers), and
+            // the element binds the impl's parameter exactly as an ADT's argument
+            // does. A settled element is the same element: `impl Show for [M; 9]`
+            // reaches `[M; 9]` and not `[N; 9]`.
+            Ty::Array { elem, len } => match actual {
+                Ty::Array { elem: theirs, len: their_len } if their_len == len => {
+                    self.match_template_elem(elem, theirs, binds)
+                }
+                _ => false,
+            },
             other => other == actual,
+        }
+    }
+
+    /// The element half of [`Self::match_template_in`] for an array, whose element
+    /// is an [`ElemTy`] rather than a type: a parameter binds the subject's
+    /// element, and a written element meets only itself. An element carried out of
+    /// line (a `Vec<T>` element) has no type without the store, and an array of one
+    /// is not a header this build matches.
+    fn match_template_elem(&self, template: ElemTy, actual: ElemTy, binds: &mut [Option<Ty>]) -> bool {
+        let ElemTy::Param(index) = template else {
+            return template == actual;
+        };
+        let Some(actual) = actual.inline_ty() else { return false };
+        match binds.get(index as usize).copied().flatten() {
+            Some(bound) => bound == actual,
+            None => match binds.get_mut(index as usize) {
+                Some(slot) => {
+                    *slot = Some(actual);
+                    true
+                }
+                None => false,
+            },
         }
     }
 
@@ -4926,6 +4967,25 @@ impl Resolution {
                     _ => Ty::Box(store.intern_pointee(mapped)),
                 })
             }
+            // A reference to an array whose element is a parameter: `fn f<T>(a:
+            // &[T; 3])` points at an array the length and the element are the whole
+            // of, and without the substitution the callee's body read its own
+            // template's `T` in a program the call had settled — so a bound on the
+            // element (`T: Show`, and `a[0].show()`) had no receiver to reach.
+            //
+            // A reference to a *container* is deliberately not substituted here.
+            // Its element stays open in the body, which is what keeps a read that
+            // moves an element out of it (`v[0]` where `v: &Vec<T>`) rustc's
+            // `E0507` instead of a copy this build would emit for an element it
+            // cannot know is `Copy` — the refusal `index_move_out_of_open_element`
+            // pins.
+            Ty::RefTo { pointee, mutable } => match store.pointee_of(pointee) {
+                Some(row @ Ty::Array { elem: ElemTy::Param(_), .. }) => {
+                    let mapped = self.subst_ty(store, row, args)?;
+                    Some(Ty::RefTo { pointee: store.intern_pointee(mapped), mutable })
+                }
+                _ => Some(ty),
+            },
             // A reference to a parameter is the reference its argument names — and
             // an argument this build has no reference to (a slice, a `str`) is not
             // a reference at all, which is what makes the instantiation impossible
@@ -7846,6 +7906,10 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         // trait with no declaration gets a row and a name.
         let def = if let Some(def) = prelude_trait(store, res, &full) {
             def
+        } else if let Some(def) = aliased_ops_trait(store, res, *from, &leaf.segments) {
+            // `use core::ops;` then `use ops::Deref;`: the trait is the one
+            // `core::ops` carries, and the path's qualifier is the module alias.
+            def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
             // A trait of this name the crate or the floor *declares* is found in
@@ -10008,11 +10072,48 @@ pub fn register(
                     diags.push(diagnostic.clone());
                 }
             }
-            None => diags.error(
-                Code::NOT_BUILT,
-                Span::DUMMY,
-                format!("the fields of def {def} could not be resolved: a type they name is not available"),
-            ),
+            None => {
+                // Which field, and where. Every route that has a reason of its own
+                // has already reported one by now — this pass runs after the alias
+                // fixpoint — so a field whose type still has nothing is one naming a
+                // refused alias or a type this build cannot lay out. Named at the
+                // field, because `BUSTY001 the fields of def 1849 could not be
+                // resolved` reached the reader as an internal code with no span and
+                // a number that meant nothing to them.
+                let mut named = false;
+                if let PendingItem::Struct(s) = item {
+                    for field in &s.fields {
+                        let mut scratch = Diags::new();
+                        let what = format!("a field of `{}`", s.name);
+                        if ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch).is_none()
+                            && !scratch.has_errors()
+                        {
+                            diags.error(
+                                Code::UNSUPPORTED,
+                                field.span,
+                                format!(
+                                    "the type of field `{}` of `{}` has no layout in this build: the type or alias it names was refused where it was declared",
+                                    field.describe(),
+                                    s.name
+                                ),
+                            );
+                            named = true;
+                        }
+                    }
+                }
+                if !named {
+                    // The guard for a route nobody has found yet: located and named,
+                    // so a reader can act on it rather than on a def number.
+                    let row = store.defs.get(def as usize).cloned();
+                    let span = row.as_ref().map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
+                    let name = row.and_then(|row| store.get_str(row.name)).map(str::to_owned).unwrap_or_default();
+                    diags.error(
+                        Code::NOT_BUILT,
+                        span,
+                        format!("the fields of `{name}` could not be resolved: a type they name has no layout in this build"),
+                    );
+                }
+            }
         }
     }
 
@@ -10688,7 +10789,12 @@ fn reference_pointee(ty: Ty) -> bool {
 fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
-        Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        // `[T; 9]` is not one of these: its element is inline and its length is
+        // part of the type, so the header is a template a call settles (see the
+        // array arm in [`Resolution::match_template_in`]). A length that is the
+        // impl's own const parameter is still refused — one impl would have to
+        // answer for every length, and nothing here keys a call on a const.
+        Ty::ArrayParam { .. } => true,
         // A box whose pointee is still the impl's own parameter — `impl<T> Serialize
         // for Box<T>`, serde's own header. A method is reached through the head of
         // its self type, and an open `Box<T>` is not a row a call settles either:
@@ -11227,7 +11333,16 @@ fn strip_binder(bound: &BoundTree) -> Option<BoundTree> {
 fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
     match res.trait_path(store, module, name) {
         Some(def) => Some(def),
-        None => prelude_trait(store, res, name),
+        None => match prelude_trait(store, res, name) {
+            Some(def) => Some(def),
+            // `T: ops::Add<Output = T>` under `use core::ops;`: the qualifier is
+            // the module alias, not the shipped path, so the name is the trait
+            // `core::ops::Add` after the module the alias resolves to is read.
+            None => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                aliased_ops_trait(store, res, module, &segments)
+            }
+        },
     }
 }
 
@@ -14659,23 +14774,6 @@ fn signature_of(
 /// The trait is materialised on first use, not at startup: a def row is a row in
 /// the store the whole budget is priced in, and a program that never mentions one
 /// of these traits should not carry it.
-/// Whether `def` is one of the floor's auto traits, `core::marker::Send` and
-/// `core::marker::Sync`.
-///
-/// The two are declared in this build's own source like any other trait, so the
-/// only fact that separates them from a crate's `trait Send {}` is the path they
-/// were declared at. Whoever implements one of them writes `unsafe impl`: this
-/// build has a single thread of control, so the promise is trivially kept and
-/// nothing here could check it.
-fn auto_trait(res: &Resolution, store: &Store, def: DefId) -> bool {
-    let Some(name) = res.trait_of(def).map(|declared| declared.name.clone()) else { return false };
-    if !matches!(name.as_str(), "Send" | "Sync") {
-        return false;
-    }
-    let path = ["core".to_owned(), "marker".to_owned(), name];
-    res.item_path(store, CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY).ok() == Some(def)
-}
-
 /// The operator traits this build can name, and the method an impl of each writes.
 ///
 /// The rows carry what an `impl` header has to match: the binary operators take
@@ -14907,6 +15005,35 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     Some(def)
 }
 
+/// The shipped `ops` trait a path names through the module alias it was written
+/// with: `use core::ops;` then `impl ops::Deref for …` or `T: ops::Add<Output =
+/// T>` is the same trait `impl core::ops::Deref` names, and the qualifier the
+/// program wrote is the alias rather than the path. `memchr`'s
+/// `impl<'a> ops::Deref for CowBytes<'a>` and `serde_json`'s
+/// `ops::Add<Output = Self>` in a supertrait list are the two shapes.
+///
+/// The qualifier is read as a module path, so any spelling that resolves to the
+/// shipped `core::ops`/`std::ops` module answers — an import of the module
+/// itself, of `ops` out of a brace list, or under a name of the crate's choosing.
+/// A crate's own `mod ops` is not a floor module and is left to the ordinary
+/// trait lookup, which already reads it.
+fn aliased_ops_trait(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+) -> Option<DefId> {
+    let (name, qualifier) = segments.split_last()?;
+    if qualifier.is_empty() {
+        return None;
+    }
+    let at = leaf_modules(res, store, module, qualifier, false).ok()?;
+    if !res.is_floor(at) || res.modules.modules[at as usize].name != "ops" {
+        return None;
+    }
+    prelude_trait(store, res, &format!("core::ops::{name}"))
+}
+
 fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
@@ -15080,8 +15207,18 @@ fn register_trait(
     // The declarations go into the trait's row before any method is resolved: a
     // method's signature may name one (`&mut Self::Buffer`), and a name the row
     // does not carry yet would be rustc's E0220 on the declaration's own method.
+    // `core::marker::Send` and `core::marker::Sync` are the floor's two auto
+    // traits, recorded where the declaration is read: an `impl` of one needs
+    // `unsafe` and a bound on one is satisfied by every type, and both questions
+    // are asked before the pass that finds the other builtins, so the fact has to
+    // come from the declaration rather than from a later lookup. A crate's own
+    // `trait Send {}` is declared somewhere else and is not this one.
+    let auto = res.module_name(module) == "core::marker" && matches!(tree.name.as_str(), "Send" | "Sync");
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => declared.assoc_types = assoc_types,
+        Some(declared) => {
+            declared.assoc_types = assoc_types;
+            declared.auto = auto;
+        }
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
@@ -15091,7 +15228,7 @@ fn register_trait(
             supertraits: Vec::new(),
             prelude: false,
             builtin: false,
-            auto: false,
+            auto,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
             methods_read: false,
@@ -15355,7 +15492,14 @@ fn register_impl(
                     // what decides.
                     None => match prelude_trait(store, res, path) {
                         Some(def) => Some(def),
-                        None => {
+                        // `use core::ops;` then `impl ops::Deref for …`: the
+                        // qualifier is the module alias, and the trait it names is
+                        // the one `impl core::ops::Deref` names. Read before the
+                        // floor refusal below, which is about a name the shipped
+                        // module does not carry.
+                        None => match aliased_ops_trait(store, res, module, &segments) {
+                            Some(def) => Some(def),
+                            None => {
                             // `impl core::ops::RangeBounds for T`: the qualifier is
                             // a module this build ships and the trait is one it has
                             // not built. Refused by name for the same reason an
@@ -15398,7 +15542,8 @@ fn register_impl(
                                 format!("cannot find trait `{path}` in this scope"),
                             );
                             return;
-                        }
+                            }
+                        },
                     },
                 },
             }
@@ -15411,7 +15556,7 @@ fn register_impl(
     // only an `unsafe impl` write it. `sync` carries the answer rather than naming
     // the trait by itself: a crate may declare a trait of its own called `Send`.
     if let Some(def) = trait_def {
-        let auto = auto_trait(res, store, def);
+        let auto = res.trait_of(def).is_some_and(|declared| declared.auto);
         if auto && !tree.unsafety {
             diags.error(
                 Code::AUTO_TRAIT_UNSAFE,

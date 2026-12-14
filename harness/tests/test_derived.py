@@ -2004,6 +2004,108 @@ class LlvmCacheTest(unittest.TestCase):
                       "branch, so that is 48 s of apt for nothing")
 
 
+class TrunkConcurrencyTest(unittest.TestCase):
+    """A landing's run must reach a verdict, which `cancel-in-progress` had made impossible.
+
+    `cancel-in-progress` reads "the newest run owns the group", and every landing shared
+    master's group with the next landing's run. At this wave's rate no push run ever
+    finished: on 14 Dec the push runs for `d4d977f`, `5f484fe` and `c832bd1` all came back
+    `cancelled` before `build` started, so the trunk's own `build` and `selftest` were
+    never seen together while eleven pull requests landed in the hour. A green pull
+    request is not a green master, and a run that is always cancelled is a trunk with no
+    verdict at all.
+
+    The fix is one group for landings with cancellation off, so the running landing
+    finishes (its `settle` stands it down when a newer tip owns the group) and the newest
+    queued landing verifies the trunk to completion. This walks the two expressions the
+    way GitHub would, for every trigger the workflow takes, because the property that
+    matters is the one GitHub evaluates and not the text of the block — and because the
+    nightly's own exception has to survive the edit.
+    """
+
+    BLOCK = "concurrency:"
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def key(self, name):
+        text = self.read("busty.yml")
+        block = text[text.index("\n" + self.BLOCK) + 1:]
+        block = block[:block.index("\npermissions:")]
+        found = re.search(r"(?m)^  %s: (.+)$" % name, block)
+        self.assertIsNotNone(found, "the workflow has no `%s` under `concurrency:`" % name)
+        return found.group(1).strip()
+
+    def value(self, expression, event, ref, run_id):
+        """`github.<field>` inside a `format(...)` call, which is all this block reads."""
+        expression = expression.strip()
+        if expression == "github.run_id":
+            return run_id
+        if expression == "github.ref":
+            return ref
+        self.fail("the concurrency block reads %r, which this test does not evaluate" % expression)
+
+    def evaluate(self, key, event, ref, run_id="49266403419"):
+        body = self.key(key)
+        self.assertTrue(body.startswith("${{") and body.endswith("}}"),
+                        "`%s` is not an expression: %r" % (key, body))
+        body = body[3:-2].strip()
+        body = re.sub(r"format\('([^']*)\{0\}',\s*([^)]+)\)",
+                      lambda m: repr(m.group(1) + str(self.value(m.group(2), event, ref, run_id))),
+                      body)
+        body = body.replace("github.event_name", repr(event)).replace("github.ref", repr(ref))
+        body = body.replace("&&", " and ").replace("||", " or ")
+        body = re.sub(r"!\s*\(", "not (", body)
+        try:
+            return eval(body, {"__builtins__": {}}, {})
+        except Exception as error:
+            self.fail("cannot evaluate `%s` for a %s on %s: %r (%s)" % (key, event, ref, body, error))
+
+    def shape(self, event, ref):
+        return (self.evaluate("group", event, ref), self.evaluate("cancel-in-progress", event, ref))
+
+    def test_a_landing_is_never_cancelled_by_the_next_landing(self):
+        group, cancel = self.shape("push", "refs/heads/master")
+        self.assertEqual(group, "busty-trunk-verify",
+                         "a landing still shares %r with the next landing's run" % group)
+        self.assertIs(cancel, False,
+                      "a landing can still be cancelled by the next one, so a burst of "
+                      "landings leaves the trunk unverified")
+
+    def test_a_pull_request_still_cancels_its_own_superseded_run(self):
+        # The saving `cancel-in-progress` exists for: a new head on the same pull request
+        # replaces the run that head made, and a branch's own group is untouched by this.
+        group, cancel = self.shape("pull_request", "refs/pull/692/merge")
+        self.assertEqual(group, "busty-refs/pull/692/merge",
+                         "a pull request no longer has a group of its own")
+        self.assertIs(cancel, True, "a superseded pull request run is no longer cancelled")
+        group, cancel = self.shape("push", "refs/heads/ci/some-branch")
+        self.assertEqual(group, "busty-refs/heads/ci/some-branch")
+        self.assertIs(cancel, True, "a branch push is no longer cancellable")
+
+    def test_a_merge_queue_entry_is_judged_like_a_pull_request(self):
+        group, cancel = self.shape("merge_group", "refs/heads/gh-readonly-queue/master/pr-1-abc")
+        self.assertEqual(group, "busty-refs/heads/gh-readonly-queue/master/pr-1-abc")
+        self.assertIs(cancel, True)
+
+    def test_the_nightly_keeps_a_group_of_its_own(self):
+        # The older exception, and the one this edit could quietly have swallowed: the
+        # ladder is the only run that needs 11-30 minutes, and 14 of 14 were cancelled by
+        # landings while they shared master's group.
+        group, cancel = self.shape("schedule", "refs/heads/master")
+        self.assertEqual(group, "busty-nightly-49266403419",
+                         "the nightly shares a group again, so a landing can cancel the ladder")
+        self.assertIs(cancel, True)
+
+    def test_an_operator_dispatch_on_master_is_not_the_trunk_group(self):
+        # A dispatch is a rehearsal: it must not queue behind, or hold up, the trunk's
+        # verification, and it must not stand a landing's run down.
+        group, cancel = self.shape("workflow_dispatch", "refs/heads/master")
+        self.assertEqual(group, "busty-refs/heads/master")
+        self.assertIs(cancel, True)
+
+
 class MergeQueueTest(unittest.TestCase):
     """The `merge_group` half of the merge bar, walked from the YAML.
 
