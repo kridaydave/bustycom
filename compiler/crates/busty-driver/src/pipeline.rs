@@ -984,7 +984,7 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
 "#;
 
 /// The rest of the floor, after the demand-only case-mapping block.
-const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `char::is_lowercase` / `is_uppercase` /
+const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
         /// `is_alphanumeric` answer with here, over exactly the blocks
         /// `lower_scalar`/`upper_scalar` cover (ASCII, Latin-1 supplement,
         /// Greek, Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
@@ -2418,6 +2418,13 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `cha
             fn finish(&self) -> u64;
         }
 
+"#;
+
+/// The concrete hashers `core::hash` carries — `SipHasher13` (rustc's
+/// `DefaultHasher`), `Fnv`, their `BuildHasher`s and the `DefaultHasher` alias —
+/// spliced only for a crate that names one, or that keeps the `collections`
+/// surface, whose `HashMap`/`HashSet` default `S = RandomState`.
+const CORE_HASHERS: &str = r#"
         /// `core::hash::SipHasher13`: SipHash-1-3, the function `DefaultHasher`
         /// runs. The state is core's: four words keyed from the two 64-bit keys
         /// (zero for `new`), an eight-byte tail, and the byte count `finish` folds
@@ -2750,15 +2757,19 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `cha
             }
         }
 
-        pub trait Hash {
-            fn hash<H: Hasher>(&self, state: &mut H);
-        }
-
         /// `std::hash::DefaultHasher`: rustc's name for the zero-keyed SipHash-1-3
         /// that `std::collections::hash_map::DefaultHasher` also is. `RandomState`
         /// above is already a `core::hash` type here, so `std::hash::RandomState`
         /// resolves through the module re-export without a second declaration.
         pub use crate::core::hash::SipHasher13 as DefaultHasher;
+"#;
+
+/// The floor after the hashers: the `Hash` trait and the impls a derive reaches.
+const CORE_PRELUDE_AFTER_HASHES: &str = r#"
+        pub trait Hash {
+            fn hash<H: Hasher>(&self, state: &mut H);
+        }
+
 
         /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
         /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
@@ -3035,6 +3046,8 @@ pub(crate) struct Floor {
     pub atomic: bool,
     pub arch: bool,
     pub casemap: bool,
+    /// The concrete hashers `core::hash` carries.
+    pub hash: bool,
     pub proc_macro: bool,
     pub alloc: crate::prelude::AllocModules,
 }
@@ -3048,6 +3061,7 @@ impl Floor {
             atomic: true,
             arch: true,
             casemap: true,
+            hash: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
@@ -3068,7 +3082,9 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         CORE_PRELUDE.len()
             + CORE_PRELUDE_AFTER_ARCH.len()
             + CORE_PRELUDE_AFTER_CASEMAP.len()
+            + CORE_PRELUDE_AFTER_HASHES.len()
             + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
+            + if wants.hash { CORE_HASHERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_SYNC.len()
             + if wants.arch { CORE_ARCH.len() } else { 0 }
             + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
@@ -3088,6 +3104,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_CASEMAP);
     }
     text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    if wants.hash {
+        text.push_str(CORE_HASHERS);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_HASHES);
     if wants.atomic {
         text.push_str(CORE_ATOMIC);
     }
@@ -4494,6 +4514,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
+                    hash: crate::prelude::names_hasher(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
@@ -8225,6 +8246,8 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
     WORDS.get_or_init(|| {
         let mut words = std::collections::HashSet::new();
         let surface = std::iter::once(CORE_PRELUDE)
+            .chain(std::iter::once(CORE_HASHERS))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
             .chain(crate::prelude::every_fragment());
         for source in surface {
@@ -9312,6 +9335,33 @@ mod tests {
         for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os"] {
             assert!(!text.contains(&format!("pub mod {elided} ")), "`{elided}` is spliced into a bare `fn main()`");
         }
+    }
+
+    /// The concrete hashers are spliced only for a crate that names one — or one
+    /// whose words keep the `collections` surface, whose tables default to
+    /// `RandomState` and re-export `DefaultHasher`.
+    #[test]
+    fn the_hashers_are_spliced_only_when_a_crate_names_one() {
+        let with = core_prelude(Floor { hash: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert!(with.contains("pub struct SipHasher13 {"), "the demanded floor lacks `SipHasher13`");
+        assert!(with.contains("pub struct Fnv {"), "the demanded floor lacks `Fnv`");
+        assert!(with.contains("pub struct RandomState;"), "the demanded floor lacks `RandomState`");
+        assert!(!without.contains("pub struct SipHasher13 {"), "the elided floor still declares `SipHasher13`");
+        assert!(!without.contains("pub struct Fnv {"), "the elided floor still declares `Fnv`");
+
+        // The traits and `impl Hash for str` stay: a derive writes `Hash`, and a
+        // crate's own `Hasher` impl names the trait.
+        for kept in ["pub trait Hasher {", "pub trait Hash {", "impl Hash for str {"] {
+            assert!(without.contains(kept), "the elided floor lost `{kept}`");
+        }
+
+        assert!(crate::prelude::names_hasher(std::iter::once("use std::collections::hash_map::DefaultHasher;\n")));
+        assert!(crate::prelude::names_hasher(std::iter::once("let mut h = Fnv::new();\n")));
+        // A table keeps the `collections` fragment by a name it declares, and that
+        // fragment names `RandomState` in its defaults.
+        assert!(crate::prelude::names_hasher(std::iter::once("let mut m: HashMap<String, u32> = HashMap::new();\n")));
+        assert!(!crate::prelude::names_hasher(std::iter::once("fn main() { println!(\"hi\"); }\n")));
     }
 
     /// The `proc_macro` crate is spliced only for a crate that names it, and the

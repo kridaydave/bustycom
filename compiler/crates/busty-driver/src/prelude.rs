@@ -4084,6 +4084,38 @@ pub fn names_casemap<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     words.contains("to_uppercase") || words.contains("to_lowercase") || words.contains("CaseMap")
 }
 
+/// The names the concrete hashers answer to: the types `core::hash` declares, and
+/// the `DefaultHasher` alias the `collections` surface re-exports.
+const HASHER_WORDS: [&str; 5] = ["Fnv", "SipHasher13", "RandomState", "DefaultHasher", "BuildHasher"];
+
+/// Whether the crate reaches the hashers `core::hash` carries — `SipHasher13`,
+/// `Fnv`, their `BuildHasher`s, `RandomState` and the `DefaultHasher` alias.
+///
+/// The `Hasher` and `Hash` traits stay in the floor whatever this answers: a
+/// derived `Hash` writes `Hash` in its `impl` header, and a crate's own `Hasher`
+/// impl names the trait. What is spliced away is the sink, which a crate that never
+/// hashes pays for on every compile.
+///
+/// The `collections` surface is a second way to reach it: `HashMap<K, V, S =
+/// crate::core::hash::RandomState>` and `HashSet` declare that default, and
+/// `collections::hash_map` re-exports `DefaultHasher` and `RandomState` outright, so
+/// a crate whose words keep that fragment cannot be spliced without the hashers
+/// even when it names none of them. A fragment is kept by a name it declares
+/// ([`demanded_by`]), so the words that fragment declares decide this half too,
+/// rather than a list of table names somebody maintains.
+pub fn names_hasher<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    HASHER_WORDS.iter().any(|name| words.contains(name))
+        || FRAGMENTS
+            .iter()
+            .filter(|(module, _)| *module == "collections")
+            .flat_map(|(_, body)| declared_names(body))
+            .any(|name| words.contains(name))
+}
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
