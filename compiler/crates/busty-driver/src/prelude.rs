@@ -5642,6 +5642,29 @@ pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Whether a spliced `std` fragment reaches a name the scalar rows define.
+///
+/// The floor is not the only text a body lives in: `Cell::take` is in the `cell`
+/// fragment, and a crate that names `Cell` splices that fragment's bodies whether
+/// or not it ever writes `default`. Closing the demand set over the floor alone
+/// leaves exactly this hole, so the closure reads both sets.
+pub fn fragment_bodies_reach_scalar_rows(demanded: &[&'static str]) -> bool {
+    FRAGMENTS
+        .iter()
+        .filter(|(name, _)| name.is_empty() || demanded.contains(name))
+        .any(|(_, body)| floor_body_reaches_scalar_rows(body))
+}
+
+/// Whether the crate writes any of `keys`, by the same word scan the other `core`
+/// flags use: a name is demanded by the crate that spells it.
+pub fn names_words<'a>(texts: impl Iterator<Item = &'a str>, keys: &'static [&'static str]) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    keys.iter().any(|key| words.contains(key))
+}
+
 /// Whether one spliced floor body reaches a name the scalar `Clone`/`Default`/`Hash`
 /// rows define.
 ///
@@ -5654,21 +5677,70 @@ pub fn floor_body_reaches_scalar_rows(body: &str) -> bool {
     if keys.is_empty() {
         return false;
     }
-    // The spliced text has no comment lines, so a demand cannot come from prose: a
-    // doc comment mentioning `u8::default()` ships nowhere and must not turn the
-    // rows on for every crate.
+    // A *call* on a primitive or a type parameter is what reaches a scalar row:
+    // `T::default()`, `u8::default()`, `self.start.clone()` where the field is `T`.
+    // A declaration (`fn clone(&self)`, `pub mod hash`) and a trait-method call on a
+    // named receiver (`self.as_str().hash(state)`) do not, and treating them as
+    // demands is what made this closure cost every crate the rows back.
     let mut hit = false;
     for_each_kept_line(body, |line| {
         if hit {
             return;
         }
-        let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        collect_words(line, &mut words);
-        if keys.iter().any(|key| words.contains(key)) {
-            hit = true;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("fn ")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("mod ")
+            || trimmed.starts_with("pub mod ")
+            || trimmed.starts_with("impl ")
+        {
+            return;
         }
+        hit = keys.iter().any(|key| calls_a_scalar(line, key));
     });
     hit
+}
+
+/// Whether `line` calls `key` on a primitive type or a type parameter.
+fn calls_a_scalar(line: &str, key: &str) -> bool {
+    const PRIMITIVES: [&str; 17] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool",
+        "char", "f32", "f64", "String",
+    ];
+    let mut from = 0;
+    while let Some(at) = line[from..].find(key) {
+        let i = from + at;
+        from = i + key.len();
+        let after = line[i + key.len()..].trim_start();
+        if !after.starts_with('(') && !after.starts_with("::") {
+            continue;
+        }
+        let before = line[..i].trim_end();
+        // `T::default()`, `u8::default()`: a path whose last segment is the key.
+        if let Some(receiver) = before.strip_suffix("::") {
+            let name = receiver
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            let type_like = name.len() == 1 && name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if type_like || PRIMITIVES.contains(&name) {
+                return true;
+            }
+            continue;
+        }
+        // `self.start.clone()`: a method call whose receiver is a field, so the
+        // question is the field's type — only a primitive field name can be read
+        // from the text, and a `T` field is caught by the `T::` form above when the
+        // body is written that way.
+        if before.ends_with('.') {
+            let receiver = before.trim_end_matches('.').trim_end();
+            let field = receiver.rsplit('.').next().unwrap_or("");
+            if PRIMITIVES.contains(&field) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the crate writes a name the scalar rows answer.
@@ -7215,3 +7287,4 @@ mod tests {
         }
     }
 }
+
