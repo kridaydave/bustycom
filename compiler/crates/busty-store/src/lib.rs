@@ -51,6 +51,13 @@ builtin_kinds! {
     /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
     /// block, and no storage of its own to give back.
     MutexGuard,
+    /// The shared borrow of a `RefCell` (`Ref`): the count it raised and the place
+    /// it reads. Nothing of its own to free; its release takes one off the cell's
+    /// count, and the backend emits that rather than a `Drop` body — a value's glue
+    /// names a drop symbol it cannot reach from a call site.
+    RefGuard,
+    /// The mutable borrow of a `RefCell` (`RefMut`): its release clears the count.
+    RefMutGuard,
     /// `std::sync::OnceLock`: one block holding the value, null until `set`.
     OnceLock,
     PoisonError,
@@ -122,6 +129,11 @@ impl BuiltinKind {
             | BuiltinKind::Option
             | BuiltinKind::MapEntry
             | BuiltinKind::ManuallyDrop => false,
+            // A guard's fields are a reference and a pointer — nothing a layout walk
+            // sees — but the end of its binding has work to do: it gives the cell's
+            // borrow count back. `owns_storage` is also this build's "a layout walk
+            // would call it inert" question, which is exactly the guard's shape.
+            BuiltinKind::RefGuard | BuiltinKind::RefMutGuard => true,
         }
     }
 }
@@ -276,14 +288,16 @@ pub enum Intrinsic {
     DirEntryFileName,
     /// The `for` loop's own step: one `readdir`, wrapped as `Option<Result<DirEntry, Error>>`.
     ReadDirNext,
-    /// `str::from_utf8(bytes) -> Result<&str, Utf8Error>`.
+    /// `str::from_utf8(bytes) -> Result<&str, Utf8Error>`: `0` for text, and
+    /// otherwise the error's own word, `((valid_up_to + 1) << 3) | error_len`.
     StrFromUtf8,
     /// The kind of the last failed kernel call, from `errno`: the code an
     /// `io::Error` carries.
     OsErrorKind,
     /// `io::Error::kind(&self) -> ErrorKind`: the kind code as the enum's tag.
     ErrorKindOf,
-    /// `io::Utf8Error::valid_up_to(&self) -> usize`: its one field.
+    /// `io::Utf8Error::valid_up_to(&self) -> usize`: the offset unpacked from
+    /// the check's word.
     Utf8ValidUpTo,
 
     // The `core::fmt` floor's leaves, appended after the kernel surface so no
@@ -871,8 +885,6 @@ pub struct Prelude {
     /// `core::cell::Ref` and `RefMut`: the two guard types. A `*guard` is a place
     /// use through a `Deref` this build does not lower, so the checker refuses it
     /// by name instead of reporting a type with no target at all.
-    pub ref_cell_ref: DefId,
-    pub ref_cell_ref_mut: DefId,
     /// `core::num::FpCategory`: the enum `f32`/`f64::classify` answers. The
     /// checker needs the type because the method's answer is this one enum, and
     /// the backend needs the variant order the declaration gave it.
@@ -1482,6 +1494,13 @@ pub enum Ty {
     /// shape, and every match that must handle one is an exhaustive-match error
     /// until it does.
     BoxSlice { elem: ElemTy },
+    /// `Box<str>`: rustc's boxed string — the block's address beside its length in
+    /// bytes, the same pair [`Ty::BoxSlice`] carries, and a variant of its own for
+    /// the same reason: an owning fat pointer is its own shape. The two differ in
+    /// what a dereference means, and that is all they differ in: `Box<[u8]>` reads
+    /// as a slice of bytes, `Box<str>` as the `str` view, so `len`, `==` and
+    /// `Display` are the text's rules rather than a slice's.
+    BoxStr,
     /// `fn(A, B) -> C`. A function pointer is one machine word, and the signature
     /// is what a call through one is checked against.
     FnPtr(u32),
@@ -1583,6 +1602,7 @@ impl Ty {
             Ty::Ptr(_) => "&{temporary}".to_owned(),
             Ty::Box(_) => "Box<{struct}>".to_owned(),
             Ty::BoxSlice { elem } => format!("Box<[{}]>", elem.name()),
+            Ty::BoxStr => "Box<str>".to_owned(),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
             Ty::Assoc(_) => "{associated type}".to_owned(),
@@ -1699,7 +1719,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
         // 16 bytes whatever its element, which is the width this variant exists to
         // carry without a pointee-table lookup.
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { .. } | Ty::BoxSlice { .. } => 16,
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { .. } | Ty::BoxSlice { .. } | Ty::BoxStr => 16,
         // `str` has no size at all — that is what an unsized type means, and it is
         // what the `Sized` rule at a call refuses. Nothing sizes one: it reaches
         // no layout and no codegen, only the substitution that turns `&T` at

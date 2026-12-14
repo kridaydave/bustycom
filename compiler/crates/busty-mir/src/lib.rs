@@ -3852,6 +3852,17 @@ impl Builder<'_> {
                 self.set_flag(Local(box_local as u32), false);
                 Ok(Operand::Copy(temp))
             }
+            // `Box::from(&str)`: one block holding a copy of the text's bytes, and
+            // the pair — address beside byte length — that owns it. The same
+            // allocation the boxed slice makes: the rvalue reads the two-word view
+            // and lands in the two-word box, and only the element width it copies
+            // by differs.
+            TExprKind::BoxStrFrom(inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::BoxSliceFrom(value));
+                Ok(Operand::Copy(temp))
+            }
             // `Box::from(&[T])`: one block holding a copy of the borrowed slice's
             // elements, and the pair — address beside count — that owns it.
             TExprKind::BoxSliceFrom(inner) => {
@@ -5239,12 +5250,13 @@ impl Builder<'_> {
         // and the `Utf8Error` a byte string that is not text produces.
         let (error_ty, fields) = match intrinsic {
             Intrinsic::StrFromUtf8 => {
-                let valid = self.temp(Ty::Int(IntTy::Usize));
-                self.assign(
-                    valid,
-                    Rvalue::Binary(BinOp::Sub, Operand::Copy(raw), Operand::Int(1, Ty::Int(IntTy::I64))),
-                );
-                (error_ty, vec![Operand::Copy(valid)])
+                // The check packs both numbers an `Utf8Error` carries into its one
+                // answer, `((valid_up_to + 1) << 3) | error_len`, and the error
+                // keeps that word: `valid_up_to` unpacks it in the backend and
+                // `error_len` in source, so both read the slot the check wrote.
+                let packed = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(packed, Rvalue::Cast { value: Operand::Copy(raw), to: Ty::Int(IntTy::Usize) });
+                (error_ty, vec![Operand::Copy(packed)])
             }
             // A `parse` failure carries no `errno`: the kind byte says only that
             // the digits were not a number of this width, and `raw_os_error` is
