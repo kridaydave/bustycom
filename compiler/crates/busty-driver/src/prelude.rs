@@ -5831,33 +5831,30 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
 /// the resolver has to answer as "the surface does not carry it", and without the row
 /// the resolver instead reported a missing item for every crate.
 fn declared_modules(body: &'static str) -> Vec<&'static str> {
-    let mut found: Vec<(usize, &'static str)> = Vec::new();
+    let name_of = |rest: &'static str| {
+        let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        (len > 0).then(|| &rest[..len])
+    };
+    // Two shapes a crate cannot path to: a path re-export (`core::ptr` is
+    // `pub use crate::core::ptr`) and a private module that carries an impl set
+    // (`mod core_num_ops`). A fragment that opens with one of those is that module
+    // and nothing else, whichever order the rest of its text is in.
+    let mut declared: Vec<(usize, &'static str)> = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim_start_matches(' ');
         if let Some(rest) = trimmed.strip_prefix("pub mod ") {
-            let indent = line.len() - trimmed.len();
-            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-            if len > 0 {
-                found.push((indent, &rest[..len]));
+            if let Some(name) = name_of(rest) {
+                declared.push((line.len() - trimmed.len(), name));
+                continue;
             }
-            continue;
         }
-        // A fragment that is a path re-export rather than a declaration: the module
-        // it names is the last segment of the path.
-        if let Some(rest) = trimmed.strip_prefix("pub use crate::core::") {
-            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-            if len > 0 {
-                found.push((0, &rest[..len]));
-            }
-            continue;
-        }
-        // A fragment of `impl` blocks declares a module a crate cannot path to, so
-        // nothing above can see it: `mod core_num_ops` is the shape that carries an
-        // impl set without adding a public name. It is a root module, at no indent.
-        if let Some(rest) = line.strip_prefix("mod ") {
-            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-            if len > 0 {
-                found.push((0, &rest[..len]));
+        if declared.is_empty() {
+            // `mod ` before `pub use`: an impl-set fragment opens `mod X {` and then
+            // re-exports inside it, and it is `X` the resolver knows.
+            if let Some(rest) = trimmed.strip_prefix("mod ").or_else(|| trimmed.strip_prefix("pub use crate::core::")) {
+                if let Some(name) = name_of(rest) {
+                    return vec![name];
+                }
             }
         }
     }
@@ -5865,8 +5862,12 @@ fn declared_modules(body: &'static str) -> Vec<&'static str> {
     // spliced inside `std` writes them at four spaces and `time` — a root module —
     // at none, while `sync`'s `atomic` and `collections`' two maps are a level
     // deeper and belong to their parents.
-    let Some(shallowest) = found.iter().map(|(indent, _)| *indent).min() else { return Vec::new() };
-    found.into_iter().filter(|(indent, _)| *indent == shallowest).map(|(_, name)| name).collect()
+    match declared.iter().map(|(indent, _)| *indent).min() {
+        Some(shallowest) => {
+            declared.into_iter().filter(|(indent, _)| *indent == shallowest).map(|(_, name)| name).collect()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
