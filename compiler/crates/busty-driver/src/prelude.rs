@@ -146,6 +146,12 @@ pub mod std {
 "#),
     // sync
     ("sync", r#"    pub mod sync {
+        /// The shipped `Option`, under a name that is not the word `Option`, for
+        /// the reason `std::rc`'s `UpgradeResult` is: `Weak::upgrade`'s signature
+        /// has to name the same type the `Some`/`None` arms build, and the bare
+        /// name in a type position resolves to the builtin reading.
+        pub use crate::std::option::Option as UpgradeResult;
+
         pub mod atomic {
             pub use crate::std::result::Result;
 
@@ -926,6 +932,42 @@ pub mod std {
             pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool {
                 __busty_arc_ptr_eq(a, b)
             }
+
+            pub fn weak_count(this: &Arc<T>) -> usize {
+                __busty_arc_weak_count(this)
+            }
+
+            pub fn downgrade(this: &Arc<T>) -> Weak<T> {
+                __busty_arc_downgrade(this)
+            }
+        }
+
+        /// `std::sync::Weak`: the non-owning handle to an `Arc`'s block, the same
+        /// block `Rc`'s `Weak` counts — one strong count and one weak count, and
+        /// the block goes back when the weak count does, after the value's glue
+        /// ran at the last strong. The counts here are the atomic ones because an
+        /// `Arc` is `Sync`.
+        pub struct Weak<T> {
+            p: __ptr<T>,
+        }
+
+        impl<T> Weak<T> {
+            /// A handle to no block: it owns no count and never upgrades.
+            pub fn new() -> Self {
+                __busty_weak_new()
+            }
+
+            pub fn upgrade(&self) -> UpgradeResult<Arc<T>> {
+                __busty_weak_upgrade(self)
+            }
+
+            pub fn strong_count(&self) -> usize {
+                __busty_weak_strong_count(self)
+            }
+
+            pub fn weak_count(&self) -> usize {
+                __busty_weak_weak_count(self)
+            }
         }
 
         pub struct Mutex<T> {
@@ -1028,6 +1070,33 @@ pub mod std {
         }
 
         fn __busty_arc_ptr_eq<T>(a: &Arc<T>, b: &Arc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_arc_weak_count<T>(this: &Arc<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_arc_downgrade<T>(this: &Arc<T>) -> Weak<T> {
+            loop {}
+        }
+
+        // The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
+        // one block shape, so one backend arm answers both modules' stub of the
+        // same name.
+        fn __busty_weak_new<T>() -> Weak<T> {
+            loop {}
+        }
+
+        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Arc<T>> {
+            loop {}
+        }
+
+        fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
+            loop {}
+        }
+
+        fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
             loop {}
         }
 

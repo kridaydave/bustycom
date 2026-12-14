@@ -2354,6 +2354,7 @@ const ALLOC_CRATE_RC: &str = r#"
 const ALLOC_CRATE_SYNC: &str = r#"
     pub mod sync {
         pub use crate::std::sync::Arc;
+        pub use crate::std::sync::Weak;
     }
 
 "#;

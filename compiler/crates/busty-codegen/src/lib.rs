@@ -4966,13 +4966,12 @@ fn emit_refcount_release(
         ir.push_str(&format!("{dec}:\n"));
         let slot = temps.next();
         let previous = temps.next();
-        let next = temps.next();
         let last = temps.next();
         let freed = temps.label();
         ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
-        ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
-        ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
-        ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+        // The weak word is atomic even for an `Rc`: one kind covers both weak
+        // handles, and an `Arc`'s may be released on another thread.
+        ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
         ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
         ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{none}\n"));
         ir.push_str(&format!("{freed}:\n"));
@@ -5083,6 +5082,16 @@ fn emit_arc_release(
     // walker can never free a block this path already gave back — the payload above
     // is the one step that can panic between the two, and it is why they are two
     // entries rather than one.
+    let (_, weak_at) = refcount_offsets(item, value_ty);
+    let weak_slot = temps.next();
+    let weak_previous = temps.next();
+    let weak_last = temps.next();
+    let freed = temps.label();
+    ir.push_str(&format!("  %{weak_slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+    ir.push_str(&format!("  %{weak_previous} = atomicrmw sub ptr %{weak_slot}, i64 1 seq_cst\n"));
+    ir.push_str(&format!("  %{weak_last} = icmp eq i64 %{weak_previous}, 1\n"));
+    ir.push_str(&format!("  br i1 %{weak_last}, label %{freed}, label %{done}\n"));
+    ir.push_str(&format!("{freed}:\n"));
     if let Some(tail) = plan.and_then(|plan| plan.tail()) {
         ir.push_str(&format!("  store i1 false, ptr %{}\n", tail.flag));
     }
@@ -5396,8 +5405,11 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
             store_result(ir, "i1", &format!("%{value}"));
         }
-        // An `Arc` is one pointer to a block laid out `{ value: T, strong: i64 }`,
-        // which is what makes it one word wherever it is held.
+        // An `Arc` is the same block an `Rc` is: `{ value: T, strong: i64, weak:
+        // i64 }`, which is what makes it one word wherever it is held and what
+        // lets a `Weak` outlive the last `Arc` without the value's memory going
+        // back — the weak count is the implicit handle every strong handle owns,
+        // so a `downgrade` is one word on a block already there.
         "__busty_arc_new" => {
             let value_ty = param(0);
             let (value, _) = argument(0, temps, ir)?;
@@ -5407,8 +5419,8 @@ fn intrinsic_call(
             // The value first, so that `*arc` is one load: an `Arc`'s word is the
             // block's address, and the strong count sits after the value at a
             // multiple of eight.
-            let count_at = allocation_count_offset(item, value_ty);
-            let bytes = (count_at + 8).next_multiple_of(align_of(item, value_ty).max(8));
+            let (count_at, weak_at) = refcount_offsets(item, value_ty);
+            let bytes = (weak_at + 8).next_multiple_of(align_of(item, value_ty).max(8));
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
             ir.push_str(&format!(
                 "  store {} {value}, ptr %{block}, align {}\n",
@@ -5418,6 +5430,9 @@ fn intrinsic_call(
             let count = temps.next();
             ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
             ir.push_str(&format!("  store i64 1, ptr %{count}, align 8\n"));
+            let weak = temps.next();
+            ir.push_str(&format!("  %{weak} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            ir.push_str(&format!("  store i64 1, ptr %{weak}, align 8\n"));
             ir.push_str(&format!("  %{arc} = insertvalue {arc_ty} undef, ptr %{block}, 0\n"));
             store_result(ir, &arc_ty, &format!("%{arc}"));
         }
@@ -5533,7 +5548,7 @@ fn intrinsic_call(
         // `weak_count` is rustc's: the weak handles *besides* the implicit one
         // every strong handle owns, and zero once no strong handle is left —
         // `Rc::weak_count` and `Weak::weak_count` both report that.
-        "__busty_rc_weak_count" | "__busty_weak_weak_count" => {
+        "__busty_rc_weak_count" | "__busty_arc_weak_count" | "__busty_weak_weak_count" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let (strong_at, weak_at) = refcount_offsets(item, value_ty);
@@ -5570,7 +5585,7 @@ fn intrinsic_call(
                 ir.push_str(&format!("{done}:\n"));
             }
         }
-        "__busty_rc_downgrade" => {
+        "__busty_rc_downgrade" | "__busty_arc_downgrade" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let weak_ty = item.llvm(item.mir.ret);
@@ -5582,9 +5597,15 @@ fn intrinsic_call(
             let weak = temps.next();
             ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
             ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
-            ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
-            ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
-            ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            if name == "__busty_arc_downgrade" {
+                // An `Arc` is `Sync`: a `downgrade` on one thread may race the last
+                // `drop` on another, and the count that decides the free is that word.
+                ir.push_str(&format!("  atomicrmw add ptr %{slot}, i64 1 seq_cst\n"));
+            } else {
+                ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
+                ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
+                ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            }
             ir.push_str(&format!("  %{weak} = insertvalue {weak_ty} undef, ptr %{block}, 0\n"));
             store_result(ir, &weak_ty, &format!("%{weak}"));
         }
@@ -5662,14 +5683,19 @@ fn intrinsic_call(
             let count = temps.next();
             let strong = temps.next();
             let zero = temps.next();
+            let deader = temps.label();
             ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
-            ir.push_str(&format!("  %{strong} = load i64, ptr %{count}\n"));
+            // The count is taken before it is compared: an `Arc`'s block can be
+            // released on another thread between a read and a write, so the
+            // increment *is* the claim and a zero it observed means the claim lost.
+            // A lost claim puts the count back, so the block still frees.
+            ir.push_str(&format!("  %{strong} = atomicrmw add ptr %{count}, i64 1 seq_cst\n"));
             ir.push_str(&format!("  %{zero} = icmp eq i64 %{strong}, 0\n"));
-            ir.push_str(&format!("  br i1 %{zero}, label %{none}, label %{some_label}\n"));
+            ir.push_str(&format!("  br i1 %{zero}, label %{deader}, label %{some_label}\n"));
+            ir.push_str(&format!("{deader}:\n"));
+            ir.push_str(&format!("  atomicrmw sub ptr %{count}, i64 1 seq_cst\n"));
+            ir.push_str(&format!("  br label %{none}\n"));
             ir.push_str(&format!("{some_label}:\n"));
-            let next = temps.next();
-            ir.push_str(&format!("  %{next} = add i64 %{strong}, 1\n"));
-            ir.push_str(&format!("  store i64 %{next}, ptr %{count}, align 8\n"));
             let rc = temps.next();
             ir.push_str(&format!("  %{rc} = insertvalue {member} undef, ptr %{block}, 0\n"));
             let tagged = temps.next();
@@ -6527,9 +6553,10 @@ enum RecordRelease {
     /// not take the block with it — rustc frees the block of an `Arc` whose value
     /// panicked, which is what makes the leak a leak and not the price of a panic.
     ///
-    /// `weak_at` is where the weak count sits, which only an `Rc` has: an `Arc`'s
-    /// block is the value and one strong count, so its tail is the `free` alone.
-    HandleTail { weak_at: Option<u64> },
+    /// Every counted handle has the weak word — `Rc` and `Arc` are one block shape
+    /// — so `weak_at` is always a place and the tail is always the same three
+    /// instructions.
+    HandleTail { weak_at: u64 },
 }
 
 /// One field a shape's release gives up, at the place the record names it.
@@ -6620,10 +6647,7 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
             ) =>
         {
             let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-            let weak_at = match item.builtin_kind(def) {
-                Some(busty_store::BuiltinKind::Arc) => None,
-                _ => Some(refcount_offsets(item, value_ty).1),
-            };
+            let weak_at = refcount_offsets(item, value_ty).1;
             let mut fields = Vec::new();
             if !matches!(value_ty, Ty::String) && needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
                 fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::Value(value_ty) });
@@ -7144,24 +7168,19 @@ fn emit_record_release(
         // the block when it was the last. A block freed twice is memory corruption,
         // so the entry's flag — cleared before this runs — is what makes the normal
         // path and this one exclusive.
-        RecordRelease::HandleTail { weak_at: None } => {
-            let block = temps.next();
-            ir.push_str(&format!("  %{block} = load ptr, ptr {address}\n"));
-            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
-        }
-        RecordRelease::HandleTail { weak_at: Some(weak_at) } => {
+        RecordRelease::HandleTail { weak_at } => {
             let block = temps.next();
             ir.push_str(&format!("  %{block} = load ptr, ptr {address}\n"));
             let slot = temps.next();
             let previous = temps.next();
-            let next = temps.next();
             let last = temps.next();
             let freed = temps.label();
             let done = temps.label();
             ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
-            ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
-            ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
-            ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            // An `Arc`'s weak count is atomic — a `Weak` on another thread may be
+            // releasing the same word — and an `Rc`'s is not, but one `atomicrmw`
+            // is correct for both and the block is one shape.
+            ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
             ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
             ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{done}\n"));
             ir.push_str(&format!("{freed}:\n"));
