@@ -171,6 +171,12 @@ pub enum ItemData {
     /// A `type Name<T> = RHS;` alias, nameable as a public path and expanded at
     /// each use.
     TypeAlias(TypeAliasTree),
+    /// A `union` item. Its shape is a struct's — a name, named fields, generics,
+    /// derives — and [`StructTree`] carries it, because every reader of a
+    /// struct's fields (registration, derives, the meta image) reads a union's
+    /// the same way. What differs is the layout and the rules on access, and
+    /// those are the later phases' to decide from the item kind.
+    Union(StructTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
     /// the item writes `extern crate name as alias;`).
@@ -4409,6 +4415,16 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 shift(&mut a.name_span, base);
                 generics(&mut a.generics, base);
             }
+            ItemData::Union(s) => {
+                shift(&mut s.name_span, base);
+                for field in s.fields.iter_mut() {
+                    shift(&mut field.span, base);
+                }
+                generics(&mut s.generics, base);
+                for derive in s.derives.iter_mut() {
+                    shift(&mut derive.span, base);
+                }
+            }
             ItemData::Macro(_) | ItemData::ExternCrate { .. } | ItemData::Other => {}
         }
     }
@@ -5848,6 +5864,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
                 ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), &f.block, spans, file))
             }
             syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, attrs, spans, file, cfg)),
+            syn::Item::Union(u) => ItemData::Union(union_tree(u, attrs, spans, file, cfg)),
             syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, attrs, spans, file, cfg)),
             syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, attrs, spans, file, cfg)),
             syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, attrs, spans, file, cfg)),
@@ -6236,6 +6253,39 @@ fn struct_tree<S: SpanSource>(
         where_clause: s.generics.where_clause.is_some(),
         attrs,
         visibility: vis_of(&s.vis),
+        derives,
+        input,
+    }
+}
+
+/// A `union` item's shape. A union's fields are always named (`syn::ItemUnion`
+/// carries `FieldsNamed`), and every other fact — generics, derives, visibility
+/// — is a struct's, so the tree is a [`StructTree`] whose style is `Named`.
+#[cfg(feature = "syn-frontend")]
+fn union_tree<S: SpanSource>(
+    u: &syn::ItemUnion,
+    mut attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> StructTree {
+    use quote::ToTokens;
+    let derives = derives_of(&u.attrs, lines, file, cfg);
+    let (_, fields) = fields_tree(&syn::Fields::Named(u.fields.clone()), lines, file, cfg, &mut attrs);
+    let input = {
+        let mut stripped = u.clone();
+        stripped.attrs.retain(|attr| !attr.path().is_ident("derive"));
+        stripped.to_token_stream().to_string()
+    };
+    StructTree {
+        name: u.ident.to_string(),
+        name_span: lines.span_of(u.ident.span(), file),
+        style: FieldsStyle::Named,
+        fields,
+        generics: generics_tree(&u.generics, lines, file),
+        where_clause: u.generics.where_clause.is_some(),
+        attrs,
+        visibility: vis_of(&u.vis),
         derives,
         input,
     }

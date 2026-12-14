@@ -180,8 +180,16 @@ impl Code {
     /// An assignment to a binding that was not declared `mut`.
     pub const ASSIGN_TO_IMMUTABLE: Code = Code("E0384");
     /// An operation rustc requires an `unsafe` block for: a raw-pointer read or
-    /// write, or a call to one of the `unsafe` methods this build has.
+    /// write, an access to a union field, or a call to one of the `unsafe`
+    /// methods this build has.
     pub const UNSAFE_OP: Code = Code("E0133");
+    /// A union field whose type is not `Copy` and is not wrapped in
+    /// `ManuallyDrop`: rustc's "field must implement `Copy` or be wrapped in
+    /// `ManuallyDrop<...>` to be used in a union".
+    pub const UNION_FIELD_NOT_COPY: Code = Code("E0740");
+    /// A union expression that initialises no field or more than one: rustc's
+    /// "union expressions should have exactly one field".
+    pub const UNION_FIELD_COUNT: Code = Code("E0784");
     /// A `*x` on a type that is not an address, and an `as` between types that
     /// have no conversion.
     pub const INVALID_DEREF: Code = Code("E0614");

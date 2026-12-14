@@ -6021,6 +6021,13 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
+            // A union does not cross this boundary. The image carries a struct's
+            // member list and an enum's tag, and a union is neither: its readers
+            // need "every field at offset 0" and the rule that reading one is
+            // unsafe, so a dependent that found it here would lay it out as a
+            // struct. Withholding it makes a use of the type a `cannot find type`,
+            // which is this build's word for a surface it does not have.
+            busty_store::AdtKind::Union => return None,
         },
         variants: Vec::new(),
     };
@@ -6352,6 +6359,7 @@ struct Pending {
 enum PendingShape {
     Struct(Box<busty_syntax::StructTree>),
     Enum(Box<busty_syntax::EnumTree>),
+    Union(Box<busty_syntax::StructTree>),
 }
 
 impl PendingShape {
@@ -6359,6 +6367,7 @@ impl PendingShape {
         match self {
             PendingShape::Struct(structure) => crate::derive::Shape::Struct(structure),
             PendingShape::Enum(enumeration) => crate::derive::Shape::Enum(enumeration),
+            PendingShape::Union(structure) => crate::derive::Shape::Union(structure),
         }
     }
 }
@@ -6389,6 +6398,17 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 derives: structure.derives.clone(),
                 input: Some(structure.input.clone()),
                 shape: PendingShape::Struct(Box::new(structure.clone())),
+                depth: 0,
+            }),
+            // A union carries derives like a struct, and its `Clone`/`Copy` pair
+            // is what memchr's `SearcherKind` writes. `input` is left empty so a
+            // proc-macro derive on a union is refused by name: this build's own
+            // derives read the shape, and a foreign expander is handed a struct's
+            // tokens only.
+            ItemData::Union(structure) if !structure.derives.is_empty() => Some(Pending {
+                derives: structure.derives.clone(),
+                input: None,
+                shape: PendingShape::Union(Box::new(structure.clone())),
                 depth: 0,
             }),
             ItemData::Enum(enumeration) if !enumeration.derives.is_empty() => Some(Pending {
@@ -6604,6 +6624,7 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     match item.kind {
         busty_syntax::ItemKind::Fn
         | busty_syntax::ItemKind::Struct
+        | busty_syntax::ItemKind::Union
         | busty_syntax::ItemKind::Enum
         | busty_syntax::ItemKind::Trait
         | busty_syntax::ItemKind::Impl
@@ -6620,10 +6641,10 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
         ),
     };
     Some((item.span, refused))
@@ -6789,6 +6810,20 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
             }
+            // A union's row is a struct's: registration pairs the two walks by the
+            // item's span, and its def kind is what says the fields share offset 0.
+            ItemData::Union(structure) => {
+                let name = s.store.intern_str(&structure.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::UNION,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
+            }
             ItemData::Enum(enumeration) => {
                 let name = s.store.intern_str(&enumeration.name);
                 let def = s.store.add_def(DefRow {
@@ -6910,6 +6945,17 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
                 compact_attrs(&mut structure.attrs);
                 // What a derive macro was handed, and which derives asked for it:
                 // expansion has already produced their items.
+                structure.derives = Vec::new();
+                structure.input = String::new();
+            }
+            ItemData::Union(structure) => {
+                structure.name.shrink_to_fit();
+                structure.fields.shrink_to_fit();
+                for field in &mut structure.fields {
+                    compact_field(field);
+                }
+                compact_generics(&mut structure.generics);
+                compact_attrs(&mut structure.attrs);
                 structure.derives = Vec::new();
                 structure.input = String::new();
             }
@@ -8060,6 +8106,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => def_kind::FN,
         busty_syntax::ItemKind::Struct => def_kind::STRUCT,
+        busty_syntax::ItemKind::Union => def_kind::UNION,
         _ => def_kind::OTHER,
     }
 }
@@ -8067,7 +8114,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
 fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => hir_kind::FN_ITEM,
-        busty_syntax::ItemKind::Struct => hir_kind::STRUCT_ITEM,
+        busty_syntax::ItemKind::Struct | busty_syntax::ItemKind::Union => hir_kind::STRUCT_ITEM,
         _ => hir_kind::OTHER_ITEM,
     }
 }
@@ -9141,8 +9188,11 @@ mod tests {
 
     /// A refusal about an item a macro produced names the macro and its crate. The
     /// item's span is the invocation's, so the origin is the only record of who
-    /// wrote it — and a program whose refusal says "a `union` item" and nothing
-    /// else sends its reader looking for a `union` in a file that has none.
+    /// wrote it — and a program whose refusal says "an item of a kind this front
+    /// end does not name" and nothing else sends its reader looking for a shape in
+    /// a file that has none. A `union` was the example this was written on; it is a
+    /// surface this build now compiles, so the example is the one kind left that no
+    /// reader can act on without the origin.
     #[test]
     fn a_derive_that_writes_a_module_stamps_the_items_inside_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
@@ -9187,21 +9237,21 @@ mod tests {
             attrs: Default::default(),
             dir: None,
             span: at,
-            kind: busty_syntax::ItemKind::Union,
+            kind: busty_syntax::ItemKind::Opaque,
             tokens: Default::default(),
             data: ItemData::Other,
             origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
             scope: None,
         };
-        let (span, message) = refuse_item(&produced).expect("a `union` item is refused");
+        let (span, message) = refuse_item(&produced).expect("an item of no named kind is refused");
         assert_eq!(span, at);
         assert!(message.contains("`#[derive(Unsupported)]` from crate `mymac`"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
 
         let written = ItemTree { origin: None, ..produced };
-        let (_, message) = refuse_item(&written).expect("a `union` item is refused");
+        let (_, message) = refuse_item(&written).expect("an item of no named kind is refused");
         assert!(!message.contains("produced"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
     }
 
     /// A signature qualifier is carried from the source and refused by name.

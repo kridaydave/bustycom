@@ -234,6 +234,10 @@ pub mod def_kind {
     /// type, possibly generic (`type Pair<T> = (T, T);`). A use site substitutes
     /// its arguments into the right-hand side.
     pub const ALIAS: u8 = 10;
+    /// A `union` item: a type with named fields that all start at offset 0. Its
+    /// fields are registered like a struct's, so the kind is what tells the
+    /// layout and the access rules which of the two shapes they are reading.
+    pub const UNION: u8 = 11;
 }
 
 /// A standard-library routine this build declares but does not compile: its
@@ -1687,6 +1691,19 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             // `members()` carries an enum's tag as its first member, so the layout
             // is walked exactly as it is declared and the tag is counted once.
+            // A union is the size of its largest field, rounded up to the widest
+            // alignment any of them asks for: `union U { a: [u16; 3], b: u64 }` is
+            // 8 bytes at alignment 8, and the three-byte array's tail padding is
+            // what the rounding adds.
+            Some(layout) if layout.union => {
+                let mut size = 0u64;
+                let mut align = layout.align.max(1);
+                for member in layout.members() {
+                    align = align.max(align_of(member, layouts, tuples).max(1));
+                    size = size.max(size_of(member, layouts, tuples));
+                }
+                size.next_multiple_of(align)
+            }
             Some(layout) => {
                 let mut offset = 0u64;
                 // `#[repr(align(N))]` is a floor on the whole aggregate's
@@ -1753,6 +1770,13 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         Ty::Array { elem, .. } => elem_align(elem, layouts, tuples).max(1),
         Ty::Option { elem } => elem_align(elem, layouts, tuples).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
+            Some(layout) if layout.union => layout
+                .members()
+                .iter()
+                .map(|member| align_of(*member, layouts, tuples).max(1))
+                .max()
+                .unwrap_or(1)
+                .max(layout.align),
             Some(layout) => layout
                 .members()
                 .iter()
@@ -1909,6 +1933,10 @@ pub struct VTableRow {
 pub enum AdtKind {
     Struct,
     Enum,
+    /// A `union`: every field starts at offset 0, the type is as large as its
+    /// largest field, and reading a field is the caller's promise that that
+    /// field is the one live in the bytes.
+    Union,
 }
 
 #[derive(Clone, Debug)]
@@ -1972,7 +2000,7 @@ impl AdtDef {
     /// The one variant of a struct.
     pub fn sole_variant(&self) -> Option<&VariantDef> {
         match self.kind {
-            AdtKind::Struct => self.variants.first(),
+            AdtKind::Struct | AdtKind::Union => self.variants.first(),
             AdtKind::Enum => None,
         }
     }
@@ -2035,6 +2063,9 @@ pub struct VariantLayout {
 #[derive(Clone, Debug, Default)]
 pub struct AdtLayout {
     pub has_tag: bool,
+    /// Whether this is a union: its fields all start at offset 0 and its LLVM
+    /// type is the byte array [`Self::members`] does not describe.
+    pub union: bool,
     pub variants: Vec<VariantLayout>,
     /// A floor on the type's alignment from `#[repr(align(N))]`, or 0 for none.
     /// The members decide the rest, so an aggregate is as aligned as the widest of
@@ -2072,6 +2103,13 @@ impl AdtLayout {
     pub fn llvm_index(&self, variant: u32, field: u32) -> Option<u32> {
         let layout = self.variants.get(variant as usize)?;
         let ty = *layout.fields.get(field as usize)?;
+        // Every union field lives at offset 0, so the index that identifies one is
+        // its position in the declaration rather than a slot in a struct: the
+        // backend reads it as "which field this place names", and looks the type
+        // up by it.
+        if self.union {
+            return Some(field);
+        }
         if !Self::has_slot(ty) {
             return None;
         }

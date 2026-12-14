@@ -92,19 +92,23 @@ pub fn registry(name: &str) -> Registered {
 pub enum Shape<'a> {
     Struct(&'a StructTree),
     Enum(&'a EnumTree),
+    /// A union. Its fields are a struct's, but it has no literal that names every
+    /// field, so `Clone` is a copy of the bytes and every other derive that would
+    /// have to read a field is refused by name.
+    Union(&'a StructTree),
 }
 
 impl Shape<'_> {
     fn name(&self) -> &str {
         match self {
-            Shape::Struct(structure) => &structure.name,
+            Shape::Struct(structure) | Shape::Union(structure) => &structure.name,
             Shape::Enum(enumeration) => &enumeration.name,
         }
     }
 
     fn generics(&self) -> &GenericsTree {
         match self {
-            Shape::Struct(structure) => &structure.generics,
+            Shape::Struct(structure) | Shape::Union(structure) => &structure.generics,
             Shape::Enum(enumeration) => &enumeration.generics,
         }
     }
@@ -176,6 +180,22 @@ pub fn expand(shape: &Shape, derives: &[Derive]) -> Result<String, (Builtin, Ref
                 )));
             }
             _ => {}
+        }
+    }
+    // A union has no literal that names every field, so the derives that would
+    // have to read one — `Debug` prints the fields, `PartialEq` compares them,
+    // `Default` builds them — are refused by name rather than written into an
+    // impl that reads a field nobody promised is live. `Copy` is a marker and
+    // `Clone` is a copy of the bytes, which is what rustc's own expansion of the
+    // pair is for a union.
+    if matches!(shape, Shape::Union(_)) {
+        for builtin in &requested {
+            if !matches!(builtin, Builtin::Clone | Builtin::Copy) {
+                return Err((*builtin, Refusal::not_built(format!(
+                    "a `#[derive({})]` on a union: this build writes `Clone` and `Copy` for a union, and every other derive would have to read a field nobody promised is live",
+                    builtin.name()
+                ))));
+            }
         }
     }
     let mut source = String::new();
@@ -348,7 +368,7 @@ fn describe(ty: &TySrc) -> String {
 
 fn struct_fields<'a>(shape: &'a Shape<'_>) -> Vec<&'a FieldTree> {
     match shape {
-        Shape::Struct(structure) => structure.fields.iter().collect(),
+        Shape::Struct(structure) | Shape::Union(structure) => structure.fields.iter().collect(),
         Shape::Enum(_) => Vec::new(),
     }
 }
@@ -392,6 +412,15 @@ fn clone_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Clone")?;
     if let Shape::Enum(enumeration) = shape {
         return clone_enum(enumeration, &generics, &self_ty);
+    }
+    // A union cannot be built field by field — one field is live and nothing says
+    // which — so a clone is the value itself, which is a copy and so needs the
+    // type to be `Copy`, exactly the obligation rustc's own expansion of
+    // `#[derive(Clone)]` on a union carries.
+    if let Shape::Union(_) = shape {
+        return Ok(format!(
+            "impl{generics} Clone for {self_ty} {{\n    fn clone(&self) -> {self_ty} {{\n        *self\n    }}\n}}\n"
+        ));
     }
     let exprs = map_fields(shape, |field| clone_value(shape.name(), &field.ty, &place("self", field)))?;
     let body = struct_literal(shape, &exprs)?;
@@ -737,6 +766,9 @@ fn eq_impl(shape: &Shape) -> Result<String, Refusal> {
                 }
             }
         }
+        // `expand` refuses this derive on a union before any impl is written; the
+        // arm is here so the match says so rather than guessing at a field.
+        Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Eq)]` on a union")),
     }
     Ok(format!("impl{generics} Eq for {self_ty} {{}}\n"))
 }
@@ -1166,6 +1198,7 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
     let mut lines = Vec::new();
     let mut names = Names::default();
     match shape {
+        Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Debug)]` on a union")),
         Shape::Struct(structure) => {
             for field in &structure.fields {
                 debug_check(&structure.name, &field.ty)?;
@@ -1554,6 +1587,7 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
                 hash_value(shape.name(), &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
             }
         }
+        Shape::Union(_) => return Err(Refusal::not_built("a `#[derive(Hash)]` on a union")),
         Shape::Enum(enumeration) => {
             let mut arms = Vec::new();
             for (index, variant) in enumeration.variants.iter().enumerate() {

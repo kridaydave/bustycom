@@ -928,6 +928,12 @@ fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> b
             if seen.contains(&def) {
                 return false;
             }
+            // A union releases none of its fields: the bytes hold one value only
+            // when the program says so, and the type checker required every field
+            // to be `Copy` or `ManuallyDrop` for exactly that reason.
+            if item.layout(def).is_some_and(|layout| layout.union) {
+                return false;
+            }
             seen.push(def);
             let any = item.layout(def).is_some_and(|layout| {
                 layout
@@ -1291,6 +1297,16 @@ impl LlvmBackend {
             // A payload field of type `()` is a member with no value — `Ok(())`
             // is `{ i32, {}, %adtError }` — because a `void` member is not a
             // struct type at all.
+            // A union is not a struct with the fields laid end to end: every field
+            // starts at offset 0, so the type is the bytes its largest field needs
+            // and the program reaches a field through a pointer of that field's
+            // own type. `[N x i8]` is that type, and it is what makes the layout
+            // the type declaration says out loud the layout the checker computed.
+            if layout.union {
+                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples);
+                ir.push_str(&format!("%adt{def} = type [{size} x i8]\n"));
+                continue;
+            }
             let members: Vec<String> = layout
                 .members()
                 .iter()
@@ -2234,6 +2250,12 @@ impl LlvmBackend {
             irwrite::dec(&mut ir, index as u64);
             ir.push_str(" = alloca ");
             irwrite::ty(&mut ir, item, ty);
+            // A union is declared as a byte array, whose own alignment is 1: the
+            // alignment its fields need has to be written, or a `u64` field would be
+            // stored through a one-aligned pointer.
+            if matches!(ty, Ty::Adt(def) if item.layout(def).is_some_and(|layout| layout.union)) {
+                ir.push_str(&format!(", align {}", align_of(item, ty)));
+            }
             ir.push('\n');
         }
         for index in 0..item.mir.params {
@@ -6060,6 +6082,10 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
                 return false;
             }
             match item.layout(def) {
+                // A union's fields are `Copy` or `ManuallyDrop` by declaration, so
+                // none of them has a release: whatever the union owns is the
+                // `Drop::drop` the arm above already answered for.
+                Some(layout) if layout.union => false,
                 Some(layout) => layout
                     .variants
                     .iter()
@@ -6631,6 +6657,9 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
             fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::HandleTail { weak_at } });
             fields
         }
+        // A union's release is its own `Drop::drop` and nothing else: no field is
+        // known to be live, and every one of them is `Copy` or `ManuallyDrop`.
+        GlueShape::Adt(def) if item.layout(def).is_some_and(|layout| layout.union) => Vec::new(),
         GlueShape::Adt(def) => {
             let Some(layout) = item.layout(def) else {
                 return Err(format!("no layout for def {def}"));
@@ -9256,6 +9285,18 @@ fn place_address(
                 let Some(layout) = item.layout(def).cloned() else {
                     return Err(format!("no layout for def {def}"));
                 };
+                // Every union field starts at offset 0, so the field's address is
+                // the aggregate's own: with opaque pointers the type of the load or
+                // store through it is all that says which field this is.
+                if layout.union {
+                    ty = layout
+                        .variants
+                        .first()
+                        .and_then(|variant| variant.fields.get(*index as usize))
+                        .copied()
+                        .ok_or_else(|| format!("union def {def} has no field {index}"))?;
+                    continue;
+                }
                 let temp = temps.next();
                 ir.push_str("  %");
                 ir.push_str(&temp);
@@ -12433,6 +12474,7 @@ mod tests {
             0u32,
             AdtLayout {
                 has_tag: true,
+                union: false,
                 variants: vec![
                     VariantLayout { first: 1, fields: Vec::new() },
                     VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool] },
@@ -12478,7 +12520,7 @@ mod tests {
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
