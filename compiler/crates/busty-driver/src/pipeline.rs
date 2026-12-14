@@ -2762,6 +2762,19 @@ pub mod core {
                 state.write_u8(0xff);
             }
         }
+
+        /// `impl Hash for String`: rustc's own, which hashes the text through the
+        /// `str` impl. It is a row and not a rule in the checker for one reason
+        /// beyond the bytes: a *bound* asks the question — serde's
+        /// `HashMap<K: Eq + Hash, V, S>` and every `where K: Hash` beside it — and
+        /// a coarse `String: Hash` is answered by an impl or not at all. A
+        /// type-checked call and a bound must agree about the same fact, so both
+        /// read this one row.
+        impl Hash for String {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.as_str().hash(state);
+            }
+        }
     }
 
     // The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
