@@ -265,7 +265,15 @@ pub mod core {
         }
     }
 
-    /// `core::arch`: the target's intrinsics, one module per architecture.
+"#;
+
+/// `core::arch`: the target's intrinsics, one module per architecture — 266 lines of
+/// vector types and exact lane arithmetic that only a crate writing `use
+/// core::arch::x86_64::__m128i;` (or a `__m*`/`_mm_*` name) can reach, and that the
+/// standard surface re-exports as `std::arch`. Spliced, like `core::sync::atomic`, by
+/// the scan that decides whether the crate names it: the re-export and the module are
+/// one decision, or resolution walks an import no program wrote.
+const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one module per architecture.
     ///
     /// The module and the vector types are here so an import of one resolves: a
     /// crate that writes `use core::arch::x86_64::__m128i;` at the top of a
@@ -560,7 +568,10 @@ pub mod core {
                 *p
             }
         }
-    }
+    }"#;
+
+/// The floor, from the item after the demand-only `arch` module.
+const CORE_PRELUDE_AFTER_ARCH: &str = r#"
 
     /// `core::ffi`: the C ABI's types.
     ///
@@ -689,7 +700,15 @@ pub mod core {
             }
         }
 
-        /// One scalar's full case mapping, as rustc's `ToUppercase` and
+"#;
+
+/// Every scalar's full case mapping (`CaseMap`, the two tables, and the
+/// single-offset helpers they answer from): 102 uppercase and one lowercase scalar
+/// expand to a sequence, and nothing else in `core::char` reads it. Spliced only for
+/// a crate that names `to_uppercase`, `to_lowercase` or `CaseMap` — #669 put it in
+/// every crate's parse, where `hello` paid ~350 kB of page peak for a table it never
+/// touches.
+const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rustc's `ToUppercase` and
         /// `ToLowercase` iterators carry it: one, two or three scalars, in
         /// order. `char::to_uppercase` and `char::to_lowercase` answer this
         /// rather than a `char`, because 102 uppercase scalars and one
@@ -962,7 +981,10 @@ pub mod core {
             2,
         ];
 
-        /// The case predicates `char::is_lowercase` / `is_uppercase` /
+"#;
+
+/// The rest of the floor, after the demand-only case-mapping block.
+const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
         /// `is_alphanumeric` answer with here, over exactly the blocks
         /// `lower_scalar`/`upper_scalar` cover (ASCII, Latin-1 supplement,
         /// Greek, Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
@@ -1016,14 +1038,26 @@ pub mod core {
         ///
         /// rustc's trait also has a provided `write_fmt`; this build's `write!`
         /// lowers straight to `Formatter`'s own leaves rather than through this
-        /// trait, so only the two required methods are declared here. A crate that
-        /// implements `Write` for its own type gets method dispatch on that type;
-        /// `write!(my_writer, …)` is still the `&mut Formatter` form the macro
-        /// checks, and `compiler/corpus/README.md` names that divergence.
+        /// trait, so a `write!(my_writer, …)` over a crate's own sink is the
+        /// `&mut Formatter` form the macro checks and is refused
+        /// (`compiler/corpus/README.md` names that divergence). A sink's own
+        /// methods are dispatch on that type, and `write_fmt` is the one method
+        /// rustc provides: an `Arguments` here already holds its formatted text,
+        /// so the body appends it as one string.
+        ///
+        /// The body is only reached through a *method* call. A fully-qualified
+        /// `Write::write_fmt(&mut w, args)` — serde_core's spelling in a trait
+        /// default body — type-checks and then fails to link, because a provided
+        /// body reached that way is never instantiated; that is the trait lane's
+        /// (BUST-313), not this one's.
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
             fn write_char(&mut self, c: char) -> Result;
+
+            fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
+                self.write_str(args.text.as_str())
+            }
         }
 
         /// `impl Write for String`: rustc's sink for text built up in memory, and
@@ -1140,7 +1174,28 @@ pub mod core {
                 self.append(&buf[0..len]);
                 Result::Ok(())
             }
+        }
+"#;
 
+/// `core::fmt`'s `Debug` builders and `Formatter::pad`, spliced only for a crate
+/// that reaches them.
+///
+/// `Formatter::pad` is the leaf a `Display`/`Debug` body calls to write a value's
+/// text, and `debug_struct`/`debug_tuple`/`debug_list` are the builders a `Debug`
+/// body fills. None of the four is reached by a name the *program* spells when the
+/// body is a derive's: `#[derive(Debug)]` expands to
+/// `f.debug_struct(..).field(..).finish(..)` written by the compiler, so the demand
+/// key is the crate's own mention of the trait or of the attribute that makes a
+/// body — see [`crate::prelude::names_debug`] — and never a builder's method name
+/// alone.
+///
+/// Cut where the arch and `CaseMap` fragments are cut, with one wrinkle: the block
+/// starts inside `impl Formatter`, so the head closes that impl after `write_char`
+/// and this opens it again. Without the pair the assembled floor in the dropped
+/// state is an unclosed impl, and every crate that drops the block refuses with
+/// `cannot parse token stream` at `<core>`.
+const CORE_FMT_BUILDERS: &str = r#"
+        impl Formatter {
             /// rustc's `Formatter::pad`: a value's own text, laid out at the
             /// placeholder's width. This build does not carry a placeholder's
             /// spec down to a sink (see `width`, `align`, `fill` and `alternate`
@@ -1293,6 +1348,14 @@ pub mod core {
             }
         }
 
+"#;
+
+/// The rest of what the `Debug` builders were cut out of: the scalar `Debug`
+/// impls, the `fmt` surface that follows them, and the `Hasher` trait this text
+/// used to end on. Spliced whether or not the builders were, so a crate that names
+/// `Debug` sees the floor it always saw and one that names neither loses only the
+/// builders.
+const CORE_PRELUDE_AFTER_FMT: &str = r#"
         /// `impl Debug for` the scalars and the two text types, which are what a
         /// builder's `field` takes most often.
         ///
@@ -1692,6 +1755,38 @@ pub mod core {
         impl<'a> Bytes<'a> {
             pub fn from_text(text: &'a str) -> Bytes<'a> {
                 Bytes { text, index: 0 }
+            }
+        }
+
+        /// `str::is_char_boundary`'s rule: a byte offset is a boundary when it is
+        /// zero, when it is the length — the one past the end — or when the byte
+        /// there is not a continuation. Any further offset is no boundary and not a
+        /// panic, which is rustc's own answer (`index >= self.len()` is asked
+        /// before the read). The checker lowers `text.is_char_boundary(i)` to this
+        /// call: an inherent `impl str` is not a shape registration accepts.
+        pub fn is_char_boundary(text: &str, index: usize) -> bool {
+            if index == 0 {
+                return true;
+            }
+            if index >= text.len() {
+                return index == text.len();
+            }
+            (text.as_bytes()[index] & 0xC0) != 0x80
+        }
+
+        /// `char::len_utf8`: how many bytes the scalar's own encoding takes, which
+        /// is the width the ranges pick out — rustc's table as four comparisons.
+        /// The checker lowers `c.len_utf8()` to this call, `chars()`'s shape.
+        pub fn char_len_utf8(c: char) -> usize {
+            let value = c as u32;
+            if value < 0x80 {
+                1
+            } else if value < 0x800 {
+                2
+            } else if value < 0x10000 {
+                3
+            } else {
+                4
             }
         }
     }
@@ -2396,6 +2491,13 @@ pub mod core {
             fn finish(&self) -> u64;
         }
 
+"#;
+
+/// The concrete hashers `core::hash` carries — `SipHasher13` (rustc's
+/// `DefaultHasher`), `Fnv`, their `BuildHasher`s and the `DefaultHasher` alias —
+/// spliced only for a crate that names one, or that keeps the `collections`
+/// surface, whose `HashMap`/`HashSet` default `S = RandomState`.
+const CORE_HASHERS: &str = r#"
         /// `core::hash::SipHasher13`: SipHash-1-3, the function `DefaultHasher`
         /// runs. The state is core's: four words keyed from the two 64-bit keys
         /// (zero for `new`), an eight-byte tail, and the byte count `finish` folds
@@ -2728,15 +2830,19 @@ pub mod core {
             }
         }
 
-        pub trait Hash {
-            fn hash<H: Hasher>(&self, state: &mut H);
-        }
-
         /// `std::hash::DefaultHasher`: rustc's name for the zero-keyed SipHash-1-3
         /// that `std::collections::hash_map::DefaultHasher` also is. `RandomState`
         /// above is already a `core::hash` type here, so `std::hash::RandomState`
         /// resolves through the module re-export without a second declaration.
         pub use crate::core::hash::SipHasher13 as DefaultHasher;
+"#;
+
+/// The floor after the hashers: the `Hash` trait and the impls a derive reaches.
+const CORE_PRELUDE_AFTER_HASHES: &str = r#"
+        pub trait Hash {
+            fn hash<H: Hasher>(&self, state: &mut H);
+        }
+
 
         /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
         /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
@@ -2748,6 +2854,19 @@ pub mod core {
             fn hash<H: Hasher>(&self, state: &mut H) {
                 state.write(self.as_bytes());
                 state.write_u8(0xff);
+            }
+        }
+
+        /// `impl Hash for String`: rustc's own, which hashes the text through the
+        /// `str` impl. It is a row and not a rule in the checker for one reason
+        /// beyond the bytes: a *bound* asks the question — serde's
+        /// `HashMap<K: Eq + Hash, V, S>` and every `where K: Hash` beside it — and
+        /// a coarse `String: Hash` is answered by an impl or not at all. A
+        /// type-checked call and a bound must agree about the same fact, so both
+        /// read this one row.
+        impl Hash for String {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.as_str().hash(state);
             }
         }
     }
@@ -3002,6 +3121,43 @@ const CORE_ATOMIC: &str = r#"
 
 "#;
 
+/// What a crate reaches that the floor has to carry for it.
+///
+/// Every field is a demand-only part of the floor whose import somebody has to
+/// decide for: the floor may not name a module the demand rule can elide, so each
+/// of these is spliced exactly when the crate's own words say it is wanted.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Floor {
+    pub alloc_rc: bool,
+    pub atomic: bool,
+    pub arch: bool,
+    pub casemap: bool,
+    /// The concrete hashers `core::hash` carries.
+    pub hash: bool,
+    /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
+    /// reaches without the crate naming the method it calls.
+    pub builders: bool,
+    pub proc_macro: bool,
+    pub alloc: crate::prelude::AllocModules,
+}
+
+impl Floor {
+    /// Every part, for a crate whose text can no longer be scanned: the superset is
+    /// what such a crate is given rather than a surface an unread file halves.
+    fn every() -> Floor {
+        Floor {
+            alloc_rc: true,
+            atomic: true,
+            arch: true,
+            casemap: true,
+            hash: true,
+            builders: true,
+            proc_macro: true,
+            alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
+        }
+    }
+}
+
 /// The floor text this crate is built with: the `alloc` crate's `rc` module is
 /// spliced only when the crate reaches `std::rc`.
 ///
@@ -3011,44 +3167,63 @@ const CORE_ATOMIC: &str = r#"
 /// program wrote them — so each re-export and the module it reaches have to be
 /// decided together, by the same word scan that decides the fragment. A crate that
 /// never names `Rc`, `Weak` or an atomic pays for none of them.
-pub(crate) fn core_prelude(
-    with_alloc_rc: bool,
-    alloc: crate::prelude::AllocModules,
-    with_atomic: bool,
-    with_proc_macro: bool,
-) -> String {
+pub(crate) fn core_prelude(wants: Floor) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
+            + CORE_PRELUDE_AFTER_ARCH.len()
+            + CORE_PRELUDE_AFTER_CASEMAP.len()
+            + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
+            + CORE_PRELUDE_AFTER_FMT.len()
+            + CORE_PRELUDE_AFTER_HASHES.len()
+            + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
+            + if wants.hash { CORE_HASHERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_SYNC.len()
-            + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
-            + if with_atomic { CORE_ATOMIC.len() } else { 0 }
-            + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
-            + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
-            + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
-            + if with_proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
+            + if wants.arch { CORE_ARCH.len() } else { 0 }
+            + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
+            + if wants.atomic { CORE_ATOMIC.len() } else { 0 }
+            + if wants.alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
+            + if wants.alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
+            + if wants.alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
+            + if wants.proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
             + CORE_PRELUDE_TAIL.len(),
     );
     text.push_str(CORE_PRELUDE);
-    if with_atomic {
+    if wants.arch {
+        text.push_str(CORE_ARCH);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_ARCH);
+    if wants.casemap {
+        text.push_str(CORE_CASEMAP);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    if wants.builders {
+        text.push_str(CORE_FMT_BUILDERS);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_FMT);
+    if wants.hash {
+        text.push_str(CORE_HASHERS);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_HASHES);
+    if wants.atomic {
         text.push_str(CORE_ATOMIC);
     }
     text.push_str(CORE_PRELUDE_AFTER_SYNC);
-    if with_alloc_rc {
+    if wants.alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
     }
-    if alloc.sync {
+    if wants.alloc.sync {
         text.push_str(ALLOC_CRATE_SYNC);
     }
-    if alloc.collections {
+    if wants.alloc.collections {
         text.push_str(ALLOC_CRATE_COLLECTIONS);
     }
-    if alloc.ffi {
+    if wants.alloc.ffi {
         text.push_str(ALLOC_CRATE_FFI);
     }
     text.push_str(CORE_PRELUDE_TAIL);
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
-    if with_proc_macro {
+    if wants.proc_macro {
         text.push_str(crate::prelude::PROC_MACRO_CRATE);
     }
     text
@@ -4427,17 +4602,23 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let (alloc_rc, alloc_modules, atomic, proc_macro) = match crate_texts(s) {
+        let wants = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
-                let rc = crate::prelude::names_rc(texts.clone());
-                let atomic = crate::prelude::names_atomic(texts.clone());
-                let proc_macro = crate::prelude::names_proc_macro(texts.clone());
-                (rc, crate::prelude::alloc_modules(texts), atomic, proc_macro)
+                Floor {
+                    alloc_rc: crate::prelude::names_rc(texts.clone()),
+                    atomic: crate::prelude::names_atomic(texts.clone()),
+                    arch: crate::prelude::names_arch(texts.clone()),
+                    casemap: crate::prelude::names_casemap(texts.clone()),
+                    hash: crate::prelude::names_hasher(texts.clone()),
+                    builders: crate::prelude::names_debug(texts.clone()),
+                    proc_macro: crate::prelude::names_proc_macro(texts.clone()),
+                    alloc: crate::prelude::alloc_modules(texts),
+                }
             }
-            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true, true),
+            None => Floor::every(),
         };
-        let floor = core_prelude(alloc_rc, alloc_modules, atomic, proc_macro);
+        let floor = core_prelude(wants);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -4479,7 +4660,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // The standard surface is this compiler's source too, so it is outside the
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
-        let spliced = crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor);
+        let spliced =
+            crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor, wants.arch);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -4841,7 +5023,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             .get(owner as usize)
             .map(|row| preludes.contains(&row.file))
             .unwrap_or(false);
-        if from_prelude || resolution.builtins.methods.contains_key(&owner) {
+        // A `Drop::drop` body the floor declares is emitted even though the floor's
+        // own bodies wait for a call: a value's glue names that function's symbol
+        // directly, so there is no call site to reach it from, and a declaration
+        // without its body is a link error naming `glue_<n>`.
+        let drop_of_a_floor_type = from_prelude && resolution.drops.iter().any(|(_, method)| *method == owner);
+        if (from_prelude && !drop_of_a_floor_type) || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         let job = Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() };
@@ -6241,14 +6428,10 @@ fn metadata_image(
     // declared in a module, so it has no module path to spell and the name a
     // program writes is the one in the prelude. Everything else the floor declares
     // keeps the path its own module gives it.
-    let shipped_trait_path = |trait_def: busty_store::DefId| -> Option<String> {
-        let name = store.get_str(store.defs[trait_def as usize].name)?;
-        let module = res.module_of(trait_def);
-        match res.module_name(module).as_str() {
-            "the crate root" => Some(name.to_owned()),
-            path => Some(format!("{path}::{name}")),
-        }
-    };
+    // The path a program writes for a trait the floor declares: `Resolution::item_path_of`
+    // keeps the shipped crate's own root name, which `module_name` drops — without it
+    // `core::ops::Add` came back as a bare `Add` a dependent cannot resolve.
+    let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
     let spelled_traits: Vec<(busty_store::DefId, busty_store::DefId, Ty, String, String)> = res
         .impls
         .iter()
@@ -6256,6 +6439,23 @@ fn metadata_image(
         // The floor's own impls — `Clone for i8`, `ToOwned for String` — are the
         // dependent's already, and their symbols are not this crate's.
         .filter(|header| !shipped_def(store, preludes, header.def))
+        // An impl that wrote trait arguments — `impl PartialEq<Mask> for Flag` — is
+        // not carried: the row would lose the argument, and the operand a comparison
+        // selects by would then be a different impl than the one rustc runs. A row
+        // is `impl Tr for T` and nothing else, which is the rule the reader's
+        // operand fallback is built on.
+        // An impl that wrote trait arguments other than its own self type —
+        // `impl PartialEq<Mask> for Flag` — is not carried: the row would lose the
+        // argument, and a comparison selects its impl *by* that operand, so the body
+        // called would be a different impl than the one rustc runs. `impl Add for Q`
+        // writes `Add<Q>` (the declared `Rhs` defaults to `Self`), which is the self
+        // type and carries no such ambiguity. Carrying the others is a
+        // trait-argument field on the record, priced in `docs/dependency-metadata.md`.
+        .filter(|header| match header.trait_args() {
+            [] => true,
+            [written] => *written == header.self_ty,
+            _ => false,
+        })
         .filter_map(|header| {
             let trait_def = header.trait_def?;
             let path = match shipped_def(store, preludes, trait_def) {
@@ -6285,12 +6485,7 @@ fn metadata_image(
             for ty in method.sig.params.iter().chain([&method.sig.ret]) {
                 for def in shipped_defs_in(*ty) {
                     if !shipped_paths.iter().any(|(id, _)| *id == def) {
-                        let Some(name) = store.get_str(store.defs[def as usize].name) else { continue };
-                        let module = res.module_of(def);
-                        let path = match res.module_name(module).as_str() {
-                            "the crate root" => name.to_owned(),
-                            path => format!("{path}::{name}"),
-                        };
+                        let Some(path) = res.item_path_of(store, def) else { continue };
                         shipped_paths.push((def, path));
                     }
                 }
@@ -8176,6 +8371,10 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
     WORDS.get_or_init(|| {
         let mut words = std::collections::HashSet::new();
         let surface = std::iter::once(CORE_PRELUDE)
+            .chain(std::iter::once(CORE_FMT_BUILDERS))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
+            .chain(std::iter::once(CORE_HASHERS))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
             .chain(crate::prelude::every_fragment());
         for source in surface {
@@ -9204,8 +9403,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true, crate::prelude::AllocModules::default(), false, false);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
+        let with = core_prelude(Floor { alloc_rc: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -9216,7 +9415,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc_rc: true, ..Floor::default() })).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -9225,7 +9424,7 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(Floor::default())).contains(&"rc"));
     }
 
     /// The `core::sync::atomic` re-export and the `"sync"` fragment are one
@@ -9236,9 +9435,8 @@ mod tests {
     /// atomics, `Mutex`, `RwLock` and their kernel stubs it never mentions.
     #[test]
     fn the_atomic_re_export_and_the_sync_module_are_spliced_together() {
-        let none = crate::prelude::AllocModules::default();
-        let with = core_prelude(false, none, true, false);
-        let without = core_prelude(false, none, false, false);
+        let with = core_prelude(Floor { atomic: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
         assert!(with.contains("pub use crate::std::sync::atomic::{"), "the demanded floor lacks the atomic re-export");
         assert!(!without.contains("crate::std::sync"), "the elided floor still names `std::sync`");
 
@@ -9253,7 +9451,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words("use std::sync::atomic::AtomicUsize;\n", &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, crate::prelude::AllocModules::default(), true, false))
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { atomic: true, ..Floor::default() }))
                 .contains(&"sync"),
             "the floor re-exports `crate::std::sync::atomic` but `sync` was demanded away"
         );
@@ -9271,7 +9469,7 @@ mod tests {
         crate::prelude::collect_words(plain, &mut words);
         let demanded = crate::prelude::demanded_by(
             &words,
-            &core_prelude(false, crate::prelude::AllocModules::default(), false, false),
+            &core_prelude(Floor::default()),
         );
         assert_eq!(demanded, vec!["io"], "`hello` keeps more than the `io` its `println!` reaches");
         let text = crate::prelude::source(&demanded);
@@ -9280,14 +9478,76 @@ mod tests {
         }
     }
 
+    /// The concrete hashers are spliced only for a crate that names one — or one
+    /// whose words keep the `collections` surface, whose tables default to
+    /// `RandomState` and re-export `DefaultHasher`.
+    #[test]
+    fn the_hashers_are_spliced_only_when_a_crate_names_one() {
+        let with = core_prelude(Floor { hash: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert!(with.contains("pub struct SipHasher13 {"), "the demanded floor lacks `SipHasher13`");
+        assert!(with.contains("pub struct Fnv {"), "the demanded floor lacks `Fnv`");
+        assert!(with.contains("pub struct RandomState;"), "the demanded floor lacks `RandomState`");
+        assert!(!without.contains("pub struct SipHasher13 {"), "the elided floor still declares `SipHasher13`");
+        assert!(!without.contains("pub struct Fnv {"), "the elided floor still declares `Fnv`");
+
+        // The traits and `impl Hash for str` stay: a derive writes `Hash`, and a
+        // crate's own `Hasher` impl names the trait.
+        for kept in ["pub trait Hasher {", "pub trait Hash {", "impl Hash for str {"] {
+            assert!(without.contains(kept), "the elided floor lost `{kept}`");
+        }
+
+        assert!(crate::prelude::names_hasher(std::iter::once("use std::collections::hash_map::DefaultHasher;\n")));
+        assert!(crate::prelude::names_hasher(std::iter::once("let mut h = Fnv::new();\n")));
+        // A table keeps the `collections` fragment by a name it declares, and that
+        // fragment names `RandomState` in its defaults.
+        assert!(crate::prelude::names_hasher(std::iter::once("let mut m: HashMap<String, u32> = HashMap::new();\n")));
+        assert!(!crate::prelude::names_hasher(std::iter::once("fn main() { println!(\"hi\"); }\n")));
+    }
+
+    /// The `core::fmt` `Debug` builders and `pad` are spliced only for a crate that
+    /// reaches them, and the cut is the builders and nothing else: the floor either
+    /// side of it is the floor it always was, in the order it has.
+    #[test]
+    fn the_debug_builders_and_pad_are_spliced_only_when_a_crate_reaches_them() {
+        let with = core_prelude(Floor { builders: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        for builder in [
+            "pub fn pad(",
+            "pub fn debug_struct(",
+            "pub fn debug_tuple(",
+            "pub fn debug_list(",
+            "pub struct DebugStruct<",
+            "pub struct DebugTuple<",
+            "pub struct DebugList<",
+        ] {
+            assert!(with.contains(builder), "the demanded floor lacks `{builder}`");
+            assert!(!without.contains(builder), "the elided floor still carries `{builder}`");
+        }
+
+        // The rest of `pub mod fmt` is not the builders' to lose: `Formatter` itself,
+        // the impls a `T: Debug` parameter needs, and the `Hasher` trait the text
+        // after them ends on.
+        for kept in ["pub struct Formatter {", "macro_rules! debug_int {", "impl Display for str {", "pub trait Hasher {"] {
+            assert!(without.contains(kept), "the elided floor lost `{kept}`");
+        }
+
+        // The order the floor has, on both sides of the cut: the builder methods are
+        // `impl Formatter`'s tail and `debug_int!` follows them.
+        let at = |text: &str, needle: &str| text.find(needle).unwrap_or_else(|| panic!("`{needle}` is missing"));
+        assert!(at(&with, "pub fn write_char(") < at(&with, "pub fn pad("));
+        assert!(at(&with, "pub fn pad(") < at(&with, "macro_rules! debug_int {"));
+        assert!(at(&without, "pub fn write_char(") < at(&without, "macro_rules! debug_int {"));
+    }
+
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
     /// decision is one word scan: `extern crate proc_macro;` is the only item that
     /// binds the crate, so a crate that names the word is the crate that needs the
     /// surface, and every other crate pays nothing for it.
     #[test]
     fn the_proc_macro_crate_is_spliced_only_when_a_crate_names_it() {
-        let with = core_prelude(false, crate::prelude::AllocModules::default(), false, true);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
+        let with = core_prelude(Floor { proc_macro: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
         assert!(with.contains("pub mod __busty_proc_macro_crate"), "the demanded floor lacks the `proc_macro` crate");
         assert!(with.contains("pub fn is_available() -> bool"), "the `proc_macro` crate lacks `is_available`");
         assert!(!without.contains("__busty_proc_macro_crate"), "the elided floor still declares `proc_macro`");
@@ -9312,7 +9572,6 @@ mod tests {
     #[test]
     fn the_alloc_module_re_exports_ride_their_std_fragment() {
         use crate::prelude::AllocModules;
-        let none = AllocModules::default();
         // Marked by each re-export's own line: the floor's head already names
         // `std::sync::atomic`, so the module path alone would prove nothing.
         let elided = [
@@ -9320,12 +9579,12 @@ mod tests {
             "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
-        let floor = core_prelude(false, none, false, false);
+        let floor = core_prelude(Floor::default());
         for line in elided {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false, false);
+        let floor = core_prelude(Floor { alloc: AllocModules { sync: true, collections: true, ffi: true }, ..Floor::default() });
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -9339,7 +9598,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false, false)).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(Floor { alloc: wanted, ..Floor::default() })).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";
@@ -9355,7 +9614,11 @@ mod tests {
     #[test]
     fn the_word_scan_reads_the_whole_floor_including_the_tail() {
         let mut in_head = std::collections::HashSet::new();
-        for text in std::iter::once(CORE_PRELUDE).chain(crate::prelude::every_fragment()) {
+        for text in std::iter::once(CORE_PRELUDE)
+            .chain(std::iter::once(CORE_FMT_BUILDERS))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
+            .chain(crate::prelude::every_fragment())
+        {
             crate::prelude::collect_words(text, &mut in_head);
         }
         let mut in_tail = std::collections::HashSet::new();
@@ -10434,7 +10697,7 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let (_, demanded) =
-            crate::prelude::splice(&mut s.sources, &[file], &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE)
+            crate::prelude::splice(&mut s.sources, &[file], &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE, false)
                 .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(

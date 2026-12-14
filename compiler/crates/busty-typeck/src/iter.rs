@@ -1564,7 +1564,7 @@ match name.as_str() {
     }
 
     /// A local of the body, unnamed so that no source name can reach it.
-    fn mint(&mut self, ty: Ty, mutable: bool, span: Span) -> LocalId {
+    pub(crate) fn mint(&mut self, ty: Ty, mutable: bool, span: Span) -> LocalId {
         let scope = *self.scopes.last().unwrap_or(&0);
         self.locals.push(LocalDecl {
             name: String::new(),
@@ -1635,6 +1635,17 @@ fn read(local: LocalId, ty: Ty, span: Span) -> TExpr {
 
 pub(crate) fn place(local: LocalId) -> TPlace {
     TPlace { local, projections: Vec::new() }
+}
+
+/// The place a checked sequence value reads, when it has one: a binding or a
+/// read of a place. A value written in place (a call's answer) has none, and the
+/// caller that needs one declares a local for it first.
+pub(crate) fn sequence_place(value: &TExpr) -> Option<TPlace> {
+    match &value.kind {
+        TExprKind::Local(local) => Some(place(*local)),
+        TExprKind::Read { place } => Some(place.clone()),
+        _ => None,
+    }
 }
 
 fn int(value: i128, ty: Ty, span: Span) -> TExpr {

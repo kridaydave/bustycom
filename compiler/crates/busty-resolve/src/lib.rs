@@ -420,8 +420,18 @@ impl Method {
 #[derive(Clone, Debug)]
 pub struct AssocTyDecl {
     pub name: String,
-    /// The traits a binding must implement, by def.
-    pub bounds: Vec<DefId>,
+    /// The traits a binding must implement, each with the arguments and
+    /// associated-type bindings the declaration wrote after the name.
+    ///
+    /// A bound after the colon is the same promise a supertrait list writes —
+    /// `type SerializeSeq: SerializeSeq<Ok = Self::Ok, Error = Self::Error>` says
+    /// the binding implements `SerializeSeq` at that instantiation *and* binds
+    /// `Ok` to `Self::Ok` — so it is carried as the same row: [`SuperTrait`]'s
+    /// `def`, `args` and `bindings`, resolved in the declaring trait's parameter
+    /// scope, where `Ty::Param(0)` is `Self`. Returning the bare def would accept
+    /// a binding that implements `Carrier<i64>` where the declaration asked for
+    /// `Carrier<u8>`.
+    pub bounds: Vec<SuperTrait>,
     /// Whether the declaration wrote `: 'static`. Nothing is checked for it: a
     /// binding this build can name holds no borrowed reference, so the bound holds.
     pub static_bound: bool,
@@ -2169,6 +2179,29 @@ impl Resolution {
         Ok(module)
     }
 
+    /// The path a program writes for `def`, for the image to spell a type or a trait
+    /// the **floor** declares: every module name on the chain, the shipped crate's own
+    /// root included (`core::ops::Add`, `core::fmt::Formatter`), then the item's name.
+    ///
+    /// [`Resolution::module_name`] stops at the first module with no parent, which
+    /// for a shipped crate's root is that crate itself — the name a dependent has to
+    /// write. This keeps it. A def at this crate's own root has no prefix.
+    pub fn item_path_of(&self, store: &Store, def: DefId) -> Option<String> {
+        let name = store.get_str(store.defs.get(def as usize)?.name)?.to_owned();
+        let mut parts: Vec<String> = Vec::new();
+        let mut cursor = Some(self.module_of(def));
+        while let Some(id) = cursor {
+            let scope = self.module(id);
+            if !scope.name.is_empty() {
+                parts.push(scope.name.clone());
+            }
+            cursor = scope.parent;
+        }
+        parts.reverse();
+        parts.push(name);
+        Some(parts.join("::"))
+    }
+
     /// How a diagnostic names a module: `crate` for the root, and the full path
     /// below it otherwise.
     ///
@@ -2236,6 +2269,24 @@ impl Resolution {
             // named instead, exactly as an import of it is.
             if let Some(reason) = self.extern_reason(module, last) {
                 return Err(PathError { code: Code::UNSUPPORTED, message: reason });
+            }
+            // A name under a module this build ships and has not built is not a
+            // name that does not exist: rustc resolves `std::slice::from_raw_parts`
+            // and this build refuses it, so `E0425 cannot find value` stated
+            // something false about a legal program and left a build system a code
+            // it reads as a broken crate. The import path said this already
+            // ([`Resolution::import_leaf`]); a *path* — a call's callee, a constant
+            // read, a type's name — went through to the missing-name arm.
+            if self.is_floor(module) {
+                let written = segments.join("::");
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "a path to `{written}` is not implemented in this build: `{}` ships as a module and `{last}` is not built in it yet{}",
+                        self.module_name(module),
+                        not_built_reason(&written)
+                    ),
+                });
             }
             // A missing type is `E0425`, the same code as a missing value: rustc
             // reports both from one resolution error (probed on 1.96 for a field
@@ -2851,6 +2902,9 @@ impl Resolution {
             return ty;
         }
         match ty {
+            // `Box<str>` names no parameter of its own: both of its words are fixed
+            // by the length of the text, so substitution has nothing to rewrite.
+            Ty::BoxStr => ty,
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             // A const parameter's value, and an array whose length is one, fold the
             // same way they do in `subst_ty`: a literal builds its field types from
@@ -3404,11 +3458,29 @@ impl Resolution {
     /// a refusal.
     pub fn impl_method_for_operand(&self, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
         let rhs = self.head(rhs);
-        self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
+        if let Some(found) = self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
             [] => self.head(ty) == rhs,
             [written] => self.head(*written) == rhs,
             _ => false,
-        })
+        }) {
+            return Some(found);
+        }
+        // An impl from a dependency's image wrote no trait arguments the image
+        // carries — a carried row is `impl PartialEq for P`, never
+        // `impl PartialEq<Mask> for Flag` — so the operand rule is the `[]` one: both
+        // sides are the same type. This is what lets `a == b` on two values of a
+        // dependency's type reach its derived `eq`.
+        let head = self.head(ty);
+        match head == rhs {
+            false => None,
+            true => self
+                .methods
+                .with_head(head)
+                .find(|method| {
+                    method.trait_def == Some(trait_def) && method.name == name && self.head(method.self_ty) == head
+                })
+                .map(|method| (method.def, Vec::new())),
+        }
     }
 
     /// How many impls of `trait_def` this crate has for `ty`.
@@ -3867,6 +3939,29 @@ impl Resolution {
     /// other arguments does not answer it. `subst` is the argument list of the item
     /// that wrote the bound, applying to the bound's own `Ty::Param`s.
     pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+        // An obligation can re-ask itself: `impl<T: Copy + Show> Show for T`
+        // answers `u8: Show` by asking its own parameter for `u8: Show`, and
+        // nothing in the question ever becomes smaller. rustc reports that as
+        // E0275 (overflow evaluating the requirement) rather than recursing, and
+        // so does this: past the depth limit the answer is "not proved" and the
+        // flag says why, which is what lets the call site print rustc's code
+        // instead of the process aborting on the stack.
+        let depth = ENTER.with(|cell| {
+            let depth = cell.get();
+            cell.set(depth + 1);
+            depth
+        });
+        if depth >= OBLIGATION_DEPTH_LIMIT {
+            OVERFLOWED.with(|flag| flag.set(true));
+            ENTER.with(|cell| cell.set(depth));
+            return false;
+        }
+        let answer = self.implements_args_inner(ty, trait_def, args, own, subst);
+        ENTER.with(|cell| cell.set(depth));
+        answer
+    }
+
+    fn implements_args_inner(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         let ty = ty_matched(self, ty);
         // A bare marker bound on a scalar, which is a builtin impl rustc ships and
         // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
@@ -4144,6 +4239,32 @@ impl Resolution {
     /// Whether a type satisfies one bound, at the arguments that bound wrote, with
     /// the bound's own parameters read through `subst`.
     pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        self.bound_answer(arg, bound, bound_args, subst) == BoundAnswer::Holds
+    }
+
+    /// The same question, with a third answer: a bound that re-asks itself runs
+    /// out of depth rather than being refuted, which is rustc's E0275 and not its
+    /// E0277. A caller with diagnostics in hand names the difference; every other
+    /// caller reads [`Resolution::bound_holds_in`], where only a proof holds.
+    pub fn bound_answer(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> BoundAnswer {
+        // Only the outermost question owns the flag: a nested one — an impl's own
+        // bound asking the next question — would otherwise clear the record on its
+        // way out and the cycle would read as a plain failure at the top.
+        let outermost = ENTER.with(|cell| cell.get()) == 0;
+        if outermost {
+            OVERFLOWED.with(|flag| flag.set(false));
+        }
+        let holds = self.bound_holds_args(arg, bound, bound_args, subst);
+        if holds {
+            BoundAnswer::Holds
+        } else if outermost && OVERFLOWED.with(|flag| flag.replace(false)) {
+            BoundAnswer::Overflow
+        } else {
+            BoundAnswer::No
+        }
+    }
+
+    fn bound_holds_args(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
         // The bound's own arguments are written in the item's parameter space: one
         // that is not a settled type here says nothing decidable, and judging it
         // would refuse `T: Into<U>` for a `U` the instantiation has not named yet.
@@ -4165,7 +4286,15 @@ impl Resolution {
         if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.auto) {
             return true;
         }
-        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
+        // The marker shortcut is for the *markers* by name, as `implements_args`
+        // spells it: `Neg` and the operator traits are builtin rows too, and a
+        // scalar does not satisfy one of those just by being a scalar — rustc's
+        // `u8: Neg` is E0277, which `primitive_operator` answers below.
+        let marker = self.trait_of(bound).is_some_and(|decl| {
+            decl.builtin
+                && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
+                && marker_on_text(&decl.name, arg)
+        });
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
         // argued types, and `implements_args` answers it below.
@@ -6502,6 +6631,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 trait_def = Some(ensure_builtin_trait(store, res, trait_name));
             }
             if trait_def.is_none() {
+                // An operator trait — `Add`, `Sub`, `Deref` — is the other family
+                // this build synthesises without a declaration, and its name is
+                // what an `impl std::ops::Add for Q` materialised in the crate that
+                // wrote it. `operator_trait` is the same call that impl makes.
+                trait_def = operator_trait(store, res, trait_name);
+            }
+            if trait_def.is_none() {
                 let mut segments = trait_module_path.clone();
                 segments.push(trait_name.to_owned());
                 trait_def = res
@@ -7383,13 +7519,28 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         parent: 0,
     });
     let methods = builtin_trait_methods(store, res, name);
+    // `TryFrom` and `TryInto` promise an `Error`: rustc declares it on both, an
+    // `impl` of either owes the binding, and a crate that writes
+    // `impl TryFrom<char> for MixedUnit { type Error = (); … }` — proc-macro2
+    // does — was `E0437 type `Error` is not a member of trait `TryFrom``. Every
+    // other builtin trait here declares none, which is what its impls already
+    // assume.
+    let assoc_types = match name {
+        "TryFrom" | "TryInto" => vec![AssocTyDecl {
+            name: "Error".to_owned(),
+            bounds: Vec::new(),
+            static_bound: false,
+            span: Span::DUMMY,
+        }],
+        _ => Vec::new(),
+    };
     res.traits.push(TraitDef {
         def,
         name: name.to_owned(),
         methods,
         consts: Vec::new(),
         supertraits: Vec::new(),
-        assoc_types: Vec::new(),
+        assoc_types,
         prelude: false,
         builtin: true,
         auto: false,
@@ -9640,20 +9791,85 @@ pub fn register(
                 }
             }
         }
+        // The declaration's bounds are written in *its* parameter scope — `Self` at
+        // index 0, its own type parameters after — so the impl supplies the
+        // substitution: its self type stands for `Self` and its trait arguments for
+        // the declaration's parameters.
+        let mut decl_args: Vec<Ty> = Vec::with_capacity(1 + header.trait_args().len());
+        decl_args.push(header.self_ty);
+        decl_args.extend(header.trait_args().iter().copied());
         for (name, binding) in header.assoc() {
             let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
             for bound in &declared.bounds {
-                if !obligation_holds(store, &res, *binding, *bound, &header.params()) {
+                let Some(args) = &bound.args else { continue };
+                let args: Option<Vec<Ty>> = args.iter().map(|arg| res.subst_ty(store, *arg, &decl_args)).collect();
+                // A bound whose arguments this build cannot settle names no
+                // instantiation to ask about. It is skipped rather than failing
+                // every impl of the trait, as a supertrait bound with unread
+                // arguments already is.
+                let Some(args) = args else { continue };
+                let shown = &args[..bound.written.min(args.len())];
+                let asked = res.bound_name(bound.def, shown, &header.params());
+                // A bound written with no argument list asks the same obligation a
+                // bare bound does, and `obligation_holds` is the one that reads the
+                // promise a *declaration* makes about such a subject: serde's
+                // `where A: SeqAccess<'de>` owes `A::Error: Error` because
+                // `trait SeqAccess<'de>` puts that bound on its `Error`.
+                let holds = if args.is_empty() {
+                    obligation_holds(store, &res, *binding, bound.def, &header.params())
+                } else {
+                    obligation_holds_args(&res, *binding, bound.def, &args, &header.params())
+                };
+                if !holds {
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
                             obligation_name(store, &res, *binding, &header.params()),
-                            res.trait_name(store, *bound),
+                            asked,
                             name
                         ),
                     );
+                    continue;
+                }
+                for (assoc_name, wanted) in &bound.bindings {
+                    let wanted = res.subst_ty(store, *wanted, &decl_args);
+                    let answered = res
+                        .assoc_binding_for(store, *binding, bound.def, &args, assoc_name)
+                        .or_else(|| header_binding(&header, bound.def, &args, assoc_name));
+                    match (answered, wanted) {
+                        (Some(answer), Some(wanted)) if answer == wanted => {}
+                        (Some(_), Some(wanted)) => diags.error(
+                            Code::ASSOC_TYPE_MISMATCH,
+                            header.span,
+                            format!(
+                                "type mismatch resolving `<{} as {}>::{} == {}`",
+                                obligation_name(store, &res, *binding, &header.params()),
+                                asked,
+                                assoc_name,
+                                res.ty_name(wanted)
+                            ),
+                        ),
+                        // No impl row of the bound's trait exists in this crate: the
+                        // trait is one the build answers itself, and there is no row
+                        // to disagree with — the same tolerance the supertrait
+                        // bindings get.
+                        (None, _) if !res.impls.iter().any(|other| other.trait_def == Some(bound.def)) => {}
+                        // A bound this build cannot read is refused rather than
+                        // accepted: the obligation is an identity, and answering
+                        // part of it silently is how a wrong binding ships.
+                        _ => diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            header.span,
+                            format!(
+                                "the trait bound `{}: {}` is not satisfied: nothing binds `{}` for this instantiation",
+                                obligation_name(store, &res, *binding, &header.params()),
+                                asked,
+                                assoc_name
+                            ),
+                        ),
+                    }
                 }
             }
         }
@@ -9908,6 +10124,9 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         | Ty::RefTo { mutable: true, .. } => FieldCopy::NotCopy,
         Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } | Ty::RefTo { .. } => FieldCopy::Copy,
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
+        // An owning block is never `Copy`, and `Box<str>` owns one exactly as
+        // `Box<[T]>` does.
+        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -9958,6 +10177,30 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
             _ => FieldCopy::NotCopy,
         },
     }
+}
+
+/// The answer to one bound, where "cannot be proved" and "re-asked itself" are
+/// two different facts: rustc reports the second as E0275 rather than E0277.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoundAnswer {
+    Holds,
+    No,
+    Overflow,
+}
+
+/// How many obligations may nest inside one another before a question is called
+/// a cycle. rustc's `recursion_limit` is 128 and the sentence at that depth is
+/// E0275; each nested obligation costs this build a deeper Rust frame than it
+/// costs rustc, so the number is smaller and the answer is the same one.
+const OBLIGATION_DEPTH_LIMIT: u32 = 48;
+
+thread_local! {
+    /// The obligation depth of the question being answered on this thread. The
+    /// compiler resolves one crate at a time, so a thread local is the whole of
+    /// the state this needs; every frame that enters restores the depth it found.
+    static ENTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the question in progress ran past that depth.
+    static OVERFLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One item's shape before its field types are resolved.
@@ -12649,6 +12892,13 @@ fn ty_of(
                     return None;
                 }
             }
+            // `Box<str>`: rustc's boxed string, the block's address beside its
+            // length in bytes. `str` is unsized and never a value of its own, so it
+            // is read here rather than through `ty_of`, which refuses a bare `str`
+            // wherever a value would have to sit — a `Box` is the one place it may.
+            if matches!(args[0], TySrc::Str) {
+                return Some(Ty::BoxStr);
+            }
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
@@ -12901,6 +13151,12 @@ fn ty_of(
             // the `&str` view itself, which is this build's spelling of the type.
             Some(Ty::Str) if !*mutable => Some(Ty::Str),
             Some(Ty::Str) => Some(Ty::StrMut),
+            // `&Self::Target` where the block bound `Target = [u8]`: a slice is its
+            // fat pointer here, so a reference to one is the slice itself, exactly
+            // as `&str` above is the string and `*const [T]` below is the pair.
+            // memchr writes its `deref` this way, and left as a reference-to-unsized
+            // pointee it compared `&&[u8]` against the `&[u8]` the body answers.
+            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
             Some(other) => match ElemTy::of(store, other) {
                 Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
@@ -14368,6 +14624,10 @@ fn register_trait(
     // `Self` in a declaration is the trait's own `Self`, so `Self::Buffer` in a
     // method's signature is this trait's associated type. The bindings are empty:
     // a declaration gives none.
+    // The declaration's own parameter scope, with `Self` at index 0, so a bound
+    // written after a colon can name both: `type Seq: SerializeSeq<Ok = Self::Ok>`
+    // and `type Deserializer: Deserializer<'de, Error = E>`.
+    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
     let mut assoc_types = Vec::with_capacity(tree.assoc_types.len());
     let mut seen_assoc: Vec<&str> = Vec::new();
     for assoc in &tree.assoc_types {
@@ -14390,39 +14650,91 @@ fn register_trait(
             match bound {
                 BoundTree::Static => static_bound = true,
                 BoundTree::Lifetime(_) | BoundTree::Maybe(_) => {}
-                // `type Buffer: Encode<Item = u8>`: a binding inside the bound on an
-                // associated type is one level further than a call settles, and is
-                // refused by name rather than accepted as the bare trait.
-                BoundTree::Assoc { .. } => {
-                    refusal(diags, assoc.span, "an associated-type binding in a bound on an associated type (`Trait<Item = T>`)");
-                    return;
-                }
-                BoundTree::Applied { .. } => {
-                    refusal(diags, assoc.span, "a bound on an associated type that names type arguments (`Carrier<K>`)");
-                    return;
-                }
-                // `type Buffer: for<'a> Tr<'a>`: the binder is erased with the
-                // lifetime it binds, and the trait is the promise that is left.
-                BoundTree::Trait(name) | BoundTree::HigherRanked { name, .. } => match bound_trait(store, res, module, name) {
-                    Some(def) => {
-                        // `type Buffer: Show;` under `trait Show<T>` names a trait
-                        // without the argument its declaration requires: rustc's
-                        // E0107, and the declaration keeps its row without the
-                        // bound so the mistake is reported once.
-                        if trait_arity(res, def, 0, assoc.span, diags).is_some() {
-                            bounds.push(def);
+                // `type Buffer: Encode<Item = u8>`, `type Out: Carrier<u8>` and
+                // `type Seq: SerializeSeq<Ok = Self::Ok>`: the trait, the arguments
+                // it was written at, and what it asks of the instantiation's own
+                // associated types. All of it is carried, in the declaration's
+                // scope where `Self` is a parameter, because a bound read without
+                // its arguments accepts a binding rustc rejects.
+                BoundTree::Trait(name)
+                | BoundTree::HigherRanked { name, .. }
+                | BoundTree::Assoc { name, .. }
+                | BoundTree::Applied { name, .. } => {
+                    let (written_args, written_bindings): (&[TySrc], &[(String, TySrc)]) = match bound {
+                        BoundTree::HigherRanked { args, bindings, .. } | BoundTree::Applied { args, bindings, .. } => {
+                            (args, bindings)
+                        }
+                        BoundTree::Assoc { bindings, .. } => (&[], bindings),
+                        _ => (&[], &[]),
+                    };
+                    let found = match bound_trait(store, res, module, name) {
+                        Some(def) => def,
+                        None if marker_bound(name) => continue,
+                        None => {
+                            diags.error(
+                                Code::TRAIT_NOT_FOUND,
+                                assoc.span,
+                                format!("cannot find trait `{name}` in this scope"),
+                            );
+                            return;
+                        }
+                    };
+                    // `type Buffer: Show;` under `trait Show<T>` names a trait
+                    // without the argument its declaration requires: rustc's
+                    // E0107, and the declaration keeps its row without the bound so
+                    // the mistake is reported once.
+                    if trait_arity(res, found, written_args.len(), assoc.span, diags).is_none() {
+                        continue;
+                    }
+                    let mut concrete: Vec<Ty> = Vec::with_capacity(written_args.len());
+                    let mut read = true;
+                    for arg in written_args {
+                        // A bare `str` as a type argument is the `&str` view this
+                        // build spells `Ty::Str`, exactly as in a supertrait.
+                        let resolved = if matches!(arg, TySrc::Str) {
+                            Some(Ty::Str)
+                        } else {
+                            ty_of(store, res, module, arg, &scope, "a type argument of a bound on an associated type", assoc.span, diags)
+                        };
+                        match resolved {
+                            Some(ty) => concrete.push(ty),
+                            None => read = false,
                         }
                     }
-                    None if marker_bound(name) => {}
-                    None => {
-                        diags.error(
-                            Code::TRAIT_NOT_FOUND,
-                            assoc.span,
-                            format!("cannot find trait `{name}` in this scope"),
-                        );
+                    // An argument this build cannot read has already been reported
+                    // by `ty_of`; the declaration is not read past it.
+                    if !read {
                         return;
                     }
-                },
+                    let Some(args) = fill_trait_args(res, store, found, concrete, self_ty) else {
+                        diags.error(
+                            Code::GENERIC_ARGS,
+                            assoc.span,
+                            format!("the default for a parameter of the trait `{name}` names no type this build can fill"),
+                        );
+                        return;
+                    };
+                    let mut bindings = Vec::new();
+                    for (assoc_name, src) in written_bindings {
+                        let resolved = if matches!(src, TySrc::Str) {
+                            Some(Ty::Str)
+                        } else {
+                            ty_of(
+                                store,
+                                res,
+                                module,
+                                src,
+                                &scope,
+                                "an associated-type binding in a bound on an associated type",
+                                assoc.span,
+                                diags,
+                            )
+                        };
+                        let Some(ty) = resolved else { return };
+                        bindings.push((assoc_name.clone(), ty));
+                    }
+                    bounds.push(SuperTrait { def: found, args: Some(args), bindings, written: written_args.len() });
+                }
                 BoundTree::Call { .. } => {
                     refusal(diags, assoc.span, "a call-trait bound on an associated type");
                     return;
@@ -14466,7 +14778,6 @@ fn register_trait(
         }),
     }
 
-    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
     // The constants, before the methods: a method's signature may name one as an
     // array length (`fn f(&self) -> [u8; Self::N]`), and the row a name lookup
     // reads has to carry it. They are attached before the methods are resolved and
@@ -15564,7 +15875,15 @@ fn register_impl(
                         // substitution below takes the store mutably.
                         let projected: Vec<bool> =
                             expected_params.iter().map(|param| mentions_projection(store, *param)).collect();
-                        let projected_ret = mentions_projection(store, expected_ret);
+                        // `TryFrom` and `TryInto` are synthesised before
+                        // `core::result::Result` exists — their row is written the
+                        // first time a bound or an impl names them — so the return
+                        // this build carries for them is a placeholder and says
+                        // nothing about the impl's `Result<…>`. The impl's own
+                        // signature is what a call runs, so it is left uncompared
+                        // rather than reported as the block's mistake.
+                        let projected_ret = mentions_projection(store, expected_ret)
+                            || (trait_decl.builtin && matches!(trait_decl.name.as_str(), "TryFrom" | "TryInto"));
                         let resolved: Vec<Ty> = expected_params
                             .iter()
                             .map(|param| res.subst_shape(store, *param, &subst))
@@ -16147,7 +16466,7 @@ fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: De
     let Some(decl) = res.trait_of(trait_def) else { return false };
     let Some(written) = store.get_str(name) else { return false };
     let Some(assoc) = decl.assoc_types.iter().find(|assoc| assoc.name == written) else { return false };
-    assoc.bounds.iter().any(|declared| res.implies(*declared, wanted))
+    assoc.bounds.iter().any(|bound| res.implies(bound.def, wanted))
 }
 
 fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
