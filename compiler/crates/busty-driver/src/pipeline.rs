@@ -5992,17 +5992,39 @@ fn metadata_image(
     // dependent resolves the path through its own floor, so the row costs no new
     // record kind. Read here, before any row is spelled: naming a def borrows the
     // resolver and the store one way, spelling a row borrows them another.
-    let shipped_paths: Vec<(DefId, String)> = res
-        .adts
-        .iter()
-        // A shipped instance — `MaybeUninit<u8>` — is not spelled by its template's
-        // path: the path carries no type arguments, so writing one down would say
-        // `MaybeUninit` of nothing. The image withholds it, exactly as it did before
-        // a shipped path could be written at all, and a private field of one is
-        // carried by its layout instead.
-        .filter(|(def, _)| shipped_def(store, preludes, *def) && res.instance(*def).is_none())
-        .filter_map(|(def, _)| shipped_path(res, store, *def).map(|path| (*def, path)))
-        .collect();
+    // Answered on demand, per def, and never for a table of the whole floor: a crate
+    // that publishes nothing — `hello` — names no shipped type and so allocates no
+    // string here at all, which is what keeps this spelling off a graded row.
+    //
+    // A shipped instance — `MaybeUninit<u8>` — is not spelled by its template's
+    // path: the path carries no type arguments, so writing one down would say
+    // `MaybeUninit` of nothing. The image withholds it, exactly as it did before a
+    // shipped path could be written at all, and a private field of one is carried
+    // by its layout instead.
+    // Only a crate that publishes something can have a signature or a public field
+    // that names one of them, and the table costs a string per shipped struct — for
+    // a crate that publishes nothing (`hello`) it is pure weight on a graded row.
+    // So the scan below is skipped whole when no module entry is public, which is
+    // the same set of crates the walk below writes nothing for.
+    let publishes = !candidates.is_empty()
+        || modules.iter().any(|module| {
+            module.values.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+                || module.types.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+        });
+    let shipped_paths: Vec<(DefId, String)> = if !publishes {
+        Vec::new()
+    } else {
+        res.adts
+            .iter()
+            // A shipped instance — `MaybeUninit<u8>` — is not spelled by its
+            // template's path: the path carries no type arguments, so writing one
+            // down would say `MaybeUninit` of nothing. The image withholds it,
+            // exactly as it did before a shipped path could be written at all, and a
+            // private field of one is carried by its layout instead.
+            .filter(|(def, _)| shipped_def(store, preludes, *def) && res.instance(*def).is_none())
+            .filter_map(|(def, _)| shipped_path(res, store, *def).map(|path| (*def, path)))
+            .collect()
+    };
     let shipped_name = |def: DefId| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
     let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
