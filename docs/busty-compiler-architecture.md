@@ -689,6 +689,15 @@ saving yet:
 Against the bar the design is comfortable: 5.22x under 831.9 MiB, and 5.00x under
 it with the instance set at its ±2x ceiling.
 
+One cost the rows above do not carry, and that a change to the floor should budget
+for: **an item added to the spliced floor costs about 14 kB of resident pages per
+compile**, because every crate parses and checks the whole floor whether or not it
+names that item. A case-mapping type added for `char::to_uppercase` — one struct, a
+`Display` impl and two inherent methods — measured **+84 kB** on `hello`'s own peak
+(the `memory` lane's own figure is +82.7 kB); the same code with its 103-entry
+table cut to three entries measured +83.1 kB and with the mapping deleted +84.4 kB,
+so the data is free and the item is not (BUST-343, `compiler/crates/busty-driver/src/pipeline.rs`).
+
 ### What a run is holding, not only what a structure is worth
 
 The rows above price a structure from its own `Vec`s. A peak is not the sum of
