@@ -451,6 +451,12 @@ pub struct ProjRow {
     pub self_ty: Ty,
     pub trait_def: DefId,
     pub name: StrId,
+    /// `<S as Tr<u8>>::Out` written with the trait's arguments: the application
+    /// the binding is read from, so `impl Tr<u8> for S` and `impl Tr<u16> for S`
+    /// answer two different projections rather than one ambiguous row. `None` for
+    /// the unapplied spellings (`T::Out`, `<S as Tr>::Out`) this build already
+    /// answered by uniqueness.
+    pub trait_app: Option<Ty>,
 }
 
 /// One method a `trait` declares. Its own signature is a template with `Self` as
@@ -1131,7 +1137,11 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
-    ) || matches!(head, Ty::Array { elem, .. } if elem.is_open())
+    ) || matches!(head, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open())
+        // Every `Ty::Box` is a blanket head: its pointee is a row in the store, and
+        // this predicate has no store to ask whether that row is still open. A box
+        // impl is a handful per crate, so a by-name list is the right price for not
+        // threading the store through here.
 }
 
 impl std::ops::Deref for Methods {
@@ -1280,6 +1290,17 @@ pub struct Resolution {
     /// implementing type.
     pub provided_bodies: HashMap<DefId, DefId>,
     pub impls: Vec<ImplHeader>,
+    /// The trait arguments an `impl` header wrote that this build could not name,
+    /// rendered in the order written, by the impl's def.
+    ///
+    /// Only an impl of a trait this build materialises (`AsRef`, `From`, …) can
+    /// land here: those arguments are read without a diagnostic of their own and
+    /// the header is left argument-less, so what was written is the only record
+    /// of which type the impl means. Coherence reads it, because two such impls
+    /// otherwise look like one impl of one type — `anyhow`'s `AsRef<dyn Error>`
+    /// beside `AsRef<dyn Error + Send + Sync>` was `E0119`. Empty for every crate
+    /// that writes no such argument.
+    pub open_impl_args: Vec<(DefId, Vec<String>)>,
     /// Where each impl sits in `impls`, by the trait it implements: the query
     /// `ty: Trait` reads only the impls of that trait, where it used to match
     /// its way down every impl in the crate.
@@ -2423,6 +2444,18 @@ impl Resolution {
     /// The synthesised row of a prelude trait, when an `impl` of the name exists —
     /// what a comparison is keyed on, because a crate's own `trait PartialEq` is a
     /// different trait with the same name.
+    /// The builtin trait row for `name`, materialising it if this crate has not
+    /// named it yet. A row is synthesised on first mention, so a caller reading a
+    /// trait by path — `<u8 as core::convert::TryFrom<i64>>::Error` in a crate that
+    /// never writes `TryFrom` anywhere else — meets a row that does not exist yet
+    /// and has no way to create one itself.
+    pub fn ensure_builtin_trait(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if !builtin_trait(name) {
+            return None;
+        }
+        Some(ensure_builtin_trait(store, self, name))
+    }
+
     pub fn builtin_trait_def(&self, name: &str) -> Option<DefId> {
         self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
     }
@@ -2441,6 +2474,23 @@ impl Resolution {
             // can name here, which is a refusal and never a wrong type.
             Ty::Vec { elem } => elem.inline_ty(),
             Ty::Array { elem, .. } => elem.inline_ty(),
+            _ => None,
+        }
+    }
+
+    /// The element a range *value* iterates, when `ty` is one of the floor's range
+    /// types rustc walks: `Range<T>`, `RangeFrom<T>` and `RangeInclusive<T>`. The
+    /// two shapes with an unwritten end (`RangeTo`, `RangeToInclusive`) and
+    /// `RangeFull` are not iterators in rustc and name no element here. A range is
+    /// an application in this build rather than a builtin kind, so it is read by
+    /// the def the floor declares and not by a shape the `for` lowering knows.
+    pub fn range_iter_item(&self, ty: Ty) -> Option<Ty> {
+        let (def, args) = self.decompose(ty)?;
+        if args.len() != 1 || !self.is_floor(self.module_of(def)) {
+            return None;
+        }
+        match self.adt_name(def)? {
+            "Range" | "RangeFrom" | "RangeInclusive" => args.first().copied(),
             _ => None,
         }
     }
@@ -3732,15 +3782,27 @@ impl Resolution {
 
     /// Intern a projection: two writes of the same `Self::Buffer` are one row.
     pub fn projection(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Ty {
+        self.projection_applied(store, self_ty, trait_def, name, None)
+    }
+
+    /// The same row for a projection written with the trait's arguments:
+    /// `<S as Tr<u8>>::Out` and `<S as Tr<u16>>::Out` are two rows, because the
+    /// binding each stands for is read from a different impl.
+    pub fn projection_applied(
+        &mut self,
+        store: &mut Store,
+        self_ty: Ty,
+        trait_def: DefId,
+        name: &str,
+        trait_app: Option<Ty>,
+    ) -> Ty {
         let name = store.intern_str(name);
-        if let Some(position) = self
-            .projections
-            .iter()
-            .position(|row| row.self_ty == self_ty && row.trait_def == trait_def && row.name == name)
-        {
+        if let Some(position) = self.projections.iter().position(|row| {
+            row.self_ty == self_ty && row.trait_def == trait_def && row.name == name && row.trait_app == trait_app
+        }) {
             return Ty::Assoc(position as u32);
         }
-        self.projections.push(ProjRow { self_ty, trait_def, name });
+        self.projections.push(ProjRow { self_ty, trait_def, name, trait_app });
         Ty::Assoc((self.projections.len() - 1) as u32)
     }
 
@@ -3835,6 +3897,12 @@ impl Resolution {
             let is_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator");
             if (is_into_iter || is_iter) && name == "Item" {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
+                    return vec![item];
+                }
+                // A range's item is its bound: rustc's `Range<i64>` walks `i64`,
+                // and the same sibling shapes `range_iter_item` names are the
+                // iterators of the same element.
+                if let Some(item) = self.range_iter_item(self_ty) {
                     return vec![item];
                 }
             }
@@ -3955,6 +4023,18 @@ impl Resolution {
     /// projection over the substituted self type.
     fn normalise_assoc(&mut self, store: &mut Store, row: ProjRow, self_ty: Ty) -> Option<Ty> {
         let name = store.get_str(row.name).unwrap_or_default().to_owned();
+        // A row written with the trait's arguments selects its impl by them: the
+        // written `<S as Tr<u8>>::Out` is not a question about every `Tr` impl
+        // `S` has.
+        let applied: Option<Vec<Ty>> = match row.trait_app {
+            Some(Ty::App(app)) => self.apps.get(app as usize).map(|(_, args)| args.to_vec()),
+            _ => None,
+        };
+        if let Some(args) = applied {
+            if let Some(ty) = self.assoc_binding_for(store, self_ty, row.trait_def, &args, &name) {
+                return Some(ty);
+            }
+        }
         match self.assoc_unique(store, self_ty, row.trait_def, &name) {
             Some(ty) => Some(ty),
             None => Some(self.projection(store, self_ty, row.trait_def, &name)),
@@ -4031,6 +4111,14 @@ impl Resolution {
     }
 
     fn implements_args_inner(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+        // A reference is a type of its own, and the question is asked of it first:
+        // `where &'a Bag: IntoIterator` is answered by `impl IntoIterator for
+        // &'a Bag`, and the erasure below reads the same obligation as one about
+        // the pointee — an approximation that made every implementation written for
+        // a reference invisible to a bound.
+        if matches!(ty, Ty::Ref { .. }) && self.impls_answer(ty, trait_def, args, own, subst) {
+            return true;
+        }
         let ty = ty_matched(self, ty);
         // A bare marker bound on a scalar, which is a builtin impl rustc ships and
         // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
@@ -4063,11 +4151,18 @@ impl Resolution {
                 }
             }
         }
-        // `IntoIterator` has no `impl` blocks here and needs none: the shapes its
-        // `for` lowering walks are the ones the trait is implemented for, and this
-        // is the same list `builtin_iter_item` yields items for.
-        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator") {
-            return self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. } | Ty::Array { .. });
+        // `IntoIterator` for the shapes its `for` lowering walks needs no `impl`
+        // block, and this is the same list `builtin_iter_item` yields items for —
+        // plus the floor's ranges, which are one type apiece rather than a shape
+        // the lowering recognises. The answer is a *yes*, never a no: a type the
+        // crate writes `impl IntoIterator for &Bag` for is a reference no builtin
+        // shape names, and it is answered by the impl rows at the bottom like any
+        // other trait. Refusing here closed the bound to every implementation a
+        // reference carries.
+        if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
+            && (self.builtin_iter_item(ty).is_some() || matches!(ty, Ty::Vec { .. } | Ty::Array { .. }) || self.range_iter_item(ty).is_some())
+        {
+            return true;
         }
         // `Iterator` likewise: the vector a chain collects into is this
         // build's materialised iterator, so it implements the trait its
@@ -4197,6 +4292,15 @@ impl Resolution {
                 _ => {}
             }
         }
+        self.impls_answer(ty, trait_def, args, own, subst)
+    }
+
+    /// The impl rows of this crate against one question: does a header whose self
+    /// type is `ty` bind every parameter to something that keeps the header's own
+    /// bounds? The bottom of [`implements_args_inner`], split out because a
+    /// reference subject is asked this question as written before the pointee's
+    /// answer is tried.
+    fn impls_answer(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         self.implementers_of(ty, trait_def).any(|header| {
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             // The answering impl is generic over the subject: unifying its header
@@ -4723,6 +4827,18 @@ impl Resolution {
             // the element binds the impl's parameter exactly as an ADT's argument
             // does. A settled element is the same element: `impl Show for [M; 9]`
             // reaches `[M; 9]` and not `[N; 9]`.
+            Ty::Vec { elem } => match actual {
+                Ty::Vec { elem: theirs } => self.match_template_elem(elem, theirs, binds),
+                _ => false,
+            },
+            // `impl<T> Mk for Option<T>` against an `Option<M>` receiver: the
+            // payload binds the impl's parameter exactly as a vector's element
+            // does. The payload is an `ElemTy`, so a written `Option<i64>` meets
+            // only itself and an open one binds whatever the receiver holds.
+            Ty::Option { elem } => match actual {
+                Ty::Option { elem: theirs } => self.match_template_elem(elem, theirs, binds),
+                _ => false,
+            },
             Ty::Array { elem, len } => match actual {
                 Ty::Array { elem: theirs, len: their_len } if their_len == len => {
                     self.match_template_elem(elem, theirs, binds)
@@ -4733,11 +4849,10 @@ impl Resolution {
         }
     }
 
-    /// The element half of [`Self::match_template_in`] for an array, whose element
-    /// is an [`ElemTy`] rather than a type: a parameter binds the subject's
-    /// element, and a written element meets only itself. An element carried out of
-    /// line (a `Vec<T>` element) has no type without the store, and an array of one
-    /// is not a header this build matches.
+    /// The element half of [`Self::match_template_in`] for a container whose
+    /// element is an [`ElemTy`] rather than a type — an array, a vector, an
+    /// option: a parameter binds the subject's element, and a written element
+    /// meets only itself.
     fn match_template_elem(&self, template: ElemTy, actual: ElemTy, binds: &mut [Option<Ty>]) -> bool {
         let ElemTy::Param(index) = template else {
             return template == actual;
@@ -4760,6 +4875,12 @@ impl Resolution {
     /// an overlap while `Wrap<i64>` and `Wrap<bool>` are not.
     pub fn overlaps(&self, one: Ty, other: Ty) -> bool {
         self.overlaps_with(one, &[], other, &[])
+    }
+
+    /// The trait arguments an `impl` header wrote that this build could not name,
+    /// rendered in the order written: `None` when every argument was read.
+    pub fn written_open_args(&self, def: DefId) -> Option<&[String]> {
+        self.open_impl_args.iter().find(|(impl_def, _)| *impl_def == def).map(|(_, args)| args.as_slice())
     }
 
     /// Whether two impls of one trait can name the same type arguments. A
@@ -4827,8 +4948,20 @@ impl Resolution {
         }
         let Some((def, _)) = self.shape(template) else {
             // A primitive has no arguments to bind: two impls for it overlap when
-            // they are the same type.
-            return template == other;
+            // they are the same type. A container with an open element is the
+            // exception — `[T; 2]`, `Vec<T>`, `Option<T>` — because the element
+            // binds its parameter the way an ADT's argument does, so the pair is
+            // judged by the same match the call site uses and then by the
+            // parameter's bounds.
+            if !matches!(template, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open()) {
+                return template == other;
+            }
+            let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
+            if !self.match_template(template, other, &mut binds) {
+                return false;
+            }
+            let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+            return self.bounds_hold(params, &args);
         };
         let mut binds: Vec<Option<Ty>> = vec![None; self.params(def).len().max(params.len())];
         if !self.match_template(template, other, &mut binds) {
@@ -4916,7 +5049,13 @@ impl Resolution {
             return;
         }
         for binding in bindings {
-            let found = self.assoc_unique(store, self.representative_arg(carrier), binding.trait_def, &binding.name);
+            // The carrier is asked as written first: `where &'a Bag:
+            // IntoIterator<Item = u32>` is a question about the reference, and the
+            // impl written for it is the one that binds the item. The erased
+            // carrier below is the older reading of the same bound.
+            let found = self
+                .assoc_unique(store, carrier, binding.trait_def, &binding.name)
+                .or_else(|| self.assoc_unique(store, self.representative_arg(carrier), binding.trait_def, &binding.name));
             // The binding's type is written in the template's own parameter space
             // (`Item = T`): judged under the instantiation's arguments, not as
             // spelled.
@@ -5673,6 +5812,12 @@ impl Footprint for Resolution {
                 .map(|positions| busty_span::vec_capacity_bytes(positions) + 16)
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.inherent_impls)
+            + busty_span::vec_capacity_bytes(&self.open_impl_args)
+            + self
+                .open_impl_args
+                .iter()
+                .map(|(_, args)| args.iter().map(|arg| arg.len() as u64).sum::<u64>())
+                .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.consts)
             + busty_span::vec_capacity_bytes(&self.statics)
             + self.generics.capacity_bytes()
@@ -5706,6 +5851,12 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
         Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
         Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<&mut T>` where `T` is still a signature's parameter: a reference
+        // is one word whatever it points at, so the payload is an address over the
+        // parameter — the element row `Option<&__ptr<T>>` already carries, and
+        // instantiation substitutes it. `Rc::get_mut` returns exactly this shape
+        // from a template, so a signature is where it is written.
+        Ty::ParamRef { index, mutable } => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
         // `Option<__ptr<T>>`: the payload is an address, which is the one-word
         // shape `Ty::OptRef` is. The pointee's own type is what the reference
         // names, so a template keeps its parameter there and instantiation
@@ -5778,6 +5929,7 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
         ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
+        ElemTy::Ref { def, mutable } => comparable_shape(store, res, Ty::Ref { def, mutable }),
         ElemTy::Tuple(id) => store
             .tuples
             .get(id as usize)
@@ -9142,6 +9294,7 @@ pub fn register(
         instances: Instances::new(),
         instance_params: HashMap::new(),
         instantiated_from: HashMap::new(),
+        open_impl_args: Vec::new(),
         apps: Vec::new(),
         app_by_def: HashMap::new(),
         clones: HashMap::new(),
@@ -9891,6 +10044,16 @@ pub fn register(
         res.layouts.push(clone, layout_from_adt(&repaired));
     }
 
+    // Every projection a field, a signature or a constant carries is settled here,
+    // once the impls are read and *before* the layouts are computed: a
+    // `struct Holder { field: <S as Tr<u8>>::Out }` was laid out from the
+    // unresolved row and read at its use as the binding, which reached the backend
+    // as a four-byte store into a two-byte slot. Settling the field types first
+    // makes `compute_layouts` derive every layout from the settled shape, so an
+    // enclosing struct is right by construction rather than by a second walk over
+    // the defs a settlement touched.
+    settle_projections(store, &mut res, diags);
+
     compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
@@ -10503,18 +10666,22 @@ fn reference_pointee(ty: Ty) -> bool {
     )
 }
 
-/// Whether this type is a container whose element is one of the enclosing item's
-/// parameters: `Vec<A>`, `Option<A>` or `[A; N]` written in an `impl<A>` header. The
-/// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
-/// such a self type cannot be keyed against a concrete receiver (see the refusal in
-/// [`register_impl`]).
+/// Whether this type is a container the header cannot key a call against even
+/// though its element is one of the enclosing item's parameters: a slice
+/// (`&[A]`), whose receiver is a two-word view no settled self type equals, or an
+/// array whose length is that parameter (`[A; N]`, which would need one impl to
+/// answer for every length). The element is an [`ElemTy`] and no receiver's head
+/// equals the open shape, so [`register_impl`] refuses the header by name.
 ///
-/// A box is not one of them: its pointee is a `Ty` row rather than an element, so
-/// `Box<A>` is keyed by `candidate_fits` like any other pointer, and
-/// `impl<T> Serialize for Box<T>` — serde's own header — is a block a call settles.
+/// A vector or an option of the parameter is not one of these any more: each has
+/// a template arm in [`Resolution::match_template_in`] and a blanket head in
+/// [`open_head`], so a call settles which impl it means — `impl<T> Serialize for
+/// Option<T>` is serde's own header. A box never was: its pointee is a `Ty` row
+/// rather than an element, so `Box<A>` is keyed by `candidate_fits` like any other
+/// pointer.
 fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Slice { elem, .. } => elem.is_open(),
         // `[T; 9]` is not one of these: its element is inline and its length is
         // part of the type, so the header is a template a call settles (see the
         // array arm in [`Resolution::match_template_in`]). A length that is the
@@ -11978,6 +12145,30 @@ fn arg_of(
             );
             None
         }
+        // `str` is a type without a size. A type parameter promises `Sized` unless
+        // it relaxes the bound to `?Sized`, so `str` is a legal argument exactly at
+        // a relaxed slot — `Cow<'a, str>`, `Wrapper<str>`, `Box<str>`'s pointee —
+        // and rustc's `E0277` at every other. This is the one place the answer is
+        // decided: `ty_of` refuses a bare `str` wherever a *value* would have to
+        // sit, and a `?Sized` slot is the one place no sized value sits. `str`
+        // reaches here only as an argument, so its own type — `Ty::StrPointee` —
+        // is what the relaxed slot carries, and the field that borrows it
+        // (`borrowed: &B`) reads back as the two-word `&str`.
+        TySrc::Str => {
+            if slot.markers.iter().any(|marker| marker == "?Sized") {
+                Some(Ty::StrPointee)
+            } else {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the size for values of type `str` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and `str` is not",
+                        slot.name
+                    ),
+                );
+                None
+            }
+        }
         other => ty_of(store, res, module, other, scope, what, span, diags),
     }
 }
@@ -13032,15 +13223,28 @@ fn ty_of(
             }
         }
         // `<T as Trait>::Item`: the trait is written, so it is not searched for.
-        TySrc::Qualified { self_ty: inner, trait_path, name } => {
+        TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
             let Some(base) = ty_of(store, res, module, inner, scope, what, span, diags) else { return None };
-            let Some(trait_def) = res.trait_path(store, module, &trait_path.join("::")) else {
-                diags.error(
-                    Code::TRAIT_NOT_FOUND,
-                    span,
-                    format!("cannot find trait `{}` in this scope", trait_path.join("::")),
-                );
-                return None;
+            let written = trait_path.join("::");
+            // A prelude trait named by path is a row this build synthesises on
+            // first mention, so `<u8 as core::convert::TryFrom<i64>>::Error` in a
+            // crate that never names `TryFrom` elsewhere meets a row that does not
+            // exist yet. Materialising it here is the same answer `T: TryFrom<U>`
+            // gets from a bound.
+            let trait_def = match res.trait_path(store, module, &written) {
+                Some(def) => def,
+                None => match trait_path.last() {
+                    Some(last)
+                        if builtin_trait(last)
+                            && (trait_path.len() == 1 || builtin_trait_module(&trait_path[..trait_path.len() - 1].join("::"))) =>
+                    {
+                        ensure_builtin_trait(store, res, last)
+                    }
+                    _ => {
+                        diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{written}` in this scope"));
+                        return None;
+                    }
+                },
             };
             let Some(declaring) = res.assoc_declaring(trait_def, name) else {
                 diags.error(
@@ -13050,6 +13254,31 @@ fn ty_of(
                 );
                 return None;
             };
+            // `<S as Tr<u8>>::Out` names one *instantiation* of the trait: the
+            // impl row's own arguments select the binding, so `impl Tr<u8> for S`
+            // and `impl Tr<u16> for S` answer different types rather than reading
+            // as an ambiguous pair. A row that answers nothing — a bound still
+            // open, or a trait whose impls have not been read yet — stays the
+            // projection the unapplied form answers.
+            let mut args = Vec::with_capacity(trait_args.len());
+            for arg in trait_args {
+                args.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+            }
+            let applied = match args.is_empty() {
+                true => None,
+                false => Some(res.app(declaring, args.clone())),
+            };
+            if !args.is_empty() {
+                if let Some(ty) = res.assoc_binding_for(store, base, declaring, &args, name) {
+                    return Some(ty);
+                }
+                // No impl row answers yet — a signature is resolved before the
+                // impls are read — so the projection carries the application and
+                // `normalise_assoc` reads it again when the rows exist.
+                if res.is_closed(base) {
+                    return Some(res.projection_applied(store, base, declaring, name, applied));
+                }
+            }
             return Some(res.assoc_of(store, base, declaring, name));
         }
         // `shapes::Point`: the module tree decides, in the type namespace only.
@@ -14075,6 +14304,171 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
     layout
 }
 
+/// The type a projection stands for, when an impl in this crate binds it: the row
+/// written `<S as Tr<u8>>::Out` selects its impl by the arguments it recorded, and
+/// an unapplied row answers when exactly one impl binds the name — the rule
+/// [`Resolution::assoc_of`] already used, which is what makes `T::Item` resolve in
+/// a body. A projection nothing settles is returned unchanged: this pass rewrites
+/// only to a type an impl actually binds, and never invents one, because a guessed
+/// width is the layout/use disagreement it exists to remove.
+fn settle_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
+    match ty {
+        Ty::Assoc(id) => {
+            let Some(row) = res.projection_row(id) else { return ty };
+            let name = store.get_str(row.name).unwrap_or_default().to_owned();
+            if let Some(Ty::App(app)) = row.trait_app {
+                let args = res.apps.get(app as usize).map(|(_, args)| args.to_vec()).unwrap_or_default();
+                if let Some(found) = res.assoc_binding_for(store, row.self_ty, row.trait_def, &args, &name) {
+                    return found;
+                }
+            }
+            res.assoc_unique(store, row.self_ty, row.trait_def, &name).unwrap_or(ty)
+        }
+        // An *instantiation* of a declared type — `Result<u16, <S as Tr<u8>>::Out>`
+        // is one — is a def of its own, keyed by the arguments it was made with, so a
+        // settled argument is a different instantiation rather than an edit of this
+        // one: `Result<u16, u16>` is the row a body names, and leaving the clone keyed
+        // by the projection is the two-rows mismatch that reads `expected Result,
+        // found Result`.
+        Ty::Adt(def) => {
+            let Some(row) = res.instance(def) else { return ty };
+            let (template, args) = (row.template, row.args.clone());
+            let mut settled = Vec::with_capacity(args.len());
+            let mut changed = false;
+            for arg in args.iter() {
+                let new = settle_ty(store, res, *arg);
+                changed |= new != *arg;
+                settled.push(new);
+            }
+            match changed {
+                true => res.instantiate(store, template, &settled).map(Ty::Adt).unwrap_or(ty),
+                false => ty,
+            }
+        }
+        // The arguments of an applied type are where `<T as Tr<U>>::Out` sits in
+        // `Result<u8, <T as Tr<U>>::Out>`, and a settled argument is a new row.
+        Ty::App(app) => {
+            let Some((def, args)) = res.apps.get(app as usize).cloned() else { return ty };
+            let mut settled = Vec::with_capacity(args.len());
+            let mut changed = false;
+            for arg in args.iter() {
+                let new = settle_ty(store, res, *arg);
+                changed |= new != *arg;
+                settled.push(new);
+            }
+            if !changed {
+                return ty;
+            }
+            // An application of an *instantiation* (`Result<u16, <…>::Out>` is one
+            // whose template is the prelude's `Result`) is re-instantiated from the
+            // template: applying the settled arguments to the clone would intern a
+            // row keyed by the clone's def, which is a different type from the
+            // `Result<u16, u16>` a body names — the mismatch that reads
+            // `expected Result, found Result`.
+            let template = res.instance(def).map(|row| row.template).unwrap_or(def);
+            if template != def {
+                if let Some(clone) = res.instantiate(store, template, &settled) {
+                    return Ty::Adt(clone);
+                }
+            }
+            res.app(def, settled)
+        }
+        Ty::Tuple(index) => {
+            let Some(elems) = store.tuple_of(index).map(<[Ty]>::to_vec) else { return ty };
+            let mut settled = Vec::with_capacity(elems.len());
+            let mut changed = false;
+            for elem in elems.iter() {
+                let new = settle_ty(store, res, *elem);
+                changed |= new != *elem;
+                settled.push(new);
+            }
+            match changed {
+                true => Ty::Tuple(store.intern_tuple(&settled)),
+                false => ty,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Settle every projection a signature, a declaration's field or a constant names.
+///
+/// Rows are cloned, edited and written back, so a settlement that asks the
+/// resolution another question never holds a borrow of the table it is editing.
+fn settle_projections(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
+    let mut edited: Vec<(usize, busty_store::FnSig)> = Vec::new();
+    // Cloned out of the table before the settlement asks it anything: a `Ty` is
+    // `Copy` but a signature is not, and the questions below take the resolution
+    // mutably.
+    let sigs: Vec<(usize, busty_store::FnSig)> = res.sigs.rows.iter().enumerate().map(|(index, (_, sig))| (index, sig.clone())).collect();
+    for (index, sig) in sigs {
+        let mut settled = sig;
+        let mut changed = false;
+        for param in settled.params.iter_mut() {
+            let new = settle_ty(store, res, *param);
+            changed |= new != *param;
+            *param = new;
+        }
+        let ret = settle_ty(store, res, settled.ret);
+        changed |= ret != settled.ret;
+        settled.ret = ret;
+        if changed {
+            edited.push((index, settled));
+        }
+    }
+    for (index, sig) in edited {
+        res.sigs.rows[index].1 = sig;
+    }
+
+    let mut edited: Vec<(usize, busty_store::AdtDef)> = Vec::new();
+    let adts: Vec<(usize, busty_store::AdtDef)> = res.adts.rows.iter().enumerate().map(|(index, (_, adt))| (index, adt.clone())).collect();
+    for (index, adt) in adts {
+        let mut settled = adt;
+        let mut changed = false;
+        let mut unsatisfied: Option<(String, Ty)> = None;
+        for variant in settled.variants.iter_mut() {
+            for field in variant.fields.iter_mut() {
+                let new = settle_ty(store, res, field.ty);
+                // A field written `<S as Tr<u8>>::Out` whose self type is concrete
+                // and whose arguments name no impl is a bound rustc reports as
+                // unmet; left as a projection it is a width this build would read as
+                // an open type, which is the failure the settle pass exists for.
+                if new == field.ty {
+                    if let Ty::Assoc(id) = field.ty {
+                        if let Some(row) = res.projection_row(id) {
+                            if row.trait_app.is_some() && res.is_closed(row.self_ty) {
+                                unsatisfied = Some((settled.name.clone(), row.self_ty));
+                            }
+                        }
+                    }
+                }
+                changed |= new != field.ty;
+                field.ty = new;
+            }
+        }
+        match unsatisfied {
+            Some((name, subject)) => {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    Span::DUMMY,
+                    format!(
+                        "the field of `{name}` names an associated type that no impl binds for `{}`: the written arguments select no implementation",
+                        res.ty_name(subject)
+                    ),
+                );
+                continue;
+            }
+            None => {}
+        }
+        if changed {
+            edited.push((index, settled));
+        }
+    }
+    for (index, adt) in edited {
+        res.adts.rows[index].1 = adt;
+    }
+}
+
 /// Compute every ADT's layout, and refuse a type that contains itself with no
 /// indirection (`E0072`) — the case a layout walk would otherwise never finish.
 fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags, tuples: &[Box<[Ty]>]) {
@@ -14086,7 +14480,16 @@ fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, dia
         }
     }
     for (def, layout) in done {
-        layouts.push(def, layout);
+        // A row may already exist: an *instantiation* of a shipped type is laid
+        // out when `instantiate` builds the clone, and that happened before the
+        // settle pass rewrote the clone's fields. Pushing would leave the first,
+        // unsettled row answering every read — a settled signature over a stale
+        // layout, which is the store-into-a-narrower-slot failure — so a def that
+        // already has a row has it rewritten from the fields it now holds.
+        match layouts.get_mut(def) {
+            Some(row) => *row = layout,
+            None => layouts.push(def, layout),
+        }
     }
 }
 
@@ -15539,7 +15942,10 @@ fn register_impl(
         // `From<AnsiColor> for Color` and `From<RgbColor> for Color` (and
         // answering `T: Into<U>` through them) is impossible without them. A
         // written argument that does not resolve leaves the header argument-
-        // less, as before, rather than adding a diagnostic of its own here.
+        // less, as before, rather than adding a diagnostic of its own here — but
+        // what it wrote is kept in [`Resolution::open_impl_args`], because the
+        // header being argument-less is exactly the state coherence has to tell
+        // apart from an impl that wrote none.
         let materialised = res.trait_of(def).is_some_and(|decl| decl.builtin);
         if materialised {
             let mut scratch = Diags::new();
@@ -15557,6 +15963,10 @@ fn register_impl(
                     Some(ty) => resolved.push(ty),
                     None => complete = false,
                 }
+            }
+            if !complete {
+                let written: Vec<String> = tree.trait_args.iter().map(|arg| arg.describe()).collect();
+                res.open_impl_args.push((impl_def, written));
             }
             if complete {
                 // An operator trait declares its own parameters — `Self`, and
@@ -17102,6 +17512,14 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
     let headers = res.impls.clone();
     let head = |ty: Ty| match ty {
         Ty::Param(_) => ImplHead::Blanket,
+        // A container whose element is the impl's own parameter reaches every
+        // instantiation of itself — `impl<T> Tag for Option<T>` meets
+        // `impl Tag for Option<i64>` — and has no nominal def to bucket under, so
+        // it is a blanket candidate like a bare parameter. Filing it under its own
+        // `Plain` head paired it with nothing, and the conflicting pair was
+        // accepted silently (rustc's E0119) on both the array and the container
+        // arms.
+        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open() => ImplHead::Blanket,
         other => match res.shape_of(other) {
             Some((def, _)) => ImplHead::Nominal(def),
             None => ImplHead::Plain(other),
@@ -17113,9 +17531,11 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
     for (index, row) in headers.iter().enumerate() {
         let Some(trait_def) = row.trait_def else { continue };
         in_trait.entry(trait_def).or_default().push(index);
-        if heads[index] != ImplHead::Blanket {
-            buckets.entry((trait_def, heads[index])).or_default().push(index);
-        }
+        // A blanket impl is filed under its own head too, so an impl declared
+        // *after* one still finds it: the pair was visited only when the blanket
+        // came first, and `impl Tag for Option<i64>` written above
+        // `impl<T> Tag for Option<T>` was accepted silently (rustc's E0119).
+        buckets.entry((trait_def, heads[index])).or_default().push(index);
     }
     let bucket = |trait_def: DefId, head: ImplHead| buckets.get(&(trait_def, head)).map(Vec::as_slice).unwrap_or(&[]);
     for (index, one) in headers.iter().enumerate() {
@@ -17134,6 +17554,19 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
         }
         for other_index in partners {
             let other = &headers[other_index];
+            // An `impl` whose written trait argument this build could not name is
+            // not an impl that wrote none: what it wrote is the only record of the
+            // type it means, and it is all coherence has. Two such impls conflict
+            // exactly when they wrote the same arguments — `AsRef<dyn Error>` twice
+            // is one impl of one type, rustc's E0119 — and a pair that wrote
+            // different ones is two types rustc tells apart, so the header being
+            // argument-less on both sides is not a conflict. `anyhow` writes
+            // `AsRef<dyn Error>` beside `AsRef<dyn Error + Send + Sync>`.
+            let written_one = res.written_open_args(one.def);
+            let written_other = res.written_open_args(other.def);
+            if (written_one.is_some() || written_other.is_some()) && written_one != written_other {
+                continue;
+            }
             // Two impls of one trait on one type conflict only where their trait
             // *arguments* can be one type too: `impl Extend<u8> for S` and
             // `impl Extend<i64> for S` are two legal impls in rustc.
@@ -17151,13 +17584,22 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
                 continue;
             }
             if res.overlaps_with(one.self_ty, &one.params(), other.self_ty, &other.params()) {
+                // rustc names the container the two impls disagree on, which is the
+                // closed side wherever there is one: `impl<T> Tag for Option<T>`
+                // beside `impl Tag for Option<i64>` is "for type `Option<i64>`",
+                // not for the template that matched it.
+                let named = if matches!(other.self_ty, Ty::Param(_)) || open_head(other.self_ty) {
+                    one.self_ty
+                } else {
+                    other.self_ty
+                };
                 diags.error(
                     Code::CONFLICTING_IMPL,
                     other.span,
                     format!(
                         "conflicting implementations of trait `{}` for type `{}`",
                         res.trait_name(store, trait_def),
-                        res.ty_name(one.self_ty)
+                        res.ty_name(named)
                     ),
                 );
                 break;
