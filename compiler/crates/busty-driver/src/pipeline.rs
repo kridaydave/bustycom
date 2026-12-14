@@ -1932,104 +1932,10 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
             NonZeroIsize(isize),
         }
 
-        /// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
-        /// byte that is not a digit of `radix`, an empty digit string, or a value
-        /// past `limit`.
-        ///
-        /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
-        /// below the radix, the accumulator is a `u128` because the widest value a
-        /// parse can read is one, and the width's own limits are the caller's
-        /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
-        /// error, which is what a caller that wrote one meant.
-        fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
-            if radix < 2 || radix > 36 {
-                return None;
-            }
-            let mut acc: u128 = 0;
-            let mut i: usize = from;
-            while i < bytes.len() {
-                let b = bytes[i];
-                let d: u32 = if b >= 48 && b <= 57 {
-                    (b - 48) as u32
-                } else if b >= 65 && b <= 90 {
-                    (b - 65) as u32 + 10
-                } else if b >= 97 && b <= 122 {
-                    (b - 97) as u32 + 10
-                } else {
-                    return None;
-                };
-                if d >= radix {
-                    return None;
-                }
-                let Some(scaled) = acc.checked_mul(radix as u128) else {
-                    return None;
-                };
-                let Some(summed) = scaled.checked_add(d as u128) else {
-                    return None;
-                };
-                if summed > limit {
-                    return None;
-                }
-                acc = summed;
-                i += 1;
-            }
-            if i == from {
-                return None;
-            }
-            Some(acc)
-        }
-
-        /// The twelve `from_str_radix` bodies: one per width, because the limit a
-        /// magnitude is judged against is the width's own, and a negative value's
-        /// magnitude limit is one larger than a positive one's. `$signed` is
-        /// whether the width carries a sign — a `-` read by an unsigned width is
-        /// the error rustc answers.
-        macro_rules! radix_parsers {
-            ($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
-                $(
-                    pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
-                        let bytes = text.as_bytes();
-                        let mut from: usize = 0;
-                        let mut negative = false;
-                        if bytes.len() > 0 {
-                            if bytes[0] == 45 {
-                                negative = true;
-                                from = 1;
-                            } else if bytes[0] == 43 {
-                                from = 1;
-                            }
-                        }
-                        if negative && !$signed {
-                            return Err(ParseIntError::radix_error());
-                        }
-                        let limit: u128 = if negative { $max_neg } else { $max_pos };
-                        let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
-                            return Err(ParseIntError::radix_error());
-                        };
-                        if negative {
-                            Ok((mag as $int).wrapping_neg())
-                        } else {
-                            Ok(mag as $int)
-                        }
-                    }
-                )*
-            };
-        }
-
-        radix_parsers! {
-            radix_u8(u8, false, 255u128, 255u128),
-            radix_u16(u16, false, 65535u128, 65535u128),
-            radix_u32(u32, false, 4294967295u128, 4294967295u128),
-            radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
-            radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
-            radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
-            radix_i8(i8, true, 127u128, 128u128),
-            radix_i16(i16, true, 32767u128, 32768u128),
-            radix_i32(i32, true, 2147483647u128, 2147483648u128),
-            radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
-            radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
-            radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
-        }
+        /// The twelve `from_str_radix` bodies live in the `core_num_ops`
+        /// fragment: a crate that never writes `from_str_radix` should not pay for
+        /// a digit loop per width, and the checker looks the body up there by the
+        /// width the receiver names.
         /// `core::num::TryFromIntError`: the `Err` payload of every integer
         /// conversion that can lose a value, so `u8::try_from(300i32)` answers
         /// `Result<u8, TryFromIntError>` and a crate may name that type in an

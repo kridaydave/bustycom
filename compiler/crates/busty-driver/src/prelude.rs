@@ -3842,8 +3842,9 @@ pub mod time {
     /// ~90 method rows. Spliced into the always-on floor they were paid for by
     /// every program, `fn main() {}` included, which is a cost no program that
     /// never writes `Wrapping` should carry. The `pub use` below is what the
-    /// demand rule reads: a fragment of impls has no other way to say which names
-    /// it serves, and a crate that names `Wrapping` or `Saturating` keeps it.
+    /// demand rule reads for the wrappers and `SERVES` is what it reads for
+    /// `from_str_radix`, whose bodies live here too: a crate that names `Wrapping`,
+    /// `Saturating` or `from_str_radix` keeps this fragment, and no other does.
     ///
     /// The operators are the integer's own method of that meaning — `wrapping_add`
     /// for `Wrapping`, `saturating_add` for `Saturating` — so neither wrapper can
@@ -3852,7 +3853,7 @@ pub mod time {
     /// width rather than once over `T: Add` because those methods are on the
     /// widths and a bound cannot name them.
     mod core_num_ops {
-        pub use crate::core::num::{Saturating, Wrapping};
+        pub use crate::core::num::{ParseIntError, Saturating, Wrapping};
         /// `Wrapping<T>`'s unsigned operators: the integer's `wrapping_*` method of
         /// the same name. There is no `Deref` — rustc 1.99 has none either, and
         /// `*w` on a `Wrapping` is E0614 there, so adding one would accept a
@@ -3934,6 +3935,105 @@ pub mod time {
         saturating_signed!(i64);
         saturating_signed!(i128);
         saturating_signed!(isize);
+
+        /// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
+        /// byte that is not a digit of `radix`, an empty digit string, or a value
+        /// past `limit`.
+        ///
+        /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
+        /// below the radix, the accumulator is a `u128` because the widest value a
+        /// parse can read is one, and the width's own limits are the caller's
+        /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
+        /// error, which is what a caller that wrote one meant.
+        fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
+            if radix < 2 || radix > 36 {
+                return None;
+            }
+            let mut acc: u128 = 0;
+            let mut i: usize = from;
+            while i < bytes.len() {
+                let b = bytes[i];
+                let d: u32 = if b >= 48 && b <= 57 {
+                    (b - 48) as u32
+                } else if b >= 65 && b <= 90 {
+                    (b - 65) as u32 + 10
+                } else if b >= 97 && b <= 122 {
+                    (b - 97) as u32 + 10
+                } else {
+                    return None;
+                };
+                if d >= radix {
+                    return None;
+                }
+                let Some(scaled) = acc.checked_mul(radix as u128) else {
+                    return None;
+                };
+                let Some(summed) = scaled.checked_add(d as u128) else {
+                    return None;
+                };
+                if summed > limit {
+                    return None;
+                }
+                acc = summed;
+                i += 1;
+            }
+            if i == from {
+                return None;
+            }
+            Some(acc)
+        }
+
+        /// The twelve `from_str_radix` bodies: one per width, because the limit a
+        /// magnitude is judged against is the width's own, and a negative value's
+        /// magnitude limit is one larger than a positive one's. `$signed` is
+        /// whether the width carries a sign — a `-` read by an unsigned width is
+        /// the error rustc answers.
+        macro_rules! radix_parsers {
+            ($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
+                $(
+                    pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
+                        let bytes = text.as_bytes();
+                        let mut from: usize = 0;
+                        let mut negative = false;
+                        if bytes.len() > 0 {
+                            if bytes[0] == 45 {
+                                negative = true;
+                                from = 1;
+                            } else if bytes[0] == 43 {
+                                from = 1;
+                            }
+                        }
+                        if negative && !$signed {
+                            return Err(ParseIntError::radix_error());
+                        }
+                        let limit: u128 = if negative { $max_neg } else { $max_pos };
+                        let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
+                            return Err(ParseIntError::radix_error());
+                        };
+                        if negative {
+                            Ok((mag as $int).wrapping_neg())
+                        } else {
+                            Ok(mag as $int)
+                        }
+                    }
+                )*
+            };
+        }
+
+        radix_parsers! {
+            radix_u8(u8, false, 255u128, 255u128),
+            radix_u16(u16, false, 65535u128, 65535u128),
+            radix_u32(u32, false, 4294967295u128, 4294967295u128),
+            radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
+            radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_i8(i8, true, 127u128, 128u128),
+            radix_i16(i16, true, 32767u128, 32768u128),
+            radix_i32(i32, true, 2147483647u128, 2147483648u128),
+            radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
+            radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
+            radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
+        }
     }
 
 "#),
@@ -4061,6 +4161,21 @@ fn declared_names(body: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Names a fragment serves that it does not declare: a *method* a crate's call is
+/// rewritten into, which no `pub use` can spell.
+///
+/// The demand rule reads items, and `from_str_radix` is an associated function of
+/// the integer widths — the checker rewrites `<int>::from_str_radix(digits, radix)`
+/// into the width's body, so the crate's text names a method and the fragment that
+/// holds the bodies declares none. `core_num_ops` serves the wrapper operators
+/// through the `pub use` it carries and the radix bodies through this row.
+const SERVES: &[(&str, &[&str])] = &[("core_num_ops", &["from_str_radix"])];
+
+/// The extra names one fragment serves, or nothing when it declares all it offers.
+fn serves_of(name: &str) -> &'static [&'static str] {
+    SERVES.iter().find(|(fragment, _)| *fragment == name).map(|(_, names)| *names).unwrap_or(&[])
+}
+
 /// The demandable modules this crate's own text names.
 ///
 /// A module is kept when the crate writes one of the names it declares — `Path`
@@ -4072,7 +4187,11 @@ fn declared_names(body: &'static str) -> Vec<&'static str> {
 pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<&'static str> {
     let mut kept: Vec<&'static str> = FRAGMENTS
         .iter()
-        .filter(|(name, body)| !name.is_empty() && declared_names(body).iter().any(|declared| words.contains(declared)))
+        .filter(|(name, body)| {
+            !name.is_empty()
+                && (declared_names(body).iter().any(|declared| words.contains(declared))
+                    || serves_of(name).iter().any(|served| words.contains(served)))
+        })
         .map(|(name, _)| *name)
         .collect();
     // A fragment that will be spliced keeps the modules its own text names. The
@@ -5117,9 +5236,13 @@ pub fn classify(
             "radix_i8", "radix_i16", "radix_i32", "radix_i64", "radix_i128", "radix_isize",
         ];
         let mut slots = [0u32; 12];
-        if let Some(num_mod) = module(0, "core").and_then(|core| module(core, "num")) {
+        // The bodies live in the `core_num_ops` fragment, so they are looked up
+        // where that fragment declares its module — a crate that never names
+        // `Wrapping`, `Saturating` or `from_str_radix` has no such module and every
+        // slot stays zero, which the checker refuses by name.
+        if let Some(ops_mod) = module(0, "std").and_then(|std| module(std, "core_num_ops")) {
             for (slot, name) in names.iter().enumerate() {
-                slots[slot] = item(Some(num_mod), name, false);
+                slots[slot] = item(Some(ops_mod), name, false);
             }
         }
         slots
@@ -5455,7 +5578,7 @@ mod tests {
         assert!(with.contains("impl core::ops::Add for Wrapping<$int>"), "the operators are not in the fragment");
         assert!(with.contains("wrapping_unsigned!(u8);"), "the unsigned widths are not instantiated");
         assert!(with.contains("saturating_signed!(isize);"), "the signed widths are not instantiated");
-        assert!(with.contains("pub use crate::core::num::{Saturating, Wrapping};"), "the fragment does not declare what it serves");
+        assert!(with.contains("pub use crate::core::num::{ParseIntError, Saturating, Wrapping};"), "the fragment does not declare what it serves");
         let without = source(&[]);
         assert!(!without.contains("impl core::ops::Add for Wrapping<$int>"), "the operators spliced for a crate that names nothing");
     }
