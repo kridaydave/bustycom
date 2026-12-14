@@ -1275,30 +1275,6 @@ jobs:
           python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
           grep -q 'conflicted in' /tmp/legacy.txt
 
-      - name: Install valgrind, which one test reads the allocator with
-        # `vec_string_release` reads valgrind's own accounting rather than a
-        # program's stdout, because a `Vec<String>` whose elements are never
-        # released prints exactly the bytes rustc prints. The test requires the
-        # tool instead of skipping when it is absent — a check that cannot be
-        # required is not a gate — so this lane installs it.
-        run: |
-          if command -v valgrind >/dev/null 2>&1; then
-            echo "valgrind is already on this runner: $(valgrind --version)"
-            exit 0
-          fi
-          # A self-hosted box is a machine, not an image: it may have no passwordless
-          # sudo, and `sudo apt-get` then dies with "a terminal is required to read the
-          # password" — which names neither the tool nor the cause. That is exactly how
-          # this lane failed on `poopmachine-3` on its first worker run, so the probe
-          # comes first and the failure says what to install.
-          if ! sudo -n true 2>/dev/null; then
-            echo "::error::valgrind is not on this runner and it has no passwordless sudo to install it. This lane needs it: vec_string_release reads valgrind's own accounting rather than a program's stdout, and a check that cannot be required is not a gate. Install valgrind on the box, or give the runner sudo, and re-run."
-            exit 2
-          fi
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends valgrind
-          command -v valgrind
-
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two
         # still finish — the step is red if any lane is. The compiler lane owns

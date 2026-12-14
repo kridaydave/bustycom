@@ -1843,18 +1843,22 @@ class SelfHostedLaneTest(unittest.TestCase):
         needs a package installs it only when it is absent, and when it cannot, says which
         package and why in one sentence.
         """
-        jobs = self.jobs()
-        selftest = jobs["selftest"]
-        step = selftest[selftest.index("Install valgrind"):]
-        step = step[:step.index("- name:", 10)]
+        # The install is the compiler lane's own first command now, not a step in front of
+        # the whole gate (16-37 s of a required check's wall for work one lane needs), so
+        # the interview is of the lane — and `GateLaneToolTest` runs the function in a
+        # runner that has the tool and in one that has neither it nor sudo.
+        with open(os.path.join(ROOT, "scripts", "gate_lanes.sh"), encoding="utf-8") as f:
+            lane = f.read()
+        step = lane[lane.index("ensure_valgrind() {"):]
+        step = step[:step.index("\n}\n")]
         self.assertIn("command -v valgrind", step,
-                      "the step runs apt unconditionally, so a box that already has valgrind "
+                      "the function runs apt unconditionally, so a box that already has valgrind "
                       "still needs sudo and a network for nothing")
         self.assertIn("sudo -n true", step,
-                      "the step does not probe sudo, so a box without it fails with `a terminal is "
-                      "required to read the password` instead of naming valgrind")
+                      "the function does not probe sudo, so a box without it fails with `a terminal "
+                      "is required to read the password` instead of naming valgrind")
         self.assertLess(step.index("command -v valgrind"), step.index("apt-get"),
-                        "the step installs before it checks")
+                        "the function installs before it checks")
         self.assertIn("::error::valgrind is not on this runner", step,
                       "the failure does not name the tool the lane needs")
 
@@ -2104,6 +2108,70 @@ class TrunkConcurrencyTest(unittest.TestCase):
         group, cancel = self.shape("workflow_dispatch", "refs/heads/master")
         self.assertEqual(group, "busty-refs/heads/master")
         self.assertIs(cancel, True)
+
+
+class GateLaneToolTest(unittest.TestCase):
+    """A tool one lane needs is installed by that lane, not in front of the gate.
+
+    `vec_string_release` reads valgrind's own accounting and requires the tool rather
+    than skipping without it, so something has to install it. That was a step in front
+    of the whole gate — 16 s to 37 s of a required check's wall on the runs it was
+    measured on (49264564742, 49258325265) — for work only the compiler lane needs.
+    Here it is the compiler lane's own first command, and this class runs the function
+    in both of the environments a runner can be in.
+    """
+
+    def function(self):
+        with open(os.path.join(ROOT, "scripts", "gate_lanes.sh"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index("ensure_valgrind() {")
+        end = text.index("\n}\n", start) + 3
+        return text[start:end]
+
+    def run_in(self, path_entries):
+        """Call the function with a PATH this test built: no valgrind, or a stub one."""
+        shim = tempfile.mkdtemp(prefix="lane-path-")
+        self.addCleanup(shutil.rmtree, shim, ignore_errors=True)
+        for name, body in path_entries.items():
+            with open(os.path.join(shim, name), "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(os.path.join(shim, name), 0o755)
+        script = self.function() + "\nensure_valgrind\n"
+        # bash by absolute path: the PATH under test is the shim's alone, so that
+        # `command -v valgrind` answers what this case is about and not what the host has.
+        return subprocess.run([shutil.which("bash"), "-c", script], capture_output=True,
+                              text=True, env=dict(os.environ, PATH=shim), timeout=60)
+
+    def test_the_lane_that_needs_it_installs_it(self):
+        with open(os.path.join(ROOT, "scripts", "gate_lanes.sh"), encoding="utf-8") as f:
+            text = f.read()
+        lane = text[text.index("compiler() {"):]
+        lane = lane[:lane.index("\n}")]
+        self.assertIn("ensure_valgrind", lane,
+                      "the compiler lane runs `cargo test` without installing the tool its tests "
+                      "require")
+        self.assertLess(lane.index("ensure_valgrind"), lane.index("cargo test"),
+                        "the tool is installed after the tests that need it")
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml"), encoding="utf-8") as f:
+            workflow = f.read()
+        self.assertNotIn("name: Install valgrind", workflow,
+                         "the install is a step in front of the gate again, so its 16-37 s is on "
+                         "the required check's wall for work one lane needs")
+
+    def test_a_runner_that_has_it_pays_nothing(self):
+        result = self.run_in({"valgrind": "#!/bin/sh\necho 'valgrind-3.22.0'\n"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("already on this runner", result.stdout)
+
+    def test_a_runner_without_sudo_fails_naming_the_tool_and_the_cause(self):
+        result = self.run_in({"sudo": "#!/bin/sh\nexit 1\n"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("::error::", result.stdout)
+        self.assertIn("valgrind", result.stdout)
+        self.assertIn("passwordless sudo", result.stdout,
+                      "the failure does not say what to fix on the box")
+        self.assertIn("not a gate", result.stdout,
+                      "the failure does not say why the lane cannot skip the test instead")
 
 
 class PeakLaneTest(unittest.TestCase):
