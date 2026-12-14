@@ -19537,48 +19537,62 @@ self.is_place(base)
             span,
             kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
         };
-        // `if a > b { b } else { a }`, as a value.
-        let at_most = |a: TExpr, b: TExpr| {
-            let over = bin(BinOp::Gt, a.clone(), b.clone());
-            TExpr {
-                ty: usize_ty,
-                span,
-                kind: TExprKind::If {
-                    cond: Box::new(over),
-                    then: TBlock { stmts: Vec::new(), tail: Some(Box::new(b)), ty: usize_ty, diverges: false },
-                    otherwise: Some(Box::new(TExpr {
-                        ty: usize_ty,
-                        span,
-                        kind: TExprKind::Block(TBlock { stmts: Vec::new(), tail: Some(Box::new(a)), ty: usize_ty, diverges: false }),
-                    })),
-                },
-            }
+        // A comparison answers a `bool`, and the type has to say so: the native
+        // encoder stores a comparison's result by width and never looks, while the
+        // LLVM-text writer declares the destination slot from the local's type and
+        // LLVM then rejects `store i64 %icmp, ptr %i64`. `bin` is the arithmetic
+        // shape and always `usize`; a test is its own closure for exactly that.
+        let test = |op: BinOp, left: TExpr, right: TExpr| TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
         };
         let len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(value)) };
         let one = || int(1);
+        // Every conditional this walk needs is a *statement* over a mutable local,
+        // never a value-`if` in an operand: `if a > b { a = b; }` is the shape the
+        // corpus proves on both backends, while a conditional assigned into a
+        // local of the walk's own making makes the LLVM-text writer emit an `i1`
+        // store into an `i64` slot.
         let (stride, count) = match name.as_str() {
             // Every position a `k`-long run starts at: `n + 1 - k`, and none when
             // the sequence is shorter than the run.
             "windows" => {
-                let short = bin(BinOp::Lt, len.clone(), size.clone());
-                let count = TExpr {
+                // `n + 1 - k` when the run fits, and no turn when it does not:
+                // `count = n + 1; if count > n + 1 - k { count = n + 1 - k; }`
+                // written as the two tests that cannot underflow.
+                let count_local = self.mint(usize_ty, true, span);
+                before.push(TStmt::Let { local: count_local, init: Some(bin(BinOp::Add, len.clone(), one())) });
+                let count = TExpr { ty: usize_ty, span, kind: TExprKind::Local(count_local) };
+                let fits = test(BinOp::Le, size.clone(), count.clone());
+                let steps = TExpr {
                     ty: usize_ty,
                     span,
+                    kind: TExprKind::Local(count_local),
+                };
+                before.push(TStmt::Expr(TExpr {
+                    ty: Ty::Unit,
+                    span,
                     kind: TExprKind::If {
-                        cond: Box::new(short),
-                        then: TBlock { stmts: Vec::new(), tail: Some(Box::new(int(0))), ty: usize_ty, diverges: false },
+                        cond: Box::new(fits),
+                        then: TBlock {
+                            stmts: vec![TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::Assign { place: crate::iter::place(count_local), value: Box::new(bin(BinOp::Sub, steps, size.clone())) } })],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: false,
+                        },
                         otherwise: Some(Box::new(TExpr {
-                            ty: usize_ty,
+                            ty: Ty::Unit,
                             span,
                             kind: TExprKind::Block(TBlock {
-                                stmts: Vec::new(),
-                                tail: Some(Box::new(bin(BinOp::Sub, bin(BinOp::Add, len.clone(), one()), size.clone()))),
-                                ty: usize_ty,
+                                stmts: vec![TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::Assign { place: crate::iter::place(count_local), value: Box::new(int(0)) } })],
+                                tail: None,
+                                ty: Ty::Unit,
                                 diverges: false,
                             }),
                         })),
                     },
-                };
+                }));
                 (one(), count)
             }
             // Every full piece: `n / k`, with the remainder dropped.
@@ -19596,16 +19610,30 @@ self.is_place(base)
         // (`BUSTY001` on `windows_walk` and `chunks_walk`, where the same program
         // is green through the native encoder). In a `let` initializer the
         // conditional is the ordinary value-if every corpus case already carries.
-        let count_local = self.mint(usize_ty, false, span);
-        before.push(TStmt::Let { local: count_local, init: Some(count) });
         let index = self.open_loop_binding(&None, usize_ty, span, false);
         let at = TExpr { ty: usize_ty, span, kind: TExprKind::Local(index) };
         let start = bin(BinOp::Mul, at, stride);
         let mut end = bin(BinOp::Add, start.clone(), size);
         let mut prefix: Vec<TStmt> = Vec::new();
         if name == "chunks" {
-            let end_local = self.mint(usize_ty, false, span);
-            prefix.push(TStmt::Let { local: end_local, init: Some(at_most(end, len)) });
+            let end_local = self.mint(usize_ty, true, span);
+            prefix.push(TStmt::Let { local: end_local, init: Some(end) });
+            let over = TExpr { ty: usize_ty, span, kind: TExprKind::Local(end_local) };
+            let past = test(BinOp::Gt, over, len.clone());
+            prefix.push(TStmt::Expr(TExpr {
+                ty: Ty::Unit,
+                span,
+                kind: TExprKind::If {
+                    cond: Box::new(past),
+                    then: TBlock {
+                        stmts: vec![TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::Assign { place: crate::iter::place(end_local), value: Box::new(len) } })],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    },
+                    otherwise: None,
+                },
+            }));
             end = TExpr { ty: usize_ty, span, kind: TExprKind::Local(end_local) };
         }
         let window = Ty::Slice { elem, mutable: false };
@@ -19621,7 +19649,6 @@ self.is_place(base)
         // be built (a `Vec`'s slice, a receiver written in place) is declared
         // before the loop rather than inside it, and travels back to the caller
         // that places it there.
-        let count = TExpr { ty: usize_ty, span, kind: TExprKind::Local(count_local) };
         Ok(Some((
             TExprKind::ForRange { var: index, start: Box::new(int(0)), end: Box::new(count), inclusive: false, reversed: false, body },
             prefix,
