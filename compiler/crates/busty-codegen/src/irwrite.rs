@@ -80,7 +80,7 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             self::ty(out, item, elem_ty(item, elem));
             out.push(']');
         }
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => out.push_str("{ ptr, i64 }"),
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
         Ty::StrPointee => out.push_str("void"),
         Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
         Ty::String => out.push_str("{ ptr, i64, i64 }"),
@@ -195,6 +195,28 @@ pub(crate) fn joined(out: &mut String, parts: &[String]) {
     }
 }
 
+/// `  %<temp> = load ptr, ptr <pointer>`: an address read out of the place that
+/// holds it, which is the line every dereference emits.
+pub(crate) fn load_ptr(out: &mut String, temp: &str, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = load ptr, ptr ");
+    out.push_str(pointer);
+    out.push('\n');
+}
+
+/// The head of `  %<temp> = getelementptr inbounds <ty>, ptr <pointer>`: the
+/// indices and the newline are the caller's, because the shape of an address
+/// depends on what is being indexed.
+pub(crate) fn gep(out: &mut String, temp: &str, item: &CodegenItem<'_>, ty: Ty, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = getelementptr inbounds ");
+    self::ty(out, item, ty);
+    out.push_str(", ptr ");
+    out.push_str(pointer);
+}
+
 /// The name a temporary is referred to by: `%` and its stem, built without the
 /// `format!` that this name costs once per instruction.
 pub(crate) fn ssa(name: &str) -> String {
@@ -210,38 +232,6 @@ pub(crate) fn local_name(n: u32) -> String {
     out.push_str("%l");
     dec(&mut out, n as u64);
     out
-}
-
-/// `  %<temp> = load ptr, ptr <pointer>` — the place walk's dereference line,
-/// written without the `format!` it used to build once per dereference.
-pub(crate) fn load_ptr(out: &mut String, temp: &str, pointer: &str) {
-    out.push_str("  %");
-    out.push_str(temp);
-    out.push_str(" = load ptr, ptr ");
-    out.push_str(pointer);
-    out.push('\n');
-}
-
-/// `  %<temp> = <op> <operand>` — one opcode applied to one rendered operand.
-pub(crate) fn unary(out: &mut String, temp: &str, op: &str, operand: &str) {
-    out.push_str("  %");
-    out.push_str(temp);
-    out.push_str(" = ");
-    out.push_str(op);
-    out.push(' ');
-    out.push_str(operand);
-    out.push('\n');
-}
-
-/// `  store <ty> <value>, ptr %l<dest>` for a type already rendered as text.
-pub(crate) fn store_at_local(out: &mut String, ty: &str, value: &str, dest: u32) {
-    out.push_str("  store ");
-    out.push_str(ty);
-    out.push(' ');
-    out.push_str(value);
-    out.push_str(", ptr %l");
-    dec(out, dest as u64);
-    out.push('\n');
 }
 
 /// `  %<temp> = load <ty>, ptr <pointer>`: one load of a typed place.

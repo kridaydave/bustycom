@@ -909,6 +909,10 @@ pub enum TExprKind {
     /// always the borrowed slice: a `Vec`'s buffer and an array by value are the
     /// next unit.
     BoxSliceFrom(Box<TExpr>),
+    /// `Box::from(text)`: the boxed string, built from a `&str` view — one block
+    /// holding a copy of the text's bytes, and the pair of words that owns it. The
+    /// same allocation the boxed slice makes, over text rather than a slice.
+    BoxStrFrom(Box<TExpr>),
     /// `slice.to_vec()`: one heap block holding a copy of the borrowed slice's
     /// elements, as the three words a `Vec<T>` is — that block, its length, and
     /// the same number as its capacity. The source is a slice value, place or
@@ -1355,11 +1359,19 @@ pub enum TPat {
     Slice { test: SliceTest, bindings: Vec<(u64, LocalId)> },
     /// `Some(x)` on an `Option`, which is a tag beside a payload rather than a
     /// variant of an `Adt`: the tag is an `i1` and the payload is member one.
-    OptionSome(LocalId),
+    ///
+    /// `by_ref` is rustc's default binding mode over a reference: a payload read
+    /// out of a borrowed option that owns something binds by reference, so the
+    /// option behind the reference keeps the owner and releases it once. Copied
+    /// through the binding, the same three words would be freed twice.
+    OptionSome { local: LocalId, by_ref: bool },
     /// `Some((a, b))`: the payload local holds the tuple, and each element
     /// local is read out of it by the binding walk — the nested tuple the
-    /// iterator patterns (`while let Some((i, c)) = it.next()`) write.
-    OptionTuple { payload: LocalId, elements: Vec<LocalId> },
+    /// iterator patterns (`while let Some((i, c)) = it.next()`) write. A payload
+    /// read through a reference is held by reference (`payload_by_ref`), and then
+    /// each element is a field of the borrow: an element that owns something binds
+    /// by reference too, one this build copies binds by value.
+    OptionTuple { payload: LocalId, elements: Vec<(LocalId, bool)>, payload_by_ref: bool },
     /// `None`.
     OptionNone,
     /// `A | B`: the value matches when any alternative does. Every alternative
@@ -1501,7 +1513,7 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
         TPat::Variant { tagged: false, .. } => covered.push(Cover::All),
         TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
-        TPat::OptionSome(_) | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
+        TPat::OptionSome { .. } | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
         TPat::OptionNone => covered.push(Cover::Variant(1)),
         // A slice pattern covers everything only when its type fixes the
         // length and the pattern names every element possible — an array with
@@ -1718,6 +1730,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::BoxNew(inner)
         | TExprKind::BoxRetype(inner)
         | TExprKind::BoxSliceFrom(inner)
+        | TExprKind::BoxStrFrom(inner)
         | TExprKind::VecFromSlice(inner) => shift_expr(inner),
         TExprKind::BoxTake { place } => shift_place(place),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
@@ -2169,10 +2182,10 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_local(local);
             }
         }
-        TPat::OptionSome(local) => shift_local(local),
-        TPat::OptionTuple { payload, elements } => {
+        TPat::OptionSome { local, .. } => shift_local(local),
+        TPat::OptionTuple { payload, elements, .. } => {
             shift_local(payload);
-            for local in elements.iter_mut() {
+            for (local, _) in elements.iter_mut() {
                 shift_local(local);
             }
         }
@@ -2231,10 +2244,10 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
         }
     };
     match pattern {
-        TPat::Bind(local) | TPat::OptionSome(local) => retarget(local),
-        TPat::OptionTuple { payload, elements } => {
+        TPat::Bind(local) | TPat::OptionSome { local, .. } => retarget(local),
+        TPat::OptionTuple { payload, elements, .. } => {
             retarget(payload);
-            for local in elements.iter_mut() {
+            for (local, _) in elements.iter_mut() {
                 retarget(local);
             }
         }
@@ -2277,10 +2290,10 @@ fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
     let mut out = Vec::new();
     match pattern {
-        TPat::Bind(local) | TPat::OptionSome(local) => out.push(*local),
-        TPat::OptionTuple { payload, elements } => {
+        TPat::Bind(local) | TPat::OptionSome { local, .. } => out.push(*local),
+        TPat::OptionTuple { payload, elements, .. } => {
             out.push(*payload);
-            out.extend(elements.iter().copied());
+            out.extend(elements.iter().map(|(local, _)| *local));
         }
         TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local, _)| *local)),
         TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
@@ -4824,6 +4837,10 @@ impl<'a> Checker<'a> {
                     let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
                     let converts = match (self.representative(expected), pointee) {
                         (Ty::Str | Ty::StrMut, Some(Ty::String)) => true,
+                        // `&Box<str>` where a `&str` is wanted — `f.write_str(&self.sym)`:
+                        // the box's two words are the view's, so the borrow keeps its
+                        // own type here and `coerce` reads the text out of it.
+                        (Ty::Str | Ty::StrMut, Some(Ty::BoxStr)) => true,
                         // The slice's element is the callee's own open parameter in
                         // `fn first<T>(s: &[T])` called as `first(&v)`, so the two
                         // elements *unify* rather than comparing equal — and the
@@ -5081,6 +5098,7 @@ impl<'a> Checker<'a> {
             if !self.param_reads.iter().any(|(seen, at)| *seen == local && *at == span) {
                 if self.param_reads.iter().any(|(seen, _)| *seen == local) {
                     let name = self.locals[local as usize].name.clone();
+
                     self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
                     return Err(());
                 }
@@ -7055,6 +7073,7 @@ self.is_place(base)
                             | Ty::String
                             | Ty::Slice { .. }
                             | Ty::BoxSlice { .. }
+                            | Ty::BoxStr
                     ) =>
                     {
                         Some(Ty::RefTo { pointee: self.store.intern_pointee(other), mutable: *mutable })
@@ -7920,7 +7939,12 @@ self.is_place(base)
             return None;
         }
         let mark = self.diags.checkpoint();
+        // `self.sym == other.sym` over `Box<str>` fields: rustc reaches `str`'s
+        // `PartialEq` through `Deref`, and this build reads the box's own two words
+        // as the view they are — a data address beside a byte length — so the pair
+        // is compared as text without a copy.
         let read_place = |checker: &mut Self, expr: &ExprTree| match checker.check_place(expr) {
+            Ok((place, ty)) if matches!(checker.representative(ty), Ty::BoxStr) => Some(Some((place, Ty::Str))),
             Ok((place, ty)) if matches!(checker.representative(ty), Ty::String | Ty::Str) => Some(Some((place, ty))),
             Ok(_) => Some(None),
             Err(()) => None,
@@ -7947,9 +7971,22 @@ self.is_place(base)
         } else {
             None
         };
-        let value_of = |checker: &mut Self, expr: &ExprTree| match checker.check_expr(expr, None) {
-            Ok(checked) if matches!(checker.representative(checked.ty), Ty::String | Ty::Str) => Some(checked),
-            _ => None,
+        let value_of = |checker: &mut Self, expr: &ExprTree| {
+            // `other[2..]` as a comparison operand: a bare range over text is the
+            // `str` place rustc's auto-ref hands `PartialEq`, and this build spells
+            // that place as the two-word view — so it is read as text rather than
+            // refused as an unborrowed slice. It is tried before the ordinary read
+            // because that read is the one that refuses.
+            if checker.is_bare_slice_range(expr) {
+                return match checker.bare_slice_range(expr, expr.span) {
+                    Ok(value) if matches!(checker.representative(value.ty), Ty::String | Ty::Str) => Some(value),
+                    _ => None,
+                };
+            }
+            match checker.check_expr(expr, None) {
+                Ok(checked) if matches!(checker.representative(checked.ty), Ty::String | Ty::Str) => Some(checked),
+                _ => None,
+            }
         };
         let left_operand = match left_side {
             Some((place, ty)) => ComparisonOperand::Place(place, ty),
@@ -10561,6 +10598,7 @@ self.is_place(base)
         // stays one and the mismatch below still names it — never an acceptance.
         let expected = self.projection(self.representative(expected));
         let found = TExpr { ty: self.projection(self.representative(found.ty)), ..found };
+
         // Where rustc writes `impl AsRef<OsStr>` or `impl AsRef<Path>`, this build
         // writes a `&str`: an `OsString`, an `OsStr`, a `Path`, a `PathBuf` or a
         // `String`, by value or behind a reference, passes where a `&str` is wanted
@@ -11014,6 +11052,7 @@ self.is_place(base)
     /// a `&str` itself, which is already one. `None` is a type that has no text to
     /// show, and the caller's own refusal is what reports it.
     fn text_view(&mut self, span: Span, found: TExpr) -> Option<TExpr> {
+
         // A value in a place is read, not moved: rustc's `PartialEq::eq` borrows
         // its right-hand side, and a comparison that moved a binding would make the
         // next use of it a use-after-move. Only a value with no place of its own —
@@ -11067,6 +11106,11 @@ self.is_place(base)
                 };
                 match pointee {
                     Ty::String => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
+                    // `&Box<str>` where a `&str` is wanted — `f.write_str(&self.sym)`:
+                    // the box's two words *are* the view's, so the coercion is the
+                    // deref retype and the read of the pair, with no field to step
+                    // to. It is the same place the `String` arm names one step on.
+                    Ty::BoxStr => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::Read { place } }),
                     Ty::Adt(def) if self.is_text_def(def) => {
                         place.projections.push(TProjection::Field(0));
                         Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })
@@ -16479,6 +16523,13 @@ self.is_place(base)
             place.projections.push(TProjection::Deref);
             return Ok((place, Ty::Slice { elem, mutable: false }));
         }
+        // `Box<str>` is read through the same way: its pair *is* the text view, so
+        // `sym.len()`, `sym.starts_with(…)` and `&*sym` are the `str` shapes over a
+        // second deref — which is what rustc's `Deref<Target = str>` gives them.
+        if matches!(self.representative(ty), Ty::BoxStr) {
+            place.projections.push(TProjection::Deref);
+            return Ok((place, Ty::Str));
+        }
         Ok((place, ty))
     }
 
@@ -18589,25 +18640,13 @@ self.is_place(base)
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
         let Some(iterator) = self.iterator_trait() else { return Ok(None) };
-        let mark = self.diags.checkpoint();
-        let saved_moves = self.move_flags();
-        let saved_inits = self.init_flags();
-        let saved_vars = self.vars.clone();
-        let saved_generic = self.generic.clone();
-        let saved_locals = self.locals.len();
         // A place is read for its type, not evaluated: `for v in v` over a name is
         // the shape every crate writes, and reading it neither moves it nor runs
         // anything twice.
-        let probed = match self.is_place(iter) {
-            true => self.check_place(iter).map(|(_, ty)| ty),
-            false => self.check_expr(iter, None).map(|value| value.ty),
-        };
-        self.locals.truncate(saved_locals);
-        self.restore_move_flags(&saved_moves);
-        self.restore_init_flags(&saved_inits);
-        self.vars = saved_vars;
-        self.generic = saved_generic;
-        self.diags.rewind(mark);
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(iter) {
+            true => checker.check_place(iter).map(|(_, ty)| ty),
+            false => checker.check_expr(iter, None).map(|value| value.ty),
+        });
         let Ok(probed) = probed else { return Ok(None) };
         let ty = self.representative(probed);
         // `Rev<I>` is a walk from the end: rustc's `Rev::next` is `I::next_back`, and
@@ -18945,12 +18984,14 @@ self.is_place(base)
     }
 
     /// One expression read and thrown away: the diagnostics, the locals, the move and
-    /// init flags and the generic arguments all come back as they were, so a shape
-    /// that is only being *probed* leaves nothing for the next read to trip over.
+    /// init flags, the occurrences of a `Copy`-less type parameter and the generic
+    /// arguments all come back as they were, so a shape that is only being *probed*
+    /// leaves nothing for the next read to trip over.
     fn probe_rolled_back<T>(&mut self, probe: impl FnOnce(&mut Self) -> T) -> T {
         let mark = self.diags.checkpoint();
         let saved_moves = self.move_flags();
         let saved_inits = self.init_flags();
+        let saved_reads = self.param_reads.clone();
         let saved_vars = self.vars.clone();
         let saved_generic = self.generic.clone();
         let saved_locals = self.locals.len();
@@ -18958,6 +18999,7 @@ self.is_place(base)
         self.locals.truncate(saved_locals);
         self.restore_move_flags(&saved_moves);
         self.restore_init_flags(&saved_inits);
+        self.param_reads = saved_reads;
         self.vars = saved_vars;
         self.generic = saved_generic;
         self.diags.rewind(mark);
@@ -21247,6 +21289,16 @@ self.is_place(base)
             // read of it be refused as a move when it holds a buffer rather than
             // reported as a type that cannot be dereferenced at all.
             Ty::PrimRef { elem, .. } => Ok((false, elem.ty(self.store))),
+            // `*box` where the box is a boxed string: rustc's `Deref<Target = str>`.
+            // The two words are the view's own — an address beside a byte length —
+            // so the star is the text place and nothing is loaded first.
+            Ty::BoxStr => Ok((false, Ty::Str)),
+            // `*x` where `x: &str`: this build spells the `&str` *as* the two-word
+            // text view, so the star removes a borrow it never had a separate type
+            // for and the place stays the same text. Nothing can observe the
+            // difference — a `str` has no size to take and no value to move — and
+            // `*self.sym == *other` is the shape `proc-macro2`'s `Ident` writes.
+            Ty::Str => Ok((false, Ty::Str)),
             Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
                 Some(target) => Ok((false, target)),
                 None => {
@@ -21256,7 +21308,6 @@ self.is_place(base)
             },
             Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_argument(ty) {
                 Some(target) => Ok((true, target)),
-                None if self.refused_guard_deref(ty, span) => Err(()),
                 None => {
                     self.diags.error(
                         Code::CANNOT_DEREF,
@@ -21499,6 +21550,33 @@ self.is_place(base)
                 format!("this function takes 1 argument but {} were supplied", args.len()),
             );
             return Err(());
+        }
+        // `Box::<str>::from(text)` and `Box::from(text)`: the boxed string. Read
+        // before the slice's arm because the turbofish here writes `str`, which the
+        // slice arm would refuse, and because the argument's own type is what
+        // decides the bare spelling.
+        let boxed_string = match type_args {
+            [TySrc::Str] => true,
+            [] => {
+                let source = self.probe_rolled_back(|checked| checked.check_expr(&args[0], Some(Ty::Str)).map(|value| value.ty));
+                matches!(source.map(|ty| self.representative(ty)), Ok(Ty::Str))
+            }
+            _ => false,
+        };
+        if boxed_string {
+            let source = self.check_expr(&args[0], Some(Ty::Str))?;
+            if !matches!(self.representative(source.ty), Ty::Str) {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "`Box::from` of a `{}` into a boxed string (the source is a `&str` view this build copies)",
+                        self.shown(source.ty)
+                    ),
+                );
+                return Err(());
+            }
+            return Ok(TExpr { ty: Ty::BoxStr, span, kind: TExprKind::BoxStrFrom(Box::new(source)) });
         }
         // The written `[T]`: a `Box::<[u8]>::from(…)` names the slice the box is
         // over, and nothing else in the spelling does.
@@ -22254,9 +22332,6 @@ self.is_place(base)
                     ty = target;
                 }
                 other => {
-                    if self.refused_guard_deref(other, place.span) {
-                        return Err(());
-                    }
                     if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
                         refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
                         return Err(());
@@ -22797,8 +22872,12 @@ self.is_place(base)
             // A slice pattern's elements are scalars (anything else is refused
             // above), so binding one copies instead of moving.
             TPat::Slice { .. } => false,
-            TPat::OptionSome(local) => !self.is_copy(*local),
-            TPat::OptionTuple { elements, .. } => elements.iter().any(|local| !self.is_copy(*local)),
+            // A binding filled with the payload's address holds a borrow and
+            // leaves the payload where it is, the same as a written `ref` below.
+            TPat::OptionSome { local, by_ref } => !*by_ref && !self.is_copy(*local),
+            TPat::OptionTuple { elements, .. } => {
+                elements.iter().any(|(local, by_ref)| !*by_ref && !self.is_copy(*local))
+            }
             TPat::OptionNone => false,
             // Whichever alternative matched, the same locals were assigned out of
             // the same value, so any alternative that moves is a path that moves.
@@ -22964,25 +23043,21 @@ self.is_place(base)
     }
 
     /// The type a binding holds when it takes the payload *by reference*, and
-    /// whether MIR fills it with the payload's address. The shapes a borrow of a
-    /// payload has here are the ones a written `&place` has: a struct or an enum, an
-    /// open application, a builtin container with a pointee row, and a scalar.
-    /// Anything else keeps the refusal by name rather than a copy of a header out of
-    /// a borrow.
+    /// whether MIR fills it with the payload's address.
+    ///
+    /// The borrow a payload binds is the borrow the same type gets when it is
+    /// written `&place`, so the shape list lives in
+    /// [`reference_of`](Self::reference_of) and not in a second copy here: a
+    /// `String`, a `Vec`, an `Option` and a boxed slice are all `RefTo` rows, a
+    /// struct is a `Ref` and a scalar a `PrimRef`. Only a payload that is unsized or
+    /// still open has no borrow to bind, and that keeps the refusal by name rather
+    /// than a copy of a header out of a borrow.
     fn borrowed_payload_ty(&mut self, ty: Ty, span: Span) -> Option<(Ty, bool)> {
         let borrowed = match self.representative(ty) {
-            Ty::Adt(def) => Ty::Ref { def, mutable: false },
-            Ty::App(app) => Ty::AppRef { app, mutable: false },
-            // `Option<T>`, and a boxed slice: a builtin container borrowed, whose
-            // name lives in the pointee row `Ty::RefTo` holds. Without the boxed
-            // slice here, `match self { Imp::Owned(ref x) => x }` — the shape
-            // `memchr`'s `cow.rs` writes — has no borrow to bind.
-            Ty::Option { .. } | Ty::BoxSlice { .. } => {
-                Ty::RefTo { pointee: self.store.intern_pointee(ty), mutable: false }
-            }
-            other => match ElemTy::of(self.store, other) {
-                Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: false },
-                _ => Ty::Unit,
+            Ty::Dyn { .. } | Ty::StrMut | Ty::StrPointee => Ty::Unit,
+            payload => match self.closed_pointee(payload) {
+                Some(_) => self.reference_of(payload, false),
+                None => Ty::Unit,
             },
         };
         match borrowed {
@@ -22994,6 +23069,22 @@ self.is_place(base)
         }
     }
 
+
+    /// The type a `Some` payload's binding holds and whether the binding walk fills
+    /// it with the payload's address. A payload read through a reference follows
+    /// [`pattern_binding_ty`](Self::pattern_binding_ty), which is the rule a
+    /// variant's field and a tuple's element already take: a value that owns
+    /// something binds by reference, so the option behind the reference keeps the
+    /// single owner. Off a reference the payload is moved into the binding, and a
+    /// written `ref` there is the borrow of a tagged value's slot this build does
+    /// not have.
+    fn some_payload_binding(&mut self, ty: Ty, deref: bool, written: Option<bool>, mutable: bool, span: Span) -> Option<(Ty, bool)> {
+        if !deref && written.is_some() {
+            refusal(self.diags, span, "a `ref` binding of a `Some` payload (an owned option moves its payload into the binding, and only a payload read through a reference is bound by reference)");
+            return None;
+        }
+        self.pattern_binding_ty(ty, deref, written, mutable, span)
+    }
 
     /// Every arm's pattern against the scrutinee's type; bindings become locals.
     /// One pattern against the scrutinee. `scrutinee_ty` is the type the pattern
@@ -23215,20 +23306,18 @@ self.is_place(base)
                             },
                             _ => elem.ty(self.store),
                         };
-                        let mut projections = Vec::new();
-                        if deref {
-                            projections.push(TProjection::Deref);
-                        }
-                        projections.push(TProjection::Field(1));
-                        let place = TPlace { local: scrutinee_local, projections };
-                        let local = match &args[0] {
+                        let (local, by_ref) = match &args[0] {
                             PatTree::Wild => {
                                 // `Some(_)` binds nothing, and rustc has no local
                                 // for a `_`: a nameless one holds the payload so the
-                                // arm's shape stays uniform.
+                                // arm's shape stays uniform. Behind a reference that
+                                // local is the payload's address, so a wildcard over
+                                // a borrowed payload releases nothing — the option's
+                                // own scope still owns it.
+                                let (ty, by_ref) = self.some_payload_binding(payload, deref, None, false, *path_span).ok_or(())?;
                                 self.locals.push(LocalDecl {
                                     name: String::new(),
-                                    ty: payload,
+                                    ty,
                                     mutable: false,
                                     param: false,
                                     span: *path_span,
@@ -23239,16 +23328,13 @@ self.is_place(base)
                                     assigned: true,
                                     untyped: false,
                                 });
-                                (self.locals.len() - 1) as LocalId
+                                ((self.locals.len() - 1) as LocalId, by_ref)
                             }
                             PatTree::Binding { name, mutable, by_ref: written, span } => {
-                                if written.is_some() {
-                                    refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
-                                    return Err(());
-                                }
+                                let (ty, by_ref) = self.some_payload_binding(payload, deref, *written, *mutable, *span).ok_or(())?;
                                 self.locals.push(LocalDecl {
                                     name: name.clone(),
-                                    ty: payload,
+                                    ty,
                                     mutable: *mutable,
                                     param: false,
                                     span: *span,
@@ -23259,17 +23345,16 @@ self.is_place(base)
                                     assigned: true,
                                     untyped: false,
                                 });
-                                (self.locals.len() - 1) as LocalId
+                                ((self.locals.len() - 1) as LocalId, by_ref)
                             }
                             PatTree::Tuple { elems, span: tuple_span } => {
                                 // `Some((a, b))`: the payload local holds the
                                 // tuple itself (nameless, like `Some(_)`), and
                                 // each element binds its own local, read out
-                                // of it when the arm runs. The payload's own
-                                // `deref` (a `&(a, b)` the front end folded to
-                                // the tuple) reads through the same local: the
-                                // payload was copied out of the option, so its
-                                // fields are values either way.
+                                // of it when the arm runs. Read through a
+                                // reference the payload local is the tuple's
+                                // address, and an element that owns something is
+                                // a field of that borrow rather than a copy of it.
                                 let Ty::Tuple(tuple_index) = self.representative(payload) else {
                                     refusal(self.diags, *tuple_span, "a tuple pattern against a non-tuple `Some` payload");
                                     return Err(());
@@ -23287,10 +23372,12 @@ self.is_place(base)
                                     );
                                     return Err(());
                                 }
+                                let (payload_ty, payload_by_ref) =
+                                    self.some_payload_binding(payload, deref, None, false, *path_span).ok_or(())?;
                                 let payload_local = {
                                     self.locals.push(LocalDecl {
                                         name: String::new(),
-                                        ty: payload,
+                                        ty: payload_ty,
                                         mutable: false,
                                         param: false,
                                         span: *path_span,
@@ -23303,44 +23390,23 @@ self.is_place(base)
                                     });
                                     (self.locals.len() - 1) as LocalId
                                 };
-                                let mut elements: Vec<LocalId> = Vec::with_capacity(elems.len());
+                                let mut elements: Vec<(LocalId, bool)> = Vec::with_capacity(elems.len());
+                                // An element is bound the way the payload it lives
+                                // in is: through a reference when the payload is a
+                                // borrow, and by the same rule a tuple's own element
+                                // takes — a `String` by reference, a scalar copied.
+                                let element_deref = deref;
                                 for (elem_pat, member_ty) in elems.iter().zip(members.iter()) {
-                                    let elem_local = match elem_pat {
+                                    let (ty, by_ref) = match elem_pat {
                                         PatTree::Wild => {
-                                            self.locals.push(LocalDecl {
-                                                name: String::new(),
-                                                ty: *member_ty,
-                                                mutable: false,
-                                                param: false,
-                                                span: *tuple_span,
-                                                scope: *self.scopes.last().unwrap_or(&0),
-                                                moved: false,
-                                                moved_paths: Vec::new(),
-                                                init: true,
-                                                assigned: true,
-                                                untyped: false,
-                                            });
-                                            (self.locals.len() - 1) as LocalId
+                                            self.some_payload_binding(*member_ty, element_deref, None, false, *tuple_span).ok_or(())?
                                         }
                                         PatTree::Binding { name, mutable, by_ref: written, span } => {
                                             if written.is_some() {
                                                 refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
                                                 return Err(());
                                             }
-                                            self.locals.push(LocalDecl {
-                                                name: name.clone(),
-                                                ty: *member_ty,
-                                                mutable: *mutable,
-                                                param: false,
-                                                span: *span,
-                                                scope: *self.scopes.last().unwrap_or(&0),
-                                                moved: false,
-                                                moved_paths: Vec::new(),
-                                                init: true,
-                                                assigned: true,
-                                                untyped: false,
-                                            });
-                                            (self.locals.len() - 1) as LocalId
+                                            self.some_payload_binding(*member_ty, element_deref, *written, *mutable, *span).ok_or(())?
                                         }
                                         other => {
                                             let (what, span) = match other {
@@ -23351,10 +23417,31 @@ self.is_place(base)
                                             return Err(());
                                         }
                                     };
-                                    elements.push(elem_local);
+                                    let name = match elem_pat {
+                                        PatTree::Binding { name, .. } => name.clone(),
+                                        _ => String::new(),
+                                    };
+                                    let mutable = matches!(elem_pat, PatTree::Binding { mutable: true, .. });
+                                    let span = match elem_pat {
+                                        PatTree::Binding { span, .. } => *span,
+                                        _ => *tuple_span,
+                                    };
+                                    self.locals.push(LocalDecl {
+                                        name,
+                                        ty,
+                                        mutable,
+                                        param: false,
+                                        span,
+                                        scope: *self.scopes.last().unwrap_or(&0),
+                                        moved: false,
+                                        moved_paths: Vec::new(),
+                                        init: true,
+                                        assigned: true,
+                                        untyped: false,
+                                    });
+                                    elements.push(((self.locals.len() - 1) as LocalId, by_ref));
                                 }
-                                let _ = place;
-                                return Ok(TPat::OptionTuple { payload: payload_local, elements });
+                                return Ok(TPat::OptionTuple { payload: payload_local, elements, payload_by_ref });
                             }
                             // `Some(A | B)`: an or-pattern in the payload's own
                             // position. The payload is read into a local and the
@@ -23429,8 +23516,7 @@ self.is_place(base)
                                 return Err(());
                             }
                         };
-                        let _ = place;
-                        return Ok(TPat::OptionSome(local));
+                        return Ok(TPat::OptionSome { local, by_ref });
                     }
                     return Ok(TPat::OptionNone);
                 }
@@ -26069,35 +26155,6 @@ self.is_place(base)
     /// a scope this check stops policing; nothing about the lowering changes.
     /// A call to an `unsafe fn` is itself unsafe: rustc asks for the block at
     /// the call, whatever the body may do without one.
-    /// Refuse `*guard` on one of `RefCell`'s guards by name. A guard's `Deref` is a
-    /// place use through a user impl, which this build does not lower, so the answer
-    /// is a refusal that names the guard rather than "type `Ref<i32>` cannot be
-    /// dereferenced" — a sentence that is false about rustc's `Ref` and says nothing
-    /// about what this build is missing.
-    fn refused_guard_deref(&mut self, ty: Ty, span: Span) -> bool {
-        let Some(prelude) = self.store.prelude else { return false };
-        let def = match self.representative(ty) {
-            Ty::Adt(def) => def,
-            Ty::App(id) => match self.res.apps.get(id as usize) {
-                Some((def, _)) => *def,
-                None => return false,
-            },
-            _ => return false,
-        };
-        let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
-        let shared = def == prelude.ref_cell_ref || template == prelude.ref_cell_ref;
-        let mutable = def == prelude.ref_cell_ref_mut || template == prelude.ref_cell_ref_mut;
-        if !shared && !mutable {
-            return false;
-        }
-        refusal(
-            self.diags,
-            span,
-            "a dereference of a `RefCell` guard (`*guard`, whose `Deref` is a place use through a user impl this build does not lower)",
-        );
-        true
-    }
-
     /// Refuse a call to a prelude method this build declares and does not build,
     /// at the call site and **with the method's own name**: the program wrote
     /// `c.borrow_mut()`, so that is what the diagnostic has to say rather than the
@@ -27680,6 +27737,14 @@ self.function_item_of(segments)
                             // length out of a stack word and printed garbage or
                             // faulted, silently. No crate in the reference tree
                             // spells one, so it is refused by name rather than sized.
+                            // `&Box<str>`: one word over the boxed string, the same
+                            // pointee-carrying row `&Box<[T]>` and `&String` take.
+                            // It is what `f.write_str(&self.sym)` passes, and the
+                            // deref coercion below turns it into the text view.
+                            Ty::BoxStr | Ty::BoxSlice { .. } => Some(Ty::RefTo {
+                                pointee: self.store.intern_pointee(referent),
+                                mutable: *mutable,
+                            }),
                             Ty::Slice { .. } | Ty::Str | Ty::StrMut => {
                                 refusal(
                                     self.diags,
@@ -27840,7 +27905,7 @@ self.function_item_of(segments)
                     // `coerce` reads it out where one is wanted; reading the borrow
                     // as the view would leave a `&Box<[T]>` parameter nothing to
                     // bind.
-                    Ty::BoxSlice { .. } => {
+                    Ty::BoxSlice { .. } | Ty::BoxStr => {
                         if *mutable {
                             self.check_place_can_write(&place, inner.span, false)?;
                         }
@@ -30275,7 +30340,7 @@ impl Finalize<'_> {
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
-            TExprKind::BoxNew(inner) | TExprKind::BoxRetype(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
+            TExprKind::BoxNew(inner) | TExprKind::BoxRetype(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::BoxStrFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
             TExprKind::BoxTake { .. } => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {

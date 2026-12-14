@@ -225,11 +225,6 @@ mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
-refcell_try_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::try_borrow_mut`
-refcell_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::borrow_mut`
-refcell_replace_refused.rs	BUSTY002	a call to `RefCell::replace`
-refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
-guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
 for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
