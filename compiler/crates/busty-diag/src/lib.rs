@@ -379,6 +379,9 @@ impl Code {
     /// `X` cannot be made into an object". This build's table holds methods and
     /// nothing else, so every rule it enforces is rustc's own or narrower.
     pub const OBJECT_UNSAFE: Code = Code("E0038");
+    /// `dyn A + B` with a trait beside the object's own: rustc's E0225, "only
+    /// auto traits can be used as additional traits in a trait object".
+    pub const NON_AUTO_TRAIT_BOUND: Code = Code("E0225");
     /// A move of a value whose size is not known: calling a by-value method
     /// through a trait object, where rustc's E0161 is "cannot move a value of
     /// type `dyn X`: the size ... cannot be statically determined".

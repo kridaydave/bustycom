@@ -20,7 +20,7 @@ use super::lex::{self, Delim, Kind, Token};
 use crate::{
     ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
     ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
-    ConstArgExpr, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
+    ConstArgExpr, DynBound, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
     WhileExpr, CfgSet,
 };
 use busty_span::{FileId, Span};
@@ -2410,7 +2410,29 @@ impl<'a> Parser<'a> {
         if self.at_kw("dyn") {
             self.bump();
             let (segments, _l, _s) = self.pattern_path()?;
-            return Ok(TySrc::Dyn(segments));
+            // `dyn Trait + Send + 'a`: the bounds beside the object trait, read
+            // exactly as the `syn` front end reads them. `?Trait` and an argument
+            // list are the two shapes neither front end carries, and a `?` beside
+            // a bound is left for the `syn` fallback to refuse in one wording.
+            let mut bounds = Vec::new();
+            while self.at_punct("+") {
+                self.bump();
+                if self.cur().kind == Kind::Lifetime {
+                    let lifetime = self.bump();
+                    let text = self.text(lifetime);
+                    bounds.push(DynBound::Lifetime(text.trim_start_matches('\'').to_owned()));
+                    continue;
+                }
+                if self.at_punct("?") {
+                    return Err(Refusal {
+                        span: self.tok_span(self.cur()),
+                        message: "a `?Trait` bound on a trait object".to_owned(),
+                    });
+                }
+                let (path, _l, _s) = self.pattern_path()?;
+                bounds.push(DynBound::Trait(path));
+            }
+            return Ok(TySrc::Dyn { path: segments, bounds });
         }
         if self.at_kw("impl") {
             // One bare bound, as `dyn` reads one: a richer `impl Trait + …`
