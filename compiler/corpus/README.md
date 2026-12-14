@@ -1851,14 +1851,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   A table is a private constant in the module that builds the object, and the
   dropper it names is `internal` to that module, so two modules building the same
   object each emit a copy and the linker sees no conflict. `Ty::Dyn` carries
-  `(trait, mutable, owned)`: `&dyn`, `&mut dyn` and `Box<dyn>` are one shape that
-  differs in who releases it, exactly as `&T` and `Box<T>` do.
+  `(trait, mutable, owned, markers)`: `&dyn`, `&mut dyn` and `Box<dyn>` are one shape
+  that differs in who releases it, exactly as `&T` and `Box<T>` do, and the markers
+  are the auto-trait bounds written beside the trait.
 
   What is narrower than rustc, and why:
-  - **A `dyn` object is one trait.** `dyn Trait + Send` is refused by name
-    (`refusals/dyn_two_bounds.rs`): this build has no `Send` or `Sync` trait, and
-    accepting the bound as a no-op would claim a thread-safety property nothing
-    here checks. rustc accepts the shape.
+  - **A `dyn` object is one trait, with the auto-trait bounds an error payload
+    writes.** `dyn Trait + Send + Sync + 'a` is accepted (`src/bin/p_dyn_two_bounds.rs`):
+    an auto trait names no method, every type this build names holds it, and the
+    markers are carried in the type's identity so `Box<dyn Error + Send>` and
+    `Box<dyn Error + Send + Sync>` stay distinct for coherence and a `TypeId`. A
+    *trait* in that position is `E0225`, rustc's own code, because it asks for a
+    second table's methods. A `&`/`&mut`/`Box` of an object is a field type like any
+    other, `Option<&dyn Trait>` and `Option<Box<dyn Trait>>` included; what this
+    build still refuses is an *alias* to the bare object type
+    (`type Target = dyn Trait;`), because `Ty::Dyn` is always a pointer beside an
+    object and no row here names the object alone.
   - **Only a struct or an enum this crate declares has a table.** The coercion
     refuses any other concrete type by name — "a `&i64` as a trait object (only a
     struct or an enum this crate declares has a vtable here)" — because
