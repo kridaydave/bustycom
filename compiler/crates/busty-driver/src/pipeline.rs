@@ -2534,7 +2534,17 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         pub trait DoubleEndedIterator: Iterator {
             fn next_back(&mut self) -> Option<Self::Item>;
         }
+"#;
 
+/// `core::iter::ExactSizeIterator`, spliced only for a crate that names it.
+///
+/// It sits between `DoubleEndedIterator` and `FusedIterator` in `core::iter`, so
+/// the two halves of that module are one const on either side of this one: the
+/// splice point is a place the text may be cut, never a change of what a crate
+/// that names the trait sees. `hello` names neither this trait nor the iterator
+/// type below and must not pay for their parse — measured at about 100 kB of page
+/// peak for the declaration alone, which is most of the row's margin.
+const CORE_EXACT_SIZE_ITER: &str = r#"
         /// `core::iter::ExactSizeIterator`: the iterator that knows its remaining
         /// length, with `len` as the required method and `Iterator` as rustc's
         /// supertrait — an `impl ExactSizeIterator for T` with no `impl Iterator for
@@ -2548,7 +2558,8 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         pub trait ExactSizeIterator: Iterator {
             fn len(&self) -> usize;
         }
-
+"#;
+const CORE_PRELUDE_AFTER_EXACT_SIZE_ITER: &str = r#"
         /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
         /// that a spent iterator keeps answering `None`; this build makes no use of
         /// the promise, and a bound on it is satisfied by an `impl` that writes
@@ -2629,6 +2640,7 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         }
 
 "#;
+
 
 /// The concrete hashers `core::hash` carries — `SipHasher13` (rustc's
 /// `DefaultHasher`), `Fnv`, their `BuildHasher`s and the `DefaultHasher` alias —
@@ -3161,7 +3173,16 @@ pub mod __busty_alloc_crate {
     /// `String` and `Box` are imported from. The three types are builtins of this
     /// compiler rather than declarations here, so a `use` of one binds the name the
     /// prelude already provides.
-    pub mod vec {
+"#;
+
+/// `alloc::vec::IntoIter`, the owned walk of a vector, spliced only for a crate
+/// that names the type: `hello` names no iterator type and must not parse the
+/// alias. The empty module is what a crate that names only `Vec` reaches, and it
+/// is the module `use alloc::vec::Vec;` needs to exist.
+const ALLOC_VEC_MODULE: &str = r#"    pub mod vec {}
+"#;
+
+const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
         /// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
         /// iterator *is* the sequence it materialised — a chain carries a `Vec`,
         /// not a cursor — so the name is an alias to that vector rather than a
@@ -3172,7 +3193,9 @@ pub mod __busty_alloc_crate {
         /// to resolve rather than only the methods.
         pub type IntoIter<T> = Vec<T>;
     }
+"#;
 
+const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
     pub mod string {
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
@@ -3186,6 +3209,7 @@ pub mod __busty_alloc_crate {
 
     pub mod boxed {}
 "#;
+
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
 const ALLOC_CRATE_RC: &str = r#"
@@ -3288,6 +3312,13 @@ pub(crate) struct Floor {
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
     pub proc_macro: bool,
+    /// `core::iter::ExactSizeIterator`: a trait a crate names, not one every compile
+    /// should parse — the declaration alone costs about 100 kB of `hello`'s page
+    /// peak, which is most of the row's margin.
+    pub exact_size: bool,
+    /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
+    /// the type parses it.
+    pub vec_into_iter: bool,
     pub alloc: crate::prelude::AllocModules,
 }
 
@@ -3304,6 +3335,8 @@ impl Floor {
             builders: true,
             text: true,
             proc_macro: true,
+            exact_size: true,
+            vec_into_iter: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
     }
@@ -3326,11 +3359,15 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_FMT.len()
             + CORE_PRELUDE_AFTER_STR.len()
+            + if wants.exact_size { CORE_EXACT_SIZE_ITER.len() } else { 0 }
+            + CORE_PRELUDE_AFTER_EXACT_SIZE_ITER.len()
             + if wants.text { CORE_STR.len() } else { 0 }
             + CORE_PRELUDE_AFTER_HASHES.len()
             + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
             + if wants.hash { CORE_HASHERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_SYNC.len()
+            + if wants.vec_into_iter { ALLOC_VEC_INTO_ITER.len() } else { ALLOC_VEC_MODULE.len() }
+            + CORE_PRELUDE_AFTER_ALLOC_VEC.len()
             + if wants.arch { CORE_ARCH.len() } else { 0 }
             + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
             + if wants.atomic { CORE_ATOMIC.len() } else { 0 }
@@ -3357,6 +3394,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_STR);
     }
     text.push_str(CORE_PRELUDE_AFTER_STR);
+    if wants.exact_size {
+        text.push_str(CORE_EXACT_SIZE_ITER);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER);
     if wants.hash {
         text.push_str(CORE_HASHERS);
     }
@@ -3365,6 +3406,12 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_ATOMIC);
     }
     text.push_str(CORE_PRELUDE_AFTER_SYNC);
+    if wants.vec_into_iter {
+        text.push_str(ALLOC_VEC_INTO_ITER);
+    } else {
+        text.push_str(ALLOC_VEC_MODULE);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_ALLOC_VEC);
     if wants.alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
     }
@@ -4772,6 +4819,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     // Decided once the surface demand is known, just below: the floor's
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
+                    exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
