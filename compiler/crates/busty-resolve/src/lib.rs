@@ -2861,6 +2861,9 @@ impl Resolution {
             return ty;
         }
         match ty {
+            // `Box<str>` names no parameter of its own: both of its words are fixed
+            // by the length of the text, so substitution has nothing to rewrite.
+            Ty::BoxStr => ty,
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             // A const parameter's value, and an array whose length is one, fold the
             // same way they do in `subst_ty`: a literal builds its field types from
@@ -7421,13 +7424,28 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         parent: 0,
     });
     let methods = builtin_trait_methods(store, res, name);
+    // `TryFrom` and `TryInto` promise an `Error`: rustc declares it on both, an
+    // `impl` of either owes the binding, and a crate that writes
+    // `impl TryFrom<char> for MixedUnit { type Error = (); … }` — proc-macro2
+    // does — was `E0437 type `Error` is not a member of trait `TryFrom``. Every
+    // other builtin trait here declares none, which is what its impls already
+    // assume.
+    let assoc_types = match name {
+        "TryFrom" | "TryInto" => vec![AssocTyDecl {
+            name: "Error".to_owned(),
+            bounds: Vec::new(),
+            static_bound: false,
+            span: Span::DUMMY,
+        }],
+        _ => Vec::new(),
+    };
     res.traits.push(TraitDef {
         def,
         name: name.to_owned(),
         methods,
         consts: Vec::new(),
         supertraits: Vec::new(),
-        assoc_types: Vec::new(),
+        assoc_types,
         prelude: false,
         builtin: true,
         auto: false,
@@ -10011,6 +10029,9 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         | Ty::RefTo { mutable: true, .. } => FieldCopy::NotCopy,
         Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } | Ty::RefTo { .. } => FieldCopy::Copy,
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
+        // An owning block is never `Copy`, and `Box<str>` owns one exactly as
+        // `Box<[T]>` does.
+        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -12747,6 +12768,13 @@ fn ty_of(
                     );
                     return None;
                 }
+            }
+            // `Box<str>`: rustc's boxed string, the block's address beside its
+            // length in bytes. `str` is unsized and never a value of its own, so it
+            // is read here rather than through `ty_of`, which refuses a bare `str`
+            // wherever a value would have to sit — a `Box` is the one place it may.
+            if matches!(args[0], TySrc::Str) {
+                return Some(Ty::BoxStr);
             }
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
@@ -15722,7 +15750,15 @@ fn register_impl(
                         // substitution below takes the store mutably.
                         let projected: Vec<bool> =
                             expected_params.iter().map(|param| mentions_projection(store, *param)).collect();
-                        let projected_ret = mentions_projection(store, expected_ret);
+                        // `TryFrom` and `TryInto` are synthesised before
+                        // `core::result::Result` exists — their row is written the
+                        // first time a bound or an impl names them — so the return
+                        // this build carries for them is a placeholder and says
+                        // nothing about the impl's `Result<…>`. The impl's own
+                        // signature is what a call runs, so it is left uncompared
+                        // rather than reported as the block's mistake.
+                        let projected_ret = mentions_projection(store, expected_ret)
+                            || (trait_decl.builtin && matches!(trait_decl.name.as_str(), "TryFrom" | "TryInto"));
                         let resolved: Vec<Ty> = expected_params
                             .iter()
                             .map(|param| res.subst_shape(store, *param, &subst))
