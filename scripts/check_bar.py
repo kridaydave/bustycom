@@ -172,7 +172,7 @@ def _row_line(row):
     # tree reads ~10.1x against the first and ~12.5x against the second.
     gap = _basis_gap(row)
     return ("%s: own %s%s (%s MB page / %s MB VmHWM, against %s MB / %s MB) against %s, "
-            "whole tree %s (%s MB / %s MB), %s reps, judged on `%s`%s"
+            "whole tree %s (%s MB / %s MB), %s, judged on `%s`%s"
             % (row.get("input"),
                "—" if own.get("value") is None else "%.2fx" % own["value"], spread,
                _mb(_own_kb(row, "bustc")), _mb(_hwm_kb(row, "bustc")),
@@ -185,28 +185,58 @@ def _row_line(row):
 
 
 def _reps_phrase(row, own):
-    """How many reps the ratio was paired over, and what the band excluded, in words.
+    """How many reps the ratio was paired over, and what the page series lost, in words.
 
-    A rep counts when its page peak is within two scaled MADs of that arm's best: the
-    sampler cannot promise it landed on the top of a trajectory, and a fixed threshold
-    against the kernel's water mark excluded six reps in ten on a CI runner against two on
-    a quiet host -- an instrument choosing the sample. The excluded peaks are printed, not
-    deleted, because "six reps read 2-3 MB below the water mark" is a fact about that
-    kernel that someone will want later.
+    Every rep that produced a page reading is paired, rep i to the peer arm's rep i: the
+    run-to-run spread the old "within two scaled MADs of the best" band screened for is
+    the noise a paired ratio is designed to absorb, and that band threw away 4 of 5
+    `rustc` reps at `tier:10k` on a 2-vCPU box and left the row unpriced. A rep that
+    produced **no** reading is not a sample at all, and is named as the gap it is; the low
+    readings are printed rather than deleted, because "two of five reps read 3 MB under
+    the best" is a fact about that kernel someone will want later.
     """
     arms = row.get("arms") or {}
     reps = own.get("paired_reps") or (arms.get("bustc") or {}).get("reps") or "?"
-    excluded = []
+    notes = []
     for arm in ("rustc", "bustc"):
         facts = arms.get(arm) or {}
-        dropped = int(facts.get("process_rss_dropped_reps") or 0)
-        if dropped:
-            peaks = ", ".join("%.1f MB" % (p / 1024.0) for p in (facts.get("process_rss_excluded") or []))
-            excluded.append("%s excluded %d of %s within two scaled MADs of the best (%s)"
-                            % (arm, dropped, len(facts.get("process_rss_kb") or []) or "?", peaks))
-    if not excluded:
-        return "%s reps, all within two scaled MADs of the best" % reps
-    return "%s reps; %s" % (reps, "; ".join(excluded))
+        readings = facts.get("process_rss_observed") or facts.get("process_rss_kb") or []
+        missing = int(facts.get("process_rss_missing_reps") or 0)
+        if missing:
+            notes.append("%s lost %d page reading%s of %s (the frozen read never landed)"
+                         % (arm, missing, "" if missing == 1 else "s",
+                            len(readings) + missing))
+        low = facts.get("process_rss_low_reps") or []
+        if low and facts.get("process_rss_peak_kb"):
+            notes.append("%s read %d of %d reps %.1f-%.1f MB, more than a %d kB band under "
+                         "its %.1f MB best, and every one is paired"
+                         % (arm, len(low), len(readings), min(low) / 1024.0, max(low) / 1024.0,
+                            round(facts.get("process_rss_band_kb") or 0),
+                            facts["process_rss_peak_kb"] / 1024.0))
+    if not notes:
+        return "%s reps, every one paired on the page basis" % reps
+    return "%s reps; %s" % (reps, "; ".join(notes))
+
+
+def _page_gap(row):
+    """A measured row whose page series is short of its reps, as a problem or None.
+
+    This is the sentence a skipped rung used to lack. An `own_ratio` that cannot be
+    claimed because a rep was never read is not "the sampler missed a peak" -- it is a
+    run that took its ratio over fewer reps than it ran, and that belongs in `problems`
+    whether or not another rung in the same artifact priced cleanly.
+    """
+    gaps = []
+    for arm in ("rustc", "bustc"):
+        facts = (row.get("arms") or {}).get(arm) or {}
+        missing = int(facts.get("process_rss_missing_reps") or 0)
+        if missing:
+            gaps.append("%s lost %d of its reps" % (arm, missing))
+    if not gaps:
+        return None
+    return ("%s measured, but its own-basis ratio is not priced: %s to a page read that "
+            "never landed, and a ratio over the reps that did land is a narrower sample "
+            "than the run" % (row.get("input"), " and ".join(gaps)))
 
 
 def _basis_gap(row):
@@ -462,6 +492,9 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
             # Measured arms with no own reading is the other way a row is not priced:
             # the sampler missed every rep, and a ratio over nothing is not a pass.
             skipped.append("%s measured no own peak, so nothing is priced" % row.get("input"))
+            gap = _page_gap(row)
+            if gap:
+                problems.append(gap)
             continue
         priced.append(row)
 
