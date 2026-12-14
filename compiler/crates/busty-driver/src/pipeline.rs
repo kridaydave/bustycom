@@ -2535,6 +2535,20 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             fn next_back(&mut self) -> Option<Self::Item>;
         }
 
+        /// `core::iter::ExactSizeIterator`: the iterator that knows its remaining
+        /// length, with `len` as the required method and `Iterator` as rustc's
+        /// supertrait — an `impl ExactSizeIterator for T` with no `impl Iterator for
+        /// T` beside it is the bound failure rustc reports. `anyhow`'s `Chain`
+        /// answers `len` by counting its linked chain or handing it to the buffered
+        /// vector's own, which is what makes it the crate that names this trait.
+        ///
+        /// rustc provides `len`'s body (`self.size_hint().0`); this build refuses a
+        /// trait method with a body, so an impl writes it — which is what anyhow
+        /// writes, so both compilers accept the same source.
+        pub trait ExactSizeIterator: Iterator {
+            fn len(&self) -> usize;
+        }
+
         /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
         /// that a spent iterator keeps answering `None`; this build makes no use of
         /// the promise, and a bound on it is satisfied by an `impl` that writes
@@ -3147,7 +3161,17 @@ pub mod __busty_alloc_crate {
     /// `String` and `Box` are imported from. The three types are builtins of this
     /// compiler rather than declarations here, so a `use` of one binds the name the
     /// prelude already provides.
-    pub mod vec {}
+    pub mod vec {
+        /// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
+        /// iterator *is* the sequence it materialised — a chain carries a `Vec`,
+        /// not a cursor — so the name is an alias to that vector rather than a
+        /// second representation of it: `Vec::into_iter()` already answers a
+        /// `Vec`, and `next`/`next_back`/`len` on the value are the vector's own
+        /// takes from the front and the back and its own length. `anyhow` writes
+        /// the type in a field (`ChainState::Buffered`), which is why the name has
+        /// to resolve rather than only the methods.
+        pub type IntoIter<T> = Vec<T>;
+    }
 
     pub mod string {
         /// `alloc::string::ToString`: declared so the import resolves; the

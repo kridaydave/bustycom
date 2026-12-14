@@ -13521,7 +13521,7 @@ self.is_place(base)
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "clear" | "is_empty" | "dedup" => 0,
+                    "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
                     "reserve" | "truncate" | "remove" | "retain" => 1,
                     "swap" | "insert" => 2,
                     _ => usize::MAX,
@@ -13778,6 +13778,17 @@ self.is_place(base)
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
                     }
                     "pop" => {
+                        writer(self)?;
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                    }
+                    // `next_back` on the materialised iterator: the floor's
+                    // `alloc::vec::IntoIter<T>` is the `Vec<T>` a chain materialised
+                    // (an alias, not a second representation), so rustc's walk from
+                    // the end — take the last element out — is the vector's own
+                    // `pop`. A plain `Vec` reaching this name is the same value under
+                    // this build's model, which is the model the alias states.
+                    "next_back" => {
                         writer(self)?;
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
@@ -18719,7 +18730,7 @@ self.is_place(base)
     /// every method call; the path decides.
     fn prelude_iterator(&self, trait_def: DefId) -> bool {
         let Some(name) = self.res.trait_of(trait_def).map(|declared| declared.name.clone()) else { return false };
-        matches!(name.as_str(), "Iterator" | "DoubleEndedIterator" | "FusedIterator")
+        matches!(name.as_str(), "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator")
             && self.iteration_trait(&name) == Some(trait_def)
     }
 
