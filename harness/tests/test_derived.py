@@ -1100,6 +1100,83 @@ class BuildFreshnessTest(unittest.TestCase):
             shutil.rmtree(tree, ignore_errors=True)
 
 
+class BuildPrefixTest(unittest.TestCase):
+    """`build` is the serial prefix of every required check, so what it compiles is a wall.
+
+    `selftest` starts when `build` ends and not before, so a profile compiled there is
+    paid by every pull request's merge path even when only a lane beside it reads the
+    result. This repository paid that twice on run 49258325265, in a `build` of 97 s whose
+    compile was 80 s: `cargo test --no-run` (13.15 s), whose `debug/deps` the handoff
+    excludes, so no lane ever unpacked a test binary from it; and the `release` driver
+    (52.06 s), which only `memory` and `distance` read and neither waits for `selftest`.
+
+    Both are compiled where they are measured now, and these three assertions are what
+    keeps a profile from drifting back onto the prefix. The one that matters most is the
+    second: a lane naming a binary the producer no longer writes fails at download time,
+    which is a red required check on every pull request -- but it is the shape that made
+    this change safe to land, so it is asserted rather than trusted.
+    """
+
+    PRODUCER = "build"
+    COMPILE = "      - name: Compile the debug driver the gates run"
+    MANIFEST = "      - name: Refuse to package a binary older than the checkout"
+    PACKAGE = "      - name: Package this run's build for the gate"
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read(".github/workflows/busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def step(self, job, start, end):
+        block = self.jobs()[job]
+        self.assertIn(start, block, "`%s` no longer has %r" % (job, start))
+        self.assertIn(end, block, "`%s` no longer has %r" % (job, end))
+        return block[block.index(start):block.index(end, block.index(start))]
+
+    def test_the_prefix_builds_the_debug_driver_and_nothing_else(self):
+        body = self.step(self.PRODUCER, self.COMPILE, self.MANIFEST).split("run: |", 1)[1]
+        commands = [line.strip() for line in body.splitlines()
+                    if "cargo build" in line or "cargo test" in line]
+        self.assertEqual(len(commands), 1,
+                         "`build` runs %d cargo commands; the run's serial prefix compiles the "
+                         "one driver its downstream lanes run and nothing else: %s"
+                         % (len(commands), commands))
+        self.assertNotIn("--release", body,
+                         "the release profile is back on the merge path's serial prefix; only "
+                         "`memory` and `distance` read it and neither waits for `selftest`")
+        self.assertNotIn("--no-run", body,
+                         "`cargo test --no-run` is back in `build`, and its `debug/deps` is "
+                         "excluded from the handoff, so its output reaches no lane")
+
+    def test_no_lane_takes_a_provider_the_build_does_not_write(self):
+        written = set(re.findall(r"--binary (\S+)",
+                                 self.step(self.PRODUCER, self.MANIFEST, self.PACKAGE)))
+        self.assertTrue(written, "`build` writes a manifest that names no binary")
+        for job, block in self.jobs().items():
+            for taken in re.findall(r"(?m)^\s+binaries:\s*(.+)$", block):
+                for binary in taken.split():
+                    self.assertIn(binary, written,
+                                  "`%s` takes %r from the handoff and `build` packages only %s: "
+                                  "the lane would fail on the download"
+                                  % (job, binary, sorted(written)))
+
+    def test_a_lane_that_runs_the_shipped_driver_builds_it(self):
+        for job in ("memory", "distance"):
+            block = self.jobs()[job]
+            self.assertIn("cargo build --release -p busty-driver --bin bustc", block,
+                          "`%s` runs `release/bustc` and does not build it; the handoff no "
+                          "longer carries that profile" % job)
+            self.assertIn("--binary release/bustc", block,
+                          "`%s` builds the release driver without holding it to "
+                          "`build_manifest.py write`'s stale-binary refusal" % job)
+
+
 class BaseResolutionTest(unittest.TestCase):
     """Where a change set starts, and the one case where this refuses to guess.
 
@@ -1925,6 +2002,108 @@ class LlvmCacheTest(unittest.TestCase):
         self.assertNotIn("'pull_request'", condition,
                       "the warmer runs on pull requests: its cache is unreadable from any other "
                       "branch, so that is 48 s of apt for nothing")
+
+
+class TrunkConcurrencyTest(unittest.TestCase):
+    """A landing's run must reach a verdict, which `cancel-in-progress` had made impossible.
+
+    `cancel-in-progress` reads "the newest run owns the group", and every landing shared
+    master's group with the next landing's run. At this wave's rate no push run ever
+    finished: on 14 Dec the push runs for `d4d977f`, `5f484fe` and `c832bd1` all came back
+    `cancelled` before `build` started, so the trunk's own `build` and `selftest` were
+    never seen together while eleven pull requests landed in the hour. A green pull
+    request is not a green master, and a run that is always cancelled is a trunk with no
+    verdict at all.
+
+    The fix is one group for landings with cancellation off, so the running landing
+    finishes (its `settle` stands it down when a newer tip owns the group) and the newest
+    queued landing verifies the trunk to completion. This walks the two expressions the
+    way GitHub would, for every trigger the workflow takes, because the property that
+    matters is the one GitHub evaluates and not the text of the block — and because the
+    nightly's own exception has to survive the edit.
+    """
+
+    BLOCK = "concurrency:"
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def key(self, name):
+        text = self.read("busty.yml")
+        block = text[text.index("\n" + self.BLOCK) + 1:]
+        block = block[:block.index("\npermissions:")]
+        found = re.search(r"(?m)^  %s: (.+)$" % name, block)
+        self.assertIsNotNone(found, "the workflow has no `%s` under `concurrency:`" % name)
+        return found.group(1).strip()
+
+    def value(self, expression, event, ref, run_id):
+        """`github.<field>` inside a `format(...)` call, which is all this block reads."""
+        expression = expression.strip()
+        if expression == "github.run_id":
+            return run_id
+        if expression == "github.ref":
+            return ref
+        self.fail("the concurrency block reads %r, which this test does not evaluate" % expression)
+
+    def evaluate(self, key, event, ref, run_id="49266403419"):
+        body = self.key(key)
+        self.assertTrue(body.startswith("${{") and body.endswith("}}"),
+                        "`%s` is not an expression: %r" % (key, body))
+        body = body[3:-2].strip()
+        body = re.sub(r"format\('([^']*)\{0\}',\s*([^)]+)\)",
+                      lambda m: repr(m.group(1) + str(self.value(m.group(2), event, ref, run_id))),
+                      body)
+        body = body.replace("github.event_name", repr(event)).replace("github.ref", repr(ref))
+        body = body.replace("&&", " and ").replace("||", " or ")
+        body = re.sub(r"!\s*\(", "not (", body)
+        try:
+            return eval(body, {"__builtins__": {}}, {})
+        except Exception as error:
+            self.fail("cannot evaluate `%s` for a %s on %s: %r (%s)" % (key, event, ref, body, error))
+
+    def shape(self, event, ref):
+        return (self.evaluate("group", event, ref), self.evaluate("cancel-in-progress", event, ref))
+
+    def test_a_landing_is_never_cancelled_by_the_next_landing(self):
+        group, cancel = self.shape("push", "refs/heads/master")
+        self.assertEqual(group, "busty-trunk-verify",
+                         "a landing still shares %r with the next landing's run" % group)
+        self.assertIs(cancel, False,
+                      "a landing can still be cancelled by the next one, so a burst of "
+                      "landings leaves the trunk unverified")
+
+    def test_a_pull_request_still_cancels_its_own_superseded_run(self):
+        # The saving `cancel-in-progress` exists for: a new head on the same pull request
+        # replaces the run that head made, and a branch's own group is untouched by this.
+        group, cancel = self.shape("pull_request", "refs/pull/692/merge")
+        self.assertEqual(group, "busty-refs/pull/692/merge",
+                         "a pull request no longer has a group of its own")
+        self.assertIs(cancel, True, "a superseded pull request run is no longer cancelled")
+        group, cancel = self.shape("push", "refs/heads/ci/some-branch")
+        self.assertEqual(group, "busty-refs/heads/ci/some-branch")
+        self.assertIs(cancel, True, "a branch push is no longer cancellable")
+
+    def test_a_merge_queue_entry_is_judged_like_a_pull_request(self):
+        group, cancel = self.shape("merge_group", "refs/heads/gh-readonly-queue/master/pr-1-abc")
+        self.assertEqual(group, "busty-refs/heads/gh-readonly-queue/master/pr-1-abc")
+        self.assertIs(cancel, True)
+
+    def test_the_nightly_keeps_a_group_of_its_own(self):
+        # The older exception, and the one this edit could quietly have swallowed: the
+        # ladder is the only run that needs 11-30 minutes, and 14 of 14 were cancelled by
+        # landings while they shared master's group.
+        group, cancel = self.shape("schedule", "refs/heads/master")
+        self.assertEqual(group, "busty-nightly-49266403419",
+                         "the nightly shares a group again, so a landing can cancel the ladder")
+        self.assertIs(cancel, True)
+
+    def test_an_operator_dispatch_on_master_is_not_the_trunk_group(self):
+        # A dispatch is a rehearsal: it must not queue behind, or hold up, the trunk's
+        # verification, and it must not stand a landing's run down.
+        group, cancel = self.shape("workflow_dispatch", "refs/heads/master")
+        self.assertEqual(group, "busty-refs/heads/master")
+        self.assertIs(cancel, True)
 
 
 class MergeQueueTest(unittest.TestCase):
