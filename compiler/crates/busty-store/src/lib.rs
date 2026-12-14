@@ -2147,6 +2147,10 @@ pub enum ConstData {
     Variant(u32, Vec<ConstData>),
     /// `[value; len]`: one value repeated.
     Repeat(Box<ConstData>, u64),
+    /// `Option<T>`: the payload when the tag is set. `Option` is a builtin here
+    /// rather than a declared enum, so its value is its own node: an `i1` and the
+    /// payload's bytes.
+    Option(Option<Box<ConstData>>),
     /// The bytes of a string or byte-string literal. How they are spelled is the
     /// *type's* answer — a `&str` is the array's address beside its length, a
     /// `[u8; N]` is the bytes themselves, a `&[u8]` / `&[u8; N]` is an address —

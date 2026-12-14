@@ -25,6 +25,16 @@ impl Latch {
 
 static LATCH: Latch = Latch::new();
 
+// A `static` whose initialiser holds an `Option`: `None` for the absent field and
+// `Some(..)` for the set one. The prologue that makes a container local start
+// empty must not run over a static's storage.
+struct Limits {
+    ceiling: Option<u32>,
+    floor: Option<u32>,
+}
+
+static LIMITS: Limits = Limits { ceiling: None, floor: Some(4) };
+
 struct Pair {
     left: i64,
     right: i64,
@@ -82,4 +92,9 @@ fn main() {
     LATCH.run_once();
     LATCH.run_once();
     println!("{} {}", LATCH.state.load(Ordering::SeqCst), LATCH.runs.load(Ordering::SeqCst));
+    println!("{}", LIMITS.ceiling.is_some() as i32);
+    match LIMITS.floor {
+        Option::Some(value) => println!("{}", value),
+        Option::None => println!("none"),
+    }
 }

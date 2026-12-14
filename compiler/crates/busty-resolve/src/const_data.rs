@@ -101,18 +101,14 @@ fn expr(
         ExprKind::Ref { .. } => Err(LenMiss::Refused(
             "a reference to a temporary (only a byte literal's bytes can be placed in read-only data)".to_owned(),
         )),
-        // A parameter or a `let` binding of this evaluation.
-        ExprKind::Path(payload) if payload.segments.len() == 1 => env
-            .iter()
-            .rev()
-            .find(|(name, _)| name == &payload.segments[0])
-            .map(|(_, value)| value.clone())
-            .ok_or_else(|| {
-                LenMiss::Refused(format!(
-                    "the name `{}`, which this evaluation has no value for",
-                    payload.segments[0]
-                ))
-            }),
+        // A parameter or a `let` binding of this evaluation, and — when the name
+        // is not one — a module-level constant or a unit variant such as `None`.
+        ExprKind::Path(payload) if payload.segments.len() == 1 => {
+            match env.iter().rev().find(|(name, _)| name == &payload.segments[0]) {
+                Some((_, value)) => Ok(value.clone()),
+                None => path_value(store, res, module, &payload.segments, seen),
+            }
+        }
         ExprKind::Path(payload) => path_value(store, res, module, &payload.segments, seen),
         // Arithmetic, comparisons and casts over scalars are what the length
         // folder already folds; an aggregate built by hand is below.
@@ -236,6 +232,14 @@ fn call_value(
     for arg in &call.args {
         args.push(expr(store, res, module, arg, env, seen, depth)?);
     }
+    // `Some(x)` with no enum declaring it is the builtin `Option`.
+    if call.callee.len() == 1
+        && call.callee[0] == "Some"
+        && res.variant_binding(module, "Some").is_none()
+        && args.len() == 1
+    {
+        return Ok(ConstData::Option(Some(Box::new(args.pop().expect("one argument")))));
+    }
     // A constructor: `Some(x)`, `Ok(x)`, a user enum's tuple variant brought into
     // scope, or a tuple struct's.
     if let Some((def, variant)) = variant_of_call(store, res, module, &call.callee, call.callee_span) {
@@ -335,7 +339,10 @@ fn variant_of_call(
 ) -> Option<(busty_store::DefId, u32)> {
     if let [name] = callee {
         // The prelude's own enums are the two the compiler builds, and their
-        // variant names are the ones typeck reads by name too.
+        // variant names are the ones typeck reads by name too. A `static` is
+        // folded while registration still runs, and the prelude is classified
+        // *after* that — so the four names are also answered by the type path,
+        // which is the same enum reached the way a crate reaches it.
         if let Some(prelude) = store.prelude.clone() {
             let known = match name.as_str() {
                 "Some" | "None" => Some(prelude.option),
@@ -350,6 +357,18 @@ fn variant_of_call(
         }
         if let Some((def, tag)) = res.variant_binding(module, name) {
             return Some((def, tag));
+        }
+        let by_path = match name.as_str() {
+            "Some" | "None" => Some("Option"),
+            "Ok" | "Err" => Some("Result"),
+            _ => None,
+        };
+        if let Some(enum_name) = by_path {
+            if let Ok(def) = res.item_path(store, module, &[enum_name.to_owned()], false, Namespace::Type, span) {
+                if let Some(tag) = variant_index(res, def, name) {
+                    return Some((def, tag));
+                }
+            }
         }
     }
     if let Some((adt, variant)) = adt_of_path(store, res, module, callee, span) {
@@ -395,6 +414,11 @@ fn path_value(
     seen: &mut Vec<busty_store::DefId>,
 ) -> Result<ConstData, LenMiss> {
     let span = busty_span::Span::DUMMY;
+    // `None` with no enum declaring it is the builtin `Option`, which this build
+    // carries as a type of its own rather than as a declared ADT.
+    if segments.len() == 1 && segments[0] == "None" && res.variant_binding(module, "None").is_none() {
+        return Ok(ConstData::Option(None));
+    }
     if let Some((def, tag)) = variant_of_call(store, res, module, segments, span) {
         // A unit struct read as a value is a struct, not a tagged variant.
         return Ok(match res.adt(def).map(|adt| adt.kind) {

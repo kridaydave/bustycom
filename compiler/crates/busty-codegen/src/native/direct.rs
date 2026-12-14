@@ -324,6 +324,17 @@ impl Builder<'_, '_> {
             (Ty::Bool, ConstData::Bool(value)) => Some((IrTy::I1, Init::Int(u128::from(*value), IrTy::I1))),
             (Ty::Char, ConstData::Char(value)) => Some((IrTy::I32, Init::Int(u128::from(*value), IrTy::I32))),
             (Ty::Int(_), ConstData::Int(value)) => Some((ir_ty.clone(), Init::Int(*value as u128, ir_ty))),
+            (Ty::Option { elem }, ConstData::Option(inner)) => {
+                let element = elem_ty(self.item, elem);
+                let payload = match inner {
+                    Some(value) => self.const_data(element, value)?.1,
+                    None => Init::Zero,
+                };
+                Some((
+                    IrTy::Struct(vec![IrTy::I1, self.ty(element)]),
+                    Init::Agg(vec![(IrTy::I1, Init::Int(u128::from(inner.is_some()), IrTy::I1)), (self.ty(element), payload)]),
+                ))
+            }
             (Ty::Adt(def), _) => {
                 let layout = self.item.layout(def)?.clone();
                 let (tag, payload) = match (layout.has_tag, data) {

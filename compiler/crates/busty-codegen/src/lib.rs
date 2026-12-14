@@ -1223,6 +1223,17 @@ fn const_data_ir(
         (Ty::Bool, ConstData::Bool(value)) => Ok(("i1".to_owned(), u8::from(*value).to_string())),
         (Ty::Char, ConstData::Char(value)) => Ok(("i32".to_owned(), value.to_string())),
         (Ty::Int(_), ConstData::Int(value)) => Ok((ty_text, value.to_string())),
+        (Ty::Option { elem }, ConstData::Option(inner)) => {
+            let element = elem_ty(item, elem);
+            let payload = match inner {
+                Some(value) => {
+                    let (member_ty, member) = const_data_ir(item, element, value, arrays, written)?;
+                    format!("{member_ty} {member}")
+                }
+                None => zero_member(item, element),
+            };
+            Ok((ty_text, format!("{{ i1 {}, {payload} }}", u8::from(inner.is_some()))))
+        }
         (Ty::Adt(def), _) => {
             let Some(layout) = item.layout(def).cloned() else {
                 return Err("a static of an ADT whose layout registration never computed".to_owned());
@@ -2421,6 +2432,11 @@ impl LlvmBackend {
         // is the drop flag this build does not have.
         for index in item.mir.params as usize..item.mir.locals.len() {
             let ty = item.mir.locals[index];
+            // A `static`'s local is not a slot this frame owns: zeroing it would
+            // overwrite the one place the program's initialiser was written to.
+            if global_local(item, index as u32).is_some() {
+                continue;
+            }
             if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
                 ir.push_str("  store ");
                 irwrite::ty(&mut ir, item, ty);
