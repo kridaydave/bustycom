@@ -205,6 +205,30 @@ pub enum Statement {
     Reserve { base: Place, additional: Operand },
     /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked.
     Swap { base: Place, i: Operand, j: Operand },
+    /// `v.insert(i, x)`: every element from `i` on moves up one slot, `x` is
+    /// written at `i`, and the length grows. The bound is `i <= len`, and the
+    /// buffer grows through `push`'s policy first. `elem` is the vector's own
+    /// element, which is the size the shift and the growth are counted in.
+    Insert { base: Place, index: Operand, value: Operand, elem: ElemTy },
+    /// `v.truncate(n)`: the elements from `n` on are released and the length
+    /// becomes the smaller of `n` and the length. `from` is the binding's release
+    /// cursor, written with `n` before the first element's glue runs: a destructor
+    /// that panics leaves it past itself, so the frame's walk resumes there instead
+    /// of freeing what the loop already freed.
+    Truncate { base: Place, len: Operand, elem: ElemTy, from: Local },
+    /// `v.dedup()`: a run of equal neighbours keeps its first element and
+    /// releases the rest, and the survivors close up in place.
+    Dedup { base: Place, elem: ElemTy },
+    /// One element moved into another's slot: `v.retain`'s compaction step. The
+    /// slot it lands in owns nothing — the element there was moved or released
+    /// earlier in the walk — so nothing is dropped over, in either direction.
+    ElementMove { base: Place, from: Operand, to: Operand, elem: ElemTy },
+    /// One element released where it stands: `v.retain`'s other step. Its bytes
+    /// stay in the buffer, past whatever length the walk has written.
+    ElementDrop { base: Place, index: Operand, elem: ElemTy },
+    /// A vector's length written directly: the count a compaction keeps, so a
+    /// destructor that panics leaves the vector describing the survivors alone.
+    SetVecLen { base: Place, value: Operand },
     /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
     /// the allocator as it stands.
     DropVec { base: Place, from: Local },
@@ -345,6 +369,10 @@ pub enum Rvalue {
     /// is set. The vacated last slot is past the new length, so no glue runs over
     /// it — the element it held was moved down by the copy, not copied.
     PopFront(Place),
+    /// `v.remove(i)`: the element at `i` moved out into the destination, every
+    /// element after it moved down one slot, and the length shrunk by one. The
+    /// bound is `i < len` and it is a checked index, exactly as a read's is.
+    Remove { base: Place, index: Operand, elem: ElemTy },
     /// `Some(value)`: the tag set, the payload written.
     OptionSome(Operand),
     /// `None`: the tag alone.
@@ -353,6 +381,11 @@ pub enum Rvalue {
     OptionUnwrapOr { option: Operand, default: Operand },
     /// `o.is_some()` / `o.is_none()`: the tag of an `Option`, or its negation.
     OptionTag { value: Operand, negated: bool },
+    /// `o.as_ref()`: the option's tag beside the payload's own address, read out
+    /// of the place the option lives in. The result is the `Option<&T>` shape —
+    /// a tag and a pointer — and nothing is copied out of the payload, so a
+    /// borrowed value's heap block stays its own.
+    OptionAsRef(Place),
     /// The payload of an `Option` whose tag is set: the second member of
     /// `{ i1, T }`. A `?` and an `Option`'s `==` both read it, and both have
     /// already branched on the tag when they do.
@@ -363,6 +396,13 @@ pub enum Rvalue {
     FloatFromBits { value: Operand, float: busty_store::FloatTy },
     /// `s.replace(from, to)`: the runtime answers the new `String`'s words.
     StrReplace { base: Operand, from: Operand, to: Operand },
+    /// `s.to_ascii_lowercase()` / `s.to_ascii_uppercase()`: the runtime answers
+    /// the folded text's words, and `upper` picks the direction.
+    StrAsciiCase { base: Operand, upper: bool },
+    /// `s.repeat(n)`: the runtime answers `n` copies' words. The count's own
+    /// multiply is checked in the emitter, where rustc's `capacity overflow`
+    /// panic lives.
+    StrRepeat { base: Operand, count: Operand },
     /// `v.join(sep)` over text elements: the sequence's buffer, how many
     /// elements it holds, the stride between them and the separator. The
     /// runtime reads each element's own bytes, so nothing is copied out of the
@@ -523,6 +563,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
+        Rvalue::Remove { index, .. } => vec![index],
         Rvalue::UnwrapOr { value, default } => vec![value, default],
         Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
             (Some(arg), Some(arg2)) => vec![value, arg, arg2],
@@ -538,6 +579,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::SliceDataPtr(operand) => vec![operand],
         Rvalue::VecWithCapacity { cap, .. } => vec![cap],
         Rvalue::OptionTag { value, .. } => vec![value],
+        Rvalue::OptionAsRef(_) => Vec::new(),
         Rvalue::OptionPayload(value) => vec![value],
         Rvalue::OptionSome(operand) => vec![operand],
         Rvalue::StringFrom(operand) => vec![operand],
@@ -546,6 +588,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+        Rvalue::StrAsciiCase { base, .. } => vec![base],
+        Rvalue::StrRepeat { base, count } => vec![base, count],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -610,6 +654,14 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 Statement::Push { value, .. } => vec![value],
                 Statement::Reserve { additional, .. } => vec![additional],
                 Statement::Swap { i, j, .. } => vec![i, j],
+                Statement::Insert { index, value, .. } => vec![index, value],
+                // A `Copy` of the cursor is not in the statement's operand list —
+                // it is a local the release reads — so only the count is here.
+                Statement::Truncate { len, .. } => vec![len],
+                Statement::Dedup { .. } => Vec::new(),
+                Statement::ElementMove { from, to, .. } => vec![from, to],
+                Statement::ElementDrop { index, .. } => vec![index],
+                Statement::SetVecLen { value, .. } => vec![value],
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
@@ -1957,6 +2009,94 @@ impl Builder<'_> {
         cursor
     }
 
+    /// `v.retain(f)`: a walk over the live elements in order, the predicate asked
+    /// about a borrowed element, the kept ones closing up behind it and the rest
+    /// released where they stand.
+    ///
+    /// The count the loop compares against is read once, before the walk, and the
+    /// vector's length becomes `kept` at the top of every turn: a destructor that
+    /// panics then leaves a vector that describes the survivors alone, so the
+    /// frame's release frees no duplicate. The elements the walk never reached leak
+    /// in that case, which is the trade rustc's own `BackshiftOnDrop` makes by
+    /// finishing the shift instead.
+    ///
+    /// The element is borrowed unchecked — `get_unchecked`'s address without its
+    /// name — because the length is deliberately *not* the live count while the
+    /// walk runs; the loop's own bound is what makes the index in bounds.
+    fn lower_vec_retain(&mut self, base: &TPlace, predicate: &TExpr, elem: ElemTy) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let callee = self.lower_expr(predicate)?;
+        let callee_ty = predicate.ty;
+        let callee = match callee_ty {
+            Ty::FnItem(def) => Callee::Func(def),
+            Ty::FnPtr(_) => Callee::Ptr(callee),
+            Ty::Closure(_) => Callee::Closure(callee),
+            _ => return Err(()),
+        };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let total = self.temp(usize_ty);
+        self.assign(total, Rvalue::Len(place.clone()));
+        let kept = self.temp(usize_ty);
+        let at = self.temp(usize_ty);
+        let zero = Operand::Int(0, usize_ty);
+        self.assign(kept, Rvalue::Use(zero.clone()));
+        self.assign(at, Rvalue::Use(zero));
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(total)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        self.emit(Statement::SetVecLen { base: place.clone(), value: Operand::Copy(kept) });
+        let seen = match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+            other => Ty::PrimRef { elem: other, mutable: false },
+        };
+        let borrowed = self.temp(seen);
+        self.assign(borrowed, Rvalue::ElementGet { base: place.clone(), index: Operand::Copy(at), checked: false });
+        let keeps = self.temp(Ty::Bool);
+        self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(borrowed)] });
+        let keep_bb = self.new_block();
+        let drop_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(keeps), then_bb: keep_bb, else_bb: drop_bb });
+        self.switch_to(keep_bb);
+        // A kept element is moved down only when the walk has released something:
+        // `kept` and `at` are equal exactly while nothing has been.
+        let apart = self.temp(Ty::Bool);
+        self.assign(apart, Rvalue::Binary(BinOp::Ne, Operand::Copy(kept), Operand::Copy(at)));
+        let move_bb = self.new_block();
+        let counted = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(apart), then_bb: move_bb, else_bb: counted });
+        self.switch_to(move_bb);
+        self.emit(Statement::ElementMove {
+            base: place.clone(),
+            from: Operand::Copy(at),
+            to: Operand::Copy(kept),
+            elem,
+        });
+        self.terminate(Terminator::Goto(counted));
+        self.switch_to(counted);
+        let next = self.temp(usize_ty);
+        self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(kept), Operand::Int(1, usize_ty)));
+        self.assign(kept, Rvalue::Use(Operand::Copy(next)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(drop_bb);
+        self.emit(Statement::ElementDrop { base: place.clone(), index: Operand::Copy(at), elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        let stepped = self.temp(usize_ty);
+        self.assign(stepped, Rvalue::Binary(BinOp::Add, Operand::Copy(at), Operand::Int(1, usize_ty)));
+        self.assign(at, Rvalue::Use(Operand::Copy(stepped)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        self.emit(Statement::SetVecLen { base: place, value: Operand::Copy(kept) });
+        Ok(Operand::Unit)
+    }
+
     /// Point a vector's cursor at the first element its release still owns: 0 for
     /// the whole live length, and the count a by-value `for` had taken when the
     /// release is only its untouched tail.
@@ -2540,6 +2680,33 @@ impl Builder<'_> {
                 self.emit(Statement::Swap { base: place, i, j });
                 Ok(Operand::Unit)
             }
+            TExprKind::VecInsert { base, index, value, elem } => {
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let value = self.lower_expr(value)?;
+                self.emit(Statement::Insert { base: place, index, value, elem: *elem });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecRemove { base, index, elem } => {
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Remove { base: place, index, elem: *elem });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecTruncate { base, len, elem } => {
+                let place = self.place(base);
+                let len = self.lower_expr(len)?;
+                let from = self.release_from(&place, None);
+                self.emit(Statement::Truncate { base: place, len, elem: *elem, from });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecDedup { base, elem } => {
+                let place = self.place(base);
+                self.emit(Statement::Dedup { base: place, elem: *elem });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecRetain { base, predicate, elem } => self.lower_vec_retain(base, predicate, *elem),
             TExprKind::OptionTag { value, negated } => {
                 // `w.upgrade().is_some()` reads the tag of a value this statement
                 // built. Everything but the tag is still here, and when the
@@ -2563,6 +2730,14 @@ impl Builder<'_> {
                     self.defer_temp_drop(held);
                 }
                 Ok(Operand::Copy(temp))
+            }
+            // `o.as_ref()`: the tag and the payload's address, read where the
+            // option already lives. The checker has promised a place, so no copy
+            // of the option is made and nothing it owns changes hands.
+            TExprKind::OptionAsRef { place } => {
+                let out = self.temp(expr.ty);
+                self.assign(out, Rvalue::OptionAsRef(self.place(place)));
+                Ok(Operand::Copy(out))
             }
             TExprKind::ForVec { var, vec, body } => self.lower_for_vec(*var, vec, body),
             // `s.as_bytes()`: the same `{ptr, len}` the `&str` already is, read at
@@ -3242,6 +3417,19 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::StrReplace { base, from, to });
                 Ok(Operand::Copy(dest))
             }
+            TExprKind::StrAsciiCase { value, upper } => {
+                let base = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrAsciiCase { base, upper: *upper });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrRepeat { value, count } => {
+                let base = self.lower_expr(value)?;
+                let count = self.lower_expr(count)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrRepeat { base, count });
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::StrTrim(inner) => {
                 let value = self.lower_expr(inner)?;
                 let dest = self.temp(expr.ty);
@@ -3357,9 +3545,19 @@ impl Builder<'_> {
                 Ok(Operand::Unit)
             }
             TExprKind::CowView { value } => {
-                let value = self.lower_expr(value)?;
+                // `as_ref` and `{}`'s `Display` borrow the `Cow`: the borrowed
+                // or owned half is read where it lives, not taken over. A bare
+                // binding read through the whole-value (move) path cleared its
+                // drop flag, so the guarded `Drop` at the end of its scope never
+                // ran and a `Cow::Owned`'s buffer leaked. A place is read as
+                // itself; anything else — a temporary `Cow` — is built and kept
+                // alive until the statement ends so its view is valid.
+                let operand = match &value.kind {
+                    TExprKind::Local(local) => Operand::Copy(Local(*local)),
+                    _ => self.lower_expr(value)?,
+                };
                 let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::CowView(value));
+                self.assign(dest, Rvalue::CowView(operand));
                 Ok(Operand::Copy(dest))
             }
             TExprKind::OptionIntoIter { option } => {
@@ -6081,7 +6279,12 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Capacity(place) | Rvalue::Pop(place) | Rvalue::PopFront(place) => {
                             read.push(place.local)
                         }
+                        Rvalue::Remove { base, index, .. } => {
+                            read.push(base.local);
+                            read.extend(operand_local(index));
+                        }
                         Rvalue::OptionTag { value, .. } => read.extend(operand_local(value)),
+                        Rvalue::OptionAsRef(place) => read.push(place.local),
                         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => {
                             read.extend(operand_local(value))
                         }
@@ -6089,6 +6292,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(base));
                             read.extend(operand_local(from));
                             read.extend(operand_local(to));
+                        }
+                        Rvalue::StrAsciiCase { base, .. } => read.extend(operand_local(base)),
+                        Rvalue::StrRepeat { base, count } => {
+                            read.extend(operand_local(base));
+                            read.extend(operand_local(count));
                         }
                         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
@@ -6166,6 +6374,30 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(base.local);
                     read.extend(operand_local(i));
                     read.extend(operand_local(j));
+                }
+                Statement::Insert { base, index, value, .. } => {
+                    read.push(base.local);
+                    read.extend(operand_local(index));
+                    read.extend(operand_local(value));
+                }
+                Statement::Truncate { base, len, from, .. } => {
+                    read.push(base.local);
+                    read.push(*from);
+                    read.extend(operand_local(len));
+                }
+                Statement::Dedup { base, .. } => read.push(base.local),
+                Statement::ElementMove { base, from, to, .. } => {
+                    read.push(base.local);
+                    read.extend(operand_local(from));
+                    read.extend(operand_local(to));
+                }
+                Statement::ElementDrop { base, index, .. } => {
+                    read.push(base.local);
+                    read.extend(operand_local(index));
+                }
+                Statement::SetVecLen { base, value } => {
+                    read.push(base.local);
+                    read.extend(operand_local(value));
                 }
             }
             for local in read {

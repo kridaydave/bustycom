@@ -552,6 +552,18 @@ pub struct TraitDef {
     /// methods it lists are names only, because the impl a call would run lives in
     /// the crate that wrote it, and its symbol is not in this image.
     pub foreign: Option<String>,
+    /// Whether this row's `methods` are the declaration's whole list.
+    ///
+    /// A crate-declared trait gets a row before its methods are read — a field
+    /// written between the two passes may name the trait, and a signature may name
+    /// its associated types — and `register_trait` fills the methods in last. When
+    /// it stops early on a member it cannot read, that placeholder row is what the
+    /// trait keeps for the rest of the compile: no methods, every associated type.
+    /// An `impl` of it is then compared against a list that was never read, so the
+    /// member check would report every method the impl declares as `E0407`. A
+    /// declaration this build could not read whole cannot judge its impls'
+    /// members, and it has already reported the member that stopped it.
+    pub methods_read: bool,
 }
 
 /// The four lists an `impl` header carries, together.
@@ -796,12 +808,13 @@ pub struct Builtins {
     pub std_result: Option<DefId>,
     pub option: Option<DefId>,
     pub poison_error: Option<DefId>,
-    /// `core::str::{CharIndices, Chars}`: the text iterators a `&str`'s own
-    /// `char_indices()`/`chars()` answers, constructed by the checker through
-    /// their `from_text` constructors (an inherent `impl str` is not a shape
-    /// registration accepts).
+    /// `core::str::{CharIndices, Chars, Bytes}`: the text iterators a `&str`'s own
+    /// `char_indices()`/`chars()`/`bytes()` answers, constructed by the checker
+    /// through their `from_text` constructors (an inherent `impl str` is not a
+    /// shape registration accepts).
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
+    pub bytes: Option<DefId>,
     /// `core::fmt::{lower_char, upper_char}`: the floor's one-scalar case
     /// mappings, called by the checker for `char::to_lowercase` /
     /// `char::to_uppercase`, whose rustc iterators also carry the
@@ -2251,8 +2264,16 @@ impl Resolution {
         }
         parts.reverse();
         let mut out = parts.join("::");
-        if let Some(rest) = out.strip_prefix("__busty_alloc_crate") {
-            out = format!("alloc{rest}");
+        // Each shipped sysroot crate is a root module under an internal name, and
+        // each is spelled here the way a program spells it. `proc_macro` is bound by
+        // `extern crate proc_macro;` and never reached by a bare path (rustc keeps it
+        // out of the extern prelude), but a member this build does not implement is
+        // still reported against the crate the program wrote.
+        for (internal, spelled) in [("__busty_alloc_crate", "alloc"), ("__busty_proc_macro_crate", "proc_macro")] {
+            if let Some(rest) = out.strip_prefix(internal) {
+                out = format!("{spelled}{rest}");
+                break;
+            }
         }
         out
     }
@@ -5508,6 +5529,16 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // kind, so one shape answers both spellings. `memchr` asks for this at a
         // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
         Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<&String>`, `Option<&Vec<T>>`: a reference to a builtin
+        // container is `Ty::RefTo` — one word over a named pointee — and its
+        // payload is that pointee read as an element. It is the shape
+        // `Option::as_ref` answers and the one serde_derive writes as a return
+        // type; an `Option<&Option<T>>` has no element row and is refused with
+        // the rest.
+        Ty::RefTo { pointee, mutable } => match *store.pointees.get(pointee as usize)? {
+            Ty::Option { .. } => None,
+            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
+        },
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),
@@ -6020,6 +6051,7 @@ fn register_items<'a>(
                         auto: false,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
+                        methods_read: false,
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -6302,6 +6334,104 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
     }
 }
 
+/// The floor items rustc declares at one path and this build declares at the
+/// other. `Duration` is `core::time`'s in rustc and `std::time`'s here, and a
+/// crate writes either spelling of one item; both have to answer, and with the
+/// same def — a second declaration would be a second type under a second path.
+///
+/// Each row is (the path this build declares the names at, another path rustc
+/// answers them at, the names both paths answer). The names are listed rather
+/// than copied from the module whole: a name that lands in `std::str` tomorrow
+/// is not thereby a name rustc answers at `core::str`.
+const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
+    ("std::cell", "core::cell", &["BorrowError", "BorrowMutError", "Cell", "Ref", "RefCell", "RefMut"]),
+    ("std::time", "core::time", &["Duration"]),
+    ("std::panic", "core::panic", &["Location"]),
+    ("std::str", "core::str", &["Split", "from_utf8"]),
+    // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,
+    // and the re-export is one of the imports this pass runs before — so the row
+    // names the module that holds the item rather than the one that will.
+    ("std::io", "core::str", &["Utf8Error"]),
+    ("core::str", "alloc::str", &["CharIndices", "Chars", "FromStr"]),
+    ("std::str", "alloc::str", &["Split", "from_utf8", "from_utf8_unchecked"]),
+    ("std::io", "alloc::str", &["Utf8Error"]),
+    ("std::ffi", "alloc::ffi", &["NulError"]),
+    // `Display`, `Formatter` and `Result` are the three `alloc::fmt` names the
+    // floor's own text re-exports from `core::fmt`; these five are the rest of what
+    // rustc's `alloc::fmt` carries.
+    ("core::fmt", "alloc::fmt", &["Alignment", "Arguments", "Debug", "Error", "Write"]),
+];
+
+/// Bind [`FLOOR_MIRRORS`]' names at the second path, so one item answers to both
+/// spellings rustc gives it.
+///
+/// A binding, not a declaration: the name resolves to the def the first path
+/// holds, which is what makes `core::time::Duration` and `std::time::Duration`
+/// one type. The module is created when the floor table stands none up
+/// (`alloc::str`), so the path answers even before its item does; and a row is
+/// skipped when the module holding the item is one this crate's splice left out —
+/// there is no `Cell` for `core::cell` to name in a surface without `std::cell`.
+fn mirror_floor_items(store: &mut Store, res: &mut Resolution) {
+    let segments =
+        |path: &str| -> Vec<String> { path.split("::").map(str::to_owned).collect::<Vec<String>>() };
+    for (declared, spelled, names) in FLOOR_MIRRORS {
+        let Ok(source) = res.module_path(store, CRATE_ROOT, &segments(declared), false, Span::DUMMY) else {
+            continue;
+        };
+        if res.is_unspliced(source) {
+            continue;
+        }
+        let Some(target) = floor_module_or_create(store, res, &segments(spelled)) else { continue };
+        if res.is_unspliced(target) {
+            continue;
+        }
+        for name in *names {
+            for ns in [Namespace::Type, Namespace::Value] {
+                let Some((def, vis)) = res.binding(store, source, name, ns).map(|entry| (entry.def, entry.vis.clone())) else {
+                    continue;
+                };
+                if res.binding(store, target, name, ns).is_some() {
+                    break;
+                }
+                let bound = Name { name: store.intern_str(name), def, vis, imported: true, owner: None };
+                if ns == Namespace::Type {
+                    res.modules.modules[target as usize].types.push(bound);
+                } else {
+                    res.modules.modules[target as usize].values.push(bound);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// The module a floor path names, created below its shipped root when the floor
+/// table has no node for it (`alloc::str`). `None` when the root itself is not
+/// bound — an `alloc::` path in a crate with no `extern crate alloc;` is not a
+/// module this crate has, and standing one up would answer a path the crate
+/// cannot write.
+fn floor_module_or_create(store: &mut Store, res: &mut Resolution, segments: &[String]) -> Option<ModuleId> {
+    let (root_name, rest) = segments.split_first()?;
+    let mut module = res.floor_roots.iter().find(|(name, _)| name == root_name).map(|(_, id)| *id)?;
+    for name in rest {
+        module = match res.child(store, module, name) {
+            Some(child) => child.module,
+            None => {
+                let child = push_floor_module(res, module, name);
+                res.modules.modules[module as usize].children.push(Child {
+                    name: store.intern_str(name),
+                    module: child,
+                    vis: Vis::Public,
+                    imported: false,
+                });
+                mark_floor(res, child);
+                child
+            }
+        };
+    }
+    Some(module)
+}
+
 /// Bind the name an `extern crate` item introduces.
 ///
 /// A `--extern` dependency is already a module at the crate root and a spliced
@@ -6309,6 +6439,12 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
 /// sysroot crate this build ships as [`__busty_alloc_crate`]: the item binds its
 /// name to that module, and the module joins the floor roots so `alloc::…` starts
 /// a path from any module, exactly as rustc's extern prelude does.
+///
+/// `proc_macro` is the same shape with one difference that is rustc's rule and not
+/// a choice here: it is **not** in the extern prelude of a crate that is not itself
+/// a proc-macro build, so `proc_macro::TokenStream` written without the item is
+/// `E0433` under rustc and is refused here for the same reason. Only the item binds
+/// the name, and the module stays out of the floor roots.
 fn bind_extern_crates(
     store: &mut Store,
     res: &mut Resolution,
@@ -6321,6 +6457,7 @@ fn bind_extern_crates(
         }
         let target = match krate.as_str() {
             "alloc" => res.child(store, CRATE_ROOT, "__busty_alloc_crate").map(|child| child.module),
+            "proc_macro" => res.child(store, CRATE_ROOT, "__busty_proc_macro_crate").map(|child| child.module),
             _ => None,
         };
         let Some(target) = target else {
@@ -6328,7 +6465,7 @@ fn bind_extern_crates(
                 Code::RESOLVE_FAILED,
                 Span::DUMMY,
                 format!(
-                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`)"
+                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`, `proc_macro`)"
                 ),
             );
             continue;
@@ -6570,6 +6707,80 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             res.sigs.push(def, FnSig { unsafety: false, params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
         }
+        // A carried type's inherent methods: the dependency's own `impl` rows,
+        // attached here to the def the dependent made for that type so that
+        // `dep::Buffer::new()` and `buffer.format_finite(f)` resolve the way this
+        // crate's own methods do. Without them the leaf method lookup finds
+        // nothing and the call is answered `E0599`, which claims a method that
+        // exists does not — a statement about this build, not about the program.
+        for method in &krate.methods {
+            let Some(adt) = adts.get(&method.ty).copied() else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives a method to `{}`, which its own struct records do not carry",
+                        krate.name, method.ty
+                    ),
+                );
+                continue;
+            };
+            let mut params = Vec::with_capacity(method.params.len());
+            let mut failed = None;
+            for param in &method.params {
+                match resolve_meta_ty(store, param, &adts) {
+                    Some(ty) => params.push(ty),
+                    None => {
+                        failed = Some(param.encode());
+                        break;
+                    }
+                }
+            }
+            let ret = resolve_meta_ty(store, &method.ret, &adts);
+            if failed.is_some() || ret.is_none() {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
+                        krate.name,
+                        method.ty,
+                        method.name,
+                        failed.unwrap_or_else(|| method.ret.encode())
+                    ),
+                );
+                continue;
+            }
+            let Some(ret) = ret else { continue };
+            let receiver = match method.receiver {
+                busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                busty_meta::MetaReceiver::None => None,
+            };
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            // A function *item*'s registered signature is never unsafe: the def
+            // row carries that bit, which is the same rule the `fn` record above
+            // is registered under.
+            let sig = FnSig { unsafety: false, params, ret };
+            let at = res.module_of(adt);
+            res.sigs.push(def, sig.clone());
+            res.extern_symbols.push((def, method.symbol.clone()));
+            res.push_method(Method {
+                self_ty: Ty::Adt(adt),
+                impl_def: def,
+                self_def: adt,
+                vis: Vis::Public,
+                at,
+                params: None,
+                trait_def: None,
+                name: method.name.clone(),
+                def,
+                receiver,
+                sig,
+                provided: None,
+            });
+        }
         // A public constant: the value its initialiser folded to, carried as a
         // literal initialiser of its own so every read — a use, a qualified
         // path, a length — folds and materialises it exactly as a local
@@ -6675,6 +6886,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 auto: false,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
+                methods_read: true,
             });
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
@@ -6872,11 +7084,6 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
             false => pending.push((module, vis, leaf)),
         }
     }
-    // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
-    // `use core::str::FromStr;`) is not declared in the crate, so the import has to
-    // find a row before it can bind a name. Materialise those rows first, and bind
-    // each name in the module the path walks through.
-    materialise_imported_traits(store, res, &pending);
     // A `use` may name a name another `use` binds — `pub use crate::shapes::Point;`
     // in one module and `use crate::shapes::Point;` in another, in either order — so
     // the pass runs to a fixpoint: a full round that binds nothing leaves only
@@ -6885,7 +7092,15 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     // it brings in may be the first segment of another `use`'s path.
     let mut ledger = GlobLedger::default();
     loop {
-        let mut progress = 0usize;
+        // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
+        // `use core::str::FromStr;`) is not declared in the crate, so the import has to
+        // find a row before it can bind a name. Materialise those rows first, and bind
+        // each name in the module the path walks through — every round, because the
+        // module a `std::…` spelling walks through is itself another import's answer:
+        // `std::ops` is the floor's `pub use crate::core::ops;`, so `use std::ops::Deref;`
+        // written alone had no module to bind into on the first round and was refused
+        // as an item `core::ops` does not build.
+        let mut progress = materialise_imported_traits(store, res, &pending);
         let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
         for (module, vis, leaf) in std::mem::take(&mut pending) {
             match resolve_leaf(res, store, module, &vis, &leaf) {
@@ -7307,7 +7522,8 @@ fn importable_trait_module(name: &str, qualifier: &str) -> bool {
 /// `FromStr`, …) has no def until something mentions it. An `impl` materialises
 /// one at registration; a `use` runs earlier, so it does here: a row, then a name
 /// in the source module, so `resolve_leaf` finds a binding like any other import.
-fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) {
+fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) -> usize {
+    let mut bound = 0usize;
     for (from, _, leaf) in pending {
         let Some((last, path)) = leaf.segments.split_last() else { continue };
         if path.is_empty() {
@@ -7327,7 +7543,13 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
             def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
-            && res.lookup_trait(store, last).is_none()
+            // A trait of this name the crate or the floor *declares* is found in
+            // its own module and must not be bound here. A row this build
+            // synthesises is not a declaration: it is the row the import is for,
+            // and asking `lookup_trait` instead answered on the round a `std::…`
+            // spelling first walked — the row exists from the round before, the
+            // name does not, and the import never bound.
+            && !res.traits.iter().any(|declared| !declared.builtin && declared.name == *last)
         {
             ensure_builtin_trait(store, res, last)
         } else {
@@ -7337,8 +7559,10 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         if res.binding(store, module, last, Namespace::Type).is_none() {
             let name = store.intern_str(last);
             res.modules.modules[module as usize].types.push(Name { name, def, vis: Vis::Public, imported: true, owner: None });
+            bound += 1;
         }
     }
+    bound
 }
 
 /// The row a builtin trait gets when a crate mentions it: its name, and the
@@ -7370,6 +7594,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -8877,6 +9102,12 @@ pub fn register(
     //     the floor, so a dependency named `std` cannot shadow the shipped one.
     register_externs(store, &mut res, externs, diags);
     bind_extern_crates(store, &mut res, &extern_crates, diags);
+    // 1c. The floor items rustc declares at two paths, bound at the second: they
+    //     are `pub use`s rustc writes and this build's surface does not, so
+    //     `use core::time::Duration;` answered and `use std::time::Duration;` —
+    //     the spelling a crate actually writes — was refused as an item the floor
+    //     had not built. Before the imports, because a `use` is what reads it.
+    mirror_floor_items(store, &mut res);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
@@ -9991,6 +10222,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
+    let bytes = lookup(res, &["core", "str", "Bytes"]);
     let char_lower = lookup_value(res, &["core", "fmt", "lower_char"]);
     let char_upper = lookup_value(res, &["core", "fmt", "upper_char"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
@@ -10016,6 +10248,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
+    res.builtins.bytes = bytes;
     res.builtins.char_lower = char_lower;
     res.builtins.char_upper = char_upper;
     res.builtins.char_is_lower = char_is_lower;
@@ -10080,10 +10313,18 @@ fn reference_pointee(ty: Ty) -> bool {
 /// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
 /// such a self type cannot be keyed against a concrete receiver (see the refusal in
 /// [`register_impl`]).
-fn open_container_element(ty: Ty) -> bool {
+fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
         Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        // A box whose pointee is still the impl's own parameter — `impl<T> Serialize
+        // for Box<T>`, serde's own header. A method is reached through the head of
+        // its self type, and an open `Box<T>` is not a row a call settles either:
+        // left unrefused, the call carried no emission this backend has and the
+        // program left with an internal error instead of a named surface.
+        Ty::Box(pointee) => store.pointee_of(pointee).is_some_and(|row| {
+            matches!(row, Ty::Param(_)) || matches!(row, Ty::App(_)) || matches!(row, Ty::GenVar(_))
+        }),
         _ => false,
     }
 }
@@ -12703,11 +12944,12 @@ fn ty_of(
                 return Some(store.intern_box_slice(elem));
             }
             let pointee = match pointee {
-                // Monomorphisation substitutes a parameter in a signature; a
-                // pointee row is a type the substitution rewrites, and this build
-                // has not learned that rewrite yet, so a box of a generic is
-                // refused by name rather than mis-lowered.
-                Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
+                // A box of an *open application* — `Box<T::Buffer>`, a projection
+                // this build cannot name a layout through — is refused by name.
+                // A box of the bare parameter is not: `Box<T>` is one address
+                // whatever `T` turns out to be, so the pointee row carries the
+                // parameter and `subst_shape` rewrites it at each instantiation.
+                Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
                     refusal(diags, span, "a `Box` whose pointee is a generic argument (`Box<T>`)");
                     return None;
                 }
@@ -14257,6 +14499,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -14348,6 +14591,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     res.push_params(def, Vec::new());
     Some(def)
@@ -14469,6 +14713,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: false,
         }),
     }
 
@@ -14626,7 +14871,10 @@ fn register_trait(
     // The row was written before the methods were resolved, assoc types and
     // supertraits and all (a signature may name one); here it takes the bodies.
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => declared.methods = methods,
+        Some(declared) => {
+            declared.methods = methods;
+            declared.methods_read = true;
+        }
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
@@ -14639,6 +14887,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: true,
         }),
     }
 }
@@ -14892,8 +15141,18 @@ fn register_impl(
     // told the method does not exist (`E0599`). Refused at the header, naming the
     // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
     // this build cannot answer.
-    if trait_def.is_some() && open_container_element(self_ty) {
-        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
+    if trait_def.is_some() && open_container_element(store, self_ty) {
+        // A box is named by what it points at, which needs the pointee row this
+        // module's `ty_name` cannot see: `Box<{type parameter}>` is the header serde
+        // writes, and a reader is owed the parameter rather than `{struct}`.
+        let named = match self_ty {
+            Ty::Box(pointee) => match store.pointee_of(pointee) {
+                Some(row) => format!("Box<{}>", res.ty_name(row)),
+                None => "Box<{struct}>".to_owned(),
+            },
+            other => res.ty_name(other),
+        };
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {named}"));
         return;
     }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
@@ -15042,8 +15301,16 @@ fn register_impl(
     // method of that name here is a clash between two items rather than a name the
     // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
     // this check leaves it alone rather than claiming the member does not exist.
+    //
+    // A declaration this build stopped reading part way carries no methods at all
+    // ([`TraitDef::methods_read`]), and every method the impl wrote would look like
+    // a name the trait never had: `serde_core`'s `Serializer` loses its member list
+    // to one associated-type bound it cannot read, and 31 impls then report 31
+    // `E0407`s between them for methods the declaration does name. The declaration
+    // has already reported what stopped it, so nothing is judged here against a
+    // list that was never read.
     if let Some(trait_def) = trait_def {
-        if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|declared| declared.methods_read) {
             let mut seen: Vec<&str> = Vec::new();
             for method in &tree.methods {
                 if seen.contains(&method.name.as_str()) {

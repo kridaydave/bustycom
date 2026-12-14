@@ -1868,6 +1868,65 @@ class DiagnosticArtifactTest(unittest.TestCase):
                         "hole in the gate rather than a courtesy after it")
 
 
+class LlvmCacheTest(unittest.TestCase):
+    """The LLVM 23 install is a cache hit on a pull request because master warms it.
+
+    `actions/cache` scopes an entry to the branch that created it, so the cache a pull request
+    saves is invisible to the next pull request — which is why every lane paid the install
+    again: 48 s of `apt-get update` and `.deb` download per lane on run `49208071696`, against
+    a key that had not changed. A cache written on the default branch is readable everywhere,
+    so the install moved into a composite action and a `llvm-cache` job runs it on master.
+
+    Read out of the files rather than trusted: one place installs LLVM, the warmer is the only
+    job that runs it on a push, and the key is a function of the pin alone — a cache keyed on
+    the workflow file would miss on every edit and look green while doing it.
+    """
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read(".github/workflows/busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def test_the_install_lives_in_one_action(self):
+        action = self.read(".github/actions/llvm-23/action.yml")
+        workflow = self.read(".github/workflows/busty.yml")
+        self.assertIn("apt.llvm.org.gpg", action,
+                      "the composite does not install LLVM, so something else still does")
+        self.assertNotIn("apt.llvm.org.gpg", workflow,
+                         "the install is inlined in the workflow as well as in the action: two "
+                         "copies drift, and the cached one stops being the one that runs")
+        lanes = [name for name, job in self.jobs().items()
+                 if "uses: ./.github/actions/llvm-23" in job]
+        self.assertIn("in-process", lanes, "the LLVM lane does not use the shared action")
+        self.assertIn("llvm-cache", lanes, "no job warms the cache on the default branch")
+
+    def test_the_key_is_the_pin_and_nothing_else(self):
+        action = self.read(".github/actions/llvm-23/action.yml")
+        self.assertIn("key=llvm-23-apt-", action, "the cache key is not derived from the pin")
+        line = [l for l in action.split("\n") if "key=llvm-23-apt-" in l][0]
+        self.assertIn("sha256sum", line,
+                      "the key is not a hash of the pin, so a package change would not move it")
+        self.assertIn('"$pin"', line, "the key is not derived from the pin string itself")
+        self.assertIn("llvm-23-dev", action, "the pin does not name the packages it caches")
+
+    def test_the_warmer_runs_where_its_cache_is_readable(self):
+        warmer = self.jobs()["llvm-cache"]
+        condition = re.search(r"(?m)^    if: (.+)$", warmer).group(1)
+        self.assertIn("'push'", condition,
+                      "the warmer does not run on a push to master, so a moved pin never warms")
+        self.assertIn("'schedule'", condition,
+                      "the warmer never refreshes an entry the store evicted")
+        self.assertNotIn("'pull_request'", condition,
+                      "the warmer runs on pull requests: its cache is unreadable from any other "
+                      "branch, so that is 48 s of apt for nothing")
+
+
 class MergeQueueTest(unittest.TestCase):
     """The `merge_group` half of the merge bar, walked from the YAML.
 
@@ -2171,7 +2230,7 @@ class MergeQueueTest(unittest.TestCase):
         ran = sorted(name for name, job in jobs.items()
                      if self.runs(self.condition(job, name), "push",
                                   needs={"settle": {"verify": "yes"}}))
-        self.assertEqual(ran, ["build", "selftest", "settle", "verdict"],
+        self.assertEqual(ran, ["build", "llvm-cache", "selftest", "settle", "verdict"],
                          "a landing runs %s: a push is the gate (`settle`), the two lanes it lets "
                          "through (`build` and the corpus gate `selftest`), and `verdict`, which is "
                          "what turns a silent skip into a red run; everything else waits for the "
@@ -2183,7 +2242,9 @@ class MergeQueueTest(unittest.TestCase):
                             if self.runs(self.condition(job, name), "push",
                                          needs={"settle": {"verify": "no"},
                                                 "build": {"result": "skipped"}}))
-        self.assertEqual(superseded, ["settle", "verdict"],
+        # `llvm-cache` is here on a superseded landing too, by design: the warmer is cheap on a
+        # hit and it is the only thing that keeps every pull request's install a cache hit.
+        self.assertEqual(superseded, ["llvm-cache", "settle", "verdict"],
                          "a superseded landing starts %s: `settle` runs, `verdict` records that "
                          "nothing was measured, and nothing else may start on a tip that moved"
                          % ", ".join(superseded))

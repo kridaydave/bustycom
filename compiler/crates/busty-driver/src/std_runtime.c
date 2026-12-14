@@ -1264,11 +1264,117 @@ const char *busty_str_replace(
     return out;
 }
 
-/* `[T] == [T]`: the lengths first, then every element compared by its kind —
- * `0` the element's own bytes (a number, a `bool`, a `char`), `1` text (the
- * pair of words a `&str` is and the head of a `String`), `2` an `f64` and `3`
- * an `f32`. Floats compare with C's `==`, which is IEEE's: a `NaN` is unequal
- * to itself and the two zeroes are equal, exactly as rustc's `PartialEq` is. */
+/* `str::to_ascii_lowercase` / `str::to_ascii_uppercase`: the same bytes with the
+ * letters of the ASCII alphabet folded one way or the other. Nothing at or above
+ * 0x80 is decoded, so a non-ASCII scalar passes through unchanged, which is what
+ * rustc's answer is: its ASCII case mapping touches `A`-`Z` and `a`-`z` only. The
+ * result is a fresh buffer of the text's own length (`String`'s capacity is its
+ * length, as `String::from` leaves it), or NULL for empty text. */
+const char *busty_str_ascii_case(
+    const char *text,
+    size_t text_len,
+    int upper,
+    size_t *out_len,
+    size_t *out_cap
+) {
+    if (text_len == 0) {
+        *out_len = 0;
+        *out_cap = 0;
+        return NULL;
+    }
+    char *out = (char *)busty_std_alloc(text_len);
+    for (size_t i = 0; i < text_len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (upper) {
+            if (c >= 'a' && c <= 'z') {
+                c -= 32;
+            }
+        } else if (c >= 'A' && c <= 'Z') {
+            c += 32;
+        }
+        out[i] = (char)c;
+    }
+    *out_len = text_len;
+    *out_cap = text_len;
+    return out;
+}
+
+/* `str::repeat`: `count` copies of the text in one fresh buffer. The emitter has
+ * already refused a byte count past `isize::MAX` with rustc's `capacity overflow`
+ * panic, so `text_len * count` is representable here; an empty text or a zero
+ * count is the empty `String`, which is NULL and no words — rustc's
+ * `"".repeat(usize::MAX)` is empty for the same reason. */
+const char *busty_str_repeat(
+    const char *text,
+    size_t text_len,
+    size_t count,
+    size_t *out_len,
+    size_t *out_cap
+) {
+    size_t total = text_len * count;
+    if (total == 0) {
+        *out_len = 0;
+        *out_cap = 0;
+        return NULL;
+    }
+    char *out = (char *)busty_std_alloc(total);
+    for (size_t i = 0; i < count; i++) {
+        memcpy(out + i * text_len, text, text_len);
+    }
+    *out_len = total;
+    *out_cap = total;
+    return out;
+}
+
+/* One element's equality, by kind — `0` the element's own bytes (a number, a
+ * `bool`, a `char`), `1` text (the pair of words a `&str` is and the head of a
+ * `String`), `2` an `f64` and `3` an `f32`. Floats compare with C's `==`, which
+ * is IEEE's: a `NaN` is unequal to itself and the two zeroes are equal, exactly
+ * as rustc's `PartialEq` is.
+ *
+ * This is the one rule for "are these two elements the same value": `[T] == [T]`
+ * walks its two buffers with it, and `Vec::dedup` asks it about two neighbours.
+ * A second copy of this comparison in the generated code is how the two would
+ * come to disagree. */
+int busty_elem_eq(const char *ea, const char *eb, size_t stride, size_t kind) {
+    if (kind == 1) {
+        const char *da;
+        const char *db;
+        size_t la;
+        size_t lb;
+        memcpy(&da, ea, sizeof da);
+        memcpy(&db, eb, sizeof db);
+        memcpy(&la, ea + sizeof da, sizeof la);
+        memcpy(&lb, eb + sizeof db, sizeof lb);
+        if (la != lb) {
+            return 0;
+        }
+        if (la != 0 && memcmp(da, db, la) != 0) {
+            return 0;
+        }
+    } else if (kind == 2) {
+        double va;
+        double vb;
+        memcpy(&va, ea, sizeof va);
+        memcpy(&vb, eb, sizeof vb);
+        if (!(va == vb)) {
+            return 0;
+        }
+    } else if (kind == 3) {
+        float va;
+        float vb;
+        memcpy(&va, ea, sizeof va);
+        memcpy(&vb, eb, sizeof vb);
+        if (!(va == vb)) {
+            return 0;
+        }
+    } else if (memcmp(ea, eb, stride) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/* `[T] == [T]`: the lengths first, then every element compared by `busty_elem_eq`. */
 int busty_vec_eq(
     const char *a,
     size_t a_len,
@@ -1281,40 +1387,7 @@ int busty_vec_eq(
         return 0;
     }
     for (size_t i = 0; i < a_len; i++) {
-        const char *ea = a + i * stride;
-        const char *eb = b + i * stride;
-        if (kind == 1) {
-            const char *da;
-            const char *db;
-            size_t la;
-            size_t lb;
-            memcpy(&da, ea, sizeof da);
-            memcpy(&db, eb, sizeof db);
-            memcpy(&la, ea + sizeof da, sizeof la);
-            memcpy(&lb, eb + sizeof db, sizeof lb);
-            if (la != lb) {
-                return 0;
-            }
-            if (la != 0 && memcmp(da, db, la) != 0) {
-                return 0;
-            }
-        } else if (kind == 2) {
-            double va;
-            double vb;
-            memcpy(&va, ea, sizeof va);
-            memcpy(&vb, eb, sizeof vb);
-            if (!(va == vb)) {
-                return 0;
-            }
-        } else if (kind == 3) {
-            float va;
-            float vb;
-            memcpy(&va, ea, sizeof va);
-            memcpy(&vb, eb, sizeof vb);
-            if (!(va == vb)) {
-                return 0;
-            }
-        } else if (memcmp(ea, eb, stride) != 0) {
+        if (!busty_elem_eq(a + i * stride, b + i * stride, stride, kind)) {
             return 0;
         }
     }

@@ -63,6 +63,16 @@ pub mod std {
     // `OsString` this build ships there, so `CStr` joins that module rather than a
     // second `std::ffi` being declared.)
     pub use crate::core::arch;
+    // `std::convert` is rustc's re-export of `core::convert`, and a crate spells
+    // `Infallible` through either. The module is declared rather than the item
+    // re-exported bare, because a floor module with no items refuses a name the
+    // crate spelled correctly (`std::convert::Infallible` was `BUSTY002` while
+    // `core::convert::Infallible` worked, the same split `core::sync::atomic`
+    // had). `AsRef`/`AsMut` still reach this module through resolve's builtin
+    // trait table, which is consulted before an item lookup.
+    pub mod convert {
+        pub use crate::core::convert::Infallible;
+    }
 
     /// `std::panic::Location`: where a caller stood. rustc fills the fields from
     /// the call site; this build carries the same three parts and never fills them,
@@ -1592,7 +1602,10 @@ pub mod std {
     /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
     /// are one type rather than two that happen to share a shape.
     pub mod num {
-        pub use crate::core::num::{FpCategory, NonZeroU64, NonZeroUsize, Saturating, Wrapping};
+        pub use crate::core::num::{
+            FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
+            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, Wrapping,
+        };
     }
 
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
@@ -3082,7 +3095,7 @@ pub mod std {
     ("", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
-        pub use crate::core::str::{CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
+        pub use crate::core::str::{Bytes, CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
 
         pub use crate::std::io::Utf8Error;
         use crate::std::result::Result;
@@ -3782,6 +3795,450 @@ pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     }
     words.contains("Rc") || words.contains("Weak")
 }
+
+/// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
+/// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
+/// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
+/// is `E0433` there and must be here — and a crate cannot write that item without
+/// naming the crate. The word in a file is therefore the whole test, as it is for
+/// `Rc` in [`names_rc`].
+pub fn names_proc_macro<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("proc_macro")
+}
+
+/// The `proc_macro` crate's surface, as rustc declares it to a crate that is not
+/// itself a proc-macro build.
+///
+/// `busty-macro-host` is the *server* side of rustc's proc-macro bridge and stays
+/// rustc-built: it links rustc's own `proc_macro` through
+/// `#[feature(proc_macro_internals)]`, and the dylibs it expands are built by rustc
+/// too (`docs/proc-macro-hosting.md`). This is the other side of that seam — the
+/// crate a dependency such as `proc-macro2` writes `extern crate proc_macro;` for,
+/// so it can compile at all. Nothing here speaks the bridge, and nothing here can:
+/// a `TokenStream` value never crosses into a running expansion, because this build
+/// exchanges expansions with its host as **source text** (`ProcMacros::expand` takes
+/// and returns a `&str`/`String`), and because `bustc` has no proc-macro dylib to
+/// hand the host (`--crate-type proc-macro` emits a `.so` with no
+/// `__rustc_proc_macro_decls_*` symbol, so the host refuses it by name).
+///
+/// What that leaves is a surface whose behaviour outside a procedural macro is
+/// **rustc's own**: nearly every member panics. Measured against `rustc 1.99.0` from
+/// a plain binary, `TokenStream::new()`, `is_empty()`, `Display`, `Debug` and a walk
+/// of the empty stream all answer, and everything else — `Ident::new`,
+/// `Literal::from_str`, `Punct::new`, `Group::new`, `Span::call_site`, a parse —
+/// aborts with `procedural macro API is used outside of a procedural macro` (exit
+/// 101). The one runtime *fact* is `is_available()`, which is `false`, and it is the
+/// gate `proc-macro2` itself reads before it touches any of the rest
+/// (`detection::inside_proc_macro`), so its wrapper is compiled here and never
+/// executed — the fallback that runs instead is `proc-macro2`'s own.
+///
+/// So this surface is honest in the one way that matters: it answers with rustc's
+/// answers, including the panics. It is not a working client and does not pretend to
+/// be one, and the names it does not declare are refused as surface this build owes
+/// rather than answered with a fabricated value. What is absent, and why:
+///
+/// - `Extend` and `FromIterator`, which `proc-macro2`'s wrapper uses on
+///   `proc_macro::TokenStream`: this build's `core::iter` declares neither trait, so
+///   there is no `impl` to write. That is the wall behind this one, and it is not
+///   `proc_macro`'s.
+/// - `Group::span_open`/`span_close` are declared but `Span` has no source map
+///   behind it in this build, and the location methods (`start`, `end`, `file`,
+///   `local_file`, `byte_range`, `source_text`) are absent for the same reason.
+/// - `Diagnostic`, `SourceFile`, `ExpnGlobals` and `bridge` itself are unstable
+///   internals of rustc's crate; a crate that is not a proc-macro build cannot name
+///   them without an unstable feature, and this build implements none.
+///
+/// Spliced only when the crate names `proc_macro` — see [`names_proc_macro`] — and
+/// bound by `extern crate proc_macro;`, exactly as `__busty_alloc_crate` is bound by
+/// `extern crate alloc;`: a crate that never writes the item cannot reach it, which
+/// is rustc's rule for a sysroot crate outside the extern prelude.
+pub const PROC_MACRO_CRATE: &str = r#"
+    pub mod __busty_proc_macro_crate {
+        use core::fmt;
+
+        /// Every member below that rustc answers from the bridge aborts here the
+        /// same way, with rustc's own message: a program can only reach one from a
+        /// crate that is not a procedural macro, and that is the case rustc panics
+        /// in too. Nothing is fabricated, because a fabricated `TokenStream` would
+        /// be a wrong value in a program that compiled, and a panic is what rustc
+        /// does with the same program.
+        fn outside_a_procedural_macro<T>() -> T {
+            panic!("procedural macro API is used outside of a procedural macro")
+        }
+
+        /// `proc_macro::is_available`: whether the procedural macro API can be used
+        /// *here*. A `bustc` compilation unit is never a running expansion, so this
+        /// is `false`, and it is the value `proc-macro2` gates its whole wrapper on.
+        pub fn is_available() -> bool {
+            false
+        }
+
+        /// `proc_macro::Delimiter`.
+        #[derive(Clone, Copy)]
+        pub enum Delimiter {
+            Parenthesis,
+            Brace,
+            Bracket,
+            None,
+        }
+
+        /// `proc_macro::Spacing`: whether a punctuation character is glued to the
+        /// character after it, which is the whole of what a joint punct means.
+        #[derive(Clone, Copy)]
+        pub enum Spacing {
+            Alone,
+            Joint,
+        }
+
+        /// `proc_macro::TokenStream`: an empty stream, and the only stream a program
+        /// can hold — every producer of a non-empty one crosses the bridge.
+        pub struct TokenStream {
+            _private: u8,
+        }
+
+        impl TokenStream {
+            pub fn new() -> TokenStream {
+                TokenStream { _private: 0 }
+            }
+
+            pub fn is_empty(&self) -> bool {
+                true
+            }
+
+            /// rustc's `TokenStream::from_str_checked`: parse, reporting a lex error
+            /// rather than panicking on bad input. Outside a procedural macro rustc
+            /// does not get that far, and neither does this.
+            pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {
+                let _ = src;
+                outside_a_procedural_macro()
+            }
+
+            pub fn from_str_unchecked(src: &str) -> TokenStream {
+                let _ = src;
+                outside_a_procedural_macro()
+            }
+        }
+
+        impl Clone for TokenStream {
+            fn clone(&self) -> TokenStream {
+                TokenStream { _private: self._private }
+            }
+        }
+
+        impl Default for TokenStream {
+            fn default() -> TokenStream {
+                TokenStream::new()
+            }
+        }
+
+        /// An empty stream prints as nothing, which is rustc's answer for it.
+        impl fmt::Display for TokenStream {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("")
+            }
+        }
+
+        /// rustc's `Debug` for a stream is its name and its trees in brackets, and an
+        /// empty stream has none: `TokenStream []`.
+        impl fmt::Debug for TokenStream {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("TokenStream []")
+            }
+        }
+
+        #[derive(Clone)]
+        pub enum TokenTree {
+            Group(Group),
+            Ident(Ident),
+            Punct(Punct),
+            Literal(Literal),
+        }
+
+        impl TokenTree {
+            pub fn span(&self) -> Span {
+                match self {
+                    TokenTree::Group(_) => outside_a_procedural_macro(),
+                    TokenTree::Ident(_) => outside_a_procedural_macro(),
+                    TokenTree::Punct(_) => outside_a_procedural_macro(),
+                    TokenTree::Literal(_) => outside_a_procedural_macro(),
+                }
+            }
+        }
+
+        pub struct Group {
+            _private: u8,
+        }
+
+        impl Group {
+            pub fn new(delimiter: Delimiter, stream: TokenStream) -> Group {
+                let _ = delimiter;
+                let _ = stream;
+                outside_a_procedural_macro()
+            }
+
+            pub fn delimiter(&self) -> Delimiter {
+                outside_a_procedural_macro()
+            }
+
+            pub fn stream(&self) -> TokenStream {
+                outside_a_procedural_macro()
+            }
+
+            pub fn span(&self) -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn span_open(&self) -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn span_close(&self) -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn set_span(&mut self, span: Span) {
+                let _ = span;
+                outside_a_procedural_macro::<u8>();
+            }
+        }
+
+        pub struct Ident {
+            _private: u8,
+        }
+
+        impl Ident {
+            pub fn new(string: &str, span: Span) -> Ident {
+                let _ = string;
+                let _ = span;
+                outside_a_procedural_macro()
+            }
+
+            pub fn new_raw(string: &str, span: Span) -> Ident {
+                let _ = string;
+                let _ = span;
+                outside_a_procedural_macro()
+            }
+
+            pub fn span(&self) -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn set_span(&mut self, span: Span) {
+                let _ = span;
+                outside_a_procedural_macro::<u8>();
+            }
+        }
+
+        pub struct Punct {
+            _private: u8,
+        }
+
+        impl Punct {
+            pub fn new(ch: char, spacing: Spacing) -> Punct {
+                let _ = ch;
+                let _ = spacing;
+                outside_a_procedural_macro()
+            }
+
+            pub fn as_char(&self) -> char {
+                outside_a_procedural_macro()
+            }
+
+            pub fn spacing(&self) -> Spacing {
+                outside_a_procedural_macro()
+            }
+
+            pub fn span(&self) -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn set_span(&mut self, span: Span) {
+                let _ = span;
+                outside_a_procedural_macro::<u8>();
+            }
+        }
+
+        pub struct Literal {
+            _private: u8,
+        }
+
+        impl Literal {
+            pub fn from_str_checked(repr: &str) -> core::result::Result<Literal, LexError> {
+                let _ = repr;
+                outside_a_procedural_macro()
+            }
+
+            pub unsafe fn from_str_unchecked(repr: &str) -> Literal {
+                let _ = repr;
+                outside_a_procedural_macro()
+            }
+
+            pub fn string(string: &str) -> Literal {
+                let _ = string;
+                outside_a_procedural_macro()
+            }
+
+            pub fn character(ch: char) -> Literal {
+                let _ = ch;
+                outside_a_procedural_macro()
+            }
+
+            pub fn byte_character(byte: u8) -> Literal {
+                let _ = byte;
+                outside_a_procedural_macro()
+            }
+
+            pub fn byte_string(bytes: &[u8]) -> Literal {
+                let _ = bytes;
+                outside_a_procedural_macro()
+            }
+
+            pub fn c_string(string: &core::ffi::CStr) -> Literal {
+                let _ = string;
+                outside_a_procedural_macro()
+            }
+
+            pub fn f32_unsuffixed(f: f32) -> Literal {
+                let _ = f;
+                outside_a_procedural_macro()
+            }
+
+            pub fn f64_unsuffixed(f: f64) -> Literal {
+                let _ = f;
+                outside_a_procedural_macro()
+            }
+
+            pub fn u8_suffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u16_suffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u32_suffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u64_suffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u128_suffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn usize_suffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i8_suffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i16_suffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i32_suffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i64_suffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i128_suffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn isize_suffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn f32_suffixed(f: f32) -> Literal { let _ = f; outside_a_procedural_macro() }
+            pub fn f64_suffixed(f: f64) -> Literal { let _ = f; outside_a_procedural_macro() }
+
+            pub fn u8_unsuffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u16_unsuffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u32_unsuffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u64_unsuffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn u128_unsuffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn usize_unsuffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i8_unsuffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i16_unsuffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i32_unsuffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i64_unsuffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn i128_unsuffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
+            pub fn isize_unsuffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
+
+            pub fn span(&self) -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn set_span(&mut self, span: Span) {
+                let _ = span;
+                outside_a_procedural_macro::<u8>();
+            }
+        }
+
+        /// `proc_macro::Span`: an opaque token, and `Copy` so the spans of a stream
+        /// can travel with the tokens they belong to.
+        #[derive(Clone, Copy)]
+        pub struct Span {
+            _private: u8,
+        }
+
+        impl Span {
+            pub fn call_site() -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn mixed_site() -> Span {
+                outside_a_procedural_macro()
+            }
+
+            pub fn resolved_at(&self, other: Span) -> Span {
+                let _ = other;
+                outside_a_procedural_macro()
+            }
+
+            pub fn located_at(&self, other: Span) -> Span {
+                let _ = other;
+                outside_a_procedural_macro()
+            }
+
+            pub fn join(&self, other: Span) -> core::option::Option<Span> {
+                let _ = other;
+                outside_a_procedural_macro()
+            }
+        }
+
+        pub struct LexError {
+            _private: u8,
+        }
+
+        impl fmt::Display for LexError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("bad token")
+            }
+        }
+
+        impl fmt::Debug for LexError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("LexError")
+            }
+        }
+
+        /// `proc_macro::token_stream`: the iterator a stream walks by. Empty, like
+        /// the only stream a program can hold.
+        pub mod token_stream {
+            pub struct IntoIter {
+                _private: u8,
+            }
+
+            impl core::iter::Iterator for IntoIter {
+                type Item = super::TokenTree;
+
+                fn next(&mut self) -> core::option::Option<super::TokenTree> {
+                    core::option::Option::None
+                }
+            }
+
+            impl IntoIter {
+                pub fn size_hint(&self) -> (usize, core::option::Option<usize>) {
+                    (0, Some(0))
+                }
+
+                /// The only iterator this build makes: the walk of an empty stream.
+                /// `pub(crate)` so the `IntoIterator` below can build it without the
+                /// representation becoming part of the surface — rustc's own
+                /// `IntoIter` cannot be constructed by a program either.
+                pub(crate) fn empty() -> IntoIter {
+                    IntoIter { _private: 0 }
+                }
+            }
+        }
+
+        impl core::iter::IntoIterator for TokenStream {
+            type Item = TokenTree;
+            type IntoIter = token_stream::IntoIter;
+
+            fn into_iter(self) -> token_stream::IntoIter {
+                token_stream::IntoIter::empty()
+            }
+        }
+    }
+
+"#;
 
 /// Every identifier in one file's text, borrowed from it.
 pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a str>) {

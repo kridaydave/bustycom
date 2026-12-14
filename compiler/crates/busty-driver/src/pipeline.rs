@@ -1038,6 +1038,32 @@ pub mod core {
             }
         }
 
+        /// `core::str::Bytes`: the UTF-8 bytes of a text, one per step — rustc's
+        /// return type for `str::bytes`, which `proc-macro2`'s parser names
+        /// (`src/parse.rs: use core::str::{Bytes, CharIndices, Chars};`) and builds
+        /// as a value rather than a `for` head. One byte per step is the whole
+        /// contract: a byte reader never decodes, so a text's bytes are its bytes.
+        #[derive(Clone, Debug)]
+        pub struct Bytes<'a> {
+            text: &'a str,
+            index: usize,
+        }
+
+        impl<'a> Bytes<'a> {
+            pub fn as_str(&self) -> &'a str {
+                &self.text[self.index..]
+            }
+
+            pub fn next(&mut self) -> Option<u8> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let byte = self.text.as_bytes()[self.index];
+                self.index += 1;
+                Some(byte)
+            }
+        }
+
         /// A one-step lookahead over char indices: `peek` caches the next
         /// item by value (a borrowed peek cannot be spelled here), `next`
         /// hands the cache back first.
@@ -1104,14 +1130,26 @@ pub mod core {
                 Chars { text, index: 0 }
             }
         }
+
+        /// The constructor a `&str`'s own `bytes()` reads, spelled by the checker
+        /// the way `chars()` reads `Chars::from_text` (an inherent `impl str` is not
+        /// a shape registration accepts).
+        impl<'a> Bytes<'a> {
+            pub fn from_text(text: &'a str) -> Bytes<'a> {
+                Bytes { text, index: 0 }
+            }
+        }
     }
 
     /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
-    /// `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
+    /// `NonZeroU8`, `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
     /// build of them is an ordinary value with a field, `get` reads it back, and
     /// `new` answers `None` for zero. rustc's versions carry a niche optimisation
     /// this build's layouts do not; `compiler/corpus/README.md` names that.
+    /// `NonZeroU8` is the one `proc-macro2`'s literal escaper reaches
+    /// (`src/rustc_literal_escaper.rs`: the byte half of an escape comes back as
+    /// `NonZeroU8::new(byte)` and is read with `get()`).
     pub mod num {
         pub struct Wrapping<T> {
             pub value: T,
@@ -1139,6 +1177,37 @@ pub mod core {
         /// `E0277 no implementation for Saturating<u8>: Add` rather than a
         /// wrapping add that quietly answers the wrong number.
         pub struct Saturating<T>(pub T);
+
+        #[derive(Copy, Clone)]
+        pub struct NonZeroU8 {
+            value: u8,
+        }
+
+        impl NonZeroU8 {
+            pub fn new_unchecked(value: u8) -> NonZeroU8 {
+                NonZeroU8 { value }
+            }
+
+            pub fn new(value: u8) -> Option<NonZeroU8> {
+                if value == 0 {
+                    None
+                } else {
+                    Some(NonZeroU8 { value })
+                }
+            }
+
+            pub fn get(&self) -> u8 {
+                self.value
+            }
+
+            pub fn leading_zeros(&self) -> u32 {
+                self.value.leading_zeros()
+            }
+
+            pub fn trailing_zeros(&self) -> u32 {
+                self.value.trailing_zeros()
+            }
+        }
 
         #[derive(Copy, Clone)]
         pub struct NonZeroU64 {
@@ -1202,6 +1271,67 @@ pub mod core {
             pub fn trailing_zeros(&self) -> u32 {
                 self.value.trailing_zeros()
             }
+        }
+
+        /// The rest of the family, which is one shape written nine times: a
+        /// private field of the integer, `new_unchecked`, `new` answering `None`
+        /// for zero, and `get`. `serde_core` names all twelve
+        /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
+        /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), so
+        /// a member declared with a method another lacks is a wall for a crate
+        /// that reads that member's value rather than a cheap one.
+        ///
+        /// One transcription writes the nine because the members are one shape:
+        /// hand-copying the block is how `NonZeroU16` and `NonZeroI16` drift a
+        /// width or a zero check apart. The body builds `Self { value }` rather
+        /// than `$name { value }`, so no struct literal in the transcription has a
+        /// metavariable for its head — a brace after one is read by position
+        /// (`compiler/corpus/README.md`, the macro section) rather than by grammar.
+        macro_rules! nonzero_integers {
+            ($($name:ident($int:ty)),* $(,)?) => {
+                $(
+                    #[derive(Copy, Clone)]
+                    pub struct $name {
+                        value: $int,
+                    }
+
+                    impl $name {
+                        /// The value is promised non-zero by the caller; there is
+                        /// no check in rustc's version either.
+                        pub fn new_unchecked(value: $int) -> $name {
+                            $name::build(value)
+                        }
+
+                        pub fn new(value: $int) -> Option<$name> {
+                            if value == 0 {
+                                None
+                            } else {
+                                Some($name::build(value))
+                            }
+                        }
+
+                        pub fn get(&self) -> $int {
+                            self.value
+                        }
+
+                        fn build(value: $int) -> $name {
+                            Self { value }
+                        }
+                    }
+                )*
+            };
+        }
+
+        nonzero_integers! {
+            NonZeroU16(u16),
+            NonZeroU32(u32),
+            NonZeroU128(u128),
+            NonZeroI8(i8),
+            NonZeroI16(i16),
+            NonZeroI32(i32),
+            NonZeroI64(i64),
+            NonZeroI128(i128),
+            NonZeroIsize(isize),
         }
     }
 
@@ -1877,6 +2007,17 @@ pub mod core {
         pub trait RefUnwindSafe {}
     }
 
+    // `core::convert::Infallible`: the error type of an operation that cannot
+    // fail. A crate names it as a trait's argument to pick a success-only impl
+    // (`impl<T> Context<T, Infallible> for Option<T>`, anyhow's `context` on an
+    // `Option`) and as the `E` of a `Result<T, E>` that is never `Err`. rustc
+    // declares it as an empty enum — a value of it cannot exist — so nothing
+    // constructs one and the layout is the zero-sized uninhabited one every
+    // empty enum already has.
+    pub mod convert {
+        pub enum Infallible {}
+    }
+
     // The names a crate reaches through `core` that this build declares elsewhere.
     //
     // rustc's `core` is where `Result` is *declared* and `std` is the re-export;
@@ -2015,13 +2156,18 @@ const ALLOC_CRATE_FFI: &str = r#"
 /// whether or not a program wrote it — so the re-export and the module it
 /// reaches have to be decided together, by the same word scan that decides the
 /// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
-pub(crate) fn core_prelude(with_alloc_rc: bool, alloc: crate::prelude::AllocModules) -> String {
+pub(crate) fn core_prelude(
+    with_alloc_rc: bool,
+    alloc: crate::prelude::AllocModules,
+    with_proc_macro: bool,
+) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
             + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
             + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
             + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
             + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
+            + if with_proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
             + CORE_PRELUDE_TAIL.len(),
     );
     text.push_str(CORE_PRELUDE);
@@ -2038,6 +2184,11 @@ pub(crate) fn core_prelude(with_alloc_rc: bool, alloc: crate::prelude::AllocModu
         text.push_str(ALLOC_CRATE_FFI);
     }
     text.push_str(CORE_PRELUDE_TAIL);
+    // After the tail, because the tail's last line closes `__busty_alloc_crate`:
+    // this module is a root of the crate, not a member of the `alloc` surface.
+    if with_proc_macro {
+        text.push_str(crate::prelude::PROC_MACRO_CRATE);
+    }
     text
 }
 
@@ -3414,15 +3565,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let (alloc_rc, alloc_modules) = match crate_texts(s) {
+        let (alloc_rc, alloc_modules, proc_macro) = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 let rc = crate::prelude::names_rc(texts.clone());
-                (rc, crate::prelude::alloc_modules(texts))
+                let proc_macro = crate::prelude::names_proc_macro(texts.clone());
+                (rc, crate::prelude::alloc_modules(texts), proc_macro)
             }
-            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }),
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true),
         };
-        let floor = core_prelude(alloc_rc, alloc_modules);
+        let floor = core_prelude(alloc_rc, alloc_modules, proc_macro);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -4867,6 +5019,69 @@ fn metadata_image(
             index.fns.push(busty_meta::MetaFn {
                 path,
                 symbol: busty_codegen::item_symbol(&prefix, def),
+                params,
+                ret,
+            });
+        }
+    }
+    // A carried type's inherent methods, because a type is reached through its
+    // own name rather than through a module: `Buffer::new` is no entry in any
+    // module's value namespace, so the loop above cannot see it however public
+    // it is. Each row names the type it hangs from and the symbol this crate
+    // emitted for it, and its signature is written receiver-first, the way a
+    // call lowers the receiver into argument zero.
+    //
+    // Two shapes are left out and said out loud: a method that declares type
+    // parameters of its own (or sits in an `impl` that does — the image carries
+    // no generics), and one whose signature names a type the image cannot
+    // spell. Both are what a free function with the same shape is refused by.
+    for (def, type_path) in &kept {
+        let self_ty = Ty::Adt(*def);
+        for method in res.methods.with_head(self_ty) {
+            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
+                continue;
+            }
+            let item_path = format!("{type_path}::{}", method.name);
+            if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: it or its `impl` declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                    ),
+                ));
+                index.opaque.push(busty_meta::MetaOpaque {
+                    path: item_path,
+                    shape: busty_meta::MetaShape::Generic,
+                });
+                continue;
+            }
+            let spell = |ty: Ty| ty_to_meta(ty, &published_name);
+            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
+            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
+                index.opaque.push(busty_meta::MetaOpaque {
+                    path: item_path.clone(),
+                    shape: busty_meta::MetaShape::Unspellable,
+                });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: a parameter's or the return type is not a type this image can spell, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
+            index.methods.push(busty_meta::MetaMethod {
+                ty: type_path.clone(),
+                name: method.name.clone(),
+                symbol: busty_codegen::item_symbol(&prefix, method.def),
+                receiver: match method.receiver {
+                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                    None => busty_meta::MetaReceiver::None,
+                },
                 params,
                 ret,
             });
@@ -7710,8 +7925,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true, crate::prelude::AllocModules::default());
-        let without = core_prelude(false, crate::prelude::AllocModules::default());
+        let with = core_prelude(true, crate::prelude::AllocModules::default(), false);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -7722,7 +7937,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default())).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false)).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -7731,7 +7946,33 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default())).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false)).contains(&"rc"));
+    }
+
+    /// The `proc_macro` crate is spliced only for a crate that names it, and the
+    /// decision is one word scan: `extern crate proc_macro;` is the only item that
+    /// binds the crate, so a crate that names the word is the crate that needs the
+    /// surface, and every other crate pays nothing for it.
+    #[test]
+    fn the_proc_macro_crate_is_spliced_only_when_a_crate_names_it() {
+        let with = core_prelude(false, crate::prelude::AllocModules::default(), true);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
+        assert!(with.contains("pub mod __busty_proc_macro_crate"), "the demanded floor lacks the `proc_macro` crate");
+        assert!(with.contains("pub fn is_available() -> bool"), "the `proc_macro` crate lacks `is_available`");
+        assert!(!without.contains("__busty_proc_macro_crate"), "the elided floor still declares `proc_macro`");
+
+        // The module is a root of the crate and not a member of `alloc`: the tail's
+        // last line closes `__busty_alloc_crate`, and a `proc_macro` spliced before
+        // it would only be reachable as `alloc::__busty_proc_macro_crate`.
+        let tail = with.find("pub mod __busty_proc_macro_crate").expect("the module is spliced");
+        let alloc_close = with.rfind("pub mod __busty_alloc_crate").expect("the alloc crate is spliced");
+        assert!(tail > alloc_close, "the `proc_macro` crate is spliced inside the `alloc` crate");
+
+        // proc-macro2's own item, and the word `proc_macro2` is a different word: a
+        // scan that matched a prefix would splice this crate into every dependency
+        // that only mentions `proc-macro2`.
+        assert!(crate::prelude::names_proc_macro(std::iter::once("extern crate proc_macro;\n")));
+        assert!(!crate::prelude::names_proc_macro(std::iter::once("use proc_macro2::TokenStream;\n")));
     }
 
     /// Three more re-exports that name a demand-only `std` fragment, under the same
@@ -7748,12 +7989,12 @@ mod tests {
             "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
-        let floor = core_prelude(false, none);
+        let floor = core_prelude(false, none, false);
         for line in elided {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true });
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false);
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -7767,7 +8008,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, wanted)).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false)).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";

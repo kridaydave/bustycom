@@ -23,11 +23,20 @@ import re
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# The install lives in one place with two callers: `in-process` calls the composite
+# action and `llvm-cache` calls it on master so the package cache a pull request reads
+# was saved by the default branch. A workflow that still carries the steps inline is
+# the shape before that extraction, and the assertions read whichever holds them.
+ACTION = os.path.join(ROOT, ".github", "actions", "llvm-23", "action.yml")
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
 
 
+def source():
+    return ACTION if os.path.exists(ACTION) else WORKFLOW
+
+
 def workflow():
-    with open(WORKFLOW, encoding="utf-8") as f:
+    with open(source(), encoding="utf-8") as f:
         return f.read()
 
 
@@ -48,8 +57,7 @@ def cache_steps():
 
 class LlvmInstallTest(unittest.TestCase):
     def test_the_install_is_skipped_when_the_runner_already_has_llvm_23(self):
-        with open(WORKFLOW, encoding="utf-8") as f:
-            text = f.read()
+        text = workflow()
         self.assertIn("id: llvm", text)
         self.assertIn('23.*) echo "present=yes"', text)
         self.assertIn("if: steps.llvm.outputs.present != 'yes'", text,
@@ -103,6 +111,23 @@ class LlvmInstallTest(unittest.TestCase):
                       "reads the same either way")
         self.assertRegex(steps, r"if: steps\.llvm\.outputs\.present != 'yes'",
                          "the cache is restored even on a runner that already carries LLVM 23")
+
+    def test_what_the_install_leaves_root_owned_is_readable_by_the_save(self):
+        step = install_step()
+        # `apt-get` runs under `sudo` and leaves `lock` and `partial` owned by root in
+        # both cached directories. `actions/cache` saves them from a post step running
+        # as the runner user, where `tar` answers `Cannot open: Permission denied` for
+        # each and exits 2 — the save is a warning nobody reads, the entry does not
+        # exist, and every lane after it misses. Measured on the warmer's first run.
+        self.assertIn('sudo chown -R "$(id -u):$(id -g)" "$lists" "$archives"', step,
+                      "the install leaves `lock` and `partial` owned by root, and the cache save runs as the "
+                      "runner: it fails on both with `Cannot open: Permission denied` and stores nothing")
+        self.assertIn('sudo rm -f "$lists/lock" "$archives/lock"', step,
+                      "a lock file that apt wrote is not part of the cache, and a stale one outlives the run "
+                      "that made it")
+        self.assertGreater(step.index("sudo chown -R"), step.index("scoped install -y"),
+                           "the directories are handed back before the install has written into them, so the "
+                           "files apt writes after it are root's again")
 
     def test_a_cache_hit_does_not_ask_the_mirror(self):
         step = install_step()
