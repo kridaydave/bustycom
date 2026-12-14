@@ -26,3 +26,4 @@ compiler/corpus/refusals/vec_of_vec.rs	compiler/corpus/src/bin/p_vec_of_vec.rs
 compiler/corpus/refusals/vec_unimplemented_method.rs	compiler/corpus/src/bin/p_vec_len_temporary.rs
 compiler/corpus/refusals/iterator_fold_not_a_place.rs	compiler/corpus/src/bin/p_iter_fold_temporary.rs
 compiler/corpus/refusals/tuple_ordering.rs	compiler/corpus/src/bin/p_tuple_order.rs
+compiler/corpus/refusals/option_type_parameter.rs	compiler/corpus/src/bin/p_option_of_parameter.rs
