@@ -7396,13 +7396,28 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         parent: 0,
     });
     let methods = builtin_trait_methods(store, res, name);
+    // `TryFrom` and `TryInto` promise an `Error`: rustc declares it on both, an
+    // `impl` of either owes the binding, and a crate that writes
+    // `impl TryFrom<char> for MixedUnit { type Error = (); … }` — proc-macro2
+    // does — was `E0437 type `Error` is not a member of trait `TryFrom``. Every
+    // other builtin trait here declares none, which is what its impls already
+    // assume.
+    let assoc_types = match name {
+        "TryFrom" | "TryInto" => vec![AssocTyDecl {
+            name: "Error".to_owned(),
+            bounds: Vec::new(),
+            static_bound: false,
+            span: Span::DUMMY,
+        }],
+        _ => Vec::new(),
+    };
     res.traits.push(TraitDef {
         def,
         name: name.to_owned(),
         methods,
         consts: Vec::new(),
         supertraits: Vec::new(),
-        assoc_types: Vec::new(),
+        assoc_types,
         prelude: false,
         builtin: true,
         auto: false,
@@ -15721,7 +15736,15 @@ fn register_impl(
                         // substitution below takes the store mutably.
                         let projected: Vec<bool> =
                             expected_params.iter().map(|param| mentions_projection(store, *param)).collect();
-                        let projected_ret = mentions_projection(store, expected_ret);
+                        // `TryFrom` and `TryInto` are synthesised before
+                        // `core::result::Result` exists — their row is written the
+                        // first time a bound or an impl names them — so the return
+                        // this build carries for them is a placeholder and says
+                        // nothing about the impl's `Result<…>`. The impl's own
+                        // signature is what a call runs, so it is left uncompared
+                        // rather than reported as the block's mistake.
+                        let projected_ret = mentions_projection(store, expected_ret)
+                            || (trait_decl.builtin && matches!(trait_decl.name.as_str(), "TryFrom" | "TryInto"));
                         let resolved: Vec<Ty> = expected_params
                             .iter()
                             .map(|param| res.subst_shape(store, *param, &subst))
