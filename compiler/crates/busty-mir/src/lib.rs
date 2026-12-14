@@ -5178,6 +5178,14 @@ impl Builder<'_> {
                 args.push(offset);
                 args.push(whence);
             }
+            // The path is written where it is read: one `getcwd` fills the
+            // `PathBuf` this arm hands the backend, and the call's word is only
+            // whether it succeeded.
+            Intrinsic::CurrentDir => {
+                let path = self.temp(payload);
+                args.push(self.borrow_local(path, prelude.path_buf, true));
+                filled = Some(path);
+            }
             _ => {}
         }
         // The bytes a UTF-8 check reads are the argument's own place, kept before
@@ -5225,6 +5233,17 @@ impl Builder<'_> {
                 self.assign(value, Rvalue::MakeStr(checked_bytes.ok_or(())?));
                 Operand::Copy(value)
             }
+            // The count `sysconf` answered is the `NonZeroUsize` the source
+            // declares: a plain struct over its integer, built here the way the
+            // backend's own aggregate would be, and only on the arm where the
+            // count is positive.
+            Intrinsic::AvailableParallelism => {
+                let count = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(count, Rvalue::Cast { value: Operand::Copy(raw), to: Ty::Int(IntTy::Usize) });
+                let value = self.temp(payload);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(count)] });
+                Operand::Copy(value)
+            }
             // The digits are read at a `u64`'s width and narrowed here: the
             // payload is the `u32`, `u8` or `i16` the source's expectation named.
             Intrinsic::StrParseInt => {
@@ -5233,6 +5252,7 @@ impl Builder<'_> {
                 Operand::Copy(value)
             }
             Intrinsic::CommandOutput | Intrinsic::CommandStatus => Operand::Copy(filled.ok_or(())?),
+            Intrinsic::CurrentDir => Operand::Copy(filled.ok_or(())?),
             _ => Operand::Copy(raw),
         };
         let fields = match matches!(intrinsic, Intrinsic::FsCreateDirAll | Intrinsic::FsRemoveFile | Intrinsic::FsWrite) {
