@@ -32,6 +32,215 @@ pub const FILE_NAME: &str = "<std>";
 
 /// The prelude's source. Every item is `pub`: a program reaches them through
 /// `use std::…`, exactly as it reaches the real library's.
+
+/// The words that keep [`IO_BUFFERED`]: the two reader/writer types by name, the
+/// trait, and the two buffer calls only it provides.
+const IO_BUFFERED_KEY: &[&str] = &["BufRead", "BufReader", "BufWriter", "fill_buf", "read_until"];
+
+/// The buffered half of `std::io`: the one facility in that module a crate reaches
+/// only by naming it. `hello` reaches `io` through `println!` and has no use for a
+/// buffer, so this text is spliced only when the crate writes one of
+/// [`IO_BUFFERED_KEY`]; the module itself, the traits and the three standard
+/// streams are spliced for every crate that keeps `io` at all.
+const IO_BUFFERED: &str = r#"
+        /// `BufRead`: the reader's own buffer, handed out as a slice and given
+        /// back a run at a time. `fill_buf` and `consume` are the required pair;
+        /// `read_until` is rustc's provided walk over them.
+        pub trait BufRead: Read {
+            /// The bytes buffered and not yet consumed, or an empty slice at the
+            /// end of the stream.
+            fn fill_buf(&mut self) -> Result<&[u8]>;
+
+            /// Marks `amt` of the bytes [`fill_buf`] handed out as used.
+            fn consume(&mut self, amt: usize);
+
+            /// Bytes up to and including `byte`, appended to `buf`; `0` at the end
+            /// of the stream.
+            fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> Result<usize> {
+                let mut read = 0;
+                loop {
+                    let available = match self.fill_buf() {
+                        Ok(available) => available,
+                        Err(error) => return Err(error),
+                    };
+                    if available.len() == 0 {
+                        return Ok(read);
+                    }
+                    let mut used = 0;
+                    while used < available.len() {
+                        let found = available[used];
+                        buf.push(found);
+                        used += 1;
+                        read += 1;
+                        if found == byte {
+                            self.consume(used);
+                            return Ok(read);
+                        }
+                    }
+                    self.consume(used);
+                }
+            }
+        }
+
+        /// `BufReader<R>`: one buffer in front of a reader. Its `Read` impl serves
+        /// the buffer before the source, and its `BufRead` impl is that buffer.
+        pub struct BufReader<R> {
+            inner: R,
+            buf: Vec<u8>,
+            /// The offset of the next byte [`BufRead::fill_buf`] hands out.
+            pos: usize,
+            /// How many bytes of `buf` hold data: bytes at or after it are unwritten.
+            filled: usize,
+        }
+
+        impl<R: Read> BufReader<R> {
+            pub fn new(inner: R) -> BufReader<R> {
+                BufReader::with_capacity(8192, inner)
+            }
+
+            pub fn with_capacity(capacity: usize, inner: R) -> BufReader<R> {
+                BufReader { inner: inner, buf: vec![0; capacity], pos: 0, filled: 0 }
+            }
+
+            /// The reader this one wraps. A buffered run not yet consumed is
+            /// dropped, as rustc's is.
+            pub fn into_inner(self) -> R {
+                self.inner
+            }
+
+            pub fn get_ref(&self) -> &R {
+                &self.inner
+            }
+
+            pub fn get_mut(&mut self) -> &mut R {
+                &mut self.inner
+            }
+
+            /// The bytes that are buffered and not yet consumed.
+            pub fn buffer(&self) -> &[u8] {
+                &self.buf[self.pos..self.filled]
+            }
+
+            pub fn capacity(&self) -> usize {
+                self.buf.len()
+            }
+        }
+
+        impl<R: Read> Read for BufReader<R> {
+            fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+                if out.len() == 0 {
+                    return Ok(0);
+                }
+                if self.pos >= self.filled {
+                    // Nothing buffered: a read as large as the buffer is served
+                    // directly, which is the case a loop over a file takes.
+                    if out.len() >= self.buf.len() {
+                        return self.inner.read(out);
+                    }
+                    self.pos = 0;
+                    self.filled = 0;
+                    let n = self.inner.read(&mut self.buf[..])?;
+                    self.filled = n;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                }
+                let mut taken = 0;
+                while taken < out.len() && self.pos + taken < self.filled {
+                    out[taken] = self.buf[self.pos + taken];
+                    taken += 1;
+                }
+                self.pos += taken;
+                Ok(taken)
+            }
+        }
+
+        impl<R: Read> BufRead for BufReader<R> {
+            fn fill_buf(&mut self) -> Result<&[u8]> {
+                if self.pos >= self.filled {
+                    self.pos = 0;
+                    self.filled = 0;
+                    let n = self.inner.read(&mut self.buf[..])?;
+                    self.filled = n;
+                }
+                Ok(&self.buf[self.pos..self.filled])
+            }
+
+            fn consume(&mut self, amt: usize) {
+                let mut taken = amt;
+                if taken > self.filled - self.pos {
+                    taken = self.filled - self.pos;
+                }
+                self.pos += taken;
+            }
+        }
+
+        impl<R: Read + Seek> Seek for BufReader<R> {
+            /// rustc's own accounting: bytes read ahead but not consumed are
+            /// unread before the source is moved, so a `Start` offset lands where
+            /// the caller means and not a buffer length past it.
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+                let unread = (self.filled - self.pos) as i64;
+                self.pos = 0;
+                self.filled = 0;
+                match pos {
+                    SeekFrom::Start(offset) => self.inner.seek(SeekFrom::Start((offset as i64 - unread) as u64)),
+                    SeekFrom::End(offset) => self.inner.seek(SeekFrom::End(offset)),
+                    SeekFrom::Current(offset) => self.inner.seek(SeekFrom::Current(offset - unread)),
+                }
+            }
+        }
+
+        /// `BufWriter<W>`: the writer half of the pair. Bytes go to the wrapped
+        /// writer as they are written; the buffer this build declares is the
+        /// writer's own, so a program that never flushes still has written what
+        /// it said it wrote.
+        pub struct BufWriter<W> {
+            inner: W,
+            capacity: usize,
+        }
+
+        impl<W: Write> BufWriter<W> {
+            pub fn new(inner: W) -> BufWriter<W> {
+                BufWriter { inner: inner, capacity: 8192 }
+            }
+
+            pub fn with_capacity(capacity: usize, inner: W) -> BufWriter<W> {
+                BufWriter { inner: inner, capacity: capacity }
+            }
+
+            /// The writer this one wraps, after a flush.
+            pub fn into_inner(self) -> Result<W> {
+                let mut inner = self.inner;
+                inner.flush()?;
+                Ok(inner)
+            }
+
+            pub fn get_ref(&self) -> &W {
+                &self.inner
+            }
+
+            pub fn get_mut(&mut self) -> &mut W {
+                &mut self.inner
+            }
+
+            pub fn capacity(&self) -> usize {
+                self.capacity
+            }
+        }
+
+        impl<W: Write> Write for BufWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                self.inner.flush()
+            }
+        }
+
+"#;
+
 /// The standard-library surface this build declares, as fragments the splice can
 /// leave out.
 ///
@@ -2132,202 +2341,6 @@ pub mod std {
             }
         }
 
-        /// `BufRead`: the reader's own buffer, handed out as a slice and given
-        /// back a run at a time. `fill_buf` and `consume` are the required pair;
-        /// `read_until` is rustc's provided walk over them.
-        pub trait BufRead: Read {
-            /// The bytes buffered and not yet consumed, or an empty slice at the
-            /// end of the stream.
-            fn fill_buf(&mut self) -> Result<&[u8]>;
-
-            /// Marks `amt` of the bytes [`fill_buf`] handed out as used.
-            fn consume(&mut self, amt: usize);
-
-            /// Bytes up to and including `byte`, appended to `buf`; `0` at the end
-            /// of the stream.
-            fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> Result<usize> {
-                let mut read = 0;
-                loop {
-                    let available = match self.fill_buf() {
-                        Ok(available) => available,
-                        Err(error) => return Err(error),
-                    };
-                    if available.len() == 0 {
-                        return Ok(read);
-                    }
-                    let mut used = 0;
-                    while used < available.len() {
-                        let found = available[used];
-                        buf.push(found);
-                        used += 1;
-                        read += 1;
-                        if found == byte {
-                            self.consume(used);
-                            return Ok(read);
-                        }
-                    }
-                    self.consume(used);
-                }
-            }
-        }
-
-        /// `BufReader<R>`: one buffer in front of a reader. Its `Read` impl serves
-        /// the buffer before the source, and its `BufRead` impl is that buffer.
-        pub struct BufReader<R> {
-            inner: R,
-            buf: Vec<u8>,
-            /// The offset of the next byte [`BufRead::fill_buf`] hands out.
-            pos: usize,
-            /// How many bytes of `buf` hold data: bytes at or after it are unwritten.
-            filled: usize,
-        }
-
-        impl<R: Read> BufReader<R> {
-            pub fn new(inner: R) -> BufReader<R> {
-                BufReader::with_capacity(8192, inner)
-            }
-
-            pub fn with_capacity(capacity: usize, inner: R) -> BufReader<R> {
-                BufReader { inner: inner, buf: vec![0; capacity], pos: 0, filled: 0 }
-            }
-
-            /// The reader this one wraps. A buffered run not yet consumed is
-            /// dropped, as rustc's is.
-            pub fn into_inner(self) -> R {
-                self.inner
-            }
-
-            pub fn get_ref(&self) -> &R {
-                &self.inner
-            }
-
-            pub fn get_mut(&mut self) -> &mut R {
-                &mut self.inner
-            }
-
-            /// The bytes that are buffered and not yet consumed.
-            pub fn buffer(&self) -> &[u8] {
-                &self.buf[self.pos..self.filled]
-            }
-
-            pub fn capacity(&self) -> usize {
-                self.buf.len()
-            }
-        }
-
-        impl<R: Read> Read for BufReader<R> {
-            fn read(&mut self, out: &mut [u8]) -> Result<usize> {
-                if out.len() == 0 {
-                    return Ok(0);
-                }
-                if self.pos >= self.filled {
-                    // Nothing buffered: a read as large as the buffer is served
-                    // directly, which is the case a loop over a file takes.
-                    if out.len() >= self.buf.len() {
-                        return self.inner.read(out);
-                    }
-                    self.pos = 0;
-                    self.filled = 0;
-                    let n = self.inner.read(&mut self.buf[..])?;
-                    self.filled = n;
-                    if n == 0 {
-                        return Ok(0);
-                    }
-                }
-                let mut taken = 0;
-                while taken < out.len() && self.pos + taken < self.filled {
-                    out[taken] = self.buf[self.pos + taken];
-                    taken += 1;
-                }
-                self.pos += taken;
-                Ok(taken)
-            }
-        }
-
-        impl<R: Read> BufRead for BufReader<R> {
-            fn fill_buf(&mut self) -> Result<&[u8]> {
-                if self.pos >= self.filled {
-                    self.pos = 0;
-                    self.filled = 0;
-                    let n = self.inner.read(&mut self.buf[..])?;
-                    self.filled = n;
-                }
-                Ok(&self.buf[self.pos..self.filled])
-            }
-
-            fn consume(&mut self, amt: usize) {
-                let mut taken = amt;
-                if taken > self.filled - self.pos {
-                    taken = self.filled - self.pos;
-                }
-                self.pos += taken;
-            }
-        }
-
-        impl<R: Read + Seek> Seek for BufReader<R> {
-            /// rustc's own accounting: bytes read ahead but not consumed are
-            /// unread before the source is moved, so a `Start` offset lands where
-            /// the caller means and not a buffer length past it.
-            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
-                let unread = (self.filled - self.pos) as i64;
-                self.pos = 0;
-                self.filled = 0;
-                match pos {
-                    SeekFrom::Start(offset) => self.inner.seek(SeekFrom::Start((offset as i64 - unread) as u64)),
-                    SeekFrom::End(offset) => self.inner.seek(SeekFrom::End(offset)),
-                    SeekFrom::Current(offset) => self.inner.seek(SeekFrom::Current(offset - unread)),
-                }
-            }
-        }
-
-        /// `BufWriter<W>`: the writer half of the pair. Bytes go to the wrapped
-        /// writer as they are written; the buffer this build declares is the
-        /// writer's own, so a program that never flushes still has written what
-        /// it said it wrote.
-        pub struct BufWriter<W> {
-            inner: W,
-            capacity: usize,
-        }
-
-        impl<W: Write> BufWriter<W> {
-            pub fn new(inner: W) -> BufWriter<W> {
-                BufWriter { inner: inner, capacity: 8192 }
-            }
-
-            pub fn with_capacity(capacity: usize, inner: W) -> BufWriter<W> {
-                BufWriter { inner: inner, capacity: capacity }
-            }
-
-            /// The writer this one wraps, after a flush.
-            pub fn into_inner(self) -> Result<W> {
-                let mut inner = self.inner;
-                inner.flush()?;
-                Ok(inner)
-            }
-
-            pub fn get_ref(&self) -> &W {
-                &self.inner
-            }
-
-            pub fn get_mut(&mut self) -> &mut W {
-                &mut self.inner
-            }
-
-            pub fn capacity(&self) -> usize {
-                self.capacity
-            }
-        }
-
-        impl<W: Write> Write for BufWriter<W> {
-            fn write(&mut self, buf: &[u8]) -> Result<usize> {
-                self.inner.write(buf)
-            }
-
-            fn flush(&mut self) -> Result<()> {
-                self.inner.flush()
-            }
-        }
-
         /// One `read` of a descriptor, which is the whole of a standard stream's
         /// body and the one kernel call behind it.
         pub fn __busty_read_fd(fd: i64, buf: &mut [u8]) -> Result<usize> {
@@ -2339,6 +2352,7 @@ pub mod std {
             loop {}
         }
 
+        //@optional
         /// `Stdin`: the standard input stream. It carries the descriptor it reads,
         /// which is what makes it a value a `Box<dyn Read>` can hold.
         pub struct Stdin {
@@ -4189,7 +4203,32 @@ pub const DEMANDED: [&str; 13] =
 /// ends up: assembling an owned string and adding it copied the surface twice at
 /// once and took the peak *up* by 150 kB, which is the whole point of the split
 /// spent in the wrong direction.
-pub fn splice_text(into: &mut String, demanded: &[&str]) {
+/// The line a fragment writes where its optional body belongs.
+///
+/// A fragment is spliced whole by the demand rule: a crate that names one of its
+/// declared names keeps every line of it. That is the right unit for a module, and
+/// the wrong one for a module whose second half is a facility — `BufReader`,
+/// `BufWriter` — that a crate reaches only by naming it. A fragment writes this
+/// comment line where that half belongs and declares the half in
+/// [`OPTIONAL_BODIES`] with the words that keep it; the splice writes the body in
+/// place of the marker when one of those words is in the crate, and drops the line
+/// when none is. The marker is a comment, so a fragment it is absent from splices
+/// exactly as it did before this existed.
+const OPTIONAL_ANCHOR: &str = "//@optional";
+
+/// The half of a fragment that its key decides: `(fragment, key words, body)`.
+///
+/// The key is matched against the words the crate's own files write, the same set
+/// the demand rule reads, and it is deliberately eager — a local called `consume`
+/// keeps the body, which costs memory and never costs a resolution.
+///
+/// An optional body must not name another fragment's module by path: the demand
+/// rule's fixed point reads fragment text *before* the splice decides, and a module
+/// only an optional body named would not be kept. Nothing does that today; a body
+/// that must will need the fixed point to run again over the selection.
+const OPTIONAL_BODIES: &[(&str, &[&str], &str)] = &[("io", IO_BUFFERED_KEY, IO_BUFFERED)];
+
+pub fn splice_text(into: &mut String, demanded: &[&str], optional: &[&str]) {
     // The whole surface's length, summed from the fragments rather than written
     // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
     // someone adds a declaration (and one did, within the hour, on a merge), and a
@@ -4197,27 +4236,88 @@ pub fn splice_text(into: &mut String, demanded: &[&str]) {
     // whole compile — 70 kB of the peak for a refactor that was meant to change
     // nothing.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum();
-    into.reserve(total);
+    let mut total = 0usize;
     for (name, body) in FRAGMENTS {
         if wanted(name) {
-            into.push_str(body);
+            total += spliced(name, body, optional).map_or(body.len(), |(head, body, tail)| head.len() + body.len() + tail.len());
         }
     }
+    into.reserve(total);
+    for (name, body) in FRAGMENTS {
+        if !wanted(name) {
+            continue;
+        }
+        match spliced(name, body, optional) {
+            Some((head, optional, tail)) => {
+                into.push_str(head);
+                into.push_str(optional);
+                into.push_str(tail);
+            }
+            None => into.push_str(body),
+        }
+    }
+}
+
+/// A fragment's text in three parts when its optional half is spliced — the head,
+/// the body the key kept, and the tail — or `None` for the fragment as it is.
+///
+/// `None` covers both "this fragment has no optional half" and "its key does not
+/// hold here", so the caller's common path stays one `push_str`.
+fn spliced(fragment: &str, body: &'static str, optional: &[&str]) -> Option<(&'static str, &'static str, &'static str)> {
+    let Some(line) = body.find(OPTIONAL_ANCHOR) else { return None };
+    let head_end = body[..line].rfind('\n').map_or(0, |at| at + 1);
+    let tail_start = body[line..].find('\n').map_or(body.len(), |at| line + at + 1);
+    let keyed = OPTIONAL_BODIES.iter().find(|(name, _, _)| *name == fragment)?;
+    let kept = optional.contains(&fragment);
+    Some((&body[..head_end], if kept { keyed.2 } else { "" }, &body[tail_start..]))
 }
 
 /// The same text as a value, for a caller that has no map to write into.
 pub fn source(demanded: &[&str]) -> String {
     let mut text = String::new();
-    splice_text(&mut text, demanded);
+    splice_text(&mut text, demanded, &[]);
     text
+}
+
+/// [`source`] for a crate whose own words are known: the form the splice actually
+/// uses, and the one a test that asks about an optional half has to write.
+pub fn source_for(demanded: &[&str], words: &std::collections::HashSet<&str>) -> String {
+    let mut text = String::new();
+    splice_text(&mut text, demanded, &optional_kept(words));
+    text
+}
+
+/// The fragments whose optional half this crate's words keep.
+pub fn optional_kept(words: &std::collections::HashSet<&str>) -> Vec<&'static str> {
+    OPTIONAL_BODIES
+        .iter()
+        .filter(|(_, key, _)| key.iter().any(|word| words.contains(word)))
+        .map(|(name, _, _)| *name)
+        .collect()
+}
+
+/// Every fragment's optional half, for the superset a crate whose text cannot be
+/// scanned is compiled with.
+pub fn every_optional() -> Vec<&'static str> {
+    OPTIONAL_BODIES.iter().map(|(name, _, _)| *name).collect()
 }
 
 /// Every fragment's text, whatever a crate needs: the word list a program's
 /// identifiers are matched against must not depend on the demand set, because a
-/// name this build declares is a name a program is allowed to write.
+/// name this build declares is a name a program is allowed to write. An optional
+/// half is included: its names are names a program may write, and the key that
+/// keeps it is read from exactly this list.
 pub fn every_fragment() -> impl Iterator<Item = &'static str> {
-    FRAGMENTS.iter().map(|(_, body)| *body)
+    FRAGMENTS.iter().flat_map(|(name, body)| match body.find(OPTIONAL_ANCHOR) {
+        Some(line) => {
+            let kept = OPTIONAL_BODIES.iter().find(|(fragment, _, _)| fragment == name);
+            let head_end = body[..line].rfind('\n').map_or(0, |at| at + 1);
+            let tail_start = body[line..].find('\n').map_or(body.len(), |at| line + at + 1);
+            let optional = kept.map_or("", |(_, _, optional)| *optional);
+            vec![&body[..head_end], optional, &body[tail_start..]]
+        }
+        None => vec![*body],
+    })
 }
 
 /// What a fragment offers a crate: the types and free functions its own text
@@ -4966,20 +5066,23 @@ pub fn splice(
     // wrote `std::path` or `std::rc` however the same bytes from a file compiled.
     // `crate_files` is the walk's own answer to "which files are the crate", so the
     // decision cannot depend on a path existing.
-    let demanded = match crate_words(sources, crate_files) {
+    // The words travel with the decision: the demand rule keeps or drops a whole
+    // fragment, and an optional half of one is kept by those same words, decided
+    // here while the scan's borrow of the map is live.
+    let (demanded, optional) = match crate_words(sources, crate_files) {
         // A file whose text is no longer held cannot be scanned, and a fragment it
         // named would be left out of a crate that reaches it. Splicing every
         // fragment is a superset: it costs the text back and never refuses a
         // program the crate's own words would have kept. Nothing drops a crate
         // file's text before this point, so the arm is the invariant, not a path.
-        None => DEMANDED.to_vec(),
+        None => (DEMANDED.to_vec(), every_optional()),
         Some(words) => {
             // The floor is spliced whether or not a module is demanded, so the
             // modules its own text names are demanded by it:
             // `crate::std::sync::atomic::{..}` is a re-export the floor cannot do
             // without, and a closure that ignored the floor dropped `sync` and
             // failed every case's resolution.
-            demanded_by(&words, floor)
+            (demanded_by(&words, floor), optional_kept(&words))
         }
     };
     let Some(file) = sources.add(FILE_NAME, "") else {
@@ -4987,7 +5090,7 @@ pub fn splice(
         return None;
     };
     let Some(held) = sources.get_mut(file) else { return None };
-    splice_text(&mut held.src, &demanded);
+    splice_text(&mut held.src, &demanded, &optional);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
@@ -5430,6 +5533,48 @@ pub fn classify(
 mod tests {
     use super::*;
 
+    /// An optional half is the fragment's and not the crate's: `hello` reaches `io`
+    /// through `println!`, keeps the module and the streams, and must not pay for a
+    /// buffer; a crate that writes `BufReader` keeps the buffered half whole.
+    #[test]
+    fn an_optional_half_is_spliced_only_when_the_crate_names_its_key() {
+        let words_of = |text: &'static str| {
+            let mut words = std::collections::HashSet::new();
+            collect_words(text, &mut words);
+            words
+        };
+        let hello = source_for(&["io"], &words_of("fn main() { println!(\"hello\"); }"));
+        assert!(!hello.contains("pub struct BufReader"), "`hello` pays for the buffered half of `io`");
+        assert!(!hello.contains("pub trait BufRead"), "`hello` pays for `BufRead`");
+        assert!(hello.contains("pub fn stdout()"), "the streams left with the buffered half");
+        assert!(hello.contains("pub fn __busty_write_fd"), "a descriptor leaf left the floor");
+
+        let reader = source_for(&["io"], &words_of("fn f() { let r = BufReader::new(x); }"));
+        assert!(reader.contains("pub struct BufReader"), "a crate that writes `BufReader` lost it");
+        assert!(reader.contains("pub trait BufRead"), "the buffered half is all or nothing");
+        // A caller with no words cannot decide a key, so it gets the fragment without
+        // its optional half: the superset is `every_optional`, which the splice uses
+        // for a crate whose text could not be scanned.
+        assert!(!source(&["io"]).contains("pub struct BufReader"), "a caller with no words decided a key");
+    }
+
+    /// The splice is the same text whatever the optional halves decide, once they are
+    /// all kept: the marker is a place the text is cut, never a change of what a crate
+    /// that needs everything sees.
+    #[test]
+    fn every_optional_half_kept_is_the_whole_fragment() {
+        let mut words = std::collections::HashSet::new();
+        for (_, key, _) in OPTIONAL_BODIES {
+            for word in *key {
+                words.insert(*word);
+            }
+        }
+        let kept = source_for(&DEMANDED, &words);
+        let whole: String = FRAGMENTS.iter().map(|(_, body)| *body).collect();
+        assert_eq!(kept.len(), whole.len(), "the marker changed the text's length");
+        assert!(!kept.contains(OPTIONAL_ANCHOR), "the marker reached the parsed source");
+    }
+
     /// A reservation that is not the text's own length grows the buffer once more,
     /// and the over-allocation stays resident for the whole compile: 82 bytes short
     /// cost 75 kB of the peak, and a hand-written byte count went stale on a merge
@@ -5439,7 +5584,7 @@ mod tests {
     fn the_splice_reserves_exactly_the_text_it_writes() {
         for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
             let mut text = String::new();
-            splice_text(&mut text, demanded);
+            splice_text(&mut text, demanded, &[]);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
     }
