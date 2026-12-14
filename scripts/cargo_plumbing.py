@@ -37,10 +37,14 @@ Six scenarios, each a crate tree written to a scratch directory:
   stage, compiling and running each snippet with the compiler that built the crate.
   One clean run must report both of the crate's doc tests, one of them
   `compile_fail,E0308` — a stage that does not know the code word and drops the
-  fence reports one, and fails here. Four more runs each hold a property the stage
-  may not lose: a fence with an unknown attribute is refused, not skipped, and the
-  run exits non-zero; a snippet the compiler refuses is reported failed, never
-  passed; a wrong example fails; and the invocations that are not doc tests — a
+  fence reports one, and fails here. `app`'s doc test calls `dep` across a crate
+  boundary, the one shape that needs another crate's image and therefore the only
+  fixture that can see the cross-crate path E0786 kills; a stage that compiled
+  self-contained fences but not a snippet linking a dependency would fail on it.
+  Four more runs each hold a property the stage may not lose: a fence with an
+  unknown attribute is refused, not skipped, and the run exits non-zero; a snippet
+  the compiler refuses is reported failed, never passed; a wrong example fails;
+  and the invocations that are not doc tests — a
   documentation build, and a `--test` line with no source root — are refused
   loudly instead of answered with a verdict about nothing.
 
@@ -354,9 +358,16 @@ def scenario_doctests(work):
         os.path.join(work, "app", "Cargo.toml"),
         manifest("app", "\n[dependencies]\ndep = { path = \"../dep\" }\n"),
     )
+    # The one fence that crosses a crate boundary. Every fence in DOC_LIB is
+    # self-contained, so none of them needs a *dependency*'s metadata; this one
+    # does, and that is the shape rustdoc's E0786 kills — a stage that dropped the
+    # cross-crate path would still pass a fixture of self-contained fences.
     write(
-        os.path.join(work, "app", "src", "main.rs"),
-        "fn main() {\n    println!(\"{}\", dep::add(2, 3));\n}\n\n"
+        os.path.join(work, "app", "src", "lib.rs"),
+        "/// A doc test whose snippet calls a dependency across a crate boundary.\n"
+        "///\n"
+        "/// ```\n/// assert_eq!(dep::add(2, 3), 5);\n/// ```\n"
+        "pub fn use_dep() -> i64 {\n    dep::add(2, 3)\n}\n\n"
         "#[cfg(test)]\nmod tests {\n    #[test]\n    fn counted() {\n"
         "        assert_eq!(1 + 1, 2);\n    }\n}\n",
     )
@@ -392,18 +403,23 @@ def doc_counts(text):
 
 
 def doctest_ran(stdout, reference):
-    """Three stages, and the doc stage's counts are the toolchain rustdoc's own.
+    """The doc stage's counts are the toolchain rustdoc's own, and the cross-crate
+    fence ran.
 
-    `--quiet` hides cargo's stage headers, so the result lines are the count: two
-    unit stages of one test each and the doc stage, whose `(passed, failed,
-    ignored)` must equal what rustdoc reports for the same file. A stage that
-    drops a fence, or refuses one rustdoc runs, moves those numbers and fails.
+    `--quiet` hides cargo's stage headers, so the result lines are the count: three
+    stages of one test each (dep's unit test, app's unit test and app's doc test
+    that calls `dep`) and the doc stage of `dep`, whose `(passed, failed, ignored)`
+    must equal what rustdoc reports for the same file. A stage that drops a fence,
+    or refuses one rustdoc runs, moves those numbers and fails. The `app` doc row
+    is named directly: `dep`'s doc stage is self-contained, so only this row proves
+    the stage compiled a snippet against another crate's image.
     """
     stages = DOC_SUMMARY.findall(stdout)
     return (
-        len(stages) == 3
+        len(stages) == 4
+        and "app/src/lib.rs - use_dep" in stdout
         and sum(1 for stage in stages if tuple(int(part) for part in stage) == reference[:3]) == 1
-        and sum(1 for stage in stages if stage[:3] == ("1", "0", "0")) == 2
+        and sum(1 for stage in stages if stage[:3] == ("1", "0", "0")) == 3
     )
 
 
