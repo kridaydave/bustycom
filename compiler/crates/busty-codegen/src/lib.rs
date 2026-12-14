@@ -1389,8 +1389,17 @@ impl LlvmBackend {
                         | "__busty_once_lock_store"
                         | "__busty_once_lock_init"
                         | "__busty_release"
+                        // `Cow::clone` allocates an owned half's buffer and copies it,
+                        // so the two symbols its body calls are declared for it here
+                        // — the scan that decides what a module declares reads MIR,
+                        // and a kernel body's calls are in neither a rvalue nor a
+                        // statement it can see.
+                        | "__busty_cow_clone"
                 ) {
                     needs_allocator = true;
+                }
+                if name == "__busty_cow_clone" && !needed_libc.contains(&"llvm.memcpy") {
+                    needed_libc.push("llvm.memcpy");
                 }
                 if name == "__busty_panic" {
                     needs_panic_intrinsic = true;
