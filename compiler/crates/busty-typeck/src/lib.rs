@@ -174,8 +174,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 13] = [
-    "retain",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 12] = [
     "resize",
     "drain",
     "split_off",
@@ -569,6 +568,10 @@ pub enum TExprKind {
     /// each run stays, and every element a run drops is released where it was.
     /// The element's equality is the one `v == w` uses.
     VecDedup { base: TPlace, elem: ElemTy },
+    /// `v.retain(f)`: the predicate is asked about a borrowed element in order, the
+    /// ones it answers `true` for close up behind the walk, and the rest are
+    /// released where they stand.
+    VecRetain { base: TPlace, predicate: Box<TExpr>, elem: ElemTy },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -1843,6 +1846,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(len);
         }
         TExprKind::VecDedup { base, .. } => shift_place(base),
+        TExprKind::VecRetain { base, predicate, .. } => {
+            shift_place(base);
+            shift_expr(predicate);
+        }
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -13032,7 +13039,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "clear" | "is_empty" | "dedup" => 0,
-                    "reserve" | "truncate" | "remove" => 1,
+                    "reserve" | "truncate" | "remove" | "retain" => 1,
                     "swap" | "insert" => 2,
                     _ => usize::MAX,
                 };
@@ -13185,6 +13192,48 @@ self.is_place(base)
                     // element by element are the ones it has; an element with a
                     // derived `PartialEq` of its own has no rule here, and is
                     // refused by name rather than compared by its bytes.
+                    // `v.retain(f)`: rustc's bound is `FnMut(&T) -> bool`, and a
+                    // closure written in place is checked against exactly that —
+                    // the same shape `Option::filter` takes. The borrow is the one
+                    // the element's own type gives: a struct element is borrowed as
+                    // the struct, a `String` and a number through the reference the
+                    // pass-by-value rule makes of them.
+                    "retain" => {
+                        writer(self)?;
+                        let seen = match elem {
+                            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+                            other => Ty::PrimRef { elem: other, mutable: false },
+                        };
+                        let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
+                        let predicate = match &args[0].kind {
+                            ExprKind::Closure(payload) => {
+                                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                                self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                            }
+                            _ => self.check_expr(&args[0], None)?,
+                        };
+                        let Some(sig) = self.callable_sig(predicate.ty) else {
+                            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
+                            return Err(());
+                        };
+                        if sig.params.len() != 1 {
+                            self.diags.error(
+                                Code::CLOSURE_WRONG_ARG_COUNT,
+                                span,
+                                format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
+                            );
+                            return Err(());
+                        }
+                        if !self.expr_diverges(&predicate) {
+                            self.expect(span, seen, Some(sig.params[0]))?;
+                            self.expect(span, Ty::Bool, Some(sig.ret))?;
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecRetain { base: place, predicate: Box::new(predicate), elem },
+                        });
+                    }
                     "dedup" => {
                         writer(self)?;
                         let comparable =
@@ -28817,6 +28866,7 @@ impl Finalize<'_> {
             TExprKind::VecRemove { index, .. } => self.expr(index, false),
             TExprKind::VecTruncate { len, .. } => self.expr(len, false),
             TExprKind::VecDedup { .. } => {}
+            TExprKind::VecRetain { predicate, .. } => self.expr(predicate, false),
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);

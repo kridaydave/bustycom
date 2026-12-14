@@ -395,6 +395,27 @@ impl<'a> CodegenItem<'a> {
                         continue;
                     }
                     Statement::Dedup { .. } => continue,
+                    Statement::ElementMove { from, to, .. } => {
+                        if let Operand::FnAddr(def) = from {
+                            addressed.push(*def);
+                        }
+                        if let Operand::FnAddr(def) = to {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::ElementDrop { index, .. } => {
+                        if let Operand::FnAddr(def) = index {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::SetVecLen { value, .. } => {
+                        if let Operand::FnAddr(def) = value {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
                     Statement::Clear { .. }
                     | Statement::DropVec { .. }
                     | Statement::ReleaseVec { .. }
@@ -1436,6 +1457,11 @@ impl LlvmBackend {
                         }
                         uses_elem_eq = true;
                     }
+                    Statement::ElementMove { .. } => {
+                        if !needed_libc.contains(&"llvm.memmove") {
+                            needed_libc.push("llvm.memmove");
+                        }
+                    }
                     _ => {}
                 }
                 let rvalue = match statement {
@@ -1453,7 +1479,13 @@ impl LlvmBackend {
                         needs_allocator = true;
                         continue;
                     }
-                    Statement::MoveVec { .. } | Statement::Swap { .. } | Statement::Truncate { .. } | Statement::Dedup { .. } => continue,
+                    Statement::MoveVec { .. }
+                    | Statement::Swap { .. }
+                    | Statement::Truncate { .. }
+                    | Statement::Dedup { .. }
+                    | Statement::ElementMove { .. }
+                    | Statement::ElementDrop { .. }
+                    | Statement::SetVecLen { .. } => continue,
                     Statement::Store { .. }
                     | Statement::Drop(_)
                     | Statement::Inert(_)
@@ -2430,6 +2462,20 @@ impl LlvmBackend {
                     }
                     Statement::Dedup { base, elem } => {
                         emit_vec_dedup(item, base, *elem, &mut temps, &mut ir, &mut glues)?;
+                        continue;
+                    }
+                    Statement::ElementMove { base, from, to, elem } => {
+                        emit_vec_element_move(item, base, from, to, *elem, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::ElementDrop { base, index, elem } => {
+                        emit_vec_element_drop(item, base, index, *elem, &mut temps, &mut ir, &mut glues)?;
+                        continue;
+                    }
+                    Statement::SetVecLen { base, value } => {
+                        let header = vec_header(item, base, &mut temps, &mut ir)?;
+                        let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store i64 {written}, ptr {}\n", header.len_slot));
                         continue;
                     }
                     Statement::VecSort { base, elem } => {
@@ -4267,6 +4313,19 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_operand(&Operand::Copy(*from), site, &mut uses);
                 }
                 Statement::Dedup { base, .. } => note_place(base, site, &mut uses),
+                Statement::ElementMove { base, from, to, .. } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(from, site, &mut uses);
+                    note_operand(to, site, &mut uses);
+                }
+                Statement::ElementDrop { base, index, .. } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(index, site, &mut uses);
+                }
+                Statement::SetVecLen { base, value } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(value, site, &mut uses);
+                }
                 Statement::StoreIndex { base, index, value } => {
                     note_place(base, site, &mut uses);
                     note_operand(index, site, &mut uses);
@@ -7667,6 +7726,59 @@ fn emit_vec_dedup(
     ir.push_str(&format!("  %{survivors} = load i64, ptr %{kept}\n"));
     ir.push_str(&format!("  store i64 %{survivors}, ptr {}\n", header.len_slot));
     Ok(())
+}
+
+/// One element moved into another's slot, byte for byte. The slot it lands in
+/// owns nothing — `retain`'s walk only ever moves an element down into a slot it
+/// has already emptied — so no release runs on either side.
+fn emit_vec_element_move(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    from: &Operand,
+    to: &Operand,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("an element move in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    let (source, _) = value_of(item, from, temps, ir)?;
+    let (target, _) = value_of(item, to, temps, ir)?;
+    let from_at = element_address(item, element, &header.data, &source, temps, ir);
+    let to_at = element_address(item, element, &header.data, &target, temps, ir);
+    let stride = ty_shape(item, element).0;
+    ir.push_str(&format!(
+        "  call void @llvm.memmove.p0.p0.i64(ptr {to_at}, ptr {from_at}, i64 {stride}, i1 false)\n"
+    ));
+    Ok(())
+}
+
+/// One element's glue, run where it stands. Its bytes stay in the buffer, which is
+/// what `retain` and `dedup` leave behind: only the length says how much of it is
+/// anyone's.
+fn emit_vec_element_drop(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    index: &Operand,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("an element release in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    if !sequence_element_glue(item, element) {
+        return Ok(());
+    }
+    let (at, _) = value_of(item, index, temps, ir)?;
+    let address = element_address(item, element, &header.data, &at, temps, ir);
+    emit_drop(item, element, address, temps, ir, glues)
 }
 
 /// `v.extend(o)`: each element of `o` is stored at `v`'s length, growing as
