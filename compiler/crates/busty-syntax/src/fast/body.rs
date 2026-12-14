@@ -65,20 +65,33 @@ pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Resul
     // inside one — `#![cfg(..)]` — is the driver's to refuse).
     let stripped = crate::strip_block_inner_attrs(src, file, base);
     let src = stripped.0.as_str();
-    let lexed = lex::lex(src, file, base).map_err(|e| Refusal { span: Span::new(file, e.lo, 1), message: e.message })?;
-    let mut parser = Parser {
-        src: lexed.src,
-        tokens: lexed.tokens,
-        pos: 0,
-        file,
-        expr_depth: 0,
-        block_depth: 0,
-        no_struct: false,
-        stmt_pos: false,
-        base: lexed.base,
-        cfg: cfg.clone(),
+    // The one door a refused body leaves by, and so the one place a refusal is
+    // counted (`BUSTY_BODY_REFUSALS`): a count per refusal *site* would need an
+    // edit at every `return Err` in this file and would still miss the lexer's
+    // and the nested item mapper's, which are most of them.
+    super::refusals::note_attempt();
+    let outcome = match lex::lex(src, file, base) {
+        Ok(lexed) => {
+            let mut parser = Parser {
+                src: lexed.src,
+                tokens: lexed.tokens,
+                pos: 0,
+                file,
+                expr_depth: 0,
+                block_depth: 0,
+                no_struct: false,
+                stmt_pos: false,
+                base: lexed.base,
+                cfg: cfg.clone(),
+            };
+            parser.block_body()
+        }
+        Err(e) => Err(Refusal { span: Span::new(file, e.lo, 1), message: e.message }),
     };
-    parser.block_body()
+    if let Err(refusal) = &outcome {
+        super::refusals::note_refusal(src, base, refusal);
+    }
+    outcome
 }
 
 struct Parser<'a> {
@@ -1083,6 +1096,26 @@ impl<'a> Parser<'a> {
                         })
                     }
                 }
+            } else if self.starts_const_arg() {
+                // A constant written without braces: `Cell::<Mark, 3>::filled(…)`.
+                // `syn` classifies a literal as `GenericArgument::Const` by its
+                // leading token and everything else as a type, so this test is
+                // the same test, and the tree built here is the tree
+                // `const_arg_src` builds: a bare integer literal is
+                // `TySrc::Const`, every other spelling goes through the folder.
+                let expr = self.unary()?;
+                match &expr.kind {
+                    ExprKind::Int { value, .. } => match u64::try_from(value.get()) {
+                        Ok(value) => args.push(TySrc::Const(value)),
+                        Err(_) => return Err(Refusal { span: expr.span, message: "a constant this build cannot hold".to_owned() }),
+                    },
+                    _ => match const_arg_from_tree(&expr) {
+                        Some(folded) => args.push(TySrc::ConstExpr(Box::new(folded))),
+                        None => {
+                            return Err(Refusal { span: expr.span, message: "a const argument this build cannot read".to_owned() })
+                        }
+                    },
+                }
             } else {
                 args.push(self.ty()?);
             }
@@ -1092,6 +1125,26 @@ impl<'a> Parser<'a> {
         }
         self.expect_close_angle()?;
         Ok(args)
+    }
+
+    /// Whether the token at `pos` begins a const argument in `syn`'s grammar: an
+    /// integer literal, or `-`/`!` in front of one or in front of a name. A bare
+    /// name is a type argument on both sides (which of a type and a const
+    /// parameter it names is the scope's answer, not the parser's), a `{ … }`
+    /// block is the arm above, and the literals `syn` does not fold into a
+    /// constant (`true`, `'a'`, a string) are refused by `syn` too.
+    fn starts_const_arg(&self) -> bool {
+        fn foldable(p: &Parser<'_>, at: usize) -> bool {
+            match p.tokens.get(at).map(|t| t.kind) {
+                Some(Kind::Int) | Some(Kind::Ident) => true,
+                _ => false,
+            }
+        }
+        match self.cur().kind {
+            Kind::Int => true,
+            Kind::Punct => matches!(self.text(self.cur()), "-" | "!") && foldable(self, self.pos + 1),
+            _ => false,
+        }
     }
 
     fn at_close_angle(&self) -> bool {
@@ -2293,12 +2346,30 @@ impl<'a> Parser<'a> {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let (trait_path, _l, _s) = self.pattern_path()?;
+        // `Tr<u8>`: the trait applied to arguments, which select the impl row the
+        // binding is read from. Lifetimes are erased here as they are everywhere
+        // else, and a list that held only those names no argument at all.
+        let mut trait_args = Vec::new();
+        if self.at_punct("<") {
+            self.bump();
+            while !self.at_close_angle() && !self.at_eof() {
+                if self.cur().kind == Kind::Lifetime {
+                    self.bump();
+                } else {
+                    trait_args.push(self.ty()?);
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close_angle()?;
+        }
         self.expect_close_angle()?;
         if !self.eat_punct("::") {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let name = self.expect_ident()?.to_owned();
-        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, name })
+        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, trait_args, name })
     }
 
     fn path_ty(&mut self) -> Result<TySrc, Refusal> {
