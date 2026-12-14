@@ -14434,21 +14434,12 @@ self.is_place(base)
                 }
                 // `o.or_else(|| ..)`: this option when it holds a payload, the
                 // closure's otherwise. The payload is never read, so the branch
-                // that keeps the option hands over the value it already holds.
-                // The binding has to be one that copies, though: a consuming
-                // method records no move here yet, and a second use of an
-                // `Option<String>` after it would free one buffer twice — the
-                // defect the `E0382` row of a sibling PR fixes.
+                // that keeps the option hands over the value it already holds —
+                // including a payload that owns a buffer, whose words move to the
+                // answer with the binding's value the call consumed.
                 if let ("or_else", 1) = (name, args.len()) {
                     let opt_ty = Ty::Option { elem };
-                    if !self.copies_by_read(opt_ty) {
-                        refusal(
-                            self.diags,
-                            span,
-                            "`or_else` on an `Option` whose payload owns a buffer (a consuming method records no move here yet, so a second use of the binding could free the payload twice)",
-                        );
-                        return Err(());
-                    }
+                    self.consume_option_receiver(receiver_local, opt_ty, span)?;
                     let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
                     let closure = match &args[0].kind {
                         ExprKind::Closure(payload) => {
