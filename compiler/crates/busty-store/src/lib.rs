@@ -632,6 +632,13 @@ pub enum Intrinsic {
     ThreadSleep,
     /// `thread::available_parallelism()`: one `sysconf(_SC_NPROCESSORS_ONLN)`.
     AvailableParallelism,
+    /// `c.encode_utf8(dst) -> &mut str`: the scalar's UTF-8 bytes written at the
+    /// front of the caller's buffer, and the pair of words over exactly those
+    /// bytes. Lowered from the checker's own arm rather than decoded from a
+    /// registered code (as `CellGet`'s and `CellSet`'s are), so `from_code`
+    /// answers `None` here and an id that moves breaks nothing. Appended last so
+    /// no existing id moves.
+    CharEncodeUtf8,
 }
 
 impl Intrinsic {
@@ -2885,7 +2892,23 @@ mod tests {
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
         assert_eq!(Intrinsic::CurrentDir.code(), 127);
+        assert_eq!(Intrinsic::CharEncodeUtf8.code(), 132);
         assert_eq!(Intrinsic::ThreadStart.code(), 128);
         assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
+        // `from_code` is where a moved id goes wrong *quietly*: a call decodes to the
+        // wrong variant and the backend lowers the wrong instruction, which is what
+        // happened when a new pair of variants was inserted above `SetClear` and the
+        // `code == <variant> as u8` arms landed on `CellGet` and `CellSet`'s positions
+        // — a `Cell::get` became a `read(2)`. So the positions that must *not* decode
+        // are pinned as well as the ones that must, and the last variant below the
+        // append point is pinned by id.
+        assert_eq!(Intrinsic::SetClear.code(), 126);
+        assert_eq!(Intrinsic::from_code(101), None, "101 is `CellGet`'s position; an arm here steals an id that is lowered from its method");
+        assert_eq!(Intrinsic::from_code(102), None, "102 is `CellSet`'s position, for the same reason");
+        for code in 0u8..=255 {
+            if let Some(decoded) = Intrinsic::from_code(code) {
+                assert_eq!(decoded.code(), code, "`from_code({code})` answers a variant whose own id is {}", decoded.code());
+            }
+        }
     }
 }
