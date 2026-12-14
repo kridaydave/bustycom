@@ -1189,12 +1189,14 @@ enum TextKind {
 }
 
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
-/// reinterpretation, `abs` the magnitude; the arithmetic a float method
-/// would name (`fract`, `sqrt`, …) is refused by name where it is written.
+/// reinterpretation, `abs` the magnitude, `classify` the kind the value falls
+/// into; the arithmetic a float method would name (`fract`, `sqrt`, …) is
+/// refused by name where it is written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FloatMethod {
     ToBits,
     Abs,
+    Classify,
 }
 
 impl FloatMethod {
@@ -1202,6 +1204,7 @@ impl FloatMethod {
         Some(match name {
             "to_bits" => FloatMethod::ToBits,
             "abs" => FloatMethod::Abs,
+            "classify" => FloatMethod::Classify,
             _ => return None,
         })
     }
@@ -1450,7 +1453,7 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
     let mut changed = false;
     let mut captures = row.captures.clone();
     for capture in captures.iter_mut() {
-        let resolved = resolve_ty(capture.ty, vars, generic);
+        let resolved = resolve_ty(store, capture.ty, vars, generic);
         if resolved != capture.ty {
             capture.ty = resolved;
             changed = true;
@@ -1471,20 +1474,53 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
 
 /// The type a capture has once the body's inference is settled: the same rule the
 /// finalizer applies to every type in a body, without the spans and lints.
-fn resolve_ty(ty: Ty, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> Ty {
+///
+/// It goes *into* the type as well as through it. A capture of `let n = None;` is
+/// `__ptr<Option<?0>>` — the address is the pointee row's, and the payload is a
+/// variable one level in — so resolving only the top of the type left codegen a
+/// `&{temporary}` it could not lay out.
+fn resolve_ty(store: &mut Store, ty: Ty, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> Ty {
     match ty {
         Ty::IntVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(bound, vars, generic),
+            Some(bound) => resolve_ty(store, bound, vars, generic),
             None => Ty::Int(IntTy::I32),
         },
         Ty::FloatVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(bound, vars, generic),
+            Some(bound) => resolve_ty(store, bound, vars, generic),
             None => Ty::Float(busty_store::FloatTy::F64),
         },
         Ty::GenVar(index) => match generic.get(index as usize).and_then(|(bound, _)| *bound) {
-            Some(bound) => resolve_ty(bound, vars, generic),
+            Some(bound) => resolve_ty(store, bound, vars, generic),
             None => ty,
         },
+        Ty::Option { elem } => Ty::Option { elem: resolve_elem_ty(store, elem, vars, generic) },
+        Ty::Vec { elem } => Ty::Vec { elem: resolve_elem_ty(store, elem, vars, generic) },
+        Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, elem, vars, generic), len },
+        Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
+            Some(target) => {
+                let settled = resolve_ty(store, target, vars, generic);
+                Ty::Ptr(store.intern_pointee(settled))
+            }
+            None => ty,
+        },
+        other => other,
+    }
+}
+
+/// One element of the same walk: a variable one level inside a container.
+fn resolve_elem_ty(store: &mut Store, elem: ElemTy, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> ElemTy {
+    match elem {
+        ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => {
+            let open = elem.ty(store);
+            let settled = resolve_ty(store, open, vars, generic);
+            match ElemTy::of(store, settled) {
+                Some(settled) if !settled.is_open() => settled,
+                _ => elem,
+            }
+        }
         other => other,
     }
 }
@@ -2182,7 +2218,7 @@ fn call_bound_failure(
         if !res.is_closed(arg) {
             continue;
         }
-        let mut want = FnSig { params: Vec::with_capacity(bound.sig.params.len()), ret: Ty::Unit };
+        let mut want = FnSig { unsafety: bound.sig.unsafety, params: Vec::with_capacity(bound.sig.params.len()), ret: Ty::Unit };
         for ty in &bound.sig.params {
             want.params.push(res.subst_ty(store, *ty, args)?);
         }
@@ -2253,7 +2289,12 @@ fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
         Ty::FnPtr(id) => match store.fn_ptrs.get(id as usize) {
             Some(sig) => {
                 let params: Vec<String> = sig.params.iter().map(|ty| ty_text(store, res, *ty)).collect();
-                format!("fn({}) -> {}", params.join(", "), ty_text(store, res, sig.ret))
+                format!(
+                    "{}fn({}) -> {}",
+                    if sig.unsafety { "unsafe " } else { "" },
+                    params.join(", "),
+                    ty_text(store, res, sig.ret)
+                )
             }
             None => "{function pointer}".to_owned(),
         },
@@ -2552,6 +2593,10 @@ struct Checker<'a> {
     /// no fallback for a type parameter, and guessing one would compile a program
     /// rustc refuses.
     generic: Vec<(Option<Ty>, Span)>,
+    /// The subset of [`Self::generic`] opened by a `None` written with nothing to
+    /// expect, so the E0282 a body that never settles one gets names `None`'s
+    /// payload rather than an undetermined call argument.
+    deferred_none: Vec<u32>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// Whether a borrow of a literal (`&0`) is admitted here. rustc gives a
@@ -2911,7 +2956,7 @@ pub fn check_body(
         );
         return None;
     };
-    let mut sig = FnSig { params: Vec::with_capacity(template_sig.params.len()), ret: template_sig.ret };
+    let mut sig = FnSig { unsafety: template_sig.unsafety, params: Vec::with_capacity(template_sig.params.len()), ret: template_sig.ret };
     for param in &template_sig.params {
         match res.subst_ty(store, *param, subst) {
             Some(ty) => sig.params.push(ty),
@@ -3051,6 +3096,7 @@ pub fn check_body(
     let mut pending = std::mem::take(&mut checker.inner_closures);
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
+    let deferred_none = std::mem::take(&mut checker.deferred_none);
     let mut checked = CheckedBody {
         closure: None,
         generic: Vec::new(),
@@ -3086,12 +3132,12 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &generic, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, store, res, diags, lints) {
             return None;
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, store, res, diags, lints) {
         return None;
     }
     Some(checked)
@@ -3106,6 +3152,7 @@ fn finalize_closure_body(
     body: &mut CheckedBody,
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
+    deferred_none: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -3118,7 +3165,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, store, res, diags, lints) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -3142,7 +3189,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, &merged, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, deferred_none, store, res, diags, lints) {
             return false;
         }
     }
@@ -3288,6 +3335,7 @@ impl<'a> Checker<'a> {
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
             item_views: Vec::new(),
+            deferred_none: Vec::new(),
         }
     }
 
@@ -4337,7 +4385,15 @@ impl<'a> Checker<'a> {
             Ty::FnPtr(id) => match self.store.fn_ptrs.get(id as usize) {
                 Some(sig) => {
                     let params: Vec<String> = sig.params.iter().map(|ty| self.ty_text(*ty)).collect();
-                    format!("fn({}) -> {}", params.join(", "), self.ty_text(sig.ret))
+                    // `unsafe fn(..)` is a different type from `fn(..)`, so a
+                    // diagnostic that dropped the word would name the type the
+                    // program did not write.
+                    format!(
+                        "{}fn({}) -> {}",
+                        if sig.unsafety { "unsafe " } else { "" },
+                        params.join(", "),
+                        self.ty_text(sig.ret)
+                    )
                 }
                 None => "{function pointer}".to_owned(),
             },
@@ -4592,6 +4648,11 @@ impl<'a> Checker<'a> {
                     self.representative(expected),
                     Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)
                 );
+                // A safe function pointer where an `unsafe fn(..)` one is
+                // expected: the same word, a weaker contract.
+                if self.pointer_coerces_to(expected, ty) {
+                    return Ok(self.representative(expected));
+                }
                 match self.unify(ty, expected) {
                     Some(_) if diverges && open => Ok(Ty::Never),
                     Some(ty) => Ok(self.representative(ty)),
@@ -4599,6 +4660,74 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// Whether a function pointer of type `have` may stand where one of type
+    /// `want` is expected. One code pointer backs either: what differs is the
+    /// contract at the call, and a safe pointer keeps a promise an `unsafe fn(..)`
+    /// one only asks for, so it coerces into it and never the other way round.
+    fn pointer_coerces_to(&self, want: Ty, have: Ty) -> bool {
+        let (Ty::FnPtr(want), Ty::FnPtr(have)) = (self.representative(want), self.representative(have)) else {
+            return false;
+        };
+        match (self.store.fn_ptrs.get(want as usize), self.store.fn_ptrs.get(have as usize)) {
+            (Some(want), Some(have)) => {
+                want.unsafety && !have.unsafety && want.params == have.params && want.ret == have.ret
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a function item may back the function pointer `want`, which is the
+    /// one rule its coercion is checked by: the pointer's safety has to admit the
+    /// item's — an `unsafe fn` never backs a safe `fn(..)`, rustc's E0308 with
+    /// "unsafe functions cannot be coerced into safe function pointers" — and the
+    /// two signatures have to be the same one. A signature naming an open
+    /// parameter is the instantiation's question, so it is left to the call.
+    fn pointer_admits_item(&mut self, want: Ty, item: DefId, span: Span) -> Result<(), ()> {
+        let Ty::FnPtr(id) = self.representative(want) else { return Ok(()) };
+        let Some(pointer) = self.store.fn_ptrs.get(id as usize).cloned() else { return Ok(()) };
+        let unsafe_item = self.store.defs.get(item as usize).is_some_and(|row| row.sig & def_sig::UNSAFE != 0);
+        if unsafe_item && !pointer.unsafety {
+            let name = self.store.def_name(item).unwrap_or("this function").to_owned();
+            let written = self.ty_text(want);
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected `{written}`, found the unsafe function `{name}`: unsafe functions cannot be coerced into safe function pointers"
+                ),
+            );
+            return Err(());
+        }
+        let Some(declared) = self.res.sig(item).cloned() else { return Ok(()) };
+        let open = declared.params.iter().any(|ty| self.names_open_parameter(*ty)) || self.names_open_parameter(declared.ret);
+        if open {
+            return Ok(());
+        }
+        let same = declared.params.len() == pointer.params.len()
+            && declared
+                .params
+                .iter()
+                .zip(&pointer.params)
+                .all(|(a, b)| self.representative(*a) == self.representative(*b))
+            && self.representative(declared.ret) == self.representative(pointer.ret);
+        if same {
+            return Ok(());
+        }
+        let name = self.store.def_name(item).unwrap_or("this function").to_owned();
+        let written = self.ty_text(want);
+        let params: Vec<String> = declared.params.iter().map(|ty| self.ty_text(*ty)).collect();
+        self.diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!(
+                "mismatched types: expected `{written}`, found the function `{name}` with `fn({}) -> {}`",
+                params.join(", "),
+                self.ty_text(declared.ret)
+            ),
+        );
+        Err(())
     }
 
     fn declare_params(&mut self, sig: &FnSig, names: &[ParamName]) -> Vec<LocalId> {
@@ -5230,7 +5359,7 @@ impl<'a> Checker<'a> {
         // `char` and a capturing closure is refused by the fn-pointer
         // coercion (its environment has nowhere to go in a `SplitBy`).
         if matches!(sep.kind, ExprKind::Closure(_)) {
-            let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { params: vec![Ty::Char], ret: Ty::Bool }));
+            let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
             let pred = self.check_expr(sep, Some(want))?;
             let pred = self.coerce(span, want, pred)?;
             return Ok(TExpr {
@@ -6741,8 +6870,8 @@ self.is_place(base)
             // `fn(A) -> B`: a function pointer's signature, interned so two equal
             // signatures are one type. A parameter inside one is the instantiation's
             // argument, which `ty_of` reads like any other type.
-            TySrc::Fn { params, ret } => {
-                let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+            TySrc::Fn { unsafety, params, ret } => {
+                let mut sig = FnSig { unsafety: *unsafety, params: Vec::with_capacity(params.len()), ret: Ty::Unit };
                 for param in params {
                     sig.params.push(self.ty_of(param, span)?);
                 }
@@ -7870,7 +7999,7 @@ self.is_place(base)
                 refusal(self.diags, arg.span, "a trait object formatted with no `fmt` to dispatch");
                 return Err(());
             };
-            let sig = self.store.intern_fn_ptr(FnSig { params: method.params.clone(), ret: method.ret });
+            let sig = self.store.intern_fn_ptr(FnSig { unsafety: false, params: method.params.clone(), ret: method.ret });
             TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }
         }
         // `Result`/`Option` Debug is rustc's builtin shape — `Ok(v)`, `Err(e)`,
@@ -8964,6 +9093,12 @@ self.is_place(base)
                 return self.check_value_call(&callee_expr, args, span);
             }
         }
+        // A path the *type* namespace answers with something that is not a
+        // constructor: a trait, a type alias, an enum. It is not the callee and it
+        // never was — rustc resolves a call in the value namespace, where a
+        // function of the same name lives — so it is remembered only to explain
+        // the call when no value answers, as rustc's E0423 does.
+        let mut type_without_adt: Option<busty_store::DefId> = None;
         if callee.len() > 1 {
             let Some((item, qualifier)) = callee.split_last() else { unreachable!("a path has a segment") };
             // `core::ptr::write(dest, value)` / `ptr::write`: the prelude's
@@ -9202,7 +9337,7 @@ self.is_place(base)
                         );
                         return Err(());
                     }
-                    None => {}
+                    None => type_without_adt = Some(def),
                 }
             }
             if let Some(def) = self.try_value_path(callee, callee_span) {
@@ -9226,6 +9361,23 @@ self.is_place(base)
                     self.diags.error(error.code, callee_span, error.message);
                     return Err(());
                 }
+            }
+            // A path whose only declaration is a type — a trait, an alias, an enum
+            // — is rustc's E0423, which names the type rather than claiming the
+            // name is unknown: `use core::fmt::Display;` then `Display()` names a
+            // trait and calls nothing.
+            if let Some(def) = type_without_adt {
+                let kind = self.res.type_kind_word(self.store, def);
+                self.diags.error(
+                    Code::NOT_A_FUNCTION,
+                    callee_span,
+                    format!(
+                        "cannot find function, tuple struct or tuple variant `{}` in this scope (a {kind} named `{}` exists in another namespace)",
+                        callee.join("::"),
+                        callee.join("::")
+                    ),
+                );
+                return Err(());
             }
             if let Err(error) = self.res.item_path(self.store, self.module, callee, false, Namespace::Value, callee_span) {
                 self.diags.error(error.code, callee_span, error.message);
@@ -9269,11 +9421,20 @@ self.is_place(base)
             ("Self", Some(self_ty)) => self.decompose(self_ty),
             _ => self.lookup_type(callee).map(|def| (def, Vec::new())),
         };
+        // Only a constructor answers the call here. A trait or a type alias of that
+        // name is no callee: rustc resolves a call in the value namespace, so
+        // `trait T` beside `fn T` — or `use core::fmt::Display;` beside
+        // `fn Display()` — is a legal pair and `T(…)` is the function's call. What
+        // the type namespace said is kept for the diagnostic below instead.
+        let callee_def = match callee_def {
+            Some((def, _)) if self.res.adt(def).is_none() => {
+                type_without_adt = Some(def);
+                None
+            }
+            other => other,
+        };
         if let Some((def, inst)) = callee_def {
-            let Some(adt) = self.res.adt(def) else {
-                refusal(self.diags, callee_span, &format!("calling `{callee}`"));
-                return Err(());
-            };
+            let adt = self.res.adt(def).expect("a checked constructor");
             // A tuple struct written with parentheses is a constructor even with
             // no fields (`struct P(); P()`), while `struct P;` is a value that
             // cannot be called.
@@ -9318,6 +9479,19 @@ self.is_place(base)
                     Code::NOT_A_FUNCTION,
                     callee_span,
                     format!("expected function, found module `{callee}`"),
+                );
+                return Err(());
+            }
+            // The name is a type of this crate and no value at all: rustc's E0423
+            // names the other namespace rather than claiming the name is unknown.
+            if let Some(def) = type_without_adt {
+                let kind = self.res.type_kind_word(self.store, def);
+                self.diags.error(
+                    Code::NOT_A_FUNCTION,
+                    callee_span,
+                    format!(
+                        "cannot find function, tuple struct or tuple variant `{callee}` in this scope (a {kind} named `{callee}` exists in another namespace)"
+                    ),
                 );
                 return Err(());
             }
@@ -9666,7 +9840,7 @@ self.is_place(base)
                     None => return Err(()),
                 }
             }
-            let mut shape = FnSig { params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
+            let mut shape = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
             for param in &sig.params {
                 shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
             }
@@ -9679,7 +9853,7 @@ self.is_place(base)
             return Ok((sig.clone(), checked, Vec::new()));
         }
         let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
-        let mut shape = FnSig { params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
+        let mut shape = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
         for param in &sig.params {
             shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
         }
@@ -9699,7 +9873,7 @@ self.is_place(base)
                     .position(|ty| matches!(ty, Ty::GenVar(other) if *other == g))
                     .and_then(|index| params.get(index))
                     .and_then(|param| param.call.as_ref())
-                    .map(|bound| FnSig {
+                    .map(|bound| FnSig { unsafety: bound.sig.unsafety,
                         params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, &inst)).collect(),
                         ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, &inst),
                     }),
@@ -9894,7 +10068,7 @@ self.is_place(base)
                 false => {}
             }
         }
-        let declared = FnSig { params: method.params.clone(), ret: method.ret };
+        let declared = FnSig { unsafety: false, params: method.params.clone(), ret: method.ret };
         let checked = self.check_args(&declared, args, span, &[], None)?;
         // The signature the call is made at is interned here, while the trait's
         // declaration is in hand: a table slot is an address, and the type it is
@@ -9924,7 +10098,7 @@ self.is_place(base)
         self.unify(have.ret, hint.ret);
         let ret = self.representative(have.ret);
         if let Some(row) = self.store.closures.get_mut(id as usize) {
-            row.sig = FnSig { params, ret };
+            row.sig = FnSig { unsafety: false, params, ret };
         }
     }
 
@@ -10055,10 +10229,17 @@ self.is_place(base)
             (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: true }) if want == got => {
                 Ok(TExpr { ty: Ty::Ref { def: got, mutable: false }, ..found })
             }
+            // A safe function pointer where an `unsafe fn(..)` one is expected:
+            // one code pointer, and the block the pointer asks for belongs to the
+            // caller.
+            (Ty::FnPtr(_), Ty::FnPtr(_)) if self.pointer_coerces_to(expected, found.ty) => {
+                Ok(TExpr { ty: expected, ..found })
+            }
             // A function item and a closure that captured nothing coerce to a
             // function pointer: the value is already the address, and a closure
             // that captures keeps an environment a pointer has nowhere to put.
-            (Ty::FnPtr(_), Ty::FnItem(_)) => {
+            (Ty::FnPtr(_), Ty::FnItem(def)) => {
+                self.pointer_admits_item(expected, def, span)?;
                 Ok(TExpr { ty: expected, kind: TExprKind::CoerceFnPtr(Box::new(found)), span })
             }
             (Ty::FnPtr(_), Ty::Closure(id)) if self.store.closures.get(id as usize).is_some_and(|row| row.captures.is_empty()) => {
@@ -10935,7 +11116,7 @@ self.is_place(base)
                 Some(true)
             }
         };
-        let args_sig = FnSig {
+        let args_sig = FnSig { unsafety: shape.unsafety,
             params: shape.params.iter().skip(1).copied().collect(),
             ret: shape.ret,
         };
@@ -11668,7 +11849,7 @@ self.is_place(base)
             params.push(self.res.subst_shape(&mut *self.store, *param, inst));
         }
         let ret = self.res.subst_shape(&mut *self.store, sig.ret, inst);
-        FnSig { params, ret }
+        FnSig { unsafety: sig.unsafety, params, ret }
     }
 
     /// A struct literal or an enum-variant constructor's arguments, positionally
@@ -13013,7 +13194,7 @@ self.is_place(base)
                     // (`|e| e.len()` answers `usize` from a `&str`), and
                     // hinting `seen` refuses exactly that.
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { params: vec![seen], ret: fresh };
+                    let hint = FnSig { unsafety: false, params: vec![seen], ret: fresh };
                     let f = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13498,7 +13679,7 @@ self.is_place(base)
                 if let ("map", 1) = (name, args.len()) {
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                    let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                     let f = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13547,7 +13728,7 @@ self.is_place(base)
                 if let ("and_then", 1) = (name, args.len()) {
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                    let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                     let f = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13624,7 +13805,7 @@ self.is_place(base)
                         ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
                         other => Ty::PrimRef { elem: other, mutable: false },
                     };
-                    let hint = FnSig { params: vec![seen], ret: Ty::Bool };
+                    let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
                     let predicate = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13685,7 +13866,7 @@ self.is_place(base)
                     // A closure written in place is checked against the signature
                     // rustc's bound gives it, which is where its return type comes
                     // from; a named one keeps its own and is unified below.
-                    let hint = FnSig { params: Vec::new(), ret: elem_ty };
+                    let hint = FnSig { unsafety: false, params: Vec::new(), ret: elem_ty };
                     let closure = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13749,7 +13930,7 @@ self.is_place(base)
                             other => Ty::PrimRef { elem: other, mutable },
                         };
                         let fresh = self.fresh_generic(span);
-                        let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                        let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                         let f = match &args[0].kind {
                             ExprKind::Closure(payload) => {
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13908,6 +14089,13 @@ self.is_place(base)
                             busty_store::FloatTy::F64 => IntTy::U64,
                         }),
                         FloatMethod::Abs => Ty::Float(float),
+                        FloatMethod::Classify => {
+                            let Some(prelude) = self.store.prelude.filter(|prelude| prelude.fp_category != 0) else {
+                                refusal(self.diags, span, "`classify` answers a `core::num::FpCategory` this build does not declare");
+                                return Err(());
+                            };
+                            Ty::Adt(prelude.fp_category)
+                        }
                     };
                     return Ok(TExpr { ty, span, kind: TExprKind::FloatMethod { op, value: Box::new(receiver_expr) } });
                 }
@@ -14049,6 +14237,38 @@ self.is_place(base)
                         let method = fitting.into_iter().next().expect("one fitting candidate");
                         let inst = self.instance_of(&method, base_ty, span);
                         break (method, inst, base_ty);
+                    }
+                    // The position's expected type decides between two impls of one
+                    // trait when the written arguments name neither: `let v: &str =
+                    // s.borrow()` picks `impl Borrow<str> for String` over the
+                    // blanket `impl<T> Borrow<T> for T`, because only the first
+                    // answer unifies with `&str`. rustc's probe does the same with
+                    // its expectation, and without it every `.borrow()` at a typed
+                    // position would be refused as ambiguous.
+                    if fitting.len() > 1 {
+                        if let Some(want) = expected {
+                            let saved_generic = self.generic.clone();
+                            let saved_vars = self.vars.clone();
+                            let mut picked: Option<busty_resolve::Method> = None;
+                            let mut matches = 0usize;
+                            for method in &fitting {
+                                self.generic = saved_generic.clone();
+                                self.vars = saved_vars.clone();
+                                let inst = self.instance_of(method, base_ty, span);
+                                let shape = self.shape_of_sig(&method.sig, &inst);
+                                if self.unify(want, shape.ret).is_some() {
+                                    matches += 1;
+                                    picked = Some(method.clone());
+                                }
+                            }
+                            self.generic = saved_generic;
+                            self.vars = saved_vars;
+                            if matches == 1 {
+                                let method = picked.expect("one matching return");
+                                let inst = self.instance_of(&method, base_ty, span);
+                                break (method, inst, base_ty);
+                            }
+                        }
                     }
                     // When the arguments fit none or several, two impls of one
                     // trait at two argument lists is a wall this build names
@@ -14286,7 +14506,7 @@ self.is_place(base)
         // The receiver is the callee's first parameter in the ABI, but a method
         // call's argument list never names it: this is the signature the written
         // arguments are checked against.
-        let args_sig = FnSig { params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
+        let args_sig = FnSig { unsafety: shape.unsafety, params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
         let callee = method.def;
         let (receiver_expr, autoref) = match receiver_ty {
             // A reference receiver passes straight through when the method takes
@@ -18444,8 +18664,11 @@ self.is_place(base)
                 row.sig.clone()
             }
             Ty::FnPtr(id) => {
-                let Some(sig) = self.store.fn_ptrs.get(id as usize) else { return Err(()) };
-                sig.clone()
+                let Some(sig) = self.store.fn_ptrs.get(id as usize).cloned() else { return Err(()) };
+                if sig.unsafety {
+                    self.require_unsafe(span, "a call through an `unsafe fn` pointer")?;
+                }
+                sig
             }
             Ty::FnItem(def) => match self.res.sig(def).cloned() {
                 Some(sig) => sig,
@@ -18457,7 +18680,7 @@ self.is_place(base)
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
             Ty::Param(index) => match self.res.params(self.param_owner).get(index as usize).and_then(|param| param.call.clone()) {
-                Some(bound) => FnSig {
+                Some(bound) => FnSig { unsafety: bound.sig.unsafety,
                     params: bound.sig.params.clone(),
                     ret: bound.sig.ret,
                 },
@@ -18558,7 +18781,7 @@ self.is_place(base)
         annotated: &Option<TySrc>,
         expected: Option<&FnSig>,
     ) -> Result<TExpr, ()> {
-        let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+        let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(params.len()), ret: Ty::Unit };
         let mut written: Vec<Option<Ty>> = Vec::with_capacity(params.len());
         for (index, param) in params.iter().enumerate() {
             let ty = match &param.ty {
@@ -18706,7 +18929,7 @@ self.is_place(base)
         // The signature is registered *before* the body is checked: a call of a
         // parameter inside the body reads the type the closure wrote for it, and the
         // bound that type names is what says whether the call consumes it.
-        self.res.sigs.push(shim, FnSig { params: sig.params.clone(), ret: sig.ret });
+        self.res.sigs.push(shim, FnSig { unsafety: sig.unsafety, params: sig.params.clone(), ret: sig.ret });
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
         // Computed before `sub` borrows the store: whether each parameter's
@@ -18794,6 +19017,7 @@ self.is_place(base)
             opaque_needed: false,
             temp_ref_ok: false,
             bytes_view_param: false,
+            deferred_none: Vec::new(),
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
@@ -18952,6 +19176,9 @@ self.is_place(base)
         let sub_created = std::mem::take(&mut sub.created_closures);
         let vars = sub.vars.clone();
         let generic = std::mem::take(&mut sub.generic);
+        // A `None` the closure's body opened is one the creating body finalises:
+        // one index space, and one body's E0282 text.
+        self.deferred_none.extend_from_slice(&sub.deferred_none);
         let locals = std::mem::take(&mut sub.locals);
         drop(sub);
         // What the closure's body settled about the enclosing body's variables is
@@ -18995,7 +19222,7 @@ self.is_place(base)
             owner: shim,
             body: body_id,
             ty: checked_block.ty,
-            sig: FnSig { params: sig.params.clone(), ret: sig.ret },
+            sig: FnSig { unsafety: sig.unsafety, params: sig.params.clone(), ret: sig.ret },
             locals,
             params: param_ids,
             block: checked_block,
@@ -19026,7 +19253,7 @@ self.is_place(base)
         if captures.is_empty() {
             drop_local_zero(&mut checked);
         }
-        let shim_sig = FnSig {
+        let shim_sig = FnSig { unsafety: sig.unsafety,
             params: {
                 let mut params = Vec::with_capacity(sig.params.len() + 1);
                 if !captures.is_empty() {
@@ -19817,12 +20044,23 @@ self.is_place(base)
             return Ok(TExpr { ty: Ty::OptRef { elem, mutable }, span, kind: TExprKind::None { elem } });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
-            self.diags.error(
-                Code::TYPE_ANNOTATION_NEEDED,
-                span,
-                "type annotations needed: `None` takes its payload's type from the place it is used",
-            );
-            return Err(());
+            // Nothing expects a type: rustc's rule is that the value is a fresh
+            // variable the place it is used settles (`let mut p = None; p =
+            // Some(i)`), so the payload is an open generic variable here rather
+            // than a refusal. A body that never settles it is E0282 at finalise,
+            // which is where rustc reports it too.
+            if expected.is_some() {
+                self.diags.error(
+                    Code::TYPE_ANNOTATION_NEEDED,
+                    span,
+                    "type annotations needed: `None` takes its payload's type from the place it is used",
+                );
+                return Err(());
+            }
+            let Ty::GenVar(index) = self.fresh_generic(span) else { unreachable!() };
+            self.deferred_none.push(index);
+            let elem = ElemTy::GenVar(index);
+            return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } });
         };
         Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } })
     }
@@ -24280,7 +24518,7 @@ self.is_place(base)
                             return Err(());
                         }
                         let fresh = self.fresh_generic(span);
-                        let hint = FnSig { params: Vec::new(), ret: fresh };
+                        let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
                         self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                     }
                     _ => self.check_expr(&args[0], None)?,
@@ -24404,8 +24642,9 @@ self.function_item_of(segments)
                 },
                 _ => None,
             } {
-                let item = TExpr { ty: Ty::FnItem(def), span, kind: TExprKind::FnItem(def) };
                 let ty = expected.expect("an expected type was just matched");
+                self.pointer_admits_item(ty, def, span)?;
+                let item = TExpr { ty: Ty::FnItem(def), span, kind: TExprKind::FnItem(def) };
                 return Ok(TExpr { ty, span, kind: TExprKind::CoerceFnPtr(Box::new(item)) });
             }
         }
@@ -26870,6 +27109,9 @@ self.function_item_of(segments)
         // second is the first of its two words.
         if let Some(want) = expected.map(|ty| self.representative(ty)) {
             if matches!(want, Ty::FnPtr(_)) && (matches!(kind, TExprKind::FnItem(_)) || self.captures_nothing(ty)) {
+                if let TExprKind::FnItem(def) = &kind {
+                    self.pointer_admits_item(want, *def, span)?;
+                }
                 let inner = TExpr { ty, span, kind };
                 return Ok(TExpr { ty: want, span, kind: TExprKind::CoerceFnPtr(Box::new(inner)) });
             }
@@ -26968,6 +27210,7 @@ fn finalize_body(
     body: &mut CheckedBody,
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
+    deferred_none: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -26984,6 +27227,7 @@ fn finalize_body(
     let mut ctx = Finalize {
         vars,
         generic,
+        deferred_none,
         store,
         res,
         diags,
@@ -27055,6 +27299,9 @@ struct Finalize<'a> {
     vars: &'a [VarCell],
     /// The generic arguments each call site left open, and where it left them.
     generic: &'a [(Option<Ty>, Span)],
+    /// Which of those a `None` opened, for the E0282 text a body that never
+    /// settled one is owed.
+    deferred_none: &'a [u32],
     store: &'a mut Store,
     res: &'a mut Resolution,
     /// The generic variables already reported, so one unresolved call is one
@@ -27251,11 +27498,15 @@ impl Finalize<'_> {
                 if !self.reported.contains(&index) {
                     self.reported.push(index);
                     let span = self.generic.get(index as usize).map(|(_, span)| *span).unwrap_or(Span::DUMMY);
-                    self.diags.error(
-                        Code::TYPE_ANNOTATION_NEEDED,
-                        span,
-                        "type annotations needed: a generic argument is not determined by this call's arguments or its expected type",
-                    );
+                    // A variable a `None` opened has no call site to blame: the
+                    // payload takes its type from the place the value is used, and
+                    // nothing used it at one.
+                    let what = if self.deferred_none.contains(&index) {
+                        "type annotations needed: `None` takes its payload's type from the place it is used".to_owned()
+                    } else {
+                        "type annotations needed: a generic argument is not determined by this call's arguments or its expected type".to_owned()
+                    };
+                    self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, what);
                     self.ok = false;
                 }
                 Ty::Int(IntTy::I32)
@@ -28356,7 +28607,11 @@ impl Finalize<'_> {
                 self.expr(left, false);
                 self.expr(right, false);
             }
-            TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) | TExprKind::None { .. } => {}
+            TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) => {}
+            // A `None` written where nothing expected a type holds its payload by
+            // an open variable, and MIR builds the value's type from it: the
+            // variable settles here, or reports E0282.
+            TExprKind::None { elem } => *elem = self.resolve_elem(*elem),
             TExprKind::VecReserve { additional, .. } => self.expr(additional, false),
             TExprKind::VecSwap { i, j, .. } => {
                 self.expr(i, false);
