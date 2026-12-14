@@ -15,17 +15,20 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA5`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA6`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA5
+BUSTYMETA6
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
 method	Point	new	busty_dep_<hash>_61	-		Point
 method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
+trait-method	Named	Point	title	busty_dep_<hash>_63	&self	String
+trait-method	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
+struct	Slot	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
 struct	Point	Point{+x=i64|+y=i64}
 mod	geo
@@ -38,6 +41,16 @@ withheld	pair	unspellable
 A field is `+name=type` for a public field and `-name=type` for a private one,
 joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
 (`[i64; 4]`, `geo::Point`, `Vec<u8>`) can never be split inside itself.
+
+An `opaque:<size>/<align>` field type is a type the image could not name, carried
+as the layout it has. It appears **only** on a private field: a dependent may not
+read that field or construct one, so the field's name is nothing to it, while the
+size and alignment are everything — they are what lays out the struct that holds
+it. `ryu::Buffer` is the case (`bytes: [MaybeUninit<u8>; 24]`), and one layout is
+one placeholder def in the dependent, so two private fields of a shape share it. A
+public field of an unnameable type is a different question and still takes the
+whole type out of the image: a dependent could have written that name, and
+answering it with a shape that has no name would be an answer to something else.
 
 Each `fn` record is the path a dependent spells, the **symbol** the dependency
 exported, and the registered signature. Types are one token each (`i64`, `str`,
@@ -72,9 +85,43 @@ can reach.
 Two shapes stay out of a `method` record and are recorded as `withheld`: a method
 that declares type parameters of its own, or sits in an `impl` that does — the
 image carries no generics — and one whose signature names a type the image cannot
-spell. A method of a **trait** impl is not carried at all: the rule below (a call
-to a dependency's trait method is refused by name) is unchanged by this record,
-which covers inherent items only.
+spell.
+
+A `trait-method` record is the other half: one method of an `impl` of a trait the
+crate publishes, which is what makes `impl ToKebabCase for str` in a dependency
+answerable. Its fields are the trait's public path, the **self type**, the name,
+the symbol, the receiver, the parameters written after the receiver, and the
+return. Two differences from a `method` record are deliberate:
+
+- The self type is a token, not a type: `str`, a primitive's own name, `String`,
+  `bool`, `char`, or a path the image's `struct` records carry. A `MetaTy` never
+  spells the bare unsized `str` an `impl … for str` names.
+- The parameters start *after* the receiver, because the receiver is the self type
+  under a kind the record already carries and `&u32` / `&String` are references the
+  type grammar has no spelling for. A reader rebuilds the receiver and puts it
+  first, where a call lowers it, so one spelling of the self type serves both.
+
+The trait's path is the one the crate publishes it under: a trait written in a
+private module and re-exported (`mod kebab; pub use kebab::ToKebabCase;`) is carried
+under the re-export, because that is the only path a dependent may name. A dependent
+binds each row as a method of the trait it already published, so the ordinary method
+lookup finds it — including the trait-in-scope rule, because the caller still has to
+import the trait, as rustc asks.
+
+What stays out of a `trait-method` record is what stays out of a `method` one, plus
+three shapes of its own: an `impl` or method with type parameters (a blanket
+`impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an associated
+type the floor cannot answer — `fn to_kebab_case(&self) -> Self::Owned` is carried
+because `<str as ToOwned>::Owned` is `String`, and one nothing answers keeps the
+refusal it had — and a **provided** method, the one a trait declares with a body and
+an impl inherits without writing. Only the method rows an impl block writes are
+carried, because a carried row names the symbol of a body this crate emitted; a
+defaulted method's body is the declaration's, and a call to one through a
+dependency's impl still refuses **by name** — `BUSTY002`, naming the trait and the
+crate — rather than answering `E0599` for a method rustc resolves. (An `impl` of a
+**shipped** trait — `Clone`, `Debug` — is carried by the next commit on this line;
+here it has no path this writer spells yet, so a `#[derive]` in a dependency still
+refuses.)
 
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not
@@ -123,10 +170,39 @@ So a path a dependent wrote into a dependency is answered from what the image
 | exports a macro of that name | `BUSTY002`, naming it as a macro |
 | does not export it at all | `E0432`/`E0425`, the codes rustc gives |
 
-One more shape is named rather than mis-answered: **a call to a method of a
-dependency's trait.** The impl the call would run is the dependency's own, and its
-symbol is not in this image, so the call is refused by name — naming the trait and
-the crate — instead of rustc's `E0599`, which would claim no such method exists.
+**A call to a method of a dependency's trait** resolves through the `trait-method`
+records: the impl the call runs is the dependency's own, and its symbol is the one
+the record names, so the call compiles to that body. Two shapes no record covers and
+the call is still refused **by name**, naming the trait and the crate instead of
+rustc's `E0599`, which would claim no such method exists: a **generic** impl (a
+blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`) and a signature naming an
+associated type the floor cannot answer.
+
+**An `impl` of a shipped trait** crosses too, when its methods' signatures are shapes
+the image spells: a dependency's `#[derive(Clone)]` is carried as
+`trait-method	Clone	S	clone	<symbol>	&self		S`, and a dependent's `s.clone()`
+runs the impl the dependency compiled. Two spellings of the trait's path are
+deliberate: a trait this build **synthesises** with no declaration of its own
+(`Clone`, `Default`, `PartialEq`, `AsRef`) is carried under the bare name a program
+writes, because it is in no module and has no def until something mentions it; a
+trait the floor **declares** (`alloc::borrow::ToOwned`) keeps the path its module
+gives it. The reader materialises the synthesised row on demand, which is the same
+row an `impl` of the name materialises in the crate's own source.
+
+The floor's own impls — `Clone for i8`, `ToOwned for String` — are never carried:
+they are the dependent's already, and their symbols are not the dependency's.
+
+One shape is still an honest gap: **`Debug`**, whose method is
+`fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` — `Formatter` and
+`Result` are shipped types no `MetaTy` spells, so no record is carried and a
+`#[derive(Debug)]` in a dependency still refuses at the formatting site:
+
+    error[E0277]: `struct `S`` doesn't implement `Debug`
+
+where rustc prints the struct. That is measured (`cargo_plumbing.rs`,
+`a_derived_debug_of_a_dependency_still_answers_e0277`), it is the same limit that
+keeps a `fmt` parameter out of a `fn` record, and the unit that lifts it is a
+spelling for shipped types in a signature — not a new record kind.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the
@@ -139,20 +215,21 @@ the same reason. Both are stated limits, not silent ones.
 A public item inside a **private module** is not in the image, and a dependent that
 writes the path gets the same `E0603` rustc gives.
 
-A published type is carried only if every type its fields name is carried too: a
-private field type, a type from another crate, or one already left out makes the
-whole type unrepresentable, and a public function whose signature names such a
-type is withheld with it. The crate's own build warns for each public type or
+A published type is carried only if every type its **public** fields name is
+carried too, or if the field is private and its layout is known — which is always,
+since the layout is this compiler's own. A public field of a type from another
+crate, or of one already left out, makes the whole type unrepresentable, and a
+public function whose signature names such a type is withheld with it. The crate's own build warns for each public type or
 function it withholds **for that reason**, and the name is in the image as a
 `withheld` record so a dependent is told the shape rather than "cannot find".
 
 rustc carries a `pub struct Pub { helper: Helper }` in full even when `Helper`
 is private — a private *field* type is not a `private_interfaces` lint — so a
-dependent may name `Pub`; where rustc does lint (`pub fn worse() -> Helper`), the
-dependent gets a hard "type is private" error. This image carries neither shape:
-it withholds the type and any function whose signature names one, and a dependent
-that names one is told which shape withheld it. That divergence is stated here
-rather than papered over.
+dependent may name `Pub`. This image now does the same, through the layout rather
+than the name. Where rustc lints (`pub fn worse() -> Helper`), the dependent gets a
+hard "type is private" error; this image withholds the function and answers a
+dependent that names one with the shape that withheld it. That divergence is
+stated here rather than papered over.
 
 ## The rlib
 

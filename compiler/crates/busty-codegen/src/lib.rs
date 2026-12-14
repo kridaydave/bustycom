@@ -396,6 +396,27 @@ impl<'a> CodegenItem<'a> {
                         continue;
                     }
                     Statement::Dedup { .. } => continue,
+                    Statement::ElementMove { from, to, .. } => {
+                        if let Operand::FnAddr(def) = from {
+                            addressed.push(*def);
+                        }
+                        if let Operand::FnAddr(def) = to {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::ElementDrop { index, .. } => {
+                        if let Operand::FnAddr(def) = index {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::SetVecLen { value, .. } => {
+                        if let Operand::FnAddr(def) = value {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
                     Statement::Clear { .. }
                     | Statement::DropVec { .. }
                     | Statement::ReleaseVec { .. }
@@ -410,6 +431,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::Unary(_, operand)
                     | Rvalue::Heap(operand)
                     | Rvalue::BoxSliceFrom(operand)
+                    | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
@@ -453,6 +475,9 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+                    Rvalue::StrAsciiCase { base, .. } => vec![base],
+                    Rvalue::StrRepeat { base, count } => vec![base, count],
+                    Rvalue::StrFind { base, pat } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -486,6 +511,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
                     | Rvalue::ListClear { .. }
+                    | Rvalue::OptionAsRef(_)
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -1333,6 +1359,9 @@ impl LlvmBackend {
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         let mut uses_str_replace = false;
+        let mut uses_str_ascii_case = false;
+        let mut uses_str_repeat = false;
+        let mut uses_str_find = false;
         let mut uses_str_join = false;
         let mut uses_vec_eq = false;
         let mut uses_elem_eq = false;
@@ -1364,7 +1393,14 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let Statement::Assign(_, rvalue) = statement else { continue };
                 match rvalue {
-                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } | Rvalue::StrReplace { .. } | Rvalue::StrToString(_) | Rvalue::StrTrim(_) | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
+                    Rvalue::StringFrom(_)
+                    | Rvalue::StrPush { .. }
+                    | Rvalue::StrReplace { .. }
+                    | Rvalue::StrToString(_)
+                    | Rvalue::StrTrim(_)
+                    | Rvalue::StrAsciiCase { .. }
+                    | Rvalue::StrRepeat { .. }
+                    | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
                     Rvalue::CharPush { .. } => {
                         uses_string_heap = true;
                         uses_char_encode = true;
@@ -1437,6 +1473,11 @@ impl LlvmBackend {
                         }
                         uses_elem_eq = true;
                     }
+                    Statement::ElementMove { .. } => {
+                        if !needed_libc.contains(&"llvm.memmove") {
+                            needed_libc.push("llvm.memmove");
+                        }
+                    }
                     _ => {}
                 }
                 let rvalue = match statement {
@@ -1454,7 +1495,13 @@ impl LlvmBackend {
                         needs_allocator = true;
                         continue;
                     }
-                    Statement::MoveVec { .. } | Statement::Swap { .. } | Statement::Truncate { .. } | Statement::Dedup { .. } => continue,
+                    Statement::MoveVec { .. }
+                    | Statement::Swap { .. }
+                    | Statement::Truncate { .. }
+                    | Statement::Dedup { .. }
+                    | Statement::ElementMove { .. }
+                    | Statement::ElementDrop { .. }
+                    | Statement::SetVecLen { .. } => continue,
                     Statement::Store { .. }
                     | Statement::Drop(_)
                     | Statement::Inert(_)
@@ -1473,8 +1520,11 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
-                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::VecFromSlice(_)) {
+                    needs_allocator = true;
                 }
                 if matches!(rvalue, Rvalue::Remove { .. }) && !needed_libc.contains(&"llvm.memmove") {
                     needed_libc.push("llvm.memmove");
@@ -1493,6 +1543,21 @@ impl LlvmBackend {
                     if !needed_libc.contains(&"memcmp") {
                         needed_libc.push("memcmp");
                     }
+                }
+                // The two case-mapping leaves and `repeat` are runtime calls for
+                // the same reason: the checker names them as rvalues and nothing
+                // declares them as intrinsics.
+                if matches!(rvalue, Rvalue::StrAsciiCase { .. }) {
+                    uses_str_ascii_case = true;
+                }
+                if matches!(rvalue, Rvalue::StrRepeat { .. }) {
+                    uses_str_repeat = true;
+                    if !needed_libc.contains(&"llvm.memcpy") {
+                        needed_libc.push("llvm.memcpy");
+                    }
+                }
+                if matches!(rvalue, Rvalue::StrFind { .. }) {
+                    uses_str_find = true;
                 }
                 match rvalue {
                     Rvalue::PtrCopy { overlapping: true, .. } if !needed_libc.contains(&"llvm.memmove") => {
@@ -1697,6 +1762,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
                     | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
@@ -1830,7 +1896,7 @@ impl LlvmBackend {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
-                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_)) | Statement::FreeBox(_) => true,
+                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) | Statement::FreeBox(_) => true,
                 _ => false,
             })
         });
@@ -1906,6 +1972,15 @@ impl LlvmBackend {
         }
         if used_intrinsics.contains(&Intrinsic::StrReplace) || uses_str_replace {
             declares.push_str("declare ptr @busty_str_replace(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_ascii_case {
+            declares.push_str("declare ptr @busty_str_ascii_case(ptr noundef, i64 noundef, i32 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_repeat {
+            declares.push_str("declare ptr @busty_str_repeat(ptr noundef, i64 noundef, i64 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_find {
+            declares.push_str("declare i64 @busty_str_find(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
         }
         if used_str_trim {
             declares.push_str("declare ptr @busty_str_trim(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
@@ -2039,6 +2114,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
                     | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
@@ -2471,6 +2547,20 @@ impl LlvmBackend {
                         emit_vec_dedup(item, base, *elem, &mut temps, &mut ir, &mut glues)?;
                         continue;
                     }
+                    Statement::ElementMove { base, from, to, elem } => {
+                        emit_vec_element_move(item, base, from, to, *elem, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::ElementDrop { base, index, elem } => {
+                        emit_vec_element_drop(item, base, index, *elem, &mut temps, &mut ir, &mut glues)?;
+                        continue;
+                    }
+                    Statement::SetVecLen { base, value } => {
+                        let header = vec_header(item, base, &mut temps, &mut ir)?;
+                        let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store i64 {written}, ptr {}\n", header.len_slot));
+                        continue;
+                    }
                     Statement::VecSort { base, elem } => {
                         emit_vec_sort(item, base, *elem, &mut temps, &mut ir)?;
                         continue;
@@ -2710,6 +2800,46 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
                         ir.push_str(&format!("  br label %{done}\n{done}:\n"));
                     }
+                    // `slice.to_vec()`: a block sized for the slice's elements, a
+                    // copy of their bytes into it, and the three words a `Vec<T>`
+                    // is — the block, the count, and the same count as the
+                    // capacity. An empty slice is the vector `Vec::new` makes, with
+                    // no block to free, which is why the copy is guarded rather
+                    // than sized zero.
+                    Rvalue::VecFromSlice(operand) => {
+                        let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Vec { elem } => elem,
+                            other => return Err(format!("a `to_vec` into a `{}`", other.name())),
+                        };
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = mul i64 %{len}, {}\n", elem_bytes(item, elem)));
+                        let filled = temps.label();
+                        let absent = temps.label();
+                        let done = temps.label();
+                        let none = temps.next();
+                        ir.push_str(&format!("  %{none} = icmp eq i64 %{bytes}, 0\n"));
+                        ir.push_str(&format!("  br i1 %{none}, label %{absent}, label %{filled}\n{filled}:\n"));
+                        let block = temps.next();
+                        ir.push_str(&format!("  %{block} = call ptr @malloc(i64 %{bytes})\n"));
+                        ir.push_str(&format!(
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{block}, ptr %{data}, i64 %{bytes}, i1 false)\n"
+                        ));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{block}, 0\n"));
+                        let second = temps.next();
+                        ir.push_str(&format!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{len}, 1\n"));
+                        let third = temps.next();
+                        ir.push_str(&format!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{len}, 2\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{third}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+                    }
                     // `value as dyn Trait`: the value's one word beside the
                     // address of its table. Nothing is allocated and nothing moves;
                     // only the second word is new.
@@ -2785,6 +2915,15 @@ impl LlvmBackend {
                     }
                     Rvalue::StrReplace { base, from, to } => {
                         emit_str_replace(item, *dest, base, from, to, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrAsciiCase { base, upper } => {
+                        emit_str_ascii_case(item, *dest, base, *upper, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrRepeat { base, count } => {
+                        emit_str_repeat(item, *dest, base, count, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrFind { base, pat } => {
+                        emit_str_find(item, *dest, base, pat, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrJoin { base, sep, stride } => {
                         emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
@@ -3026,6 +3165,33 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store i64 %{last}, ptr {len_slot}\n"));
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{join_bb}:\n"));
+                    }
+                    // `o.as_ref()`: the tag where the option keeps it, and the
+                    // address of the payload beside it. Both are read out of the
+                    // place the option lives in — nothing is copied, so a payload
+                    // that owns a buffer stays owned by the option.
+                    Rvalue::OptionAsRef(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        let Ty::Option { elem } = ty else {
+                            return Err(format!("an `as_ref` of a `{}`, which is not an option", ty.name()));
+                        };
+                        let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        let option_ty = format!("{{ i1, {payload_ty} }}");
+                        let tag_at = temps.next();
+                        ir.push_str(&format!(
+                            "  %{tag_at} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 0\n"
+                        ));
+                        let tag = temps.next();
+                        ir.push_str(&format!("  %{tag} = load i1, ptr %{tag_at}\n"));
+                        let payload = temps.next();
+                        ir.push_str(&format!(
+                            "  %{payload} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 1\n"
+                        ));
+                        let tagged = temps.next();
+                        ir.push_str(&format!("  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{tag}, 0\n"));
+                        let full = temps.next();
+                        ir.push_str(&format!("  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{payload}, 1\n"));
+                        ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
                     }
                     // `v.remove(i)`: the element moves out into the destination and
                     // the tail moves down over the hole it left. What the buffer
@@ -4309,6 +4475,19 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_operand(&Operand::Copy(*from), site, &mut uses);
                 }
                 Statement::Dedup { base, .. } => note_place(base, site, &mut uses),
+                Statement::ElementMove { base, from, to, .. } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(from, site, &mut uses);
+                    note_operand(to, site, &mut uses);
+                }
+                Statement::ElementDrop { base, index, .. } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(index, site, &mut uses);
+                }
+                Statement::SetVecLen { base, value } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(value, site, &mut uses);
+                }
                 Statement::StoreIndex { base, index, value } => {
                     note_place(base, site, &mut uses);
                     note_operand(index, site, &mut uses);
@@ -4493,7 +4672,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         }
         Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place)
         | Rvalue::MakeStr(place) | Rvalue::StringView(place) | Rvalue::Capacity(place) | Rvalue::Pop(place)
-        | Rvalue::PopFront(place) => note_place(place, site, uses),
+        | Rvalue::PopFront(place) | Rvalue::OptionAsRef(place) => note_place(place, site, uses),
         Rvalue::StrCharStep { base, at, next } => {
             note_place(base, site, uses);
             note(at, site, uses);
@@ -4509,6 +4688,15 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(base, site, uses);
             note(from, site, uses);
             note(to, site, uses);
+        }
+        Rvalue::StrAsciiCase { base, .. } => note(base, site, uses),
+        Rvalue::StrRepeat { base, count } => {
+            note(base, site, uses);
+            note(count, site, uses);
+        }
+        Rvalue::StrFind { base, pat } => {
+            note(base, site, uses);
+            note(pat, site, uses);
         }
         Rvalue::StrTest { base, pat, .. } => {
             note(base, site, uses);
@@ -5906,6 +6094,13 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
                 return true;
             }
+            // `ManuallyDrop` is the one kind that answers for its payload's glue as
+            // well as its own: the type exists so that the end of its scope releases
+            // *nothing*, whatever the field owns. The layout walk below is what would
+            // otherwise reach the payload, so this is where the release is declined.
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::ManuallyDrop) {
+                return false;
+            }
             match item.layout(def) {
                 Some(layout) => layout
                     .variants
@@ -6654,6 +6849,10 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         | BuiltinKind::Result
         | BuiltinKind::Option
         | BuiltinKind::MapEntry => BuiltinRelease::Nothing,
+        // `ManuallyDrop` allocates nothing of its own either — and it is the one
+        // kind whose payload is *not* released through it, which is `needs_glue`'s
+        // arm rather than a release arm here.
+        BuiltinKind::ManuallyDrop => BuiltinRelease::Nothing,
         BuiltinKind::HashMap | BuiltinKind::HashSet => BuiltinRelease::Map,
         BuiltinKind::BTreeMap | BuiltinKind::BTreeSet => BuiltinRelease::BTree,
         BuiltinKind::LinkedList => BuiltinRelease::List,
@@ -7722,6 +7921,59 @@ fn emit_vec_dedup(
     Ok(())
 }
 
+/// One element moved into another's slot, byte for byte. The slot it lands in
+/// owns nothing — `retain`'s walk only ever moves an element down into a slot it
+/// has already emptied — so no release runs on either side.
+fn emit_vec_element_move(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    from: &Operand,
+    to: &Operand,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("an element move in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    let (source, _) = value_of(item, from, temps, ir)?;
+    let (target, _) = value_of(item, to, temps, ir)?;
+    let from_at = element_address(item, element, &header.data, &source, temps, ir);
+    let to_at = element_address(item, element, &header.data, &target, temps, ir);
+    let stride = ty_shape(item, element).0;
+    ir.push_str(&format!(
+        "  call void @llvm.memmove.p0.p0.i64(ptr {to_at}, ptr {from_at}, i64 {stride}, i1 false)\n"
+    ));
+    Ok(())
+}
+
+/// One element's glue, run where it stands. Its bytes stay in the buffer, which is
+/// what `retain` and `dedup` leave behind: only the length says how much of it is
+/// anyone's.
+fn emit_vec_element_drop(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    index: &Operand,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("an element release in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    if !sequence_element_glue(item, element) {
+        return Ok(());
+    }
+    let (at, _) = value_of(item, index, temps, ir)?;
+    let address = element_address(item, element, &header.data, &at, temps, ir);
+    emit_drop(item, element, address, temps, ir, glues)
+}
+
 /// `v.extend(o)`: each element of `o` is stored at `v`'s length, growing as
 /// `push` grows. One IR loop over `o`'s words; the element type is `v`'s.
 fn emit_vec_extend(
@@ -7955,6 +8207,21 @@ fn emit_str_replace(
     ir.push_str(&format!(
         "  %{buffer} = call ptr @busty_str_replace(ptr noundef {text_data}, i64 {text_len}, ptr noundef {from_data}, i64 {from_len}, ptr noundef {to_data}, i64 {to_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
     ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
+    Ok(())
+}
+
+/// The three words a runtime leaf answered — buffer, length, capacity — stored as
+/// the `String` its caller reads. Every leaf emits the shape through here so a
+/// `String` made by the runtime has one layout and one release path.
+fn store_runtime_string(
+    dest: Local,
+    buffer: &str,
+    len_slot: &str,
+    cap_slot: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) {
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
     let cap = temps.next();
@@ -7966,6 +8233,119 @@ fn emit_str_replace(
     let with_cap = temps.next();
     ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
     ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+}
+
+/// `s.to_ascii_lowercase()` / `s.to_ascii_uppercase()`: one fresh buffer of the
+/// same length, with the ASCII letters folded and every other byte copied. The
+/// fold is the runtime's, so a byte at or above 0x80 is neither decoded nor
+/// rewritten and the answer is rustc's for any UTF-8 text.
+fn emit_str_ascii_case(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    upper: bool,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("a case mapping of a `{}`", text_ty.name()));
+    }
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    let fold = if upper { "1" } else { "0" };
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_ascii_case(ptr noundef {text_data}, i64 {text_len}, i32 {fold}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
+    Ok(())
+}
+
+/// `s.find(p)`: the byte index of the first occurrence of the pattern, or `None`.
+/// The runtime answers `-1` for a miss, and the payload is zeroed on that arm so a
+/// `None` this builds has the same words as one `None` already has: nothing here
+/// reads a payload the tag says is absent, and `Option`'s own equality is not the
+/// place to find out that they differed.
+fn emit_str_find(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    pat: &Operand,
+    dest_ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("`find` on a `{}`", text_ty.name()));
+    }
+    let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
+    if !matches!(pat_ty, Ty::Str) {
+        return Err(format!("`find` pattern `{}`", pat_ty.name()));
+    }
+    let index = temps.next();
+    ir.push_str(&format!(
+        "  %{index} = call i64 @busty_str_find(ptr noundef {text_data}, i64 {text_len}, ptr noundef {pat_data}, i64 {pat_len})\n"
+    ));
+    let found = temps.next();
+    ir.push_str(&format!("  %{found} = icmp sge i64 %{index}, 0\n"));
+    let payload = temps.next();
+    ir.push_str(&format!("  %{payload} = select i1 %{found}, i64 %{index}, i64 0\n"));
+    let option = item.llvm(dest_ty);
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 %{found}, 0\n"));
+    let filled = temps.next();
+    ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, i64 %{payload}, 1\n"));
+    ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `s.repeat(n)`: `n` copies of the text in one fresh buffer. rustc refuses a byte
+/// count past `isize::MAX` with its `capacity overflow` panic before allocating,
+/// and so does this: the multiply is checked here rather than in the runtime, where
+/// it would wrap and hand back a buffer shorter than the length it announced.
+fn emit_str_repeat(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    count: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("`repeat` on a `{}`", text_ty.name()));
+    }
+    let (count, count_ty) = value_of(item, count, temps, ir)?;
+    if !matches!(count_ty, Ty::Int(busty_store::IntTy::Usize)) {
+        return Err(format!("`repeat` count `{}`", count_ty.name()));
+    }
+    // `count > usize::MAX / len`, and an empty text has no byte count to exceed
+    // (`"".repeat(usize::MAX)` is the empty string, as in rustc). The divisor is
+    // one when the text is empty so the division itself never divides by zero,
+    // and the answer is masked by the empty test rather than by the division.
+    let nonempty = temps.next();
+    ir.push_str(&format!("  %{nonempty} = icmp ne i64 {text_len}, 0\n"));
+    let divisor = temps.next();
+    ir.push_str(&format!("  %{divisor} = select i1 %{nonempty}, i64 {text_len}, i64 1\n"));
+    let limit = temps.next();
+    ir.push_str(&format!("  %{limit} = udiv i64 {}, %{divisor}\n", i64::MAX));
+    let beyond = temps.next();
+    ir.push_str(&format!("  %{beyond} = icmp ugt i64 {count}, %{limit}\n"));
+    let over = temps.next();
+    ir.push_str(&format!("  %{over} = and i1 %{beyond}, %{nonempty}\n"));
+    let (refuse, inside) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{over}, label %{refuse}, label %{inside}\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_capacity()\n  unreachable\n"));
+    ir.push_str(&format!("{inside}:\n"));
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_repeat(ptr noundef {text_data}, i64 {text_len}, i64 {count}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
     Ok(())
 }
 
@@ -8153,7 +8533,8 @@ fn emit_cow_into_owned(
     Ok(())
 }
 
-/// A float's own method: `to_bits` reinterprets, `abs` drops the sign, and
+/// A float's own method: `to_bits` reinterprets, `abs` drops the sign,
+/// `is_nan` is the unordered comparison the value makes with itself, and
 /// `classify` answers the kind the value falls into as a `core::num::FpCategory`
 /// tag — a question the exponent and mantissa answer, which is why this is three
 /// integer tests rather than a floating-point comparison.
@@ -8195,6 +8576,15 @@ fn emit_float_method(
                 ir.push_str(&format!("  %{mag} = call double @llvm.fabs.f64(double {v})\n"));
                 ir.push_str(&format!("  store double %{mag}, ptr %l{}\n", dest.0));
             }
+        }
+        busty_mir::FloatMethod::IsNan => {
+            // `x != x` is the answer, and `fcmp uno` is that comparison: unordered
+            // is true of exactly the pairs where one side is a `NaN`, and both
+            // sides here are the value itself.
+            let unordered = temps.next();
+            let float_ty = if is_f32 { "float" } else { "double" };
+            ir.push_str(&format!("  %{unordered} = fcmp uno {float_ty} {v}, {v}\n"));
+            ir.push_str(&format!("  store i1 %{unordered}, ptr %l{}\n", dest.0));
         }
         busty_mir::FloatMethod::Classify => {
             // `FpCategory::{Nan, Infinite, Zero, Subnormal, Normal}` are tags

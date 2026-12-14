@@ -89,6 +89,11 @@ builtin_kinds! {
     /// the storage is the vector growth policy's, so the kind adds a sift on top
     /// of a layout the runtime already has rather than a new container.
     BinaryHeap,
+    /// `core::mem::ManuallyDrop`: a `T` whose end of scope releases nothing. The
+    /// kind exists for the one question a field's own type cannot answer — a
+    /// `ManuallyDrop<String>` holds a `String` field yet frees no buffer, so the
+    /// layout walk has to be stopped by the *wrapper* and not by its layout.
+    ManuallyDrop,
 }
 
 impl BuiltinKind {
@@ -122,7 +127,8 @@ impl BuiltinKind {
             | BuiltinKind::PoisonError
             | BuiltinKind::Result
             | BuiltinKind::Option
-            | BuiltinKind::MapEntry => false,
+            | BuiltinKind::MapEntry
+            | BuiltinKind::ManuallyDrop => false,
         }
     }
 }

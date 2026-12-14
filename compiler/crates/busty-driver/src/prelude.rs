@@ -137,7 +137,7 @@ pub mod std {
         // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
         // the same function. `drop` stays declared above rather than re-exported
         // because its body is this module's own.
-        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, MaybeUninit};
+        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
     }
     /// `std::hint`: rustc re-exports `core::hint`, which is where this build
     /// declares `unreachable_unchecked`.
@@ -3105,7 +3105,7 @@ pub mod std {
     ("", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
-        pub use crate::core::str::{CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
+        pub use crate::core::str::{Bytes, CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
 
         pub use crate::std::io::Utf8Error;
         use crate::std::result::Result;
@@ -3599,13 +3599,94 @@ pub mod time {
     }
 }
 "#),
+    // backtrace
+    ("backtrace", r#"    /// `std::backtrace`: the handle rustc hands out for a call stack, declared here
+    /// and never captured.
+    ///
+    /// The handle is honest about it rather than empty. `status()` answers
+    /// `Disabled` for every one this build hands out, which is rustc's own answer
+    /// when neither `RUST_BACKTRACE` nor `RUST_LIB_BACKTRACE` is set, and `Display`
+    /// and `Debug` print rustc's placeholders for that state. A formatter that
+    /// prints a backtrace only when the status is `Captured` — anyhow's `Debug` for
+    /// its error is — therefore prints nothing, which is byte-identical to a build
+    /// with no backtrace at all.
+    ///
+    /// Two divergences are stated rather than papered over. A program that sets
+    /// `RUST_BACKTRACE=1` gets frames from rustc and `Disabled` here; and
+    /// `force_capture` asks for frames this build cannot walk, so it answers the
+    /// same `Disabled` handle instead of a `Captured` status it did not earn.
+    pub mod backtrace {
+        use crate::core::fmt::{Debug, Display};
+
+        pub enum BacktraceStatus {
+            Unsupported,
+            Disabled,
+            Captured,
+        }
+
+        // A status is a tag and nothing else, which is what rustc's is too.
+        impl Copy for BacktraceStatus {}
+
+        impl Clone for BacktraceStatus {
+            fn clone(&self) -> BacktraceStatus {
+                *self
+            }
+        }
+
+        impl Debug for BacktraceStatus {
+            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                match *self {
+                    BacktraceStatus::Unsupported => f.write_str("Unsupported"),
+                    BacktraceStatus::Disabled => f.write_str("Disabled"),
+                    BacktraceStatus::Captured => f.write_str("Captured"),
+                }
+            }
+        }
+
+        /// A handle with nothing behind it: the frames rustc would walk are the
+        /// operating system's stack and this build's own, and a walk of them is a
+        /// table lookup through a symbol map nothing here carries.
+        pub struct Backtrace;
+
+        impl Backtrace {
+            pub fn capture() -> Backtrace {
+                Backtrace
+            }
+
+            pub fn force_capture() -> Backtrace {
+                Backtrace
+            }
+
+            pub fn disabled() -> Backtrace {
+                Backtrace
+            }
+
+            pub fn status(&self) -> BacktraceStatus {
+                BacktraceStatus::Disabled
+            }
+        }
+
+        impl Debug for Backtrace {
+            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                f.write_str("<disabled>")
+            }
+        }
+
+        impl Display for Backtrace {
+            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                f.write_str("disabled backtrace")
+            }
+        }
+    }
+"#),
     ("", "}"),
 
 ];
 
-/// Every module a crate may reach without needing: the ten `std` modules this
-/// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc"];
+/// Every module a crate may reach without needing: the `std` modules this build
+/// declares that a program which never names them pays nothing for.
+pub const DEMANDED: [&str; 13] =
+    ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -3746,12 +3827,55 @@ fn declared_module(body: &'static str) -> Option<&'static str> {
 
 /// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
 /// `std::sync::Once`, `path::Path`.
+///
+/// The path is read out of the text's code, not its prose. A comment that explains
+/// a divergence by spelling the path it is about — ``// `std::process::exit` is
+/// this build's `__busty_exit` `` — names nothing a compile has to resolve, and
+/// counting it as a reference kept `process` (and, through the import that
+/// `process` itself writes, `ffi`) spliced into every crate whose floor mentioned
+/// them in a sentence: 551 lines of surface that a `fn main()` paid for on every
+/// compile because a doc comment talked about them.
 fn names_module(body: &str, module: &str) -> bool {
-    body.match_indices(module).any(|(at, _)| {
-        let before = &body[..at];
-        let after = &body[at + module.len()..];
-        before.ends_with("::") && after.starts_with("::")
-    })
+    body.lines().any(|line| line_names_module(line, module))
+}
+
+/// Whether one line's code names `module`, skipping comments and the inside of a
+/// literal: neither is something a compile resolves.
+fn line_names_module(line: &str, module: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    let mut quote = 0u8;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quote != 0 {
+            if byte == b'\\' {
+                index += 1;
+            } else if byte == quote {
+                quote = 0;
+            }
+            index += 1;
+            continue;
+        }
+        let lifetime = byte == b'\''
+            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+            && bytes.get(index + 2) != Some(&b'\'');
+        if byte == b'"' || (byte == b'\'' && !lifetime) {
+            quote = byte;
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            return false;
+        }
+        if line[index..].starts_with(module) {
+            let after = index + module.len();
+            if line[..index].ends_with("::") && line[after..].starts_with("::") {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Which of the `alloc` crate's re-exported modules this crate names something from.
@@ -3804,6 +3928,37 @@ pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
         collect_words(text, &mut words);
     }
     words.contains("Rc") || words.contains("Weak")
+}
+
+/// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
+/// module words, or the mention alone.
+///
+/// `core::sync::atomic` is the floor's own re-export of `std::sync::atomic`, and an
+/// always-spliced floor may not name a module the demand rule can elide — the same
+/// rule `alloc::rc` follows (see [`core_prelude`]). So the re-export and the `sync`
+/// fragment are one decision taken by this scan: a crate that names no atomic pays
+/// for neither, and a `fn main()` stops carrying 963 lines of atomics, `Mutex`,
+/// `RwLock` and their kernel stubs into every compile.
+pub fn names_atomic<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    atomic_names().iter().any(|name| words.contains(name)) || words.contains("atomic") || words.contains("sync")
+}
+
+/// The names the atomics answer to: every `Atomic*` type the `sync` fragment
+/// declares, read out of the text it describes so a width added there is demanded
+/// without a second list to keep in step. `Ordering` is not one of them:
+/// `std::cmp::Ordering` is a different type with the same name, and a crate that
+/// writes that one alone needs no atomic.
+fn atomic_names() -> Vec<&'static str> {
+    FRAGMENTS
+        .iter()
+        .filter(|(module, _)| *module == "sync")
+        .flat_map(|(_, body)| declared_names(body))
+        .filter(|name| name.starts_with("Atomic"))
+        .collect()
 }
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
@@ -4469,6 +4624,13 @@ pub fn classify(
         .and_then(|core| module(core, "mem"))
         .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
         .unwrap_or(0);
+    // `core::mem::ManuallyDrop` is a declared type the backend gives one rule to —
+    // no release through it, whatever the payload owns — and the one method it does
+    // not build is named in the table below.
+    let manually_drop = module(0, "core")
+        .and_then(|core| module(core, "mem"))
+        .map(|mem_mod| item(Some(mem_mod), "ManuallyDrop", true))
+        .unwrap_or(0);
     // `core::num::FpCategory`: declared under `core::num` and re-exported at
     // `std::num`, so the two spellings are one enum. `classify` answers it, which
     // is why the checker needs the def and not just the name.
@@ -4496,6 +4658,11 @@ pub fn classify(
         None => (0, 0, 0),
     };
     let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str, &'static str)> = Vec::new();
+    if manually_drop != 0 {
+        if let Some(def) = res.method(manually_drop, "into_inner").map(|method| method.def) {
+            not_built.push((def, "ManuallyDrop", "into_inner", "handing the payload out by value, a move out of a generic struct this build does not lower"));
+        }
+    }
     if ref_cell != 0 {
         for (name, why) in [
             ("borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
@@ -4809,6 +4976,26 @@ mod tests {
         // A crate is every file it pulled in, not only its root.
         assert!(names_rc(["fn main() {}", "fn g() -> Weak<u8> { todo!() }"].into_iter()));
         assert!(!names_rc(Vec::new().into_iter()));
+    }
+
+    /// A path written in prose is not a reference. The floor explains its
+    /// divergences by naming the path they are about — ``// `std::process::exit` is
+    /// this build's `__busty_exit` `` — and a scan that read those sentences as
+    /// references kept `process` (and the `ffi` import `process` itself writes)
+    /// spliced into every crate: 551 lines of surface that a three-line `fn main()`
+    /// parsed and laid out on every compile because a comment talked about them.
+    #[test]
+    fn a_path_in_a_comment_keeps_no_module() {
+        assert!(!names_module("// `std::process::exit` is a sentence\n", "process"));
+        assert!(!names_module("/// `crate::std::ffi::OsString`, in a doc comment\n", "ffi"));
+        // The same path in code is the reference the rule is about.
+        assert!(names_module("pub use crate::std::process::Command;\n", "process"));
+        // A path inside a literal is prose too, and so is the rest of the line after
+        // a `//` that the literal opened: neither keeps a module.
+        assert!(!names_module("let p = \"crate::std::path::Path\";\n", "path"));
+        // A `'` that opens a lifetime is not a character literal, so the code after
+        // it is still read: over-keeping costs bytes, under-keeping refuses a program.
+        assert!(names_module("pub fn f<'a>(x: &'a str) -> crate::std::os::unix::X;\n", "os"));
     }
 
     /// The demand scan's input is the crate's own files, taken by id. A root read
