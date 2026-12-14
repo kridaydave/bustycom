@@ -10785,7 +10785,7 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
-        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, false)
+        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, true, true)
             .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
