@@ -11428,22 +11428,29 @@ mod tests {
 
     #[test]
     fn the_floor_demand_closes_over_its_own_bodies() {
-        // `Cell::take` is `replace(T::default())`: a body the floor splices, whose
-        // call is a row the crate may never name. A crate that writes `Cell` and
-        // `take` and never writes `Default` still type-checks that body, so the
-        // demand has to flow from the spliced text — and a floor that names the key
-        // anywhere in the blocks it splices must therefore carry the rows, whatever
-        // the crate's own words said.
+        // A spliced body that *calls* a scalar row turns the rows on. The floor's own
+        // blocks no longer do — the two that did are gated now — so the floor alone
+        // closes to `false`, and the demand that matters arrives from the spliced
+        // `std` fragments (`Cell::take` is `replace(T::default())` and lives in the
+        // `cell` fragment). Both halves are asserted here because a closure that read
+        // only one of them would leave the other's case red.
         let bare = Floor { scalar_rows: false, ..Floor::default() };
         assert!(!bare.blocks().contains(&CORE_SCALAR_ROWS));
-        assert!(bare.close().scalar_rows, "the closure did not see `default` in the floor's own bodies");
-        assert!(core_prelude(bare).contains("impl Default for u8"));
-        // The predicate is about the floor's code, not its prose: a doc comment that
-        // mentions `default` must not turn the rows on.
+        assert!(!bare.close().scalar_rows, "a floor block still carries a call to a scalar row");
+        assert!(!core_prelude(bare).contains("impl Default for u8"));
+        assert!(
+            crate::prelude::fragment_bodies_reach_scalar_rows(&["cell"]),
+            "the `cell` fragment's bodies call `T::default()`"
+        );
+        assert!(!crate::prelude::fragment_bodies_reach_scalar_rows(&[]));
+        // The predicate is about calls on a primitive or a type parameter, not
+        // declarations and not trait methods on a named receiver.
         assert!(crate::prelude::floor_body_reaches_scalar_rows(
             "fn take(&self) -> T { self.replace(T::default()) }"
         ));
-        assert!(crate::prelude::floor_body_reaches_scalar_rows("fn clone(&self) -> S { self.start.clone() }"));
+        assert!(crate::prelude::floor_body_reaches_scalar_rows("let z = u8::default();"));
+        assert!(!crate::prelude::floor_body_reaches_scalar_rows("fn clone(&self) -> MaybeUninit<T> { *self }"));
+        assert!(!crate::prelude::floor_body_reaches_scalar_rows("let v = self.as_str().hash(state);"));
         assert!(!crate::prelude::floor_body_reaches_scalar_rows(
             "fn get(&self) -> T { self.value }\n/// `default` is named here, in prose only\n"
         ));

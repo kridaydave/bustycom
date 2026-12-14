@@ -5688,15 +5688,19 @@ pub fn floor_body_reaches_scalar_rows(body: &str) -> bool {
             return;
         }
         let trimmed = line.trim_start();
-        if trimmed.starts_with("fn ")
-            || trimmed.starts_with("pub fn ")
-            || trimmed.starts_with("mod ")
-            || trimmed.starts_with("pub mod ")
-            || trimmed.starts_with("impl ")
-        {
+        if trimmed.starts_with("mod ") || trimmed.starts_with("pub mod ") || trimmed.starts_with("impl ") {
             return;
         }
-        hit = keys.iter().any(|key| calls_a_scalar(line, key));
+        // A `fn` line names its own method; the *body* after the parameter list is
+        // what can call a row, and a one-line body has to be read too.
+        let mut scan = line;
+        if let Some(rest) = trimmed.strip_prefix("pub fn ").or_else(|| trimmed.strip_prefix("fn ")) {
+            scan = match rest.find(')') {
+                Some(close) => &rest[close..],
+                None => "",
+            };
+        }
+        hit = keys.iter().any(|key| calls_a_scalar(scan, key));
     });
     hit
 }
