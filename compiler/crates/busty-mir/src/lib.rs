@@ -3242,6 +3242,15 @@ impl Builder<'_> {
                 let value = self.lower_expr(base)?;
                 let temp = self.temp(base.ty);
                 self.assign(temp, Rvalue::Use(value));
+                // The base is a value here — `*m.lock().unwrap()` — so the
+                // temporary is the only place it is held, and the statement's end
+                // is where rustc drops it. A `MutexGuard` that is read through and
+                // then forgotten is a lock nobody gives back, which is a hang the
+                // next `lock` in the same program meets.
+                if owns_something(self.store, base.ty) || owns_buffer(base.ty) || option_owns(self.store, base.ty) {
+                    self.set_flag(temp, true);
+                    self.temps.push(temp);
+                }
                 let mut projections = Vec::new();
                 if *via_field {
                     projections.push(Projection::Field(0));
@@ -3277,6 +3286,12 @@ impl Builder<'_> {
                 let value = self.lower_expr(base)?;
                 let temp = self.temp(base.ty);
                 self.assign(temp, Rvalue::Use(value));
+                // The same temporary, dropped the same way: `m.lock().unwrap().field`
+                // reads a field of a guard nothing binds.
+                if owns_something(self.store, base.ty) || owns_buffer(base.ty) || option_owns(self.store, base.ty) {
+                    self.set_flag(temp, true);
+                    self.temps.push(temp);
+                }
                 let mut projections = Vec::new();
                 if *deref {
                     projections.push(Projection::Deref);

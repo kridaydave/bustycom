@@ -1366,6 +1366,7 @@ impl LlvmBackend {
                     name,
                     "__busty_arc_new"
                         | "__busty_mutex_new"
+                        | "__busty_rwlock_new"
                         | "__busty_once_lock_store"
                         | "__busty_once_lock_init"
                         | "__busty_release"
@@ -5929,15 +5930,25 @@ fn intrinsic_call(
                 emit_drop(item, value_ty, format!("%{slot}"), temps, ir, glues)?;
             }
         }
-        // A `Mutex` is one pointer to the value it holds. There is no exclusion to
-        // take: this build's programs are single-threaded, so `lock` hands out a
-        // guard that points at the value and dropping the guard frees nothing.
-        "__busty_mutex_new" => {
+        // A `Mutex`/`RwLock` is a block holding the value, beside the word that
+        // says whether it is taken. The word is the struct's own second field, so
+        // a guard borrows the handle's word rather than a copy of it — which is
+        // what makes the second take of a held lock lose.
+        "__busty_mutex_new" | "__busty_rwlock_new" => {
             let value_ty = param(0);
             let (value, _) = argument(0, temps, ir)?;
             let block = temps.next();
-            let mutex = temps.next();
             let mutex_ty = item.llvm(item.mir.ret);
+            let Ty::Adt(lock_def) = item.mir.ret else {
+                return Err("a lock's `new` did not return the lock".to_owned());
+            };
+            let Some(layout) = item.layout(lock_def) else {
+                return Err("a lock's `new` returned a type with no layout".to_owned());
+            };
+            let Some(word_ty) = layout.variants.first().and_then(|variant| variant.fields.get(1).copied()) else {
+                return Err("a lock has no word field".to_owned());
+            };
+            let word_llvm = item.llvm(word_ty);
             let bytes = size_of(item, value_ty).max(1);
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
             ir.push_str(&format!(
@@ -5945,34 +5956,27 @@ fn intrinsic_call(
                 item.llvm(value_ty),
                 align_of(item, value_ty)
             ));
-            ir.push_str(&format!("  %{mutex} = insertvalue {mutex_ty} undef, ptr %{block}, 0\n"));
-            store_result(ir, &mutex_ty, &format!("%{mutex}"));
+            let empty = temps.next();
+            let taken = temps.next();
+            ir.push_str(&format!("  %{empty} = insertvalue {mutex_ty} undef, ptr %{block}, 0\n"));
+            ir.push_str(&format!("  %{taken} = insertvalue {mutex_ty} %{empty}, {word_llvm} zeroinitializer, 1\n"));
+            store_result(ir, &mutex_ty, &format!("%{taken}"));
         }
-        "__busty_mutex_lock" => {
-            let (this, _) = argument(0, temps, ir)?;
-            let result_ty = item.mir.ret;
-            let Ty::Adt(result_def) = result_ty else {
-                return Err("`lock` did not return a `Result`".to_owned());
-            };
-            let Some(layout) = item.layout(result_def) else {
-                return Err("`lock`'s `Result` has no layout".to_owned());
-            };
-            let Some(guard_ty) = layout.variants.first().and_then(|variant| variant.fields.first().copied()) else {
-                return Err("`lock`'s `Result` has no `Ok` payload".to_owned());
-            };
-            let block = temps.next();
-            let guard = temps.next();
-            let tagged = temps.next();
-            let result = temps.next();
-            let result_llvm = item.llvm(result_ty);
-            let guard_llvm = item.llvm(guard_ty);
-            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
-            ir.push_str(&format!("  %{guard} = insertvalue {guard_llvm} undef, ptr %{block}, 0\n"));
-            ir.push_str(&format!("  %{tagged} = insertvalue {result_llvm} undef, i32 0, 0\n"));
-            ir.push_str(&format!(
-                "  %{result} = insertvalue {result_llvm} %{tagged}, {guard_llvm} %{guard}, 1\n"
-            ));
-            store_result(ir, &result_llvm, &format!("%{result}"));
+        // `Once` is one flag in the value's own storage, read and written through
+        // `&self` for the same reason `OnceLock`'s is: the primitive is where
+        // interior mutability lives in this build.
+        "__busty_once_done" | "__busty_once_mark" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
+            if name == "__busty_once_done" {
+                let value = temps.next();
+                ir.push_str(&format!("  %{value} = load i1, ptr %{slot}\n"));
+                store_result(ir, "i1", &format!("%{value}"));
+            } else {
+                ir.push_str(&format!("  store i1 true, ptr %{slot}\n"));
+            }
         }
         // A `OnceLock` is the address of a value (null until it has one) beside a
         // flag. Both are the struct's own storage, so `set` on a `&self` receiver is
@@ -6290,7 +6294,10 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             // pointer, so the layout walk below reads it as inert and the value leaks
             // whole; nothing a conformance gate looks at can see that, and a valgrind
             // run on one program can.
-            if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
+            if item
+                .builtin_kind(def)
+                .is_some_and(|kind| kind.owns_storage() || kind.releases_lock())
+            {
                 return true;
             }
             // `ManuallyDrop` is the one kind that answers for its payload's glue as
@@ -7033,13 +7040,18 @@ enum BuiltinRelease {
     /// The same block, allocated on the first write rather than at construction, so
     /// a value that was never written holds null and there is nothing to release.
     CellIfSet,
+    /// A guard's word put back: `shared` gives one reader's count back, and the
+    /// exclusive arm clears the word. Nothing is freed — the guard owns no block.
+    Unlock { shared: bool },
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
     use busty_store::BuiltinKind;
     match kind {
+        BuiltinKind::MutexGuard => BuiltinRelease::Unlock { shared: false },
+        BuiltinKind::RwLockWriteGuard => BuiltinRelease::Unlock { shared: false },
+        BuiltinKind::RwLockReadGuard => BuiltinRelease::Unlock { shared: true },
         BuiltinKind::Ordering
-        | BuiltinKind::MutexGuard
         | BuiltinKind::PoisonError
         | BuiltinKind::Result
         | BuiltinKind::Option
@@ -7054,7 +7066,7 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::VecDeque => BuiltinRelease::Deque,
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
-        BuiltinKind::Mutex => BuiltinRelease::Cell,
+        BuiltinKind::Mutex | BuiltinKind::RwLock => BuiltinRelease::Cell,
         // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
         // allocates nothing, so the release must ask before it frees.
         BuiltinKind::OnceLock => BuiltinRelease::CellIfSet,
@@ -7146,6 +7158,23 @@ fn emit_adt_glue(
         // dropped it. The value's own glue runs at the cell's address first, then the
         // cell goes back — the order and the shape a `Box` release already takes, so a
         // panicking destructor still leaves the cell to the caller.
+        // A guard's glue gives the lock back and nothing else: the word is the
+        // guard's second field, a pointer to the handle's own word, so putting it
+        // back is one atomic to the address that field names.
+        BuiltinRelease::Unlock { shared } => {
+            let adt_ty = item.llvm(Ty::Adt(def));
+            let word = temps.next();
+            let slot = temps.next();
+            ir.push_str(&format!("  %{word} = getelementptr {adt_ty}, ptr {pointer}, i32 0, i32 1\n"));
+            ir.push_str(&format!("  %{slot} = load ptr, ptr %{word}\n"));
+            if shared {
+                let previous = temps.next();
+                ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
+            } else {
+                ir.push_str(&format!("  store atomic i64 0, ptr %{slot} seq_cst, align 8\n"));
+            }
+            return Ok(());
+        }
         BuiltinRelease::Cell => {
             let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
             let block = temps.next();
@@ -12796,7 +12825,7 @@ mod builtin_release_tests {
     #[test]
     fn every_builtin_kind_says_where_its_storage_goes() {
         for &kind in BuiltinKind::ALL {
-            let owns = kind.owns_storage();
+            let owns = kind.owns_storage() || kind.releases_lock();
             let release = builtin_release(kind);
             let released = release != BuiltinRelease::Nothing;
             let exemption = KNOWN_UNRELEASED.iter().find(|(known, _)| *known == kind);

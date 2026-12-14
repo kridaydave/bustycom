@@ -974,8 +974,19 @@ pub mod std {
             }
         }
 
+        /// A lock's word: `0` is free, `1` is held, and every release is the
+        /// store that puts it back to `0`. The word is the handle's own second
+        /// field and the value is the block the handle points at, so a guard
+        /// borrows the word the handle holds rather than a copy of it — a copy
+        /// would be a lock each guard alone could see.
+        pub enum TryLockError {
+            Poisoned(PoisonError),
+            WouldBlock,
+        }
+
         pub struct Mutex<T> {
             p: __ptr<T>,
+            w: atomic::AtomicUsize,
         }
 
         impl<T> Mutex<T> {
@@ -983,42 +994,173 @@ pub mod std {
                 __busty_mutex_new(value)
             }
 
+            // A spin, because this build has nothing to park a thread on and no
+            // second thread to park: the acquire is a compare-and-exchange taken
+            // until it wins, and the loser in a program with no thread can only
+            // be the same guard taken twice, which is where rustc blocks too.
             pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError> {
-                __busty_mutex_lock(self)
+                while self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+                }
+                Result::Ok(MutexGuard { p: self.p, w: &self.w })
+            }
+
+            pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError> {
+                if self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+                    Result::Err(TryLockError::WouldBlock)
+                } else {
+                    Result::Ok(MutexGuard { p: self.p, w: &self.w })
+                }
+            }
+
+            pub fn is_poisoned(&self) -> bool {
+                false
             }
         }
 
+        /// The guard's end of scope puts the word back, and that is the backend's
+        /// release for a guard kind rather than a `Drop` impl here: a generic
+        /// `Drop` impl is refused by this build (its glue would have to be
+        /// substituted per instantiation), while a kind's release is already one
+        /// arm per kind in `busty-codegen`.
         pub struct MutexGuard<T> {
             p: __ptr<T>,
+            w: &atomic::AtomicUsize,
         }
 
+        /// One word for both sides: the top bit is a writer's, the bits below it
+        /// count readers. A reader takes the word from `s` to `s + 1` and a
+        /// writer takes it from `0` to the top bit, so neither can be taken
+        /// while the other is held.
         pub struct RwLock<T> {
-            value: T,
+            p: __ptr<T>,
+            w: atomic::AtomicUsize,
         }
 
         impl<T> RwLock<T> {
             pub fn new(value: T) -> Self {
-                RwLock { value }
+                __busty_rwlock_new(value)
             }
 
             pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
-                __busty_rwlock_not_built()
+                loop {
+                    let held = self.w.load(atomic::Ordering::Acquire);
+                    if held < RW_WRITER {
+                        if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_ok() {
+                            break;
+                        }
+                    }
+                }
+                Result::Ok(RwLockReadGuard { p: self.p, w: &self.w })
+            }
+
+            pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError> {
+                let held = self.w.load(atomic::Ordering::Acquire);
+                if held >= RW_WRITER {
+                    Result::Err(TryLockError::WouldBlock)
+                } else if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+                    Result::Err(TryLockError::WouldBlock)
+                } else {
+                    Result::Ok(RwLockReadGuard { p: self.p, w: &self.w })
+                }
             }
 
             pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
-                __busty_rwlock_not_built()
+                while self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+                }
+                Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
+            }
+
+            pub fn try_write(&self) -> Result<RwLockWriteGuard<T>, TryLockError> {
+                if self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+                    Result::Err(TryLockError::WouldBlock)
+                } else {
+                    Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
+                }
+            }
+
+            pub fn is_poisoned(&self) -> bool {
+                false
             }
         }
 
+        /// `usize::MAX`, which is what the writer's bit is: a word at or above it
+        /// is a writer's and no reader may take one.
+        const RW_WRITER: usize = 9223372036854775808;
+
+        /// A reader gives one count back, a writer the whole word; both at the
+        /// end of the guard's scope, through the release register.
         pub struct RwLockReadGuard<T> {
             p: __ptr<T>,
+            w: &atomic::AtomicUsize,
         }
 
         pub struct RwLockWriteGuard<T> {
             p: __ptr<T>,
+            w: &atomic::AtomicUsize,
         }
 
-        fn __busty_rwlock_not_built<T>() -> T {
+        /// `Once`: the closure runs at most once per value. What rustc's `Once`
+        /// exists for is the `static` one — process-wide state initialised once —
+        /// and that form is refused earlier than this module: a `static` whose
+        /// initialiser is a call is "constant expression required", and even a
+        /// `static` this build accepted would be materialised per body rather
+        /// than given one address. So a `Once` here is exactly what a `OnceLock`
+        /// here is: a value a program holds, not a cell two functions share.
+        pub struct Once {
+            done: bool,
+        }
+
+        impl Once {
+            pub fn new() -> Once {
+                Once { done: false }
+            }
+
+            pub fn is_completed(&self) -> bool {
+                __busty_once_done(self)
+            }
+
+            // rustc's takes `F: FnOnce()`; this build's closures are not generic
+            // over that trait, so the closure is the `fn()` a call site coerces a
+            // captureless one to. The flag is set before the call, not after: an
+            // initialiser that read its own `Once` again would re-enter a lock
+            // rustc holds, and marking first makes that re-entry a no-op instead.
+            pub fn call_once(&self, f: fn()) {
+                if !__busty_once_done(self) {
+                    __busty_once_mark(self);
+                    f();
+                }
+            }
+        }
+
+        /// `Condvar`: a name, and the three operations that mean nothing without
+        /// a waiter. `notify_one` and `notify_all` with no thread waiting are
+        /// no-ops in rustc too, so they are real here; `wait` parks a thread and
+        /// this build cannot do that, so it is refused by name at the call.
+        pub struct Condvar {}
+
+        impl Condvar {
+            pub fn new() -> Condvar {
+                Condvar {}
+            }
+
+            pub fn notify_one(&self) {}
+
+            pub fn notify_all(&self) {}
+
+            pub fn wait<T>(&self, guard: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError> {
+                __busty_condvar_not_built()
+            }
+        }
+
+        fn __busty_condvar_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_once_done(this: &Once) -> bool {
+            loop {}
+        }
+
+        fn __busty_once_mark(this: &Once) {
             loop {}
         }
 
@@ -1108,7 +1250,7 @@ pub mod std {
             loop {}
         }
 
-        fn __busty_mutex_lock<T>(this: &Mutex<T>) -> Result<MutexGuard<T>, PoisonError> {
+        fn __busty_rwlock_new<T>(value: T) -> RwLock<T> {
             loop {}
         }
 
@@ -4740,22 +4882,19 @@ pub fn classify(
             }
         }
     }
-    // `RwLock`'s two sides. The type is here so that an import of the name resolves
-    // — `serde_core`'s facade names it beside `Mutex` and never locks — and the two
-    // calls that would take the lock are refused with the method's own name. What is
-    // missing is not the atomic: this build emits `seq_cst` loads, stores and
-    // `atomicrmw` for the eight-byte widths. What is missing is anything to contend
-    // with (`std::thread` is a floor module with no items, and a foreign item is not
-    // an item this front end names) and anything to wait on (no futex), so a guard
-    // from either call would be a borrow taken while taking nothing.
-    let rwlock = spliced("sync").ok().flatten().map(|sync| item(Some(sync), "RwLock", true)).unwrap_or(0);
-    if rwlock != 0 {
-        for (name, why) in [
-            ("read", "a reader's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
-            ("write", "a writer's guard, and nothing in this build can contend for one: `std::thread` has no items here and nothing waits on a futex"),
-        ] {
-            if let Some(def) = res.method(rwlock, name).map(|method| method.def) {
-                not_built.push((def, "RwLock", name, why));
+    // `Condvar`'s wait. The three operations that mean nothing without a waiter
+    // are built — `notify_one` and `notify_all` with no thread waiting are no-ops
+    // in rustc too — and `wait` is refused with the method's own name: it parks a
+    // thread and hands the guard back on the wake, and this build has no thread to
+    // park and no futex to be woken from.
+    let condvar = spliced("sync").ok().flatten().map(|sync| item(Some(sync), "Condvar", true)).unwrap_or(0);
+    if condvar != 0 {
+        for (name, why) in [(
+            "wait",
+            "a wait that parks the calling thread until a notify wakes it, and this build has no thread to park and nothing to be woken from",
+        )] {
+            if let Some(def) = res.method(condvar, name).map(|method| method.def) {
+                not_built.push((def, "Condvar", name, why));
             }
         }
     }

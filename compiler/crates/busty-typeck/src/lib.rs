@@ -21194,7 +21194,9 @@ self.is_place(base)
             Ty::Adt(def) => Some(self.res.instance(def).map_or(def, |row| row.template)),
             _ => None,
         };
-        template.is_some_and(|template| self.res.builtins.mutex_guard == Some(template))
+        template.is_some_and(|template| {
+            self.res.builtins.mutex_guard == Some(template) || self.res.builtins.rwlock_write_guard == Some(template)
+        })
     }
 
     /// The argument a standard library smart pointer is of, for a type that may
@@ -21212,7 +21214,10 @@ self.is_place(base)
             },
             _ => return None,
         };
-        let smart = self.res.builtins.arc == Some(template) || self.res.builtins.mutex_guard == Some(template);
+        let smart = self.res.builtins.arc == Some(template)
+            || self.res.builtins.mutex_guard == Some(template)
+            || self.res.builtins.rwlock_read_guard == Some(template)
+            || self.res.builtins.rwlock_write_guard == Some(template);
         match smart {
             true => args.first().copied(),
             false => None,

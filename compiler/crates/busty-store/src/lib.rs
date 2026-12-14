@@ -51,6 +51,14 @@ builtin_kinds! {
     /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
     /// block, and no storage of its own to give back.
     MutexGuard,
+    /// `std::sync::RwLock`: one block holding the value, beside a word that says
+    /// whether a reader or a writer holds it.
+    RwLock,
+    /// The guard `RwLock::read` hands out: one pointer to the value and one to
+    /// the lock's own word, and no storage of its own to give back.
+    RwLockReadGuard,
+    /// The guard `RwLock::write` hands out, the same two words.
+    RwLockWriteGuard,
     /// `std::sync::OnceLock`: one block holding the value, null until `set`.
     OnceLock,
     PoisonError,
@@ -108,6 +116,7 @@ impl BuiltinKind {
             | BuiltinKind::Rc
             | BuiltinKind::Weak
             | BuiltinKind::Mutex
+            | BuiltinKind::RwLock
             | BuiltinKind::OnceLock
             | BuiltinKind::HashMap
             | BuiltinKind::BTreeMap
@@ -116,6 +125,8 @@ impl BuiltinKind {
             | BuiltinKind::LinkedList
             | BuiltinKind::VecDeque => true,
             BuiltinKind::Ordering
+            | BuiltinKind::RwLockReadGuard
+            | BuiltinKind::RwLockWriteGuard
             | BuiltinKind::MutexGuard
             | BuiltinKind::PoisonError
             | BuiltinKind::Result
@@ -123,6 +134,17 @@ impl BuiltinKind {
             | BuiltinKind::MapEntry
             | BuiltinKind::ManuallyDrop => false,
         }
+    }
+
+    /// Whether this kind's end of scope has a promise to keep that is not an
+    /// allocation: a lock guard gives its lock word back. `owns_storage` answers
+    /// the block a kind allocated; this answers the exclusion a guard took, and
+    /// the two are separate promises that happen to land in one release register.
+    pub const fn releases_lock(self) -> bool {
+        matches!(
+            self,
+            BuiltinKind::MutexGuard | BuiltinKind::RwLockReadGuard | BuiltinKind::RwLockWriteGuard
+        )
     }
 }
 

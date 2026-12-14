@@ -242,8 +242,6 @@ float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqr
 option_type_parameter.rs	BUSTY002	an `Option` of `{type parameter}`
 range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
 negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
-sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
-sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
