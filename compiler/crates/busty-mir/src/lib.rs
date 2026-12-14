@@ -3920,6 +3920,16 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Call { callee, args: operands });
                 Ok(Operand::Copy(temp))
             }
+            // A union's one field is written into the slot's bytes at offset 0:
+            // the temporary is the union, and the store walks the same field
+            // projection a read of it would. Nothing is written to the other
+            // fields, which is what a union means.
+            TExprKind::UnionLit { field, value, .. } => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.emit(Statement::Store { place: Place { local: temp, projections: vec![Projection::Field(*field)] }, value });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Struct { variant, fields, .. } => {
                 let mut operands = Vec::with_capacity(fields.len());
                 for field in fields {
