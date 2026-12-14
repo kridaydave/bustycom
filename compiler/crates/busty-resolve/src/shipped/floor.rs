@@ -148,6 +148,14 @@ pub(crate) fn mark_floor(res: &mut Resolution, module: ModuleId) {
 const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
     ("std::cell", "core::cell", &["BorrowError", "BorrowMutError", "Cell", "Ref", "RefCell", "RefMut", "UnsafeCell"]),
     ("std::time", "core::time", &["Duration"]),
+    // rustc declares the address types in `core::net` and re-exports them here, so
+    // `use core::net::IpAddr` and `use std::net::IpAddr` name one type. serde_core
+    // spells the first under `no_std` and the second under `std`.
+    (
+        "std::net",
+        "core::net",
+        &["AddrParseError", "IpAddr", "Ipv4Addr", "Ipv6Addr", "SocketAddr", "SocketAddrV4", "SocketAddrV6"],
+    ),
     ("std::panic", "core::panic", &["Location"]),
     ("std::str", "core::str", &["Split", "from_utf8"]),
     // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,

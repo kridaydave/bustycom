@@ -50,3 +50,7 @@ distance.txt
 lane-*.log
 lane-exit.tsv
 /slice-stamps.json
+
+# A `busty` probe run with the compiler as its cwd leaves its pack beside it, and
+# an untracked file here rides into the next commit that stages nothing.
+.busty-pack-*.tmp
