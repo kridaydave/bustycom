@@ -177,3 +177,4 @@ p_vec_len_temporary	a vector temporary answering `len`/`is_empty`, released wher
 p_saturating_shape	`Saturating<T>`: rustc's tuple-struct layout for `u8`/`u32`/`u64`, the field reached through a blanket impl over the parameter, and `std::num`/`core::num` proven to be one type
 p_concat_over_stringify	`stringify!` over a keyword (`self`, `Self`, `crate`), `concat!` folding a `stringify!` argument, and `format!` whose format string is that whole `concat!`
 p_iter_fold_temporary	`fold` over a receiver that is not a place: an array literal, a vector built in place, and a `filter` above a `fold` over a temporary array
+deref_slice_target_len	`impl Deref` with `type Target = [T]`: a method call on the wrapper reaches the slice's own `len`/`is_empty` through the `Deref` level rustc's probe walks, on a wrapper whose target is an array subrange and one that answers a literal slice

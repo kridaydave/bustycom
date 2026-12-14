@@ -15041,11 +15041,20 @@ self.is_place(base)
                                 continue;
                             };
                             // The target the resolved `Deref` row names is what the
-                            // method is looked up on, whether that is a struct or
-                            // `str`, the one unsized target a `Deref` may bind.
+                            // method is looked up on, whether that is a struct or one
+                            // of the two unsized targets a `Deref` may bind. `[T]` is
+                            // searched as the slice itself, which is the spelling
+                            // `sequence_len_call` answers — but only for the two names
+                            // a fat pointer's second word answers, so this build walks
+                            // a slice level for `len`/`is_empty` and every other name
+                            // keeps the diagnostic it had before the level existed.
+                            // Skipping the level entirely left `w.len()` on a
+                            // `Deref<Target = [u8]>` wrapper as an E0599 for a method
+                            // rustc finds (memchr's `Prefilter::is_empty`).
                             let search = match self.representative(referent) {
                                 Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String => referent,
                                 Ty::Str => Ty::Str,
+                                Ty::Slice { .. } if matches!(name, "len" | "is_empty") => referent,
                                 _ => continue,
                             };
                             // Only a dereference that actually finds the method is
@@ -15518,6 +15527,12 @@ self.is_place(base)
             // `&str` is one spelling here, and it is the one the builtin `len`
             // and `is_empty` paths are keyed on.
             Ty::Str => Ty::Str,
+            // `&[T]` is the other unsized target a `Deref` may bind, and a slice
+            // *is* its fat pointer here, so the target is already the spelling
+            // `sequence_len_call` and the index form are keyed on. Without this
+            // arm the call's type was a `RefTo` over an unsized pointee, which no
+            // sequence path reads.
+            Ty::Slice { .. } => target,
             _ => match self.reference_target(shape.ret) {
                 Some(_) => shape.ret,
                 None => self.reference_of(target, mutable),
