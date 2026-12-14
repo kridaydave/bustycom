@@ -1795,6 +1795,12 @@ impl<'a> Parser<'a> {
     fn build_macro(&mut self, path: Vec<String>, leading_colon: bool, inner_src: &str, inner_base: u32, span: Span) -> Result<ExprTree, Refusal> {
         use std::str::FromStr as _;
         let tokens = proc_macro2::TokenStream::from_str(inner_src).unwrap_or_default();
+        // `cfg!(predicate)` is the `bool` it decides, in a body as in a constant's
+        // initialiser: one fold, shared with the `syn` front end, so the two trees
+        // for one invocation are the same tree.
+        if let Some(answer) = crate::cfg_bang_answer(&path, leading_colon, inner_src, &self.cfg) {
+            return Ok(ExprTree { span, kind: ExprKind::Bool(answer) });
+        }
         match parse_expr_list(inner_src, self.file, inner_base) {
             Ok(exprs) => {
                 let string_at = |index: usize| -> Option<String> {
@@ -2220,8 +2226,18 @@ impl<'a> Parser<'a> {
             args = Some(list);
         }
         if let Some(args) = args {
-            if segments.len() == 1 && !leading && !args.is_empty() {
-                return Ok(TySrc::App { name: segments[0].clone(), args });
+            // A qualified name applied to arguments (`q::A<u8>`) is the same
+            // shape as a bare one, with the whole path as the name: this is
+            // what the item-signature parser keeps for the same spelling, and
+            // resolution walks it from the module the body is in. A leading
+            // `::` names an external root this build does not walk from an
+            // argument list, so it stays a refusal.
+            if !args.is_empty() && !(leading && segments.len() != 1) {
+                let name = match segments.len() {
+                    1 => segments[0].clone(),
+                    _ => segments.join("::"),
+                };
+                return Ok(TySrc::App { name, args });
             }
             return Ok(TySrc::Unsupported(format!("the type `{}`", segments.join("::"))));
         }

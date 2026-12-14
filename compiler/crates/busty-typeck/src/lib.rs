@@ -174,12 +174,9 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
-    "insert",
-    "remove",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 13] = [
     "retain",
     "resize",
-    "truncate",
     "drain",
     "split_off",
     "first",
@@ -190,7 +187,6 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
     "sort_by",
     "reverse",
     "contains",
-    "dedup",
     // The buffer-to-box handover: `Vec`'s three words are already the block, the
     // length and the capacity, so this is a reallocation to the length and a
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
@@ -456,6 +452,9 @@ pub enum TExprKind {
     StringNew,
     /// `String::from(s)`: a buffer holding a copy of the `&str`'s bytes.
     StringFrom(Box<TExpr>),
+    /// `String::with_capacity(n)`: a buffer with room for `n` bytes, nothing live
+    /// in it, and its capacity exactly `n`.
+    StringWithCapacity(Box<TExpr>),
     /// `OsStr::from_encoded_bytes_unchecked(bytes)`: the bytes as an `OsStr`
     /// this build can hand back — an owned copy in leaked storage, since a
     /// bare `&OsStr` return is the shape registration refuses and a borrow
@@ -553,6 +552,23 @@ pub enum TExprKind {
     /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked the
     /// way an index read is.
     VecSwap { base: TPlace, i: Box<TExpr>, j: Box<TExpr> },
+    /// `v.insert(i, x)`: every element from `i` on moves up one slot, `x` is
+    /// written where `i` was, and the length grows. The bound is `i <= len`,
+    /// which is what makes a length-long index an append; the buffer grows first,
+    /// through `push`'s policy, when the length has caught the capacity.
+    VecInsert { base: TPlace, index: Box<TExpr>, value: Box<TExpr>, elem: ElemTy },
+    /// `v.remove(i)`: the element at `i` is moved out and handed back, every
+    /// element after it moves down one slot, and the length shrinks. The bound is
+    /// `i < len`; the answer is the element itself, which the binding it lands in
+    /// owns from then on.
+    VecRemove { base: TPlace, index: Box<TExpr>, elem: ElemTy },
+    /// `v.truncate(n)`: the elements from `n` on are released and the length
+    /// becomes `n`. An `n` at or past the length changes nothing.
+    VecTruncate { base: TPlace, len: Box<TExpr>, elem: ElemTy },
+    /// `v.dedup()`: neighbouring equal elements collapsed in place — the first of
+    /// each run stays, and every element a run drops is released where it was.
+    /// The element's equality is the one `v == w` uses.
+    VecDedup { base: TPlace, elem: ElemTy },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -1772,7 +1788,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::StrAsBytes(inner) => shift_expr(inner),
         TExprKind::StringNew => {}
-        TExprKind::StringFrom(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
+        TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
             shift_place(base);
             shift_expr(value);
@@ -1811,6 +1827,20 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(i);
             shift_expr(j);
         }
+        TExprKind::VecInsert { base, index, value, .. } => {
+            shift_place(base);
+            shift_expr(index);
+            shift_expr(value);
+        }
+        TExprKind::VecRemove { base, index, .. } => {
+            shift_place(base);
+            shift_expr(index);
+        }
+        TExprKind::VecTruncate { base, len, .. } => {
+            shift_place(base);
+            shift_expr(len);
+        }
+        TExprKind::VecDedup { base, .. } => shift_place(base),
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -3376,6 +3406,16 @@ impl<'a> Checker<'a> {
 
     fn block_type(&self, name: &str) -> Option<Option<DefId>> {
         self.block_name(name, Namespace::Type)
+    }
+
+    /// Whether an open block's `use` brought a trait into scope, by *def* rather
+    /// than by the name it was bound under. rustc hoists a block's imports over
+    /// the whole block, so `use core::fmt::Display as _;` at the top of a body makes
+    /// `Display`'s methods callable there — the anonymous binding names no item a
+    /// program can spell, so `block_name` cannot answer for it, but method dispatch
+    /// still needs the trait. Only the blocks that are still open count.
+    fn block_trait_in_scope(&self, trait_def: DefId) -> bool {
+        self.use_scopes.iter().any(|scope| scope.types.iter().any(|(_, def)| *def == trait_def))
     }
 
     fn block_name(&self, name: &str, ns: Namespace) -> Option<Option<DefId>> {
@@ -6610,6 +6650,25 @@ self.is_place(base)
                 Some(self.store.intern_box(pointee))
             }
             TySrc::App { name, args } => {
+                // A builtin written as a path (`std::vec::Vec<u8>`,
+                // `alloc::boxed::Box<u8>`) is the same name the `use` spelling
+                // binds: read it as the bare one and let every arm below answer
+                // it, which is the rewrite registration already does for a
+                // signature.
+                if let Some(bare) = busty_resolve::builtin_path_name(name) {
+                    let rewritten = TySrc::App { name: bare.to_owned(), args: args.clone() };
+                    return self.ty_of(&rewritten, span);
+                }
+                // A qualified name applied to arguments — clap_builder's
+                // `std::marker::PhantomData<E>` written in a body — is the path
+                // walk `TySrc::Path` does, with the arguments applied to what the
+                // walk finds. The item-signature parser keeps one reading of one
+                // type, so a signature and a body must not disagree about it.
+                if name.contains("::") {
+                    let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                    let def = self.type_path_of(&segments, span)?;
+                    return self.app_of_def(def, name, args, span);
+                }
                 // `Result<T, E>` is the prelude's enum, brought into a crate's
                 // scope by the same rule that makes `Option` nameable: rustc's
                 // prelude re-exports it. A crate declaring its own `Result` shadows
@@ -6681,53 +6740,17 @@ self.is_place(base)
                     }
                     return None;
                 };
-                if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
-                    let mut concrete = Vec::with_capacity(args.len());
-                    for arg in args {
-                        concrete.push(self.ty_of(arg, span)?);
-                    }
-                    return self.expand_alias(def, &concrete, name, span);
-                }
-                // The name resolved to the shipped `Option` — an import of it, or
-                // a qualified path such as `std::option::Option<T>`. The type it
-                // names is the one `Some`/`None` build, not a second enum with
-                // the same name.
-                if self.res.is_option_def(def) {
-                    return self.option_ty(args, span);
-                }
-                let expected = self.res.params(def).len();
-                // A trailing parameter the declaration gives a default may be
-                // omitted: `Set<u8>` names the `Set<u8, Mark>` the declaration's
-                // `S = Mark` does. A position with no default is still `E0107`.
-                if args.len() > expected || args.len() + self.res.defaulted_slots(def) < expected {
-                    self.diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!(
-                            "wrong number of type arguments for `{name}`: expected {expected}, found {}",
-                            args.len()
-                        ),
-                    );
-                    return None;
-                }
-                let slots = self.res.params(def).to_vec();
-                let mut concrete = Vec::with_capacity(expected);
-                for (arg, slot) in args.iter().zip(&slots) {
-                    concrete.push(self.arg_of(arg, slot, name, span)?);
-                }
-                self.res.fill_defaults(&mut self.store, def, &mut concrete);
-                if concrete.len() != expected {
-                    self.diags.error(
-                        Code::GENERIC_ARGS,
-                        span,
-                        format!(
-                            "wrong number of type arguments for `{name}`: expected {expected}, found {}",
-                            args.len()
-                        ),
-                    );
-                    return None;
-                }
-                self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+                self.app_of_def(def, name, args, span)
+            }
+            // A qualified name applied to arguments — clap_builder's
+            // `std::marker::PhantomData<E>` written in a body — is the path walk
+            // `TySrc::Path` does, with the arguments applied to what the walk
+            // finds. The item-signature parser keeps one reading of one type, so
+            // a signature and a body must not disagree about it.
+            TySrc::App { name, args } if name.contains("::") => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                let def = self.type_path_of(&segments, span)?;
+                self.app_of_def(def, name, args, span)
             }
             // A trait object behind `&` or `&mut`: two words, and the same shape
             // however the things it points at differ.
@@ -6885,6 +6908,55 @@ self.is_place(base)
         }
     }
 
+    /// A type constructor's name, already resolved to `def`, applied to the
+    /// arguments written after it: an alias, the shipped `Option`, or a declared
+    /// struct or enum instantiated with them.
+    ///
+    /// Both spellings of an application come here — `Pair<i32>` and
+    /// `q::Pair<i32>` — so the arity rules, the defaulted slots and the alias
+    /// expansion are one reading for the two.
+    fn app_of_def(&mut self, def: DefId, name: &str, args: &[TySrc], span: Span) -> Option<Ty> {
+        if self.store.defs.get(def as usize).map(|row| row.kind) == Some(busty_store::def_kind::ALIAS) {
+            let mut concrete = Vec::with_capacity(args.len());
+            for arg in args {
+                concrete.push(self.ty_of(arg, span)?);
+            }
+            return self.expand_alias(def, &concrete, name, span);
+        }
+        // The name resolved to the shipped `Option` — an import of it, or a
+        // qualified path such as `std::option::Option<T>`. The type it names is
+        // the one `Some`/`None` build, not a second enum with the same name.
+        if self.res.is_option_def(def) {
+            return self.option_ty(args, span);
+        }
+        let expected = self.res.params(def).len();
+        // A trailing parameter the declaration gives a default may be omitted:
+        // `Set<u8>` names the `Set<u8, Mark>` the declaration's `S = Mark` does.
+        // A position with no default is still `E0107`.
+        if args.len() > expected || args.len() + self.res.defaulted_slots(def) < expected {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for `{name}`: expected {expected}, found {}", args.len()),
+            );
+            return None;
+        }
+        let slots = self.res.params(def).to_vec();
+        let mut concrete = Vec::with_capacity(expected);
+        for (arg, slot) in args.iter().zip(&slots) {
+            concrete.push(self.arg_of(arg, slot, name, span)?);
+        }
+        self.res.fill_defaults(&mut self.store, def, &mut concrete);
+        if concrete.len() != expected {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for `{name}`: expected {expected}, found {}", args.len()),
+            );
+            return None;
+        }
+        self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+    }
 
     /// The trait and method rustc dispatches a binary operator to, when the
     /// operator is one of `core::ops`'.
@@ -9215,6 +9287,22 @@ self.is_place(base)
                 }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span);
             }
+            // `String` is a built-in type this build models without a def, so a path
+            // over it has no type to resolve through: `String::item(…)` used to be
+            // walked as modules, and the miss was reported against the type itself —
+            // "could not find `String` in the crate root", which blames a name that
+            // plainly exists. Its constructors are answered before any path is read;
+            // every other item is a miss on the type, which is rustc's E0599.
+            if qualifier.len() == 1
+                && qualifier[0] == "String"
+                && !matches!(item.as_str(), "new" | "from" | "with_capacity")
+                && self.res.lookup_type(self.store, self.module, "String").is_none()
+            {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                return self.check_assoc_on(Ty::String, "String", item, callee_span, args, hint, span);
+            }
             // `T::method(…)` where `T` is a generic parameter: the parameter stands
             // for one concrete type at this instantiation, and the call resolves
             // through it like any other type's.
@@ -9720,7 +9808,7 @@ self.is_place(base)
             [qualifier, item] => match qualifier.as_str() {
                 "String" => {
                     let declared_type = self.res.lookup_type(self.store, self.module, "String").is_some();
-                    !declared_type && matches!(item.as_str(), "new" | "from")
+                    !declared_type && matches!(item.as_str(), "new" | "from" | "with_capacity")
                 }
                 "Vec" => matches!(item.as_str(), "new" | "with_capacity"),
                 "BTreeMap" => item == "new",
@@ -11371,6 +11459,7 @@ self.is_place(base)
                     // isize`), as is a supertrait a bound on the receiver
                     // reaches.
                     self.res.trait_in_scope_owned(self.store, trait_def, self.module, Some(self.scope_owner))
+                        || self.block_trait_in_scope(trait_def)
                         || self.owner_trait == Some(trait_def)
                         || self.bound_reaches_trait(ty, trait_def)
                         // `Iterator` is in rustc's prelude: an `impl Iterator` and a
@@ -12037,14 +12126,15 @@ self.is_place(base)
         Ok(TExpr { ty: self.res.app(def, inst.clone()), span, kind: TExprKind::Struct { def, inst, variant: None, fields } })
     }
 
-    /// `String::new()` and `String::from(&str)`.
+    /// `String::new()` and `String::from(&str)`, and `String::with_capacity(n)`.
     ///
     /// `String` is a type of the language here rather than a declared struct, so
     /// its constructors are read at the call. `from` is the `&str` conversion
     /// rustc's `From<&str> for String` performs, and a `&String` reaches it by
-    /// reading as the view. Every other source is `E0277` — the trait bound rustc
-    /// names — including a `String`, which rustc's identity `impl<T> From<T> for T`
-    /// accepts and this build does not.
+    /// reading as the view. `with_capacity` is the same three-word header a
+    /// `Vec<u8>` has, sized in bytes. Every other source is `E0277` — the trait
+    /// bound rustc names — including a `String`, which rustc's identity
+    /// `impl<T> From<T> for T` accepts and this build does not.
     fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         match (name, args.len()) {
             // `String` is the constructor's type, and the position's expectation is
@@ -12055,6 +12145,12 @@ self.is_place(base)
             ("new", 0) => {
                 let ty = self.expect(span, Ty::String, expected)?;
                 Ok(TExpr { ty, span, kind: TExprKind::StringNew })
+            }
+            ("with_capacity", 1) => {
+                let capacity = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                let capacity = self.coerce(span, Ty::Int(IntTy::Usize), capacity)?;
+                let ty = self.expect(span, Ty::String, expected)?;
+                Ok(TExpr { ty, span, kind: TExprKind::StringWithCapacity(Box::new(capacity)) })
             }
             ("from", 1) => {
                 let source = self.check_expr(&args[0], None)?;
@@ -12095,7 +12191,7 @@ self.is_place(base)
                 );
                 Err(())
             }
-            _ => unreachable!("only `new` and `from` reach here"),
+            _ => unreachable!("only `new`, `from` and `with_capacity` reach here"),
         }
     }
 
@@ -12933,15 +13029,16 @@ self.is_place(base)
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "clear" | "is_empty" => 0,
-                    "reserve" => 1,
-                    "swap" => 2,
+                    "len" | "capacity" | "pop" | "clear" | "is_empty" | "dedup" => 0,
+                    "reserve" | "truncate" | "remove" => 1,
+                    "swap" | "insert" => 2,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
                     let arguments = match arity {
-                        1 => "1 argument",
-                        _ => "0 arguments",
+                        1 => "1 argument".to_owned(),
+                        0 => "0 arguments".to_owned(),
+                        n => format!("{n} arguments"),
                     };
                     self.diags.error(
                         Code::WRONG_ARG_COUNT,
@@ -13034,6 +13131,74 @@ self.is_place(base)
                             span,
                             kind: TExprKind::VecSwap { base: place, i: Box::new(i), j: Box::new(j) },
                         });
+                    }
+                    // `v.insert(i, x)` and `v.remove(i)` differ by one statement
+                    // each — an element written up into a hole the length grew for,
+                    // or read out of a hole the length shrank past — but both are a
+                    // shift of every element's bytes through the vector's own
+                    // element type, bounds-checked against the length. `remove`
+                    // hands the element back, so it is a value the binding it lands
+                    // in owns; nothing else holds it once the tail has moved over it.
+                    "insert" => {
+                        writer(self)?;
+                        let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                        let (value, elem) = if elem.is_open() {
+                            let value = self.check_expr(&args[1], None)?;
+                            let represented = self.representative(value.ty);
+                            let settled = ElemTy::of(self.store, represented)
+                                .and_then(|argument| self.unify_elem(elem, argument))
+                                .unwrap_or(elem);
+                            let value = self.coerce(span, settled.ty(self.store), value)?;
+                            (value, settled)
+                        } else {
+                            let value = self.check_expr(&args[1], Some(elem.ty(self.store)))?;
+                            let value = self.coerce(span, elem.ty(self.store), value)?;
+                            (value, elem)
+                        };
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecInsert { base: place, index: Box::new(index), value: Box::new(value), elem },
+                        });
+                    }
+                    "remove" => {
+                        writer(self)?;
+                        let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                        return Ok(TExpr {
+                            ty: elem.ty(self.store),
+                            span,
+                            kind: TExprKind::VecRemove { base: place, index: Box::new(index), elem },
+                        });
+                    }
+                    "truncate" => {
+                        writer(self)?;
+                        let len = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let len = self.coerce(span, Ty::Int(IntTy::Usize), len)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecTruncate { base: place, len: Box::new(len), elem } });
+                    }
+                    // `v.dedup()` compares neighbours, so it needs the element's
+                    // equality. The kinds this build's `v == w` already compares
+                    // element by element are the ones it has; an element with a
+                    // derived `PartialEq` of its own has no rule here, and is
+                    // refused by name rather than compared by its bytes.
+                    "dedup" => {
+                        writer(self)?;
+                        let comparable =
+                            matches!(elem.ty(self.store), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String | Ty::Float(_));
+                        if !comparable {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "`dedup` on a `Vec` of `{}` (this build compares numbers, `bool`, `char`, text and floats element by element, and an element's own `PartialEq` is not reached here)",
+                                    self.shown(elem.ty(self.store))
+                                ),
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecDedup { base: place, elem } });
                     }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
@@ -13515,6 +13680,17 @@ self.is_place(base)
                             span,
                             kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
                         });
+                    }
+                    // The bytes buffer's third word, read exactly as a `Vec<u8>`'s is:
+                    // the header is the same three words, so `String::with_capacity`
+                    // and `capacity` are the vector's pair on the string's buffer.
+                    ("capacity", 0) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(self.diags, span, "`capacity` on a `String` that is not a place");
+                            return Err(());
+                        };
+                        let value = TExpr { ty: Ty::String, span: receiver_expr.span, kind: TExprKind::Read { place } };
+                        return Ok(TExpr { ty: usize_ty, span, kind: TExprKind::Capacity(Box::new(value)) });
                     }
                     ("split", 1) => {
                         let Some(place) = view_of(&receiver_expr) else {
@@ -14614,12 +14790,17 @@ self.is_place(base)
                         Some(local) => {
                             self.move_out(local, span)?;
                         }
-                        // Taking the value out of a field is the partial move the
-                        // field read refuses; this build copies fields, so the
-                        // callee would own a copy the caller still drops.
+                        // A `Copy` field is read out as a value: the callee owns its
+                        // own copy and the caller keeps the field, which is exactly
+                        // what rustc does for `self.0.index_iter()` on a `Copy`
+                        // newtype. Only a field that is not `Copy` is the partial
+                        // move the field read refuses — this build copies fields, so
+                        // there the callee would own a copy the caller still drops.
                         None if self.is_place(receiver) => {
-                            refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
-                            return Err(());
+                            if !self.res.copy_holds(self.store, receiver_ty) {
+                                refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
+                                return Err(());
+                            }
                         }
                         // A temporary — `cell.lock().unwrap()` — owns nothing the
                         // caller drops, so the callee takes it as it stands.
@@ -24455,13 +24636,14 @@ self.is_place(base)
             {
                 return self.check_result_variant(&callee[0], args, expected, span);
             }
-            // `String::new()` and `String::from(s)` are the two ways a program
-            // makes one: `String` is a built-in type here, so nothing declares
-            // them. A crate that declares its own `String` shadows both.
+            // `String::new()` / `String::from(s)` / `String::with_capacity(n)` are
+            // the ways a program makes one: `String` is a built-in type here, so
+            // nothing declares them. A crate that declares its own `String` shadows
+            // all three.
             if let [qualifier, item] = callee.as_slice() {
                 if qualifier == "String"
                     && self.res.lookup_type(self.store, self.module, "String").is_none()
-                    && matches!(item.as_str(), "new" | "from")
+                    && matches!(item.as_str(), "new" | "from" | "with_capacity")
                 {
                     return self.check_string_ctor(item, args, expected, span);
                 }
@@ -28535,6 +28717,7 @@ impl Finalize<'_> {
             TExprKind::StrAsBytes(inner) => self.expr(inner, false),
             TExprKind::StringNew => {}
             TExprKind::StringFrom(inner) => self.expr(inner, false),
+            TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
             TExprKind::OsStrFromBytes { bytes, .. } => self.expr(bytes, false),
             TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
                 self.expr(value, false)
@@ -28617,6 +28800,13 @@ impl Finalize<'_> {
                 self.expr(i, false);
                 self.expr(j, false);
             }
+            TExprKind::VecInsert { index, value, .. } => {
+                self.expr(index, false);
+                self.expr(value, false);
+            }
+            TExprKind::VecRemove { index, .. } => self.expr(index, false),
+            TExprKind::VecTruncate { len, .. } => self.expr(len, false),
+            TExprKind::VecDedup { .. } => {}
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
