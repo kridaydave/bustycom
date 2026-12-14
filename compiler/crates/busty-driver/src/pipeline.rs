@@ -3369,7 +3369,14 @@ const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
     // flattened supertrait's.
     pub mod error {
         pub trait Error: Debug + Display {
-            fn description(&self) -> &str;
+            /// Provided, as rustc's is: an `impl Error` that writes nothing still
+            /// has a `description` for its vtable, which is what makes
+            /// `impl StdError for Wrap {}` coercible to a `&dyn Error`. Declared
+            /// here as a body rather than a requirement because the requirement
+            /// refused a program rustc builds.
+            fn description(&self) -> &str {
+                "description() is deprecated; use Display"
+            }
         }
     }
 
@@ -7624,6 +7631,10 @@ fn ty_to_meta(
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
             ElemTy::Vec(_) => None,
+            // A trait object names the method table a dependent cannot read and a
+            // private field of one is carried by its size and alignment like every
+            // other opaque field.
+            ElemTy::Dyn { .. } => None,
         }
     };
     match ty {
@@ -8740,10 +8751,22 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             name.shrink_to_fit();
         }
-        TySrc::Dyn(path) => {
+        TySrc::Dyn { path, bounds } => {
             path.shrink_to_fit();
             for segment in path.iter_mut() {
                 segment.shrink_to_fit();
+            }
+            bounds.shrink_to_fit();
+            for bound in bounds.iter_mut() {
+                match bound {
+                    busty_syntax::DynBound::Lifetime(name) => name.shrink_to_fit(),
+                    busty_syntax::DynBound::Trait(segments) => {
+                        segments.shrink_to_fit();
+                        for segment in segments.iter_mut() {
+                            segment.shrink_to_fit();
+                        }
+                    }
+                }
             }
         }
         TySrc::Tuple(elements) => {

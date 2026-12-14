@@ -149,7 +149,7 @@ pub(crate) fn value_ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
 /// Whether `ty` has no LLVM type at all — `llvm()` answers `void` for it.
 pub(crate) fn is_void(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
-        Ty::Unit | Ty::Never | Ty::StrPointee => true,
+        Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => true,
         Ty::Adt(def) => matches!(item.layout(def), Some(layout) if layout.is_zst()),
         Ty::Tuple(index) => item.tuples.get(index as usize).is_none(),
         _ => false,
