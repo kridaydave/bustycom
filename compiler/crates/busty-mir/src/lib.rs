@@ -2379,6 +2379,25 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ElementRef { base: place, index });
                 Ok((Place { local: temp, projections: vec![Projection::Deref] }, None))
             }
+            // A field or a dereference of a value is still a place when the value
+            // is materialised into a temporary: `cell.borrow_mut().files.len()`
+            // borrows the guard's field through it rather than copying the field
+            // out, which for a field that owns a buffer would be a second owner of
+            // it. The temporary is handed back so the statement releases the guard
+            // at its end, exactly where rustc drops it.
+            TExprKind::ReadField { base, deref, index } => {
+                let (mut place, owned) = self.receiver_place(base)?;
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                Ok((place, owned))
+            }
+            TExprKind::DerefRead { base } => {
+                let (mut place, owned) = self.receiver_place(base)?;
+                place.projections.push(Projection::Deref);
+                Ok((place, owned))
+            }
             _ => {
                 let value = self.lower_expr(expr)?;
                 let temp = self.temp(expr.ty);
@@ -3327,16 +3346,14 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             // `*value`: the base's value goes into a temporary and the read walks
-            // through it — the pointer word first when the value is a standard
-            // library smart pointer, which is one word holding an address.
-            TExprKind::DerefRead { base, via_field } => {
+            // through the address it holds. A standard smart pointer's word is
+            // read out before this by the checker, which is the one place that
+            // knows where it sits.
+            TExprKind::DerefRead { base } => {
                 let value = self.lower_expr(base)?;
                 let temp = self.temp(base.ty);
                 self.assign(temp, Rvalue::Use(value));
                 let mut projections = Vec::new();
-                if *via_field {
-                    projections.push(Projection::Field(0));
-                }
                 projections.push(Projection::Deref);
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
@@ -3837,6 +3854,7 @@ impl Builder<'_> {
             TExprKind::Ok { value } => self.lower_result_ok(expr, value),
             TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
+            TExprKind::OptionOrd { left, right, op } => self.lower_option_ord(expr, left, right, *op),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
             // A closure value is two words: its shim's address and the environment.
             // The environment is a local of its own — an ordinary struct the ADT
@@ -4639,6 +4657,78 @@ impl Builder<'_> {
         let inverted = self.temp(Ty::Bool);
         self.assign(inverted, Rvalue::Unary(UnOp::Not, Operand::Copy(dest)));
         Ok(Operand::Copy(inverted))
+    }
+
+    /// `a < b` on two `Option`s: rustc's `PartialOrd for Option<T>`, which is the
+    /// tag before the payload — `None` is below every `Some`, two `Some`s are their
+    /// payloads' own order, and two `None`s are equal. Five blocks for the same
+    /// reason equality has four: an unset tag has no payload to read.
+    fn lower_option_ord(&mut self, expr: &TExpr, left: &TExpr, right: &TExpr, op: BinOp) -> Result<Operand, ()> {
+        let Ty::Option { elem } = left.ty else { return Err(()) };
+        let left_value = self.lower_expr(left)?;
+        let right_value = self.lower_expr(right)?;
+        let left_local = self.materialise(left_value, left.ty);
+        let right_local = self.materialise(right_value, right.ty);
+        let left_tag = self.temp(Ty::Bool);
+        self.assign(left_tag, Rvalue::OptionTag { value: Operand::Copy(left_local), negated: false });
+        let right_tag = self.temp(Ty::Bool);
+        self.assign(right_tag, Rvalue::OptionTag { value: Operand::Copy(right_local), negated: false });
+        let agree = self.temp(Ty::Bool);
+        self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
+
+        let dest = self.temp(Ty::Bool);
+        let tags_bb = self.new_block();
+        let differ_bb = self.new_block();
+        let payload_bb = self.new_block();
+        let empty_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(agree), then_bb: tags_bb, else_bb: differ_bb });
+
+        // Exactly one side is `Some`, and it is the greater one: `a < b` and
+        // `a <= b` hold when `a` is the empty side.
+        self.switch_to(differ_bb);
+        let answer = match op {
+            BinOp::Lt | BinOp::Le => Rvalue::Unary(UnOp::Not, Operand::Copy(left_tag)),
+            _ => Rvalue::Use(Operand::Copy(left_tag)),
+        };
+        self.assign(dest, answer);
+        self.terminate(Terminator::Goto(join));
+
+        // The same tag: two `None`s are equal and two `Some`s are compared.
+        self.switch_to(tags_bb);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(left_tag), then_bb: payload_bb, else_bb: empty_bb });
+
+        self.switch_to(empty_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(matches!(op, BinOp::Le | BinOp::Ge))));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(payload_bb);
+        let payload_ty = elem.ty(self.store);
+        let left_payload = self.temp(payload_ty);
+        self.assign(left_payload, Rvalue::OptionPayload(Operand::Copy(left_local)));
+        let right_payload = self.temp(payload_ty);
+        self.assign(right_payload, Rvalue::OptionPayload(Operand::Copy(right_local)));
+        match elem {
+            // A text payload orders by its bytes: `StrCmp` answers `-1`, `0` or
+            // `1`, and the operator is that integer against zero.
+            ElemTy::Str | ElemTy::Bytes => {
+                let order = self.temp(Ty::Int(IntTy::I64));
+                self.assign(
+                    order,
+                    Rvalue::Call {
+                        callee: Callee::Intrinsic(Intrinsic::StrCmp),
+                        args: vec![Operand::Copy(left_payload), Operand::Copy(right_payload)],
+                    },
+                );
+                self.assign(dest, Rvalue::Binary(op, Operand::Copy(order), Operand::Int(0, Ty::Int(IntTy::I64))));
+            }
+            _ => self.assign(dest, Rvalue::Binary(op, Operand::Copy(left_payload), Operand::Copy(right_payload))),
+        }
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(join);
+        let _ = expr;
+        Ok(Operand::Copy(dest))
     }
 
     /// A callable's MIR callee, from its checked type. The same three shapes

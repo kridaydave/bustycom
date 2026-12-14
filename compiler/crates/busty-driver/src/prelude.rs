@@ -1041,6 +1041,12 @@ pub mod std {
                 __busty_arc_weak_count(this)
             }
 
+            /// `Arc`'s side of the same test: one strong handle and no `Weak`
+            /// besides the implicit one.
+            pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+                __busty_arc_get_mut(this)
+            }
+
             pub fn downgrade(this: &Arc<T>) -> Weak<T> {
                 __busty_arc_downgrade(this)
             }
@@ -1185,6 +1191,10 @@ pub mod std {
             loop {}
         }
 
+        fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+            loop {}
+        }
+
         // The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
         // one block shape, so one backend arm answers both modules' stub of the
         // same name.
@@ -1252,9 +1262,8 @@ pub mod std {
     /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
     /// reads it and `set` writes it, both through a shared reference, and the width
     /// stored is the value's rather than a word's. `replace` is the two composed,
-    /// which is all rustc's is. `take` needs `T: Default`, which this build has no
-    /// `Default` to call, so it is **refused by name**, not modelled: its declaration
-    /// names an intrinsic with no emission.
+    /// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
+    /// — now that this build has a `Default` to call.
     ///
     /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
     /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
@@ -1318,8 +1327,13 @@ pub mod std {
                 old
             }
 
+            /// rustc's `take` is `replace(T::default())`, and this build now has a
+            /// `Default` to call. The `Copy` bound is this impl's rather than
+            /// rustc's: a `Cell` of a type that is not `Copy` cannot be built here
+            /// at all, so a program that could take a non-`Copy` default was never
+            /// compilable through this `Cell`.
             pub fn take(&self) -> T {
-                __busty_cell_take(self)
+                self.replace(T::default())
             }
         }
 
@@ -1328,10 +1342,6 @@ pub mod std {
         }
 
         fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_cell_take<T>(this: &Cell<T>) -> T {
             loop {}
         }
 
@@ -1880,6 +1890,17 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        // The word is the block's address and the value is that block's first
+        // field, so the target of the dereference is the pointer's own pointee —
+        // the same arrangement `Arc` has.
+        impl<T> core::ops::Deref for Rc<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
         impl<T> Rc<T> {
             pub fn new(value: T) -> Self {
                 __busty_rc_new(value)
@@ -1903,6 +1924,13 @@ pub mod std {
 
             pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
                 __busty_rc_ptr_eq(a, b)
+            }
+
+            /// The value itself while this is the only handle to it. A live
+            /// `Weak` counts as a reader and refuses the borrow, which is rustc's
+            /// rule and not a choice: it could upgrade and see the write.
+            pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+                __busty_rc_get_mut(this)
             }
         }
 
@@ -1952,6 +1980,10 @@ pub mod std {
         }
 
         fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
             loop {}
         }
 
