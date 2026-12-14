@@ -2222,9 +2222,8 @@ pub mod std {
 
         /// The process's arguments, one `String` each — rustc's `args` answers an
         /// `Args` iterator and this build has no iterator to hand out, so it
-        /// materialises the list the way [`args_os`] does and copies each one into
-        /// a string the caller owns: an `OsString` here borrows the process's own
-        /// table, and a `String` is released when its owner is, so it cannot.
+        /// materialises the list the way [`args_os`] does and copies each word into
+        /// a string the caller owns.
         pub fn args() -> Vec<String> {
             let mut out: Vec<String> = Vec::new();
             for arg in args_os() {
