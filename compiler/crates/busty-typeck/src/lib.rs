@@ -3330,6 +3330,16 @@ impl<'a> Checker<'a> {
         self.block_name(name, Namespace::Type)
     }
 
+    /// Whether an open block's `use` brought a trait into scope, by *def* rather
+    /// than by the name it was bound under. rustc hoists a block's imports over
+    /// the whole block, so `use core::fmt::Display as _;` at the top of a body makes
+    /// `Display`'s methods callable there — the anonymous binding names no item a
+    /// program can spell, so `block_name` cannot answer for it, but method dispatch
+    /// still needs the trait. Only the blocks that are still open count.
+    fn block_trait_in_scope(&self, trait_def: DefId) -> bool {
+        self.use_scopes.iter().any(|scope| scope.types.iter().any(|(_, def)| *def == trait_def))
+    }
+
     fn block_name(&self, name: &str, ns: Namespace) -> Option<Option<DefId>> {
         self.block_name_scope(name, ns).map(|(_, def)| def)
     }
@@ -11190,6 +11200,7 @@ self.is_place(base)
                     // isize`), as is a supertrait a bound on the receiver
                     // reaches.
                     self.res.trait_in_scope_owned(self.store, trait_def, self.module, Some(self.scope_owner))
+                        || self.block_trait_in_scope(trait_def)
                         || self.owner_trait == Some(trait_def)
                         || self.bound_reaches_trait(ty, trait_def)
                         // `Iterator` is in rustc's prelude: an `impl Iterator` and a
@@ -14394,12 +14405,17 @@ self.is_place(base)
                         Some(local) => {
                             self.move_out(local, span)?;
                         }
-                        // Taking the value out of a field is the partial move the
-                        // field read refuses; this build copies fields, so the
-                        // callee would own a copy the caller still drops.
+                        // A `Copy` field is read out as a value: the callee owns its
+                        // own copy and the caller keeps the field, which is exactly
+                        // what rustc does for `self.0.index_iter()` on a `Copy`
+                        // newtype. Only a field that is not `Copy` is the partial
+                        // move the field read refuses — this build copies fields, so
+                        // there the callee would own a copy the caller still drops.
                         None if self.is_place(receiver) => {
-                            refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
-                            return Err(());
+                            if !self.res.copy_holds(self.store, receiver_ty) {
+                                refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
+                                return Err(());
+                            }
                         }
                         // A temporary — `cell.lock().unwrap()` — owns nothing the
                         // caller drops, so the callee takes it as it stands.

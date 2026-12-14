@@ -5234,6 +5234,13 @@ fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
                     }
                 }
             }
+            // A `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is
+            // dropped from a non-test build the same way a top-level one is.
+            "test" | "bench" => {
+                if !lines.cfg_holds(&Cfg::Name("test".to_owned())) {
+                    return false;
+                }
+            }
             _ => {}
         }
     }
@@ -5307,6 +5314,16 @@ fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> O
                 // Unreadable: carried so the judgement refuses it by name.
                 Err(_) => list.push(attr_of_meta(&attr.meta)),
             },
+            // `#[test]` and `#[bench]` are rustc's `#[cfg(test)]` in disguise: the
+            // item exists only in a test build, which is why a library built as a
+            // dependency never lowers a `#[test]` body (anstyle's tests call `dbg!`).
+            // In a test build the attribute is carried so the harness finds it.
+            "test" | "bench" => {
+                if !cfg.holds(&Cfg::Name("test".to_owned())) {
+                    return None;
+                }
+                list.push(attr_of_meta(&attr.meta));
+            }
             "cfg_attr" => {
                 let parsed = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
                 let Ok(args) = parsed else {
