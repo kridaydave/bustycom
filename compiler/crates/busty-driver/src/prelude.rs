@@ -1783,7 +1783,27 @@ pub mod std {
 
 "#),
     // always
-    ("", r#"    pub mod alloc {
+    // always
+    ("", r#"
+    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
+    /// wrappers through whichever of the two paths it writes. The items stay
+    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
+    /// are one type rather than two that happen to share a shape.
+    pub mod num {
+        pub use crate::core::num::{
+            FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
+            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating,
+            TryFromIntError, Wrapping,
+        };
+    }
+
+"#),
+    // alloc
+    // The `alloc` crate's own surface as `std` re-exports it: `Layout` and
+    // `alloc::alloc`'s three functions, `Cow`, `ToOwned`, `Borrow` and `ToString`.
+    // Every line here names `crate::__busty_alloc_crate`, so this fragment and that
+    // module are spliced together or neither.
+    ("alloc", r#"    pub mod alloc {
         /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
         /// it here and in `alloc::alloc`; this build declares it once, beside the
         /// allocator that allocates with it, so the three paths are one type.
@@ -1834,18 +1854,6 @@ pub mod std {
         /// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
         /// `ToOwned` above has: declared in `alloc::borrow`, reached here.
         pub use crate::__busty_alloc_crate::borrow::Borrow;
-    }
-
-    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
-    /// wrappers through whichever of the two paths it writes. The items stay
-    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
-    /// are one type rather than two that happen to share a shape.
-    pub mod num {
-        pub use crate::core::num::{
-            FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
-            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating,
-            TryFromIntError, Wrapping,
-        };
     }
 
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
@@ -4118,9 +4126,9 @@ const STD_ARCH: &str = r#"    pub use crate::core::arch;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 15] = [
+pub const DEMANDED: [&str; 16] = [
     "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc",
-    "backtrace", "text",
+    "backtrace", "text", "alloc",
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -4259,16 +4267,28 @@ fn re_exported_names(line: &'static str) -> Vec<&'static str> {
 pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<&'static str> {
     let mut kept: Vec<&'static str> = FRAGMENTS
         .iter()
-        // `text` is not decided by a word: the module it holds declares `pub mod str`, and
-        // every crate writes `&str`, so a word scan would keep it always. The criterion is a
-        // crate's own names ([`names_text`]), and `splice` carries the answer in.
+        // Two fragments are not decided by the names their text declares. `text` holds
+        // `pub mod str`, and every crate writes `&str`, so a word scan would keep it
+        // always: its criterion is a crate's own names ([`names_text`]) and `splice`
+        // carries the answer in. `alloc` declares modules whose names (`alloc`, `borrow`,
+        // `string`) are words a program writes for other reasons, so it answers only to
+        // its own list — the same one the floor reads, so the two cannot disagree.
         .filter(|(name, body)| {
             !name.is_empty()
                 && *name != "text"
+                && *name != "alloc"
                 && declared_names(body).iter().any(|declared| words.contains(declared))
         })
         .map(|(name, _)| *name)
         .collect();
+    if !kept.contains(&"alloc") && ALLOC_CRATE_WORDS.iter().any(|name| words.contains(name)) {
+        kept.push("alloc");
+    }
+    match alloc_crate_forced() {
+        Some(true) if !kept.contains(&"alloc") => kept.push("alloc"),
+        Some(false) => kept.retain(|name| *name != "alloc"),
+        _ => {}
+    }
     // A fragment that will be spliced keeps the modules its own text names. The
     // floor re-exports `crate::std::sync::atomic::{..}` and names
     // `crate::std::io::Utf8Error`, so a program that keeps the floor keeps both —
@@ -4316,20 +4336,34 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
         if name.is_empty() || demanded.contains(name) {
             continue;
         }
-        if let Some(module) = declared_module(body) {
+        for module in declared_modules(body) {
             out.push((module, name));
         }
     }
     out
 }
 
-/// The module a fragment's text declares: the first `pub mod` in it.
-fn declared_module(body: &'static str) -> Option<&'static str> {
-    body.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("pub mod ")?;
+/// The modules a fragment's text declares, one per `pub mod` at the fragment's own
+/// depth: *every* one, because a fragment that declares three modules and marks one
+/// leaves the other two looking like modules this build never declared — a legal
+/// `use std::borrow::Cow;` then comes back `E0432` instead of the shipped-module
+/// refusal. Depth is what tells a fragment's own modules from the ones nested inside
+/// them (`std::alloc`'s inner `borrow` belongs to `alloc`), and it is the shallowest
+/// depth the fragment writes, because `time` is a root module while `sync`'s
+/// `atomic` sits two levels in.
+fn declared_modules(body: &'static str) -> Vec<&'static str> {
+    let mut found: Vec<(usize, &'static str)> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        let Some(rest) = trimmed.strip_prefix("pub mod ") else { continue };
+        let indent = line.len() - trimmed.len();
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-        (len > 0).then(|| &rest[..len])
-    })
+        if len > 0 {
+            found.push((indent, &rest[..len]));
+        }
+    }
+    let Some(shallowest) = found.iter().map(|(indent, _)| *indent).min() else { return Vec::new() };
+    found.into_iter().filter(|(indent, _)| *indent == shallowest).map(|(_, name)| name).collect()
 }
 
 /// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
@@ -4417,6 +4451,34 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // wrong module and hides that the mirror was simply not spliced.
         collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
         ffi: any(&["CString"]),
+    }
+}
+
+/// The identifiers that keep the `alloc` crate's surface: the names its text declares
+/// and the methods its impls answer (`to_owned` is a call and never a declaration).
+/// One list, read by both the floor's assembly and the fragment's demand.
+pub const ALLOC_CRATE_WORDS: &[&str] = &[
+    "Layout", "Cow", "ToOwned", "ToString", "Borrow", "to_owned", "to_string", "borrow",
+    "from_size_align_unchecked", "handle_alloc_error", "alloc", "format",
+];
+
+/// Whether the crate names anything in [`ALLOC_CRATE_WORDS`].
+pub fn names_alloc_crate<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    ALLOC_CRATE_WORDS.iter().any(|name| words.contains(name))
+}
+
+/// The instrument's switch: `BUSTY_ALLOC_CRATE=on|off` forces the fragment, so one
+/// binary measures both arms. Read by the floor's assembly and by [`demanded_by`],
+/// because those two decisions are one decision.
+pub fn alloc_crate_forced() -> Option<bool> {
+    match std::env::var("BUSTY_ALLOC_CRATE").ok().as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
     }
 }
 
@@ -5885,10 +5947,10 @@ mod tests {
                 // The one fragment whose demand name is not its module's: `str` is a word every
                 // crate writes, so the flag is `text` and [`names_text`] decides it. `omitted`
                 // still records the module the text declares, which is the resolver's question.
-                assert_eq!(declared_module(body), Some("str"), "the `text` fragment's module");
+                assert_eq!(declared_modules(body).first().copied(), Some("str"), "the `text` fragment's module");
                 continue;
             }
-            assert_eq!(declared_module(body), Some(name), "the `{name}` fragment's module");
+            assert_eq!(declared_modules(body).first().copied(), Some(name), "the `{name}` fragment's first module");
         }
     }
 }
