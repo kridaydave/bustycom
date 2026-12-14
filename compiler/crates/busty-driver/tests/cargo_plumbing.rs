@@ -1123,6 +1123,46 @@ fn compile_dependent(dir: &std::path::Path, source: &str) -> (Option<i32>, Strin
     (code, stderr)
 }
 
+/// Compile one dependency and one dependent **the way cargo does**: each unit has an
+/// output directory of its own, `lib/` for the archive and `bin/` for the program. A
+/// dependent that shares its `--out-dir` with the dependency it links is a shape cargo
+/// never produces, and under `cargo test`'s default threading two builds sharing one
+/// output directory can reclaim each other's artifacts — which is a fixture being
+/// unfaithful, not a compiler defect.
+fn compile_pair(name: &str, dep: &str, app: &str) -> (Option<i32>, String, PathBuf) {
+    let dir = scratch(name);
+    let lib = dir.join("lib");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&lib).expect("a library out-dir");
+    std::fs::create_dir_all(&bin).expect("a binary out-dir");
+    std::fs::write(dir.join("dep.rs"), dep).expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        lib.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(dir.join("app.rs"), app).expect("the dependent");
+    let extern_arg = format!("dep={}", lib.join("libdep.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        bin.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    (code, stderr, bin.join("app"))
+}
+
 /// The shapes `serde` reaches `serde_core` through: a module, a type written in
 /// one and re-exported at the root, and a trait named in an import. All three
 /// cross the image, and the program runs with the values rustc gives it.
@@ -1289,28 +1329,34 @@ fn a_derived_impl_of_a_shipped_trait_crosses() {
 /// right operand, and a carried row wrote only its own self type (`impl Add for Q` is
 /// `Add<Q>`), so the rule the row obeys is "both sides are the same type" — which is
 /// exactly rustc's rule for those impls.
+///
+/// One scratch directory per case: a dependent that links a dependency must not share
+/// its output directory with another build, and this test compiles two programs.
 #[test]
 fn an_operator_of_a_dependency_crosses() {
-    let dir = scratch("operator");
-    compile_dependency(
-        &dir,
-        "#[derive(PartialEq)]\npub struct P { pub x: i64 }\n\
-         pub struct Q { pub y: i64 }\n\
-         impl std::ops::Add for Q {\n\
-             type Output = Q;\n\
-             fn add(self, other: Q) -> Q { Q { y: self.y + other.y } }\n\
-         }\n",
-    );
-    for (what, source, expected) in [
-        ("a derived `PartialEq`", "use dep::P;\nfn main() { let a = P { x: 1 }; let b = P { x: 1 }; println!(\"{}\", a == b); }\n", "true\n"),
-        ("a hand-written `impl Add`", "use dep::Q;\nfn main() { let a = Q { y: 2 }; let b = Q { y: 3 }; println!(\"{}\", (a + b).y); }\n", "5\n"),
+    for (name, dep, program, expected) in [
+        (
+            "operator-eq",
+            "#[derive(PartialEq)]\npub struct P { pub x: i64 }\n",
+            "use dep::P;\nfn main() { let a = P { x: 1 }; let b = P { x: 1 }; println!(\"{}\", a == b); }\n",
+            "true\n",
+        ),
+        (
+            "operator-add",
+            "pub struct Q { pub y: i64 }\n\
+             impl std::ops::Add for Q {\n\
+                 type Output = Q;\n\
+                 fn add(self, other: Q) -> Q { Q { y: self.y + other.y } }\n\
+             }\n",
+            "use dep::Q;\nfn main() { let a = Q { y: 2 }; let b = Q { y: 3 }; println!(\"{}\", (a + b).y); }\n",
+            "5\n",
+        ),
     ] {
-        let (code, stderr) = compile_dependent(&dir, source);
-        assert_eq!(code, Some(0), "{what} crosses the image:\n{stderr}");
-        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
-        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{what} runs the dependency's body");
+        let (code, stderr, program_path) = compile_pair(name, dep, program);
+        assert_eq!(code, Some(0), "{name} crosses the image:\n{stderr}");
+        let output = Command::new(&program_path).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{name} runs the dependency's body");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The operator boundary, pinned: an impl that wrote a trait argument other than its
@@ -1320,35 +1366,16 @@ fn an_operator_of_a_dependency_crosses() {
 /// never a wrong answer.
 #[test]
 fn an_operator_impl_with_a_written_argument_is_not_carried() {
-    let dir = scratch("operator-argument");
-    compile_dependency(&dir, "pub struct F { pub a: i64 }\nimpl PartialEq<i64> for F { fn eq(&self, other: &i64) -> bool { self.a == *other } }\n");
-    let (code, stderr) = compile_dependent(&dir, "use dep::F;\nfn main() { let f = F { a: 7 }; println!(\"{}\", f == 7); }\n");
+    let (code, stderr, _) = compile_pair(
+        "operator-written-argument",
+        "pub struct F { pub a: i64 }\nimpl PartialEq<i64> for F { fn eq(&self, other: &i64) -> bool { self.a == *other } }\n",
+        "use dep::F;\nfn main() { let f = F { a: 7 }; println!(\"{}\", f == 7); }\n",
+    );
     assert_ne!(code, Some(0), "an impl with a written argument is not carried:\n{stderr}");
     assert!(
         stderr.contains("can't compare") || stderr.contains("no `PartialEq` impl"),
         "the comparison refuses rather than answering wrongly:\n{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-
-fn a_derived_debug_of_a_dependency_crosses() {
-    let dir = scratch("shipped-signature");
-    compile_dependency(
-        &dir,
-        "#[derive(Debug, Default)]\npub struct S { pub x: i64 }\n         pub struct T { pub n: i64 }\n         impl std::fmt::Display for T {\n             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n                 write!(f, \"T({})\", self.n)\n             }\n         }\n",
-    );
-    for (what, source, expected) in [
-        ("a `#[derive(Debug)]` impl", "use dep::S;\nfn main() { let s = S { x: 1 }; println!(\"{:?}\", s); }\n", "S { x: 1 }\n"),
-        ("a hand-written `impl Display`", "use dep::T;\nfn main() { let t = T { n: 3 }; println!(\"{}\", t); }\n", "T(3)\n"),
-        ("a `#[derive(Default)]` impl", "use dep::S;\nfn main() { let s = S::default(); println!(\"{}\", s.x); }\n", "0\n"),
-    ] {
-        let (code, stderr) = compile_dependent(&dir, source);
-        assert_eq!(code, Some(0), "{what} crosses the image:\n{stderr}");
-        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
-        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{what} prints what rustc prints");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `pub static` is a *place*, not a value: the image has no record that could
