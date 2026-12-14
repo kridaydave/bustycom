@@ -495,6 +495,12 @@ pub enum TExprKind {
     /// pointer — a data address and a length — so nothing moves; the type is what
     /// changes.
     StrAsBytes(Box<TExpr>),
+    /// `c.encode_utf8(dst)`: the scalar's own UTF-8 bytes written at the front of
+    /// the caller's buffer, answered as a `&mut str` over exactly the bytes the
+    /// write landed on. It is the one `str`-shaped value this build *makes* from
+    /// bytes — every other one is a view or a cast of a `str` that already
+    /// exists — so the pair of words is built where the write is.
+    CharEncodeUtf8 { value: Box<TExpr>, dst: Box<TExpr> },
     /// `String::from("abc").as_bytes()`: the same view of a string the statement
     /// built, which takes a temporary place for the statement's length and is
     /// released where the statement ends. The view is read inside that window, which
@@ -2009,6 +2015,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_block(body);
         }
         TExprKind::StrAsBytes(inner) => shift_expr(inner),
+        TExprKind::CharEncodeUtf8 { value, dst } => {
+            shift_expr(value);
+            shift_expr(dst);
+        }
         TExprKind::StringNew => {}
         TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
@@ -6298,12 +6308,18 @@ self.is_place(base)
         probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
     ) -> Result<Option<T>, ()> {
         let saved = self.move_flags();
+        // A generic parameter's value is move-only without being `moved`: the read
+        // is recorded as the parameter's first use instead, and a probe's read is
+        // not a use — `v.write(buf)` at `T: Sealed` was refused as a second read
+        // of `v` when a probe ahead of the trait lookup had read it.
+        let saved_reads = self.param_reads.clone();
         let answer = probe(self);
         // A probe that answers "not this call" or fails never took the value, so
         // the marks go back before either leaves this function: a `?` here would
         // return with them set and make the trap a rule.
         if !matches!(answer, Ok(Some(_))) {
             self.restore_move_flags(&saved);
+            self.param_reads = saved_reads;
         }
         answer
     }
@@ -6316,8 +6332,10 @@ self.is_place(base)
         probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
     ) -> Result<Option<T>, ()> {
         let saved = self.move_flags();
+        let saved_reads = self.param_reads.clone();
         let answer = probe(self);
         self.restore_move_flags(&saved);
+        self.param_reads = saved_reads;
         answer
     }
 
@@ -8598,8 +8616,12 @@ self.is_place(base)
         }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
-        // through the same leaves rather than a second one.
-        Ty::Str => match debug {
+        // through the same leaves rather than a second one. A `&mut str` is
+        // those two words with the mutability word set: rustc formats one as
+        // the `str` it views (`c.encode_utf8(&mut buf)` is written straight
+        // into a `{}` argument), and the write permission is the type's, not
+        // the bytes'.
+        Ty::Str | Ty::StrMut => match debug {
             true => TFmtPart::StrDebug(Box::new(arg)),
             false => TFmtPart::Str(Box::new(arg)),
         },
@@ -10282,6 +10304,11 @@ self.is_place(base)
         if let Some(rw) = self.check_iter_once(def, args, span)? {
             return Ok(rw);
         }
+        // A call is unsafe when the function's own declaration says so, and this is
+        // the path a bare name takes: the multi-segment path and the method path
+        // each asked, and this one did not, so `unsafe fn f() {}` called as `f()`
+        // compiled with no block anywhere — in a closure or not.
+        self.require_unsafe_callee(def, span)?;
         let Some(sig) = self.sig_of(def) else {
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
@@ -13196,7 +13223,36 @@ self.is_place(base)
         // pointer arithmetic, no trait declares it. `add` takes a `usize`,
         // `offset` an `isize`; both answer the pointer `n` elements on.
         if matches!(name, "add" | "offset" | "wrapping_add" | "wrapping_offset" | "sub" | "wrapping_sub") && args.len() == 1 && type_args.is_empty() {
-            if let Some(call) = self.raw_ptr_offset_call(receiver, name, &args[0], span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_offset_call(receiver, name, &args[0], span, expected))? {
+                return Ok(call);
+            }
+        }
+        // `p.offset_from(origin)`: how many elements `p` is after `origin`, as an
+        // `isize` — negative when it is before. rustc's contract is that both
+        // pointers are into one allocation, which this build cannot check and the
+        // caller promises; what it can check is that they point at the same type.
+        if name == "offset_from" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_offset_from_call(receiver, &args[0], span, expected))? {
+                return Ok(call);
+            }
+        }
+        // `p.is_null()`, `p.addr()`, `p.cast_const()`, `p.cast_mut()`: the one
+        // word a raw pointer is, read four ways — compared with zero, taken as
+        // the `usize` it is, and renamed to the other mutability. No trait
+        // declares them, so they are read here beside `add`/`offset`.
+        if matches!(name, "is_null" | "addr" | "cast_const" | "cast_mut") && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_word_call(receiver, name, span, expected))? {
+                return Ok(call);
+            }
+        }
+        // `p.read()` / `p.write(v)`: the read a deref is and the write a
+        // store is, spelled as methods on the pointer. anyhow's `Mut::read`
+        // reaches the read this way (`self.ptr.as_ptr().read()`).
+        if ((matches!(name, "read" | "read_unaligned") && args.is_empty())
+            || (matches!(name, "write" | "write_unaligned") && args.len() == 1))
+            && type_args.is_empty()
+        {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_access_call(receiver, name, &args, span))? {
                 return Ok(call);
             }
         }
@@ -13245,6 +13301,15 @@ self.is_place(base)
         }
         if name == "len_utf8" && args.is_empty() && type_args.is_empty() {
             if let Some(call) = self.probe_borrowing(|c| c.char_len_utf8_call(receiver, span))? {
+                return Ok(call);
+            }
+        }
+        // `c.encode_utf8(dst)`: the scalar's bytes written into the caller's
+        // buffer and handed back as a `&mut str` over them. rustc's signature is
+        // exactly that, and the seven crates in the distance tree that call it
+        // pass a `[u8; 4]` and read the answer as a `&str` in the same statement.
+        if name == "encode_utf8" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.probe_borrowing(|c| c.char_encode_utf8_call(receiver, &args[0], span))? {
                 return Ok(call);
             }
         }
@@ -18446,6 +18511,10 @@ self.is_place(base)
         let Some(helper) = self.res.builtins.str_is_char_boundary else { return Ok(None) };
         let receiver_expr = self.check_expr(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
+            // A `&mut str` is the same text behind the same two words: the byte
+            // question (and the iterator) only reads, and the mutability word is
+            // the type's, not the bytes'.
+            Ty::StrMut => TExpr { ty: Ty::Str, ..receiver_expr },
             Ty::Str => receiver_expr,
             Ty::String => self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?,
             _ => return Ok(None),
@@ -18462,6 +18531,35 @@ self.is_place(base)
             ty: sig.ret,
             span,
             kind: TExprKind::Call { callee: helper, inst: Vec::new(), args: vec![text, at] },
+        }))
+    }
+
+    /// `c.encode_utf8(dst)`: the scalar's own UTF-8 bytes written at the front of
+    /// `dst`, answered as a `&mut str` over exactly the bytes written — rustc's
+    /// signature, `fn encode_utf8(self, dst: &mut [u8]) -> &mut str`. The write
+    /// and the pair are one lowering (`TExprKind::CharEncodeUtf8`): the width is
+    /// the scalar's own, and the length of the view is that width rather than the
+    /// buffer's.
+    fn char_encode_utf8_call(
+        &mut self,
+        receiver: &ExprTree,
+        dst: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let receiver_expr = self.check_expr(receiver, None)?;
+        if self.representative(receiver_expr.ty) != Ty::Char {
+            return Ok(None);
+        }
+        let dst_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true };
+        // The buffer is a method argument, which is where a borrow of a
+        // temporary lives for the call: `c.encode_utf8(&mut [0; 4])` is rustc's
+        // own spelling and its array takes a slot for the statement.
+        let dst = self.check_expr_temp_ok(dst, Some(dst_ty))?;
+        let dst = self.coerce(span, dst_ty, dst)?;
+        Ok(Some(TExpr {
+            ty: Ty::StrMut,
+            span,
+            kind: TExprKind::CharEncodeUtf8 { value: Box::new(receiver_expr), dst: Box::new(dst) },
         }))
     }
 
@@ -18505,6 +18603,10 @@ self.is_place(base)
         let Some(def) = def else { return Ok(None) };
         let receiver_expr = self.check_expr(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
+            // A `&mut str` is the same text behind the same two words: the byte
+            // question (and the iterator) only reads, and the mutability word is
+            // the type's, not the bytes'.
+            Ty::StrMut => TExpr { ty: Ty::Str, ..receiver_expr },
             Ty::Str => receiver_expr,
             Ty::String => self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?,
             _ => return Ok(None),
@@ -19045,15 +19147,12 @@ self.is_place(base)
         // an ordinary method call with an argument, and the read here would mark
         // `p` moved on the way to discovering it is not a pointer at all — which the
         // ordinary lookup then reported as E0382 on a program rustc compiles. The
-        // move marks are put back when this is not a pointer call.
-        let saved = self.move_flags();
+        // caller puts the marks back, because whether this is the call is only known
+        // once the receiver's type is read here.
         let value = self.check_expr(receiver, None)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
-            _ => {
-                self.restore_move_flags(&saved);
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
         let _ = mutable;
         let count_ty = match name {
@@ -19085,11 +19184,160 @@ self.is_place(base)
         }))
     }
 
+    /// `p.is_null()` / `p.addr()` / `p.cast_const()` / `p.cast_mut()`: the
+    /// pointer word compared with zero, handed back as a `usize`, or renamed to
+    /// the other mutability. Each is one word and no memory is read, so nothing
+    /// here is `unsafe` in rustc and nothing here asks the caller for a block.
+    /// A receiver that is not a raw pointer is not this call, and the caller puts
+    /// the marks back — `marker.add(1)` on a struct is an ordinary method call.
+    fn raw_ptr_word_call(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let value = self.check_expr(receiver, None)?;
+        let (mutable, elem) = match self.representative(value.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => return Ok(None),
+        };
+        let (ty, kind) = match name {
+            "is_null" => {
+                let address = TExpr {
+                    ty: Ty::Int(IntTy::Usize),
+                    span,
+                    kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::Usize) },
+                };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                (Ty::Bool, TExprKind::Binary(BinOp::Eq, Box::new(address), Box::new(zero)))
+            }
+            "addr" => (
+                Ty::Int(IntTy::Usize),
+                TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::Usize) },
+            ),
+            // `cast_const` is rustc's spelling of the rename to `*const T` and
+            // `cast_mut` the one to `*mut T`; the element is the receiver's own,
+            // because neither may change what the pointer points at.
+            _ => {
+                let _ = mutable;
+                let to = Ty::RawPtr { elem, mutable: name == "cast_mut" };
+                (to, TExprKind::Cast { value: Box::new(value), to })
+            }
+        };
+        let ty = self.expect(span, ty, expected)?;
+        Ok(Some(TExpr { ty, span, kind }))
+    }
+
+    /// `p.read()` / `p.write(v)`: the read `*p` is and the write `*p = v` is,
+    /// spelled as methods. Both admit memory the compiler cannot vouch for, so
+    /// both ask for the caller's `unsafe` block exactly as the free functions
+    /// `ptr::read`/`ptr::write` do. Anything that is not a raw pointer is not
+    /// this call, and the caller puts the marks back.
+    fn raw_ptr_access_call(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        arguments: &[ExprTree],
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let value = self.check_expr(receiver, None)?;
+        let (mutable, elem) = match self.representative(value.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => return Ok(None),
+        };
+        let elem_ty = elem.ty(self.store);
+        // `read_unaligned`/`write_unaligned` are the same load and store here: a
+        // value in this build is read at the address it sits at, so a caller's
+        // promise that the address may be unaligned costs nothing to keep.
+        if name.starts_with("read") {
+            self.require_unsafe(span, "a call to `ptr::read`")?;
+            return Ok(Some(TExpr { ty: elem_ty, span, kind: TExprKind::Deref(Box::new(value)) }));
+        }
+        self.require_unsafe(span, "a call to `ptr::write`")?;
+        if !mutable {
+            self.diags.error(
+                Code::ASSIGN_TO_FROZEN,
+                span,
+                "cannot assign through a shared reference or a `*const` pointer".to_owned(),
+            );
+            return Err(());
+        }
+        let written = self.check_expr(&arguments[0], Some(elem_ty))?;
+        let written = self.coerce(span, elem_ty, written)?;
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::DerefAssign { ptr: Box::new(value), value: Box::new(written) },
+        }))
+    }
+
+    /// `p.offset_from(origin)`: the element distance as an `isize`, computed as
+    /// rustc's does — the two addresses differenced and divided by the pointee's
+    /// size — because a pointer here is one word and carries no index of its own.
+    /// The caller promises both are into one allocation; this build checks the one
+    /// thing it can, that they point at the same type.
+    fn raw_ptr_offset_from_call(
+        &mut self,
+        receiver: &ExprTree,
+        argument: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let value = self.check_expr(receiver, None)?;
+        let (mutable, elem) = match self.representative(value.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => return Ok(None),
+        };
+        let origin = self.check_expr(argument, None)?;
+        let (origin_mutable, origin_elem) = match self.representative(origin.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => return Ok(None),
+        };
+        self.require_unsafe(span, "a call to `ptr::offset_from`")?;
+        let _ = (mutable, origin_mutable);
+        if elem != origin_elem {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected a pointer to the same type as the receiver, found `*const {}`",
+                    origin_elem.ty(self.store).name()
+                ),
+            );
+            return Err(());
+        }
+        let size = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples);
+        if size == 0 {
+            refusal(
+                self.diags,
+                span,
+                &format!("`offset_from` on a pointer to `{}`, a type with no size (a distance in elements is undefined)", self.shown(elem.ty(self.store))),
+            );
+            return Err(());
+        }
+        let isize_ty = Ty::Int(IntTy::Isize);
+        let from = TExpr {
+            ty: isize_ty,
+            span,
+            kind: TExprKind::Cast { value: Box::new(value), to: isize_ty },
+        };
+        let to = TExpr {
+            ty: isize_ty,
+            span,
+            kind: TExprKind::Cast { value: Box::new(origin), to: isize_ty },
+        };
+        let distance = TExpr { ty: isize_ty, span, kind: TExprKind::Binary(BinOp::Sub, Box::new(from), Box::new(to)) };
+        let stride = TExpr { ty: isize_ty, span, kind: TExprKind::Int(size as i128) };
+        let count = TExpr { ty: isize_ty, span, kind: TExprKind::Binary(BinOp::Div, Box::new(distance), Box::new(stride)) };
+        let ty = self.expect(span, isize_ty, expected)?;
+        Ok(Some(TExpr { ty, span, kind: count.kind }))
+    }
+
     /// `ptr.cast::<T>()`: the pointer value renamed to `T`'s — mutability kept,
     /// the word moved nothing. A fat target (`*const [u8]`) is the slice pair
     /// the pointer already is when the receiver is fat.
-    fn raw_ptr_cast_call(
-        &mut self,
+    fn raw_ptr_cast_call(        &mut self,
         receiver: &ExprTree,
         target_src: &TySrc,
         span: Span,
@@ -20876,7 +21124,7 @@ self.is_place(base)
                     }
                     false => self.check_expr(receiver, None)?,
                 };
-                if !matches!(self.representative(string.ty), Ty::Str) {
+                if !matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) {
                     refusal(
                         self.diags,
                         span,
@@ -20887,6 +21135,12 @@ self.is_place(base)
                     );
                     return Err(());
                 }
+                // A `&mut str` walks as the `str` it views: the loop only reads
+                // the bytes, and the write permission is the type's word.
+                let string = match self.representative(string.ty) {
+                    Ty::StrMut => TExpr { ty: Ty::Str, ..string },
+                    _ => string,
+                };
                 let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
                 if name == "chars" {
                     let var = self.open_loop_binding(binding, Ty::Char, span, false);
@@ -21490,13 +21744,20 @@ self.is_place(base)
                 }
                 sig
             }
-            Ty::FnItem(def) => match self.res.sig(def).cloned() {
-                Some(sig) => sig,
-                None => {
-                    self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
-                    return Err(());
+            Ty::FnItem(def) => {
+                // A call through a function item *value* is a call to that function,
+                // and the `unsafe` it needs is the declaration's — the question the
+                // named paths ask, asked here because a function reached as a value
+                // passes through neither of them.
+                self.require_unsafe_callee(def, span)?;
+                match self.res.sig(def).cloned() {
+                    Some(sig) => sig,
+                    None => {
+                        self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
+                        return Err(());
+                    }
                 }
-            },
+            }
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
             Ty::Param(index) => match self.res.params(self.param_owner).get(index as usize).and_then(|param| param.call.clone()) {
@@ -31822,6 +32083,11 @@ impl Finalize<'_> {
             | TExprKind::StrSplit { value: inner, .. }
             | TExprKind::StrSplitBy { value: inner, .. }
             | TExprKind::Some(inner) => self.value_sourced(inner, depth + 1),
+            // The `&mut str` `encode_utf8` answers borrows the *buffer* the call
+            // was handed, so what the caller owns is what the borrow is made of:
+            // a buffer the body wrote into is a place this frame owns, and
+            // returning the view of one is the reference rustc's E0515 refuses.
+            TExprKind::CharEncodeUtf8 { dst, .. } => self.value_sourced(dst, depth + 1),
             // A view of a *value* — `String::from("ab").trim()`, or the `&String`
             // element a `StrViewOf` names — points into whichever of the two it was
             // taken from: a place this frame may hand out, or a slot the frame built
@@ -32173,6 +32439,10 @@ impl Finalize<'_> {
                 self.block(body);
             }
             TExprKind::StrAsBytes(inner) => self.expr(inner, false),
+            TExprKind::CharEncodeUtf8 { value, dst } => {
+                self.expr(value, false);
+                self.expr(dst, false);
+            }
             TExprKind::StringNew => {}
             TExprKind::StringFrom(inner) => self.expr(inner, false),
             TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
