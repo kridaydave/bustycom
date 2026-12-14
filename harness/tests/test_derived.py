@@ -1100,6 +1100,83 @@ class BuildFreshnessTest(unittest.TestCase):
             shutil.rmtree(tree, ignore_errors=True)
 
 
+class BuildPrefixTest(unittest.TestCase):
+    """`build` is the serial prefix of every required check, so what it compiles is a wall.
+
+    `selftest` starts when `build` ends and not before, so a profile compiled there is
+    paid by every pull request's merge path even when only a lane beside it reads the
+    result. This repository paid that twice on run 49258325265, in a `build` of 97 s whose
+    compile was 80 s: `cargo test --no-run` (13.15 s), whose `debug/deps` the handoff
+    excludes, so no lane ever unpacked a test binary from it; and the `release` driver
+    (52.06 s), which only `memory` and `distance` read and neither waits for `selftest`.
+
+    Both are compiled where they are measured now, and these three assertions are what
+    keeps a profile from drifting back onto the prefix. The one that matters most is the
+    second: a lane naming a binary the producer no longer writes fails at download time,
+    which is a red required check on every pull request -- but it is the shape that made
+    this change safe to land, so it is asserted rather than trusted.
+    """
+
+    PRODUCER = "build"
+    COMPILE = "      - name: Compile the debug driver the gates run"
+    MANIFEST = "      - name: Refuse to package a binary older than the checkout"
+    PACKAGE = "      - name: Package this run's build for the gate"
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read(".github/workflows/busty.yml")
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def step(self, job, start, end):
+        block = self.jobs()[job]
+        self.assertIn(start, block, "`%s` no longer has %r" % (job, start))
+        self.assertIn(end, block, "`%s` no longer has %r" % (job, end))
+        return block[block.index(start):block.index(end, block.index(start))]
+
+    def test_the_prefix_builds_the_debug_driver_and_nothing_else(self):
+        body = self.step(self.PRODUCER, self.COMPILE, self.MANIFEST).split("run: |", 1)[1]
+        commands = [line.strip() for line in body.splitlines()
+                    if "cargo build" in line or "cargo test" in line]
+        self.assertEqual(len(commands), 1,
+                         "`build` runs %d cargo commands; the run's serial prefix compiles the "
+                         "one driver its downstream lanes run and nothing else: %s"
+                         % (len(commands), commands))
+        self.assertNotIn("--release", body,
+                         "the release profile is back on the merge path's serial prefix; only "
+                         "`memory` and `distance` read it and neither waits for `selftest`")
+        self.assertNotIn("--no-run", body,
+                         "`cargo test --no-run` is back in `build`, and its `debug/deps` is "
+                         "excluded from the handoff, so its output reaches no lane")
+
+    def test_no_lane_takes_a_provider_the_build_does_not_write(self):
+        written = set(re.findall(r"--binary (\S+)",
+                                 self.step(self.PRODUCER, self.MANIFEST, self.PACKAGE)))
+        self.assertTrue(written, "`build` writes a manifest that names no binary")
+        for job, block in self.jobs().items():
+            for taken in re.findall(r"(?m)^\s+binaries:\s*(.+)$", block):
+                for binary in taken.split():
+                    self.assertIn(binary, written,
+                                  "`%s` takes %r from the handoff and `build` packages only %s: "
+                                  "the lane would fail on the download"
+                                  % (job, binary, sorted(written)))
+
+    def test_a_lane_that_runs_the_shipped_driver_builds_it(self):
+        for job in ("memory", "distance"):
+            block = self.jobs()[job]
+            self.assertIn("cargo build --release -p busty-driver --bin bustc", block,
+                          "`%s` runs `release/bustc` and does not build it; the handoff no "
+                          "longer carries that profile" % job)
+            self.assertIn("--binary release/bustc", block,
+                          "`%s` builds the release driver without holding it to "
+                          "`build_manifest.py write`'s stale-binary refusal" % job)
+
+
 class BaseResolutionTest(unittest.TestCase):
     """Where a change set starts, and the one case where this refuses to guess.
 
