@@ -7,7 +7,7 @@
 // register compared as a `double`. Every `f32` operand had been loaded with
 // `movss`, so both sides were the value's bit pattern read as a denormal
 // `double` — the ordering of the raw bits, not the numbers. `-1.5f32 < 1.5f32`
-// answered false and `f32::NAN == f32::NAN` answered true.
+// answered false, and a `NaN` compared equal to itself.
 //
 // The `NAN` lines are the ones a plain-value row cannot see: the same numbers
 // compared as bit patterns still order the same way when both are positive, so a

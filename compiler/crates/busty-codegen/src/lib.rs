@@ -7906,7 +7906,8 @@ fn emit_cow_into_owned(
     Ok(())
 }
 
-/// A float's own method: `to_bits` reinterprets, `abs` drops the sign, and
+/// A float's own method: `to_bits` reinterprets, `abs` drops the sign,
+/// `is_nan` is the unordered comparison the value makes with itself, and
 /// `classify` answers the kind the value falls into as a `core::num::FpCategory`
 /// tag — a question the exponent and mantissa answer, which is why this is three
 /// integer tests rather than a floating-point comparison.
@@ -7948,6 +7949,15 @@ fn emit_float_method(
                 ir.push_str(&format!("  %{mag} = call double @llvm.fabs.f64(double {v})\n"));
                 ir.push_str(&format!("  store double %{mag}, ptr %l{}\n", dest.0));
             }
+        }
+        busty_mir::FloatMethod::IsNan => {
+            // `x != x` is the answer, and `fcmp uno` is that comparison: unordered
+            // is true of exactly the pairs where one side is a `NaN`, and both
+            // sides here are the value itself.
+            let unordered = temps.next();
+            let float_ty = if is_f32 { "float" } else { "double" };
+            ir.push_str(&format!("  %{unordered} = fcmp uno {float_ty} {v}, {v}\n"));
+            ir.push_str(&format!("  store i1 %{unordered}, ptr %l{}\n", dest.0));
         }
         busty_mir::FloatMethod::Classify => {
             // `FpCategory::{Nan, Infinite, Zero, Subnormal, Normal}` are tags
