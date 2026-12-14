@@ -6,6 +6,7 @@
 // and this build names the same one. The array-of-nothing itself is admitted — a
 // zero-sized element has an address and no bytes — so what refuses here is the
 // bound and not the shape, which is the distinction the case is for.
+// ---
 struct Z;
 
 fn main() {
