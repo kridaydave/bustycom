@@ -958,6 +958,12 @@ pub enum TFmtTarget {
     Sink { kind: i64, formatter: Ty, panic: bool },
     /// `&mut Formatter`, already checked.
     Writer(Box<TExpr>),
+    /// `&mut W` where `W: core::fmt::Write` and not a `Formatter`: `write!(w, …)`
+    /// over a crate's own sink. Each piece is formatted into a buffer of its own
+    /// and handed to the sink's `write_str`, which is the granularity rustc's
+    /// adapter writes at — one call per literal and per argument, so a sink that
+    /// decorates each call still sees the pieces it would see under rustc.
+    WriteSink { writer: Box<TExpr>, write_str: DefId, formatter: Ty, ref_ty: Ty },
 }
 
 /// One instruction in a formatting expression.
@@ -1773,8 +1779,10 @@ fn shift_expr(expr: &mut TExpr) {
             }
         }
         TExprKind::Fmt { target, parts } => {
-            if let TFmtTarget::Writer(writer) = target {
-                shift_expr(writer);
+            match target {
+                TFmtTarget::Writer(writer) => shift_expr(writer),
+                TFmtTarget::WriteSink { writer, .. } => shift_expr(writer),
+                TFmtTarget::Sink { .. } => {}
             }
             for part in parts.iter_mut() {
                 match part {
@@ -16225,6 +16233,42 @@ self.is_place(base)
         }
     }
 
+    /// The two methods a `write!` sink's pieces go through, when the writer is a
+    /// `&mut W` with `W: core::fmt::Write` rather than a `&mut Formatter`.
+    ///
+    /// `None` for a type that implements neither, which the caller reports as the
+    /// type error it is. The methods are looked up on the pointee, so a generic
+    /// sink (`&mut D where D: Write`) settles through its bound and a concrete one
+    /// through its impl; either way the call this returns is the sink's own.
+    fn fmt_write_sink(&mut self, writer: &TExpr, span: Span) -> Result<Option<(Ty, DefId)>, ()> {
+        // `write!(w, …)` over a `w` the program declared itself names the sink by
+        // value; rustc autorefs it to `&mut W`, and the reference this answers is
+        // the same one `reference_of` builds for a written `&mut W`.
+        let Some(pointee) = self.reference_target(writer.ty).or_else(|| Some(self.representative(writer.ty))) else {
+            return Ok(None);
+        };
+        // A sink whose type is the body's own parameter (`write!(w, …)` inside
+        // `fn f<W: Write>(w: &mut W)`) resolves its `write_str` through the bound,
+        // and the call this build emits for one names a body monomorphisation
+        // never instantiates: the program type-checks and then fails to *link*
+        // (`undefined reference to busty_<crate>_<n>`). Refused by name instead —
+        // anyhow's `Indented<'_, D>` is the shape, and its `Debug` chain is the
+        // one caller this costs.
+        let ref_ty = self.reference_of(pointee, true);
+        if !self.res.is_closed(ref_ty) {
+            refusal(
+                self.diags,
+                span,
+                "a `write!` into a sink whose type is not settled here (a generic parameter, or a type with one inside it: its `write_str` is reached through a bound)",
+            );
+            return Err(());
+        }
+        let Lookup::Found(write_str, _) = self.applicable_method(pointee, "write_str", span, true) else {
+            return Ok(None);
+        };
+        Ok(Some((ref_ty, write_str.def)))
+    }
+
     /// Why an expression cannot be an array's element, for a refusal that names
     /// the actual problem rather than every element rule at once.
     fn element_refusal(&mut self, ty: Ty) -> &'static str {
@@ -29433,22 +29477,59 @@ self.function_item_of(segments)
                         TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
                     ),
                     FmtTarget::Writer(writer) => {
-                        let writer = self.check_expr(writer, None)?;
-                        let usable = matches!(
+                        // A writer the program named is *borrowed*, as rustc
+                        // autorefs it for `write_fmt`: checking it as a value
+                        // moved the sink binding, so `w.text` after the macro was
+                        // "borrow of moved value". A writer that is not a place (a
+                        // call's result) is still checked as a value and borrowed
+                        // in MIR.
+                        let writer = if self.is_place(writer) {
+                            let (place, ty) = self.check_place(writer)?;
+                            let rep = self.representative(ty);
+                            match rep {
+                                Ty::Ref { mutable: true, .. } | Ty::RefTo { mutable: true, .. } | Ty::ParamRef { mutable: true, .. } => {
+                                    TExpr { ty: rep, span, kind: TExprKind::Read { place } }
+                                }
+                                _ => {
+                                    let borrowed = self.reference_of(rep, true);
+                                    TExpr { ty: borrowed, span, kind: TExprKind::Borrow { place, mutable: true } }
+                                }
+                            }
+                        } else {
+                            self.check_expr(writer, None)?
+                        };
+                        let is_formatter = matches!(
                             self.representative(writer.ty),
                             Ty::Ref { def, mutable: true } if def == formatter
                         );
-                        if !usable {
-                            self.diags.error(
-                                Code::TYPE_MISMATCH,
-                                writer.span,
-                                format!(
-                                    "mismatched types: `write!` writes through a `&mut Formatter`, and this is `{}`",
-                                    self.shown(writer.ty)
-                                ),
-                            );
-                            return Err(());
-                        }
+                        // `write!` is `write_fmt` in rustc, and that is a call on
+                        // `core::fmt::Write`: a `&mut Formatter` is one sink of
+                        // that trait, and a crate's own `Write` impl is the other.
+                        // The sink's own `write_str` is what the pieces go
+                        // through, so a decorator that brackets each call (anyhow's
+                        // `Indented`, clap's markdown writer) sees the same calls
+                        // rustc makes.
+                        let sink = if is_formatter { None } else { self.fmt_write_sink(&writer, span)? };
+                        let target = match (is_formatter, sink) {
+                            (true, _) => TFmtTarget::Writer(Box::new(writer)),
+                            (false, Some((ref_ty, write_str))) => TFmtTarget::WriteSink {
+                                writer: Box::new(writer),
+                                write_str,
+                                formatter: Ty::Adt(formatter),
+                                ref_ty,
+                            },
+                            (false, None) => {
+                                self.diags.error(
+                                    Code::TYPE_MISMATCH,
+                                    writer.span,
+                                    format!(
+                                        "mismatched types: `write!` writes through a `&mut Formatter` or a `&mut W` where `W: core::fmt::Write`, and this is `{}`",
+                                        self.shown(writer.ty)
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        };
                         // `write!` is a `write_fmt` call in rustc, so its value is
                         // the nominal `core::fmt::Result` — the type a `fmt` body
                         // returns and the one `write!(f, …)?` propagates. The writes
@@ -29459,7 +29540,7 @@ self.function_item_of(segments)
                             refusal(self.diags, span, "a formatting macro, and this crate was built without its `core::fmt` floor");
                             return Err(());
                         };
-                        (Ty::Adt(result), TFmtTarget::Writer(Box::new(writer)))
+                        (Ty::Adt(result), target)
                     }
                 };
                 (out, TExprKind::Fmt { target, parts })
@@ -31350,8 +31431,10 @@ impl Finalize<'_> {
                 self.expr(count, false);
             }
             TExprKind::Fmt { target, parts } => {
-                if let TFmtTarget::Writer(writer) = target {
-                    self.expr(writer, false);
+                match target {
+                    TFmtTarget::Writer(writer) => self.expr(writer, false),
+                    TFmtTarget::WriteSink { writer, .. } => self.expr(writer, false),
+                    TFmtTarget::Sink { .. } => {}
                 }
                 for part in parts.iter_mut() {
                     match part {
