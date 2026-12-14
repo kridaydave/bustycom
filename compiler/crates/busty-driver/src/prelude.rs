@@ -63,10 +63,10 @@ pub mod std {
     pub use crate::core::ptr;
     // `std::arch` is the path a crate spells the vector modules by, and rustc's
     // `std` carries it as a re-export of `core::arch` — one declaration reached by
-    // two names, not two copies of it. (`std::ffi` already exists below, beside the
-    // `OsString` this build ships there, so `CStr` joins that module rather than a
-    // second `std::ffi` being declared.)
-    pub use crate::core::arch;
+    // two names, not two copies of it. It is not spliced here: it goes in the
+    // `"arch"` fragment at the end of this surface, because an always-present
+    // `pub use crate::core::arch;` keeps 266 lines of vector types in every crate's
+    // parse, and this re-export and the floor's `CORE_ARCH` are one decision.
     // `std::convert` is rustc's re-export of `core::convert`, and a crate spells
     // `Infallible` through either. The module is declared rather than the item
     // re-exported bare, because a floor module with no items refuses a name the
@@ -1142,48 +1142,59 @@ pub mod std {
         }
     }
 
-    /// `core::cell`: a value that can be written through a shared reference.
+    /// `core::cell`: a place whose contents may change under a shared borrow.
     ///
-    /// `Cell<T>` is the value and nothing else: `get` reads it, `set` writes it, and
-    /// the write is a store through a shared reference — a promise no source body can
-    /// keep, so it is the backend's (`__busty_cell_set`). `replace` is the two
-    /// composed, which is all rustc's is.
+    /// `UnsafeCell<T>` is rustc's layout exactly — the value and nothing else — and
+    /// `get` is the one operation in this module a source body cannot write: a
+    /// `*mut T` out of a `&self`. The pointer is the value's own address, so a write
+    /// through it changes the cell rather than a copy of what it held.
     ///
-    /// `take` is **refused by name**, not modelled: rustc's needs `T: Default` and
-    /// this build has no `Default`. Its declaration names an intrinsic with no
-    /// emission, so calling it is a diagnostic that names `__busty_cell_take` rather
-    /// than a body that silently succeeds.
+    /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
+    /// reads it and `set` writes it, both through a shared reference, and the width
+    /// stored is the value's rather than a word's. `replace` is the two composed,
+    /// which is all rustc's is. `take` needs `T: Default`, which this build has no
+    /// `Default` to call, so it is **refused by name**, not modelled: its declaration
+    /// names an intrinsic with no emission.
     ///
-    /// `RefCell<T>` is the same value with a borrow *guard* over it. This build
-    /// checks no lifetimes, so what it can prove about the guard is the one thing
-    /// that is true of this type here: **no second borrow can exist**, because
-    /// `borrow_mut` — the only way to get a `&mut` out of a `&RefCell` — is
-    /// declared and not built. `borrow` is therefore always sound, which is why it
-    /// needs no run-time flag, and `try_borrow` is the same borrow with the error a
-    /// caller can match on.
+    /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
+    /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
+    /// time rather than argued away: `borrow` increments it (two shared borrows are
+    /// legal), `borrow_mut` stores −1 and panics when anything is borrowed, a
+    /// `borrow` over an outstanding mutable borrow panics, and every guard gives its
+    /// borrow back in `Drop`. `try_borrow` and `try_borrow_mut` run the same checks
+    /// and answer `Err` where the others panic, and `replace` takes the mutable
+    /// borrow for the duration of its swap.
     ///
-    /// `borrow_mut`, `try_borrow_mut`, `replace` and `into_inner` are **refused by
-    /// name at the call site**, and the name is the *method's*: the checker reads the
-    /// four from a table the registrar fills, so a program that writes
-    /// `c.borrow_mut()` meets *"a call to `RefCell::borrow_mut` (…) is not
-    /// implemented in this build"* rather than a diagnostic about an intrinsic in
-    /// the prelude. Their bodies name intrinsics with no emission as a second line:
-    /// a call the checker somehow missed still cannot be compiled into a `&mut` a
-    /// shared reference handed out. What is **not** declared at all — `get_mut`,
-    /// `swap`, `take`, `as_ptr` — lands on the ordinary `E0599` no-method-such-name,
-    /// so nothing a crate can spell is silently modelled as something it is not.
-    ///
-    /// A guard's `value` cannot be read either: `*guard` is a place use through a
-    /// `Deref`, which this build refuses by name at the call, and the guard has no
-    /// `Deref` impl to imply otherwise. `guard.clone()` is declared, because a copy
-    /// of one reference is still one borrow.
+    /// A guard is `{ borrow: &Cell<isize>, value: &UnsafeCell<T> }`: the counter it
+    /// must give back and the place it borrows. `Deref`/`DerefMut` read that place
+    /// through the cell's own pointer, so `*guard`, `guard.field` and `guard.method()`
+    /// are the value's, as rustc's are.
     ///
     /// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
-    /// zero-sized payload in a `Result` is a shape this build refuses, and nothing
-    /// in a program can observe the difference (both are matched as `Err(_)`).
+    /// zero-sized payload in a `Result` is a shape this build refuses, and nothing in
+    /// a program can observe the difference (both are matched as `Err(_)`).
 "#),
     // cell
     ("cell", r#"    pub mod cell {
+        pub struct UnsafeCell<T> {
+            value: T,
+        }
+
+        impl<T> UnsafeCell<T> {
+            pub fn new(value: T) -> Self {
+                UnsafeCell { value }
+            }
+
+            pub fn get(&self) -> *mut T {
+                let shared: *const T = &self.value;
+                shared as *mut T
+            }
+
+            pub fn into_inner(self) -> T {
+                self.value
+            }
+        }
+
         pub struct Cell<T> {
             value: T,
         }
@@ -1225,69 +1236,117 @@ pub mod std {
         }
 
         pub struct RefCell<T> {
-            value: T,
+            borrow: Cell<isize>,
+            value: UnsafeCell<T>,
         }
 
         impl<T> RefCell<T> {
             pub fn new(value: T) -> Self {
-                RefCell { value }
+                RefCell { borrow: Cell::new(0), value: UnsafeCell::new(value) }
             }
 
             pub fn borrow(&self) -> Ref<T> {
-                Ref { value: &self.value }
+                let count = self.borrow.get();
+                if count < 0 {
+                    __busty_panic()
+                }
+                self.borrow.set(count + 1);
+                Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
             }
 
             pub fn try_borrow(&self) -> Result<Ref<T>, BorrowError> {
-                Ok(Ref { value: &self.value })
+                let count = self.borrow.get();
+                if count < 0 {
+                    return Err(BorrowError { _why: 0 });
+                }
+                self.borrow.set(count + 1);
+                Ok(Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
             }
 
             pub fn borrow_mut(&self) -> RefMut<T> {
-                __busty_refcell_borrow_mut(self)
+                let count = self.borrow.get();
+                if count != 0 {
+                    __busty_panic()
+                }
+                self.borrow.set(-1);
+                RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
             }
 
             pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
-                __busty_refcell_try_borrow_mut(self)
+                let count = self.borrow.get();
+                if count != 0 {
+                    return Err(BorrowMutError { _why: 0 });
+                }
+                self.borrow.set(-1);
+                Ok(RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
             }
 
             pub fn replace(&self, value: T) -> T {
-                __busty_refcell_not_built()
+                let count = self.borrow.get();
+                if count != 0 {
+                    __busty_panic()
+                }
+                self.borrow.set(-1);
+                let place = self.value.get();
+                let old = crate::core::mem::replace(&mut *place, value);
+                self.borrow.set(0);
+                old
             }
 
             pub fn into_inner(self) -> T {
-                __busty_refcell_not_built()
+                let cell = self.value;
+                cell.into_inner()
             }
         }
 
-        /// The shared borrow of a `RefCell`, as long as its binding lives. A guard
-        /// holds the reference it read out of the cell, and nothing else: the
-        /// run-time borrow count rustc's guard keeps has no second borrower to
-        /// count here.
-        ///
-        /// It does **not** implement `Deref` in this unit, and that is deliberate
-        /// scoping rather than a wall: the place-through-`Deref` lowering now exists
-        /// (a `*guard` reads the target), so an `impl Deref for Ref` here would lower
-        /// `*g -> &T` — but it would also materialise the `Deref` trait row in every
-        /// crate that splices the prelude, a cost this type-only unit need not pay.
-        /// The impl is the immediate follow-up; what this unit pins is the guard's
-        /// type and its two shared borrows.
+        /// The shared borrow of a `RefCell`, as long as its binding lives: the
+        /// count it raised and the place it reads. Giving the count back is the
+        /// backend's, not a `Drop` body's: a floor body is emitted when a call
+        /// reaches it, and a value's glue names a drop symbol — `Ref`'s release is
+        /// `BuiltinRelease::SharedBorrow` in `busty-codegen`, one decrement of the
+        /// cell's `Cell<isize>`, which is why this type carries the reference.
         pub struct Ref<'a, T> {
-            value: &'a T,
+            borrow: &'a Cell<isize>,
+            p: __ptr<T>,
         }
 
         impl<'a, T> Ref<'a, T> {
-            /// A second shared borrow of the same cell, which is `Clone`'s promise
-            /// and nothing more: the guard is one reference, so a copy of it points
-            /// at the same value and there is still no second borrower.
+            /// A second shared borrow of the same cell, which is `Clone`'s promise:
+            /// the count rises with the guard, so it falls twice when both end.
             pub fn clone(&self) -> Ref<'a, T> {
-                Ref { value: self.value }
+                let count = self.borrow.get();
+                self.borrow.set(count + 1);
+                Ref { borrow: self.borrow, p: self.p }
             }
         }
 
-        /// The mutable borrow of a `RefCell`. No value of this type can be built in
-        /// this build: `borrow_mut` and `try_borrow_mut` are the only constructors
-        /// and both refuse by name.
+        impl<'a, T> core::ops::Deref for Ref<'a, T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
+        /// The mutable borrow of a `RefCell`: the count it holds and the place it
+        /// writes. Its release clears the count (`BuiltinRelease::ExclusiveBorrow`).
         pub struct RefMut<'a, T> {
-            value: &'a mut T,
+            borrow: &'a Cell<isize>,
+            p: __ptr<T>,
+        }
+
+        impl<'a, T> core::ops::Deref for RefMut<'a, T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
+        impl<'a, T> core::ops::DerefMut for RefMut<'a, T> {
+            fn deref_mut(&mut self) -> &mut T {
+                &mut *self.p
+            }
         }
 
         pub struct BorrowError {
@@ -1298,15 +1357,11 @@ pub mod std {
             _why: u8,
         }
 
-        fn __busty_refcell_borrow_mut<T>(this: &RefCell<T>) -> RefMut<T> {
+        fn __busty_refcell_ptr<T>(this: &RefCell<T>) -> __ptr<T> {
             loop {}
         }
 
-        fn __busty_refcell_try_borrow_mut<T>(this: &RefCell<T>) -> Result<RefMut<T>, BorrowMutError> {
-            loop {}
-        }
-
-        fn __busty_refcell_not_built<T>() -> T {
+        fn __busty_panic() {
             loop {}
         }
 
@@ -1940,13 +1995,34 @@ pub mod std {
             Current(i64),
         }
 
+        /// Where a byte string stopped being text, and how much of it the
+        /// offending sequence claimed: rustc's `valid_up_to` is the offset of the
+        /// first byte that starts nothing, and `error_len` is `None` when the
+        /// input ended inside a sequence that was well-formed so far and
+        /// `Some(n)` when the sequence's `n`th byte is the first that cannot
+        /// belong to it.
+        ///
+        /// The two numbers travel as the one word the validator answers —
+        /// `((valid_up_to + 1) << 3) | error_len`, `busty-codegen`'s
+        /// `utf8_prefix` — so the error the checker builds and both accessors read
+        /// the same slot: `valid_up_to` unpacks it in the backend, `error_len`
+        /// here, and a zero `error_len` is the `None`.
         pub struct Utf8Error {
-            valid_up_to: usize,
+            packed: usize,
         }
 
         impl Utf8Error {
             pub fn valid_up_to(&self) -> usize {
                 loop {}
+            }
+
+            pub fn error_len(&self) -> Option<usize> {
+                let claimed = self.packed & 7;
+                if claimed == 0 {
+                    None
+                } else {
+                    Some(claimed)
+                }
             }
         }
 
@@ -3744,9 +3820,24 @@ pub mod time {
         }
     }
 "#),
-    ("", "}"),
 
 ];
+
+/// The line that closes the surface's one `pub mod std`: spliced last, after the
+/// demand-only modules and the `arch` re-export.
+const STD_CLOSE: &str = "}\n";
+
+/// `std::arch`'s re-export: the path a crate spells the vector modules by, and
+/// rustc's `std` carries it as a re-export of `core::arch` — one declaration reached
+/// by two names, not two copies of it.
+///
+/// Spliced exactly when the floor carries `CORE_ARCH` (see [`names_arch`] and
+/// `splice`'s `with_arch`): an always-present `pub use crate::core::arch;` is an
+/// import no crate asked for, and it kept 266 lines of vector types and lane
+/// arithmetic in every crate's parse. It declares no item, so the demand rule cannot
+/// answer for it — the driver decides both halves together, as it does for `rc`.
+const STD_ARCH: &str = r#"    pub use crate::core::arch;
+"#;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
@@ -3760,7 +3851,7 @@ pub const DEMANDED: [&str; 13] =
 /// ends up: assembling an owned string and adding it copied the surface twice at
 /// once and took the peak *up* by 150 kB, which is the whole point of the split
 /// spent in the wrong direction.
-pub fn splice_text(into: &mut String, demanded: &[&str]) {
+pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
     // The whole surface's length, summed from the fragments rather than written
     // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
     // someone adds a declaration (and one did, within the hour, on a merge), and a
@@ -3768,19 +3859,28 @@ pub fn splice_text(into: &mut String, demanded: &[&str]) {
     // whole compile — 70 kB of the peak for a refactor that was meant to change
     // nothing.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum();
+    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum::<usize>()
+        + if with_arch { STD_ARCH.len() } else { 0 }
+        + STD_CLOSE.len();
     into.reserve(total);
     for (name, body) in FRAGMENTS {
         if wanted(name) {
             into.push_str(body);
         }
     }
+    if with_arch {
+        into.push_str(STD_ARCH);
+    }
+    into.push_str(STD_CLOSE);
 }
 
 /// The same text as a value, for a caller that has no map to write into.
+/// The same text as a value, for a caller that has no map to write into. The
+/// `arch` re-export is a driver decision (`with_arch`), so a caller of this one gets
+/// the surface without it.
 pub fn source(demanded: &[&str]) -> String {
     let mut text = String::new();
-    splice_text(&mut text, demanded);
+    splice_text(&mut text, demanded, false);
     text
 }
 
@@ -4024,6 +4124,160 @@ fn atomic_names() -> Vec<&'static str> {
         .flat_map(|(_, body)| declared_names(body))
         .filter(|name| name.starts_with("Atomic"))
         .collect()
+}
+
+/// Whether the crate reaches `core::arch` / `std::arch`, by any spelling.
+///
+/// The vector types and the `_mm_` intrinsics are the only names the module offers,
+/// and a crate reaches them through the `arch` path — `use core::arch::x86_64::__m128i;`,
+/// `__m128` in a signature, `_mm_add_epi16` in a body. The words are read rather than
+/// a list kept: a name this build adds under `arch` is prefixed `__m` or `_mm_`, and
+/// the module word covers the import that names none of them.
+pub fn names_arch<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.iter().any(|word| {
+        *word == "arch"
+            || (*word).starts_with("__m") && word.len() > 3
+            || (*word).starts_with("_mm_")
+    })
+}
+
+/// Whether the crate reaches the case-mapping table: `char::to_uppercase`,
+/// `char::to_lowercase`, or the `CaseMap` value they answer.
+///
+/// Nothing else in `core::char` reads it, and `to_uppercase`/`to_lowercase` are the
+/// words a crate has to write to reach it — a `.to_uppercase()` call, a `CaseMap` in
+/// a signature, or a `char::to_lowercase` path. The 103-scalar table is 273 lines
+/// that every crate parsed before this.
+pub fn names_casemap<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("to_uppercase") || words.contains("to_lowercase") || words.contains("CaseMap")
+}
+
+/// The names the concrete hashers answer to: the types `core::hash` declares, and
+/// the `DefaultHasher` alias the `collections` surface re-exports.
+const HASHER_WORDS: [&str; 5] = ["Fnv", "SipHasher13", "RandomState", "DefaultHasher", "BuildHasher"];
+
+/// Whether the crate reaches the hashers `core::hash` carries — `SipHasher13`,
+/// `Fnv`, their `BuildHasher`s, `RandomState` and the `DefaultHasher` alias.
+///
+/// The `Hasher` and `Hash` traits stay in the floor whatever this answers: a
+/// derived `Hash` writes `Hash` in its `impl` header, and a crate's own `Hasher`
+/// impl names the trait. What is spliced away is the sink, which a crate that never
+/// hashes pays for on every compile.
+///
+/// The `collections` surface is a second way to reach it: `HashMap<K, V, S =
+/// crate::core::hash::RandomState>` and `HashSet` declare that default, and
+/// `collections::hash_map` re-exports `DefaultHasher` and `RandomState` outright, so
+/// a crate whose words keep that fragment cannot be spliced without the hashers
+/// even when it names none of them. A fragment is kept by a name it declares
+/// ([`demanded_by`]), so the words that fragment declares decide this half too,
+/// rather than a list of table names somebody maintains.
+pub fn names_hasher<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    HASHER_WORDS.iter().any(|name| words.contains(name))
+        || FRAGMENTS
+            .iter()
+            .filter(|(module, _)| *module == "collections")
+            .flat_map(|(_, body)| declared_names(body))
+            .any(|name| words.contains(name))
+}
+
+/// Whether the crate reaches `core::fmt`'s `Debug` builders and `Formatter::pad`.
+///
+/// The builders are reached from a body, not from a name a program spells: a
+/// `#[derive(Debug)]` expands to `f.debug_struct("S").field("a", &self.a).finish()`
+/// — text this compiler writes into a body the crate never wrote — so a demand keyed
+/// on `debug_struct` alone would leave every deriving crate without the sink its
+/// generated body calls, and only a corpus case that derives would say so. The key
+/// is therefore the trait such a body implements (`Debug`), the attribute that makes
+/// the compiler write one (`derive`), and the names a hand-written body writes: the
+/// methods (`pad`, `debug_struct`, `debug_tuple`, `debug_list`) and the builder
+/// types those methods answer (`DebugStruct`, `DebugTuple`, `DebugList`), which a
+/// body names when it holds one in a `let`.
+///
+/// The match is eager in the direction [`demanded_by`] is eager: a crate that names
+/// `Debug` keeps the whole block whether or not its bodies use a builder, which
+/// costs bytes and never a resolution.
+///
+/// The words are read out of the crate's **code** rather than its prose, #683's
+/// rule: a comment that explains a divergence by naming `Debug`, and a corpus
+/// case's doc header, are not references — reading them as one kept the builder
+/// text in every compile that mentioned the trait in a sentence.
+pub fn names_debug<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] =
+        &["Debug", "derive", "pad", "debug_struct", "debug_tuple", "debug_list", "DebugStruct", "DebugTuple", "DebugList"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
+/// Whether one text's *code* names `word` as a whole identifier, skipping comments
+/// and the inside of a literal — neither is something a compile resolves. A `'` that
+/// opens a lifetime is not a character literal, so the code after it is still read; a
+/// block comment runs to its closing `*/` and a `//` comment to the end of its line.
+fn code_names(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            match text[index..].find('\n') {
+                Some(at) => {
+                    index += at;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            match text[index + 2..].find("*/") {
+                Some(at) => {
+                    index += 2 + at + 2;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        let lifetime = byte == b'\''
+            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+            && bytes.get(index + 2) != Some(&b'\'');
+        if byte == b'"' || (byte == b'\'' && !lifetime) {
+            let quote = byte;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == quote || (quote == b'"' && bytes[index] == b'\n') {
+                    break;
+                }
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            if &text[start..index] == word {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
@@ -4520,6 +4774,7 @@ pub fn splice(
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
     floor: &str,
+    with_arch: bool,
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
     // Every module, for now: the demand set is the next landing's job, and this one
     // changes only where the text comes from. The assembled copy is dropped as soon
@@ -4558,7 +4813,7 @@ pub fn splice(
         return None;
     };
     let Some(held) = sources.get_mut(file) else { return None };
-    splice_text(&mut held.src, &demanded);
+    splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
@@ -4714,30 +4969,15 @@ pub fn classify(
         Some((get, set)) if get != 0 && set != 0 => (get, set),
         _ => (0, 0),
     };
-    // `RefCell`'s guards, and the four methods that are declared and not built. The
-    // bodies of those four name intrinsics with no emission, but what a program
-    // meets is this table: a call is refused at the call site with the method's own
-    // name, which is the surface the program wrote.
-    let (ref_cell, ref_cell_ref, ref_cell_ref_mut) = match cell_mod {
-        Some(cell) => (item(Some(cell), "RefCell", true), item(Some(cell), "Ref", true), item(Some(cell), "RefMut", true)),
-        None => (0, 0, 0),
-    };
+    // `RefCell` needs no not-built row: every method of the type is built, the
+    // counter is a `Cell<isize>` field the splice reads and writes, and the guards
+    // are ordinary structs with a `Deref` the checker walks. The guards are recorded
+    // as builtin rows where the prelude's other builtins are (`busty-resolve`), so
+    // the backend can release their count in the guard's glue.
     let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str, &'static str)> = Vec::new();
     if manually_drop != 0 {
         if let Some(def) = res.method(manually_drop, "into_inner").map(|method| method.def) {
             not_built.push((def, "ManuallyDrop", "into_inner", "handing the payload out by value, a move out of a generic struct this build does not lower"));
-        }
-    }
-    if ref_cell != 0 {
-        for (name, why) in [
-            ("borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
-            ("try_borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
-            ("replace", "a write through a shared reference, which only the backend can hand out"),
-            ("into_inner", "moving the value out of a cell a guard may still be reading"),
-        ] {
-            if let Some(def) = res.method(ref_cell, name).map(|method| method.def) {
-                not_built.push((def, "RefCell", name, why));
-            }
         }
     }
     // `RwLock`'s two sides. The type is here so that an import of the name resolves
@@ -4968,8 +5208,6 @@ pub fn classify(
         ok: ok_variant as u32,
         err: err_variant as u32,
         some: some_variant as u32,
-        ref_cell_ref,
-        ref_cell_ref_mut,
         fp_category,
     });
     store.intrinsics = intrinsics;
@@ -5006,7 +5244,7 @@ mod tests {
     fn the_splice_reserves_exactly_the_text_it_writes() {
         for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
             let mut text = String::new();
-            splice_text(&mut text, demanded);
+            splice_text(&mut text, demanded, false);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
     }
@@ -5041,6 +5279,42 @@ mod tests {
         // A crate is every file it pulled in, not only its root.
         assert!(names_rc(["fn main() {}", "fn g() -> Weak<u8> { todo!() }"].into_iter()));
         assert!(!names_rc(Vec::new().into_iter()));
+    }
+
+    /// The demand key for `core::fmt`'s `Debug` builders and `pad` is the trait and
+    /// the attribute, never the method names: a derive's body is written by the
+    /// compiler, so a crate that writes `#[derive(Debug)]` names none of
+    /// `debug_struct`, `field` or `finish`, and a key that asked for those lost the
+    /// sink its own generated body calls. A proc-macro derive is why the attribute
+    /// alone is a key: the body it expands to comes from another crate and is in no
+    /// text this scan reads.
+    #[test]
+    fn the_debug_builders_are_demanded_by_the_trait_and_the_attribute_not_the_method_names() {
+        use crate::prelude::names_debug;
+        assert!(names_debug(std::iter::once("#[derive(Debug)]\nstruct S { a: u8 }\n")));
+        assert!(names_debug(std::iter::once("use core::fmt::Debug;\n")));
+        assert!(names_debug(std::iter::once("impl core::fmt::Debug for S { }\n")));
+        // A proc-macro derive: the body it expands to is not in this text.
+        assert!(names_debug(std::iter::once("#[derive(hello_derive::Greeting)]\nstruct S;\n")));
+        // A hand-written body names the methods, and `Display`'s leaf is `pad`.
+        assert!(names_debug(std::iter::once(
+            "fn fmt(&self, f: &mut Formatter) -> Result {\n    f.debug_struct(\"S\").finish()\n}\n"
+        )));
+        assert!(names_debug(std::iter::once(
+            "impl Display for Word {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        f.pad(\"abc\")\n    }\n}\n"
+        )));
+        // A body that holds a builder in a `let` names the type, and nothing else.
+        assert!(names_debug(std::iter::once("let mut b: DebugList = f.debug_list();\n")));
+        // A `fn main()` reaches none of them, and neither does prose: a comment that
+        // names the trait and a literal that spells a derive are not references
+        // (#683's rule).
+        assert!(!names_debug(std::iter::once("fn main() { println!(\"hello, rustc\"); }\n")));
+        assert!(!names_debug(std::iter::once("// the `Debug` builders and `pad`\nfn main() {}\n")));
+        assert!(!names_debug(std::iter::once("fn main() { let s = \"derive(Debug)\"; }\n")));
+        assert!(!names_debug(std::iter::once("fn main() { let padding = 1; let derived = 2; }\n")));
+        // A `'` that opens a lifetime is not a character literal, so the code after
+        // it is still read: over-keeping costs bytes, under-keeping refuses a program.
+        assert!(names_debug(std::iter::once("fn f<'a>(x: &'a str) -> core::fmt::Debug { }\n")));
     }
 
     /// A path written in prose is not a reference. The floor explains its
