@@ -1670,45 +1670,7 @@ impl LlvmBackend {
         // this module's bodies can reach, and their definitions. They are internal
         // to the module because every item is its own module here, and a program
         // that never indexes emits none of them.
-        let mut panics: Vec<&'static str> = Vec::new();
-        for block in &item.mir.blocks {
-            for statement in &block.statements {
-                match statement {
-                    Statement::Assign(_, Rvalue::Index { .. })
-                    | Statement::Assign(_, Rvalue::ElementRef { .. })
-                    | Statement::Assign(_, Rvalue::ElementLen { .. })
-                    | Statement::Assign(_, Rvalue::Remove { .. })
-                    | Statement::StoreIndex { .. }
-                    | Statement::Swap { .. } => panics.push("index"),
-                    // `insert` is both: the bound is an index check and the growth
-                    // is a capacity one. It is its own arm because a pattern that
-                    // shares an arm stops at the first arm it matches, and the index
-                    // arm is above the capacity one.
-                    Statement::Insert { .. } => {
-                        panics.push("index");
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
-                        panics.push("start");
-                        panics.push("end");
-                        panics.push("order");
-                    }
-                    Statement::Assign(_, Rvalue::VecWithCapacity { .. })
-                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
-                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
-                    | Statement::Push { .. }
-                    | Statement::Reserve { .. } => {
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
-                        int_method_panics(&mut panics, item, *op, value);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        panics.sort_unstable();
-        panics.dedup();
+        let panics = panic_kinds(item);
         // What a panic unwinding through this frame releases, and the record the
         // walker finds it by. A local whose type has no glue has nothing to
         // release, and a zero-sized one has no storage to point at.
@@ -1999,45 +1961,7 @@ impl LlvmBackend {
         // this module's bodies can reach, and their definitions. They are internal
         // to the module because every item is its own module here, and a program
         // that never indexes emits none of them.
-        let mut panics: Vec<&'static str> = Vec::new();
-        for block in &item.mir.blocks {
-            for statement in &block.statements {
-                match statement {
-                    Statement::Assign(_, Rvalue::Index { .. })
-                    | Statement::Assign(_, Rvalue::ElementRef { .. })
-                    | Statement::Assign(_, Rvalue::ElementLen { .. })
-                    | Statement::Assign(_, Rvalue::Remove { .. })
-                    | Statement::StoreIndex { .. }
-                    | Statement::Swap { .. } => panics.push("index"),
-                    // `insert` is both: the bound is an index check and the growth
-                    // is a capacity one. It is its own arm because a pattern that
-                    // shares an arm stops at the first arm it matches, and the index
-                    // arm is above the capacity one.
-                    Statement::Insert { .. } => {
-                        panics.push("index");
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
-                        panics.push("start");
-                        panics.push("end");
-                        panics.push("order");
-                    }
-                    Statement::Assign(_, Rvalue::VecWithCapacity { .. })
-                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
-                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
-                    | Statement::Push { .. }
-                    | Statement::Reserve { .. } => {
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
-                        int_method_panics(&mut panics, item, *op, value);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        panics.sort_unstable();
-        panics.dedup();
+        let panics = panic_kinds(item);
         if !panics.is_empty() || needs_panic_message {
             // `exit` itself is declared once above, as a libc call this body makes
             // or by the formatter's runtime — the walker's only use of it.
@@ -6205,6 +6129,18 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
             ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
         }
+        // `RefCell`'s guards read and write the value the cell holds, and a guard is
+        // one pointer to it: the address of the second field, which is the value
+        // (`{ borrow: Cell<isize>, value: UnsafeCell<T> }`, the count first, as
+        // rustc lays it out). A source body cannot take a `&mut` out of a `&self`,
+        // so the borrow that makes `borrow_mut` sound is the backend's.
+        "__busty_refcell_ptr" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let place = temps.next();
+            ir.push_str(&format!("  %{place} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 1\n"));
+            store_result(ir, "ptr", &format!("%{place}"));
+        }
         // The `LinkedList` model's leaves: the node list is `std_runtime.c`, and
         // `list` owns what each entry point's argument shapes are.
         name if list::is_list_name(name) => {
@@ -7042,6 +6978,11 @@ enum BuiltinRelease {
     /// The same block, allocated on the first write rather than at construction, so
     /// a value that was never written holds null and there is nothing to release.
     CellIfSet,
+    /// A `RefCell` guard: its first field is a reference to the cell's borrow count,
+    /// and giving the count back is the whole release. A `Ref` takes one off.
+    SharedBorrow,
+    /// A `Ref`'s exclusive counterpart: its release clears the count to zero.
+    ExclusiveBorrow,
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
@@ -7064,6 +7005,8 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
         BuiltinKind::Mutex => BuiltinRelease::Cell,
+        BuiltinKind::RefGuard => BuiltinRelease::SharedBorrow,
+        BuiltinKind::RefMutGuard => BuiltinRelease::ExclusiveBorrow,
         // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
         // allocates nothing, so the release must ask before it frees.
         BuiltinKind::OnceLock => BuiltinRelease::CellIfSet,
@@ -7122,6 +7065,26 @@ fn emit_adt_glue(
             let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
             let _ = key_ty;
             ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+        }
+        // A `RefCell` guard gives its borrow back: the first word is a reference to
+        // the cell's count, and the end of the guard's binding takes one off it
+        // (`Ref`) or clears it (`RefMut`). The count is a `Cell<isize>` — an
+        // eight-byte field at the cell's address — so the store is `i64` at the
+        // reference the guard holds, with no type knowledge the guard lacks.
+        BuiltinRelease::SharedBorrow | BuiltinRelease::ExclusiveBorrow => {
+            let field = temps.next();
+            let cell = temps.next();
+            let count = temps.next();
+            ir.push_str(&format!("  %{field} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  %{cell} = load ptr, ptr %{field}\n"));
+            if builtin == Some(busty_store::BuiltinKind::RefGuard) {
+                let next = temps.next();
+                ir.push_str(&format!("  %{count} = load i64, ptr %{cell}\n"));
+                ir.push_str(&format!("  %{next} = sub i64 %{count}, 1\n"));
+                ir.push_str(&format!("  store i64 %{next}, ptr %{cell}\n"));
+            } else {
+                ir.push_str(&format!("  store i64 0, ptr %{cell}\n"));
+            }
         }
         // A list's glue frees its nodes, and only its nodes: the three words are the
         // program's own value, and `clear` empties them.
@@ -7476,18 +7439,35 @@ fn checked_element(
     let (index_value, _) = value_of(item, index, temps, ir)?;
     let (data, len, elem) = sequence_parts(item, base, temps, ir)?;
     let ok = temps.next();
-    ir.push_str(&format!("  %{ok} = icmp ult i64 {index_value}, {len}\n"));
-    ir.push_str(&format!("  br i1 %{ok}, label %{ok}.in, label %{ok}.out\n"));
-    ir.push_str(&format!(
-        "{ok}.out:\n  call void @busty_panic_index(i64 {len}, i64 {index_value})\n  unreachable\n"
-    ));
-    ir.push_str(&format!("{ok}.in:\n"));
+    ir.push_str("  %");
+    ir.push_str(&ok);
+    ir.push_str(" = icmp ult i64 ");
+    ir.push_str(&index_value);
+    ir.push_str(", ");
+    ir.push_str(&len);
+    ir.push_str("\n  br i1 %");
+    ir.push_str(&ok);
+    ir.push_str(", label %");
+    ir.push_str(&ok);
+    ir.push_str(".in, label %");
+    ir.push_str(&ok);
+    ir.push_str(".out\n");
+    // The failure path panics in rustc's words; both blocks are named for the
+    // check so a module reads top to bottom.
+    ir.push_str(&ok);
+    ir.push_str(".out:\n  call void @busty_panic_index(i64 ");
+    ir.push_str(&len);
+    ir.push_str(", i64 ");
+    ir.push_str(&index_value);
+    ir.push_str(")\n  unreachable\n");
+    ir.push_str(&ok);
+    ir.push_str(".in:\n");
     let element = temps.next();
-    ir.push_str(&format!(
-        "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
-        item.llvm(elem)
-    ));
-    Ok((format!("%{element}"), elem))
+    irwrite::gep(ir, &element, item, elem, &data);
+    ir.push_str(", i64 ");
+    ir.push_str(&index_value);
+    ir.push('\n');
+    Ok((irwrite::ssa(&element), elem))
 }
 
 /// A place holding an array or a slice, as the pointer to its first element and
@@ -7517,9 +7497,10 @@ fn sequence_parts(
                 _ => Ty::Int(busty_store::IntTy::U8),
             };
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            irwrite::gep(ir, &slot, item, ty, &pointer);
+            ir.push_str(", i32 0, i32 0\n");
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            irwrite::load_ptr(ir, &data, &irwrite::ssa(&slot));
             let length_slot = temps.next();
             ir.push_str(&format!(
                 "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
@@ -7533,9 +7514,10 @@ fn sequence_parts(
         // exactly as a slice's fat pointer is read.
         Ty::BoxSlice { elem } => {
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            irwrite::gep(ir, &slot, item, ty, &pointer);
+            ir.push_str(", i32 0, i32 0\n");
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            irwrite::load_ptr(ir, &data, &irwrite::ssa(&slot));
             let length_slot = temps.next();
             ir.push_str(&format!(
                 "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
@@ -7550,7 +7532,7 @@ fn sequence_parts(
         Ty::Vec { elem } => {
             let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            irwrite::load_ptr(ir, &data, &ptr_slot);
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem_ty(item, elem)))
@@ -7568,7 +7550,7 @@ fn sequence_parts(
         Ty::String => {
             let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            irwrite::load_ptr(ir, &data, &ptr_slot);
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), Ty::Int(busty_store::IntTy::U8)))
@@ -9447,7 +9429,7 @@ fn place_address(
                         return Err(format!("a box of pointee {id}, which is not declared"));
                     };
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = pointee;
                     continue;
@@ -9459,7 +9441,7 @@ fn place_address(
                         return Err(format!("a dereference of pointee {pointee}, which is not declared"));
                     };
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = target;
                     continue;
@@ -9472,7 +9454,7 @@ fn place_address(
                     other => return Err(format!("a dereference of a `{}`", other.name())),
                 };
                 let temp = temps.next();
-                ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                irwrite::load_ptr(ir, &temp, &pointer);
                 pointer = irwrite::ssa(&temp);
                 ty = pointee;
             }
@@ -9484,7 +9466,7 @@ fn place_address(
                 // here exactly as the `Deref` arm walks a `PrimRef`.
                 if let Ty::PrimRef { elem, .. } = ty {
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = elem_ty(item, elem);
                 }
@@ -12191,7 +12173,7 @@ entry:
 // already released, instead of aborting as rustc does. A catch therefore
 // owns the clear: its trampoline resets the chain and the guard before the
 // longjmp, so a later panic outside any catch unwinds normally.
-const UNWIND_RUNTIME: &str = r#"@busty_unwind_top = linkonce_odr global ptr null
+pub(crate) const UNWIND_RUNTIME: &str = r#"@busty_unwind_top = linkonce_odr global ptr null
 @busty_unwinding = linkonce_odr global i8 0
 
 define linkonce_odr void @busty_unwind() {
@@ -12253,7 +12235,54 @@ spared:
 /// prints before the message (`at src/main.rs:2:13`) is not here: MIR carries no
 /// spans in this build, and `compiler/corpus/README.md` names that difference
 /// rather than inventing a line number.
-fn panic_helper(kind: &str) -> String {
+/// Which run-time checks this body's statements can fail, in the one spelling the
+/// panic helpers and the text writer share: `index` for a bounds check, `capacity`
+/// for a growth, `start`/`end`/`order` for a subslice, `div`/`rem` and their
+/// overflow forms for an integer method.
+pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
+    let mut panics: Vec<&'static str> = Vec::new();
+    for block in &item.mir.blocks {
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign(_, Rvalue::Index { .. })
+                | Statement::Assign(_, Rvalue::ElementRef { .. })
+                | Statement::Assign(_, Rvalue::ElementLen { .. })
+                | Statement::Assign(_, Rvalue::Remove { .. })
+                | Statement::StoreIndex { .. }
+                | Statement::Swap { .. } => panics.push("index"),
+                // `insert` is both: the bound is an index check and the growth
+                // is a capacity one. It is its own arm because a pattern that
+                // shares an arm stops at the first arm it matches, and the index
+                // arm is above the capacity one.
+                Statement::Insert { .. } => {
+                    panics.push("index");
+                    panics.push("capacity");
+                }
+                Statement::Assign(_, Rvalue::SliceRange { .. }) => {
+                    panics.push("start");
+                    panics.push("end");
+                    panics.push("order");
+                }
+                Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                | Statement::Assign(_, Rvalue::StrRepeat { .. })
+                | Statement::Assign(_, Rvalue::StringWithCapacity(_))
+                | Statement::Push { .. }
+                | Statement::Reserve { .. } => {
+                    panics.push("capacity");
+                }
+                Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
+                    int_method_panics(&mut panics, item, *op, value);
+                }
+                _ => {}
+            }
+        }
+    }
+    panics.sort_unstable();
+    panics.dedup();
+    panics
+}
+
+pub(crate) fn panic_helper(kind: &str) -> String {
     // A capacity this build cannot represent is rustc's `capacity overflow` panic
     // and its exit status, with no count to print.
     if kind == "capacity" {
