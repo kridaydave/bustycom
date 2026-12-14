@@ -9451,7 +9451,7 @@ self.is_place(base)
                 if !type_args_ok(self, callee_span) {
                     return Err(());
                 }
-                return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span);
+                return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span, &[]);
             }
             // `String` is a built-in type this build models without a def, so a path
             // over it has no type to resolve through: `String::item(…)` used to be
@@ -9467,7 +9467,7 @@ self.is_place(base)
                 if !type_args_ok(self, callee_span) {
                     return Err(());
                 }
-                return self.check_assoc_on(Ty::String, "String", item, callee_span, args, hint, span);
+                return self.check_assoc_on(Ty::String, "String", item, callee_span, args, hint, span, &[]);
             }
             // `T::method(…)` where `T` is a generic parameter: the parameter stands
             // for one concrete type at this instantiation, and the call resolves
@@ -9512,7 +9512,7 @@ self.is_place(base)
                             });
                         }
                     }
-                    return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span);
+                    return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span, &[]);
                 }
             }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
@@ -9525,6 +9525,14 @@ self.is_place(base)
                 // A list written on the type is the type's own: `MaybeUninit::<u8>::uninit(…)`
                 // is `<MaybeUninit<u8>>::uninit`, so the function resolves on that
                 // instantiation rather than on the open type.
+                //
+                // A list written on a type that declares no parameters of its own can
+                // only be the *function's* turbofish: `TypeId::of::<E>()` is
+                // `TypeId::of::<E>`, not `TypeId::<E>::of`. rustc binds `::<…>` to the
+                // segment it follows and this build flattens both spellings into one
+                // list, so the arity is what tells the two apart — a zero-parameter
+                // type had nothing to apply a list to and is `E0107` today.
+                let mut written: &[TySrc] = &[];
                 let self_ty = match type_args.is_empty() {
                     true => {
                         if !type_args_ok(self, callee_span) {
@@ -9532,12 +9540,16 @@ self.is_place(base)
                         }
                         Ty::Adt(def)
                     }
+                    false if self.res.params(def).is_empty() => {
+                        written = type_args;
+                        Ty::Adt(def)
+                    }
                     false => match self.written_type_args(def, &qualifier.join("::"), type_args, callee_span) {
                         Some(ty) => ty,
                         None => return Err(()),
                     },
                 };
-                return self.check_assoc_on(self_ty, &qualifier.join("::"), item, callee_span, args, hint, span);
+                return self.check_assoc_on(self_ty, &qualifier.join("::"), item, callee_span, args, hint, span, written);
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
             // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
@@ -11410,6 +11422,7 @@ self.is_place(base)
         args: &[ExprTree],
         hint: Option<Ty>,
         span: Span,
+        written: &[TySrc],
     ) -> Result<TExpr, ()> {
         // A variant belongs to a struct or an enum; a primitive has none, and its
         // associated functions are trait impls like any other type's.
@@ -11566,6 +11579,11 @@ self.is_place(base)
             return Err(());
         }
         let inst = self.instance_of(&method, self_ty, span);
+        // A turbofish written on the function itself — `TypeId::of::<E>()`, read as
+        // one list by the parser — settles the method's own parameters here, the
+        // same way a method call's own turbofish does.
+        let mut inst = inst;
+        self.apply_written_type_args(&method, &mut inst, written, callee_span)?;
         let sig = self.shape_of_sig(&method.sig, &inst);
         // The def is known here, so a parameter marked as a byte view (`CString::new`'s
         // `Into<Vec<u8>>`) is reachable: `None` would drop the mark for every
