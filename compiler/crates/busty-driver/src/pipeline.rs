@@ -1577,6 +1577,17 @@ pub mod core {
             NonZeroI128(i128),
             NonZeroIsize(isize),
         }
+
+        /// `core::num::TryFromIntError`: the `Err` payload of every integer
+        /// conversion that can lose a value, so `u8::try_from(300i32)` answers
+        /// `Result<u8, TryFromIntError>` and a crate may name that type in an
+        /// annotation or bind the `Err` arm to it. rustc's is a struct with one
+        /// private field and is one byte, not zero, so `size_of` and `align_of`
+        /// answer 1 here as they do for `std::num::TryFromIntError`; nothing reads
+        /// the field and no method is declared on the type.
+        pub struct TryFromIntError {
+            _private: u8,
+        }
     }
 
     /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
