@@ -4325,6 +4325,33 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
+    // Items whose kind this build does not implement are refused here, by name,
+    // before any body runs and **before registration**. Half a crate compiled is
+    // worse than none: a `struct` this compiler cannot lay out would make every
+    // function that touches it wrong, and the build would say nothing.
+    //
+    // Before registration, and not after, because registration is where a *use* of
+    // the item fails: a `union` a struct field or a signature names was reported as
+    // `E0425 cannot find type `Bits`` with the refusal never printed, which is the
+    // compiler losing the sentence it had for the program it could not compile.
+    // The kind is a fact about the item, so it is decided on the tree alone.
+    //
+    // Item-level macros are left to expansion, which has already refused them by
+    // name; every other item outside the kinds this layer compiles is refused here,
+    // once — and a refusal about an item a macro produced names that macro and its
+    // crate, because the source has no line to look at.
+    let mut unsupported: Vec<(Span, String)> = Vec::new();
+    walk_items(&parsed.items, &mut |item| {
+        if let Some(refused) = refuse_item(item) {
+            unsupported.push(refused);
+        }
+    });
+    if !unsupported.is_empty() {
+        for (span, refused) in unsupported {
+            s.diags.error(Code::UNSUPPORTED, span, refused);
+        }
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
     let mut resolution =
         busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &mut s.diags);
     // The modules the splice left out, recorded against the resolver before any
@@ -4407,28 +4434,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 span,
                 "a variadic function (`...` in the parameter list) is not implemented in this build",
             );
-        }
-        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
-    }
-
-    // Items whose kind this build does not implement are refused here, by name,
-    // before any body runs. Half a crate compiled is worse than none: a `struct`
-    // this compiler cannot lay out would make every function that touches it
-    // wrong, and the build would say nothing.
-    //
-    // Item-level macros are left to expansion, which has already refused them by
-    // name; every other item outside the kinds this layer compiles is refused here,
-    // once — and a refusal about an item a macro produced names that macro and its
-    // crate, because the source has no line to look at.
-    let mut unsupported: Vec<(Span, String)> = Vec::new();
-    walk_items(&parsed.items, &mut |item| {
-        if let Some(refused) = refuse_item(item) {
-            unsupported.push(refused);
-        }
-    });
-    if !unsupported.is_empty() {
-        for (span, refused) in unsupported {
-            s.diags.error(Code::UNSUPPORTED, span, refused);
         }
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
