@@ -4214,7 +4214,15 @@ impl Resolution {
         if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.auto) {
             return true;
         }
-        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
+        // The marker shortcut is for the *markers* by name, as `implements_args`
+        // spells it: `Neg` and the operator traits are builtin rows too, and a
+        // scalar does not satisfy one of those just by being a scalar — rustc's
+        // `u8: Neg` is E0277, which `primitive_operator` answers below.
+        let marker = self.trait_of(bound).is_some_and(|decl| {
+            decl.builtin
+                && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
+                && marker_on_text(&decl.name, arg)
+        });
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
         // argued types, and `implements_args` answers it below.
