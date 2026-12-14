@@ -3709,8 +3709,6 @@ pub(crate) struct Floor {
     /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
     /// the type parses it.
     pub vec_into_iter: bool,
-    /// `impl ToOwned for String`, whose body is `self.clone()`.
-    pub to_owned_string: bool,
     pub alloc: crate::prelude::AllocModules,
 }
 
@@ -3790,9 +3788,6 @@ impl Floor {
             out.push(ALLOC_CRATE_FFI);
         }
         out.push(CORE_PRELUDE_TAIL);
-        if self.to_owned_string {
-            out.push(CORE_TO_OWNED_STRING);
-        }
         if self.proc_macro {
             out.push(crate::prelude::PROC_MACRO_CRATE);
         }
@@ -3837,7 +3832,6 @@ impl Floor {
             ptr: true,
             builders: true,
             scalar_rows: true,
-            to_owned_string: true,
             text: true,
             proc_macro: true,
             exact_size: true,
@@ -3887,25 +3881,6 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
 }
 
 /// The rest of the floor, after the `rc` module.
-/// `impl ToOwned for String`, spliced for a crate that names `ToOwned` or calls
-/// `to_owned`.
-///
-/// The body is `self.clone()`, whose `str` view this build reaches through the
-/// checker — but its *text* names `clone`, so while it sat in the always-spliced
-/// tail the demand closure had to keep the scalar rows on for every crate. Only a
-/// crate that can call it needs either.
-const CORE_TO_OWNED_STRING: &str = r#"
-        /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
-        /// writes is this build's `String` copy — which is what a `String` already
-        /// is, one owned buffer.
-        impl ToOwned for String {
-            type Owned = String;
-            fn to_owned(&self) -> String {
-                self.clone()
-            }
-        }
-"#;
-
 const CORE_PRELUDE_TAIL: &str = r#"
     /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
     /// is where this build declares it. heck's wrappers write through it.
@@ -3931,6 +3906,19 @@ const CORE_PRELUDE_TAIL: &str = r#"
             type Owned = String;
             fn to_owned(&self) -> String {
                 String::from(self)
+            }
+        }
+
+        /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
+        /// writes is this build's `String` copy — which is what a `String` already
+        /// is, one owned buffer. It stays in this module rather than in a block of
+        /// its own: the demand closure reads calls, and `self.clone()` is a method
+        /// call on a named receiver, so this body no longer turns the scalar rows on
+        /// for a crate that cannot reach it.
+        impl ToOwned for String {
+            type Owned = String;
+            fn to_owned(&self) -> String {
+                self.clone()
             }
         }
 
@@ -5294,7 +5282,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     hash: crate::prelude::names_hasher(texts.clone()),
                     ptr: crate::prelude::names_ptr(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
-                    to_owned_string: crate::prelude::names_words(texts.clone(), &["ToOwned", "to_owned"]),
                     scalar_rows: crate::prelude::names_scalar_rows(texts.clone()),
                     // Decided once the surface demand is known, just below: the floor's
                     // `core::str` and the surface's `std::str` are one decision.
