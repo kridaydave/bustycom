@@ -1262,9 +1262,8 @@ pub mod std {
     /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
     /// reads it and `set` writes it, both through a shared reference, and the width
     /// stored is the value's rather than a word's. `replace` is the two composed,
-    /// which is all rustc's is. `take` needs `T: Default`, which this build has no
-    /// `Default` to call, so it is **refused by name**, not modelled: its declaration
-    /// names an intrinsic with no emission.
+    /// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
+    /// — now that this build has a `Default` to call.
     ///
     /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
     /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
@@ -1328,8 +1327,13 @@ pub mod std {
                 old
             }
 
+            /// rustc's `take` is `replace(T::default())`, and this build now has a
+            /// `Default` to call. The `Copy` bound is this impl's rather than
+            /// rustc's: a `Cell` of a type that is not `Copy` cannot be built here
+            /// at all, so a program that could take a non-`Copy` default was never
+            /// compilable through this `Cell`.
             pub fn take(&self) -> T {
-                __busty_cell_take(self)
+                self.replace(T::default())
             }
         }
 
@@ -1338,10 +1342,6 @@ pub mod std {
         }
 
         fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_cell_take<T>(this: &Cell<T>) -> T {
             loop {}
         }
 
