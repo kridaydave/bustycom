@@ -3,7 +3,8 @@
 // exit = 0
 //
 // The floor items rustc declares in `core` and this build declared only under
-// `std`: `core::cell`'s six names, `core::panic::Location`, `core::time::Duration`
+// `std`: `core::cell`'s names (`UnsafeCell`, the seventh, is used by
+// `items/core_cell_place`), `core::panic::Location`, `core::time::Duration`
 // and `core::str`'s `Split`, `Utf8Error` and `from_utf8`. Each of them answered at
 // `std::…` and was refused at `core::…` — "`core::cell` ships as a module and `Cell`
 // is not built in it yet" — for the same reason the `std::ops` traits refused the
