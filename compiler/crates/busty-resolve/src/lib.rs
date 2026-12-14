@@ -12839,6 +12839,12 @@ pub fn array_len_value(
     }
 }
 
+/// How deep the length folder is inside an associated constant's initialiser.
+/// A cycle is a refusal at the bound, not a stack.
+thread_local! {
+    static FOLD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Every `const fn` body of a crate, keyed by name.
 ///
 /// The caller takes this **before lowering**, because that is the last moment a
@@ -13257,7 +13263,16 @@ fn len_path_value(
     // declares them, and a constant block asserts over them
     // (`const _: () = { assert!(i8::MIN < 0); }` is `itoa`'s shape).
     if segments.len() == 2 {
-        if let Some(int) = busty_store::IntTy::from_name(&segments[0]) {
+        // `Self::NAME` inside an associated constant's own initialiser names the
+        // *inherent* constant when the type has one — `impl Float for f64 { const
+        // MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS; }` is the primitive's own
+        // count, not a recursion through the impl it is written in — so `Self` is
+        // read as the type it was bound to here.
+        let primitive = match segments[0].as_str() {
+            "Self" => res.len_self_ty.map(|ty| res.ty_name(ty)),
+            other => Some(other.to_owned()),
+        };
+        if let Some(int) = primitive.as_deref().and_then(busty_store::IntTy::from_name) {
             match segments[1].as_str() {
                 "MIN" => return Ok(LenVal::Int(int.min())),
                 "MAX" => return Ok(LenVal::Int(int.max())),
@@ -13269,9 +13284,11 @@ fn len_path_value(
         // and zmij's `[u64; f64::MAX_10_EXP - Self::MIN_DEC_EXP + 1]`. The value is
         // the one the checker gives the same spelling in a body, so a length and a
         // `println!` cannot disagree about it.
-        if busty_store::FloatTy::from_name(&segments[0]).is_some() {
-            if let Some(count) = float_count(&segments[0], &segments[1]) {
-                return Ok(LenVal::Int(count as i128));
+        if let Some(ty) = primitive.as_deref() {
+            if busty_store::FloatTy::from_name(ty).is_some() {
+                if let Some(count) = float_count(ty, &segments[1]) {
+                    return Ok(LenVal::Int(count as i128));
+                }
             }
         }
     }
@@ -13299,11 +13316,48 @@ fn len_path_value(
                             .unwrap_or(Ty::Unit);
                         if let Some(owner) = const_owner(res, store, module, other, self_ty) {
                             if let Some(constant) = res.const_by_name(owner, name) {
+                                let constant = constant.clone();
                                 return match &constant.init {
                                     ConstInit::Scalar(ConstVal::Int(value)) => Ok(LenVal::Int(*value)),
                                     ConstInit::Scalar(ConstVal::Bool(value)) => Ok(LenVal::Bool(*value)),
-                                    ConstInit::Scalar(ConstVal::Float(_)) | ConstInit::Inlined(_) => {
+                                    ConstInit::Scalar(ConstVal::Float(_)) => {
                                         Err(LenMiss::Refused(format!("`{written}` has no integer value this build folds")))
+                                    }
+                                    // An initialiser this build kept as an expression —
+                                    // a trait's default (`const EXP_MASK: i32 =
+                                    // (1 << Self::NUM_EXP_BITS) - 1;`) or an impl's
+                                    // (`const MIN_DEC_EXP: i32 = f64::MIN_10_EXP - 1;`)
+                                    // — is folded here with `Self` bound to the
+                                    // constant's own type, which is the binding the
+                                    // expression was written against. Before this the
+                                    // arm refused by name, which is why a table's own
+                                    // length (`[u8; f64::EXP_MASK as usize + 1]`) could
+                                    // not be laid out while the same constant printed
+                                    // its value.
+                                    ConstInit::Inlined(init) => {
+                                        // A bound on the nesting rather than a set of
+                                        // names: an initialiser that reaches itself
+                                        // (`const A: i32 = Self::A;`) has nothing to
+                                        // fold, and the answer is a refusal rather
+                                        // than a stack. Sixteen is far past the four
+                                        // levels a table's own constants need.
+                                        if FOLD_DEPTH.with(|cell| cell.get()) >= 16 {
+                                            return Err(LenMiss::Refused(format!(
+                                                "`{written}`, whose initialiser folds back to itself"
+                                            )));
+                                        }
+                                        let bound = res.len_self_ty;
+                                        // `Self` in the initialiser is the type the
+                                        // constant was asked *of*, not the row's own
+                                        // `self_ty`: a trait's default const is filed
+                                        // against the trait's `Self`, while the
+                                        // question here is `f64::EXP_MASK`.
+                                        res.len_self_ty = Some(owner);
+                                        FOLD_DEPTH.with(|cell| cell.set(cell.get() + 1));
+                                        let folded = len_value_env(store, res, module, &init.clone(), seen, &mut Vec::new());
+                                        FOLD_DEPTH.with(|cell| cell.set(cell.get() - 1));
+                                        res.len_self_ty = bound;
+                                        folded
                                     }
                                 };
                             }
