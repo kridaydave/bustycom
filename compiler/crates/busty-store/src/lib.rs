@@ -1468,6 +1468,13 @@ pub enum Ty {
     /// shape, and every match that must handle one is an exhaustive-match error
     /// until it does.
     BoxSlice { elem: ElemTy },
+    /// `Box<str>`: rustc's boxed string — the block's address beside its length in
+    /// bytes, the same pair [`Ty::BoxSlice`] carries, and a variant of its own for
+    /// the same reason: an owning fat pointer is its own shape. The two differ in
+    /// what a dereference means, and that is all they differ in: `Box<[u8]>` reads
+    /// as a slice of bytes, `Box<str>` as the `str` view, so `len`, `==` and
+    /// `Display` are the text's rules rather than a slice's.
+    BoxStr,
     /// `fn(A, B) -> C`. A function pointer is one machine word, and the signature
     /// is what a call through one is checked against.
     FnPtr(u32),
@@ -1569,6 +1576,7 @@ impl Ty {
             Ty::Ptr(_) => "&{temporary}".to_owned(),
             Ty::Box(_) => "Box<{struct}>".to_owned(),
             Ty::BoxSlice { elem } => format!("Box<[{}]>", elem.name()),
+            Ty::BoxStr => "Box<str>".to_owned(),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
             Ty::Assoc(_) => "{associated type}".to_owned(),
@@ -1669,7 +1677,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // the allocation's address where the vtable sits: rustc's `Box<[T]>` is
         // 16 bytes whatever its element, which is the width this variant exists to
         // carry without a pointee-table lookup.
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { .. } | Ty::BoxSlice { .. } => 16,
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::Dyn { .. } | Ty::BoxSlice { .. } | Ty::BoxStr => 16,
         // `str` has no size at all — that is what an unsized type means, and it is
         // what the `Sized` rule at a call refuses. Nothing sizes one: it reaches
         // no layout and no codegen, only the substitution that turns `&T` at

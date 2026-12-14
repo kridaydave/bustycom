@@ -1014,15 +1014,19 @@ pub mod core {
 
         /// `core::fmt::Write`: the sink a `Display` impl writes through.
         ///
-        /// `write_str` is the one method an impl must write; `write_char` is
-        /// rustc's provided method, encoding the scalar and handing it to
-        /// `write_str`, so a crate that declares the trait writes one method and
-        /// gets the other. rustc also provides `write_fmt`, which this build's
-        /// `write!` does not go through — it lowers straight to `Formatter`'s own
-        /// leaves — so that one is not declared. A crate that implements `Write`
-        /// for its own type gets method dispatch on that type; `write!(my_writer,
-        /// …)` is still the `&mut Formatter` form the macro checks, and
-        /// `compiler/corpus/README.md` names that divergence.
+        /// `write_str` is the one method an impl must write. rustc provides the
+        /// other two: `write_char` encodes the scalar and hands it to `write_str`,
+        /// and `write_fmt` appends an `Arguments`, which here already holds its
+        /// formatted text. A crate that implements `Write` for its own type gets
+        /// dispatch on that type; `write!(my_writer, …)` over it is still the `&mut
+        /// Formatter` form the macro checks and is refused (`compiler/corpus/
+        /// README.md` names that divergence).
+        ///
+        /// A provided body is only reached through a *method* call. A
+        /// fully-qualified `Write::write_fmt(&mut w, args)` — serde_core's spelling
+        /// in a trait default body — type-checks and then fails to link, because a
+        /// provided body reached that way is never instantiated; that is the trait
+        /// lane's (BUST-313), not this one's.
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
@@ -1054,6 +1058,10 @@ pub mod core {
                 // claim about the caller's bytes.
                 let text: &str = unsafe { crate::core::str::from_utf8_unchecked(&buf[0..len]) };
                 self.write_str(text)
+            }
+
+            fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
+                self.write_str(args.text.as_str())
             }
         }
 

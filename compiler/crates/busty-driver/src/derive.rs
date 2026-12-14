@@ -418,6 +418,12 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             // pushed as it is and one it does not is cloned through its own impl.
             Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(inner, "v")?),
             Container::Option(_) => format!("match {place} {{ Some(v) => Some({}), None => None }}", clone_element(inner, "v")?),
+            // `Box<str>`: the box owns a block of text, so its clone is a new block
+            // holding a copy — rustc's `impl<T: ?Sized + Clone> Clone for Box<T>`
+            // reaches `str`'s own clone the same way. `Box::new` would name a
+            // `Box<&str>`, which is not the field's type: the two-word box is the
+            // string's, so the copy is the boxed-string constructor.
+            Container::Boxed(_) if matches!(inner, TySrc::Str) => format!("Box::from(*{place})"),
             Container::Boxed(_) => format!("Box::new({})", clone_value(holder, inner, &format!("(*{place})"))?),
             Container::Array(_, len) => {
                 let mut values = Vec::new();
