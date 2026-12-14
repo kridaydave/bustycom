@@ -1157,12 +1157,14 @@ pub enum TySrc {
     /// declares it, which is how a crate disambiguates one and how `itoa` writes
     /// the buffer it reads through. The type is resolved like `T::Item`, with the
     /// trait fixed by the path rather than searched for among the bounds.
-    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, name: String },
+    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, trait_args: Vec<TySrc>, name: String },
     /// `dyn Trait`: a trait object. Unsized on its own, so the only type this build
-    /// has for it is the pointee of a `&`, a `&mut` or a `Box`. `path` is the
-    /// trait's name as written, which resolution walks like any other path;
-    /// `bounds` are the `+ …` bounds written beside it, which is how every real
-    /// error payload spells one (`dyn StdError + Send + Sync + 'a`).
+    /// has for it is the pointee of a `&`, a `&mut` or a `Box` — or a declaration
+    /// that names it without a value behind it (`type Target = dyn Trait;`, an
+    /// `impl` for one). `path` is the trait's name as written, which resolution
+    /// walks like any other path; `bounds` are the `+ …` bounds written beside it,
+    /// which is how every real error payload spells one (`dyn StdError + Send +
+    /// Sync + 'a`), and which carry the auto-trait identity the object's type has.
     Dyn { path: Vec<String>, bounds: Vec<DynBound> },
     /// `impl Trait`: an opaque type — in return position, the concrete type
     /// of the body's tail, settled when that body is checked; in parameter
@@ -1233,6 +1235,15 @@ fn dyn_spelling(path: &[String], bounds: &[DynBound]) -> String {
     text
 }
 
+/// The arguments a qualified path's trait carries, spelled for a diagnostic:
+/// `""` for none, `<u8>` for one, `<u8, u16>` for two.
+fn args_of(args: &[TySrc]) -> String {
+    match args.is_empty() {
+        true => String::new(),
+        false => format!("<{}>", args.iter().map(TySrc::spelling).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 impl TySrc {
     /// How a refusal names this type: the source's own spelling.
     pub fn describe(&self) -> String {
@@ -1259,8 +1270,8 @@ impl TySrc {
                 format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("the type `<{} as {}>::{name}`", self_ty.describe(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                format!("the type `<{} as {}{}>::{name}`", self_ty.describe(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
@@ -1445,8 +1456,8 @@ impl TySrc {
                     _ => format!("({})", written.join(", ")),
                 }
             }
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("<{} as {}>::{name}", self_ty.spelling(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                format!("<{} as {}{}>::{name}", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Dyn { path, bounds } => dyn_spelling(path, bounds),
             TySrc::Unsupported(text) => text.clone(),
@@ -6928,14 +6939,39 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 }
                 syn::PathArguments::Parenthesized(_) => false,
             };
-            if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
+            // Every trait segment but the last is a module path, which carries no
+            // arguments; the last is the trait itself, and `<T as Tr<u8>>::Out`
+            // applies it to a type the impl rows are keyed by.
+            if segments.iter().take(position.saturating_sub(1)).any(|segment| !lifetime_only(segment)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+            }
+            let mut trait_args = Vec::new();
+            if position > 0 {
+                match &segments[position - 1].arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(arguments) => {
+                        trait_args.reserve(arguments.args.len());
+                        for argument in &arguments.args {
+                            match argument {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => match generic_arg_src(argument) {
+                                    Some(src) => trait_args.push(src),
+                                    None => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+                                },
+                            }
+                        }
+                    }
+                    syn::PathArguments::Parenthesized(_) => {
+                        return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+                    }
+                }
             }
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
                 [name] if position > 0 => TySrc::Qualified {
                     self_ty: Box::new(ty_src(&qself.ty)),
                     trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
+                    trait_args,
                     name: name.clone(),
                 },
                 _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),

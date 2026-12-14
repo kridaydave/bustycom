@@ -1247,6 +1247,46 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A signature that names a type the **compiler ships** (`core::any::TypeId`) crosses
+/// the image: the writer spells the shipped type by the path a program writes and
+/// carries the type's own symbol, and the dependent resolves both through its own
+/// floor. The rows that matter are the *values*, not that it compiles: an identity
+/// folded from anything local to one crate answers `false` for the same imported
+/// type, and that is the silent wrong answer `anyhow`'s `Error::is::<E>()` must not
+/// get.
+#[test]
+fn a_shipped_type_in_a_signature_crosses_the_image() {
+    let dir = scratch("shipped-signature");
+    compile_dependency(
+        &dir,
+        "use core::any::TypeId;\n\
+         pub struct E;\n\
+         pub fn e_id() -> TypeId { TypeId::of::<E>() }\n\
+         pub fn is_e(id: TypeId) -> bool { id == TypeId::of::<E>() }\n\
+         pub fn u8_id() -> TypeId { TypeId::of::<u8>() }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use core::any::TypeId;\n\
+         fn main() {\n\
+             println!(\n\
+                 \"{} {} {}\",\n\
+                 dep::e_id() == TypeId::of::<dep::E>(),\n\
+                 dep::is_e(TypeId::of::<dep::E>()),\n\
+                 dep::u8_id() == TypeId::of::<u8>()\n\
+             );\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "a shipped type crosses the image in a signature:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "true true true\n",
+        "one type's identity is one number in both crates"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A call to a method of a trait the dependency declares: the impl the call runs is
 /// that crate's own body, which the image carries as a `trait-method` record, so the
 /// call resolves through the trait the dependent imported and prints what rustc
