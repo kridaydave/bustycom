@@ -49,6 +49,7 @@ use crate::{ModuleId, Namespace, Resolution, CRATE_ROOT};
 
 mod arch;
 mod borrow;
+mod cell;
 mod clone;
 mod cmp;
 mod collections;
@@ -113,6 +114,11 @@ pub struct Builtins {
     pub rwlock: Option<DefId>,
     pub rwlock_read_guard: Option<DefId>,
     pub rwlock_write_guard: Option<DefId>,
+    /// `core::cell::RefCell`'s two guards: their release is the borrow count the
+    /// backend emits in the guard's glue, because a floor `Drop` body has no call
+    /// site for the item pass to reach it from.
+    pub ref_guard: Option<DefId>,
+    pub ref_mut_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
     /// `std::collections::HashMap` and its `Entry`.
     pub hashmap: Option<DefId>,
@@ -157,7 +163,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 22] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 24] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -169,6 +175,8 @@ impl Builtins {
             (self.rwlock, BuiltinKind::RwLock),
             (self.rwlock_read_guard, BuiltinKind::RwLockReadGuard),
             (self.rwlock_write_guard, BuiltinKind::RwLockWriteGuard),
+            (self.ref_guard, BuiltinKind::RefGuard),
+            (self.ref_mut_guard, BuiltinKind::RefMutGuard),
             (self.once_lock, BuiltinKind::OnceLock),
             (self.std_result, BuiltinKind::Result),
             (self.option, BuiltinKind::Option),
@@ -295,6 +303,7 @@ const AREAS: &[Area] = &[
     str::AREA,
     string::AREA,
     borrow::AREA,
+    cell::AREA,
     convert::AREA,
     clone::AREA,
     cmp::AREA,
