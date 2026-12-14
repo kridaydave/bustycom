@@ -1418,6 +1418,12 @@ pub struct Resolution {
     /// that is still open before this point may yet be bound; after it, an
     /// instantiation that still carries one is one nothing binds.
     pub impls_read: bool,
+    /// The bounds each trait's declaration puts on its associated types, keyed by
+    /// the trait and the *interned* name a projection row holds. Written as each
+    /// declaration is read, because an impl registered later asks about them
+    /// (`type Variant = A::Variant` owes what the declaration promised `Self::Error`)
+    /// and those queries carry no `Store` to resolve a name with.
+    pub assoc_decl_bounds: Vec<((DefId, StrId), Vec<SuperTrait>)>,
     /// Where a declaration-time instantiation was written: the field or the
     /// signature that named it, so a refusal about it can point there once the
     /// impls are in and the answer is known.
@@ -4305,6 +4311,25 @@ impl Resolution {
         out
     }
 
+    /// Whether a trait's declaration puts `wanted`, at `wanted_args`, on the
+    /// associated type `name`: the sentence that promises `Self::Error: Error` in
+    /// `trait SeqAccess<'de> { type Error: Error; }`. Answered only for a declared
+    /// bound written without arguments or bindings, because a declaration that
+    /// writes them (`type Out: Carrier<u8>`) is a promise about one instantiation
+    /// and an impl row is what answers that — resolving it here from the bare def
+    /// would accept `Carrier<i64>` for a declaration that asked `Carrier<u8>`.
+    pub fn assoc_decl_bound_holds(&self, trait_def: DefId, name: StrId, wanted: DefId, wanted_args: &[Ty]) -> bool {
+        let Some((_, bounds)) = self.assoc_decl_bounds.iter().find(|((def, id), _)| *def == trait_def && *id == name) else {
+            return false;
+        };
+        bounds.iter().any(|row| {
+            row.bindings.is_empty()
+                && row.args.as_ref().is_none_or(|args| args.len() == row.written && row.written == wanted_args.len())
+                && row.args.as_ref().is_none_or(|args| args.iter().zip(wanted_args).all(|(wrote, asked)| wrote == asked))
+                && self.implies(row.def, wanted)
+        })
+    }
+
     /// Whether a type satisfies one bound, at the arguments that bound wrote, with
     /// the bound's own parameters read through `subst`.
     pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
@@ -4395,6 +4420,15 @@ impl Resolution {
                     return true;
                 }
             }
+        }
+        // A projection over a parameter is answered by the declaration of the trait
+        // it projects from, when that declaration constrains the name: `Self::Error:
+        // Error` inside `trait SeqAccess<'de>`, and `A::Error: Error` for an `A`
+        // bound by it. The same rule `obligation_holds` reads, reached from the
+        // instantiation side — where a signature naming `Result<T, Self::Error>`, or
+        // an impl binding `type Variant = A::Variant`, asks it.
+        if assoc_bound_declared(self, arg, bound, bound_args) {
+            return true;
         }
         self.implements_args(arg, bound, bound_args, &[], subst)
     }
@@ -9067,6 +9101,7 @@ pub fn register(
         }
     }
     let mut res = Resolution {
+        assoc_decl_bounds: Vec::new(),
         builtins: Builtins::default(),
         nested: HashMap::new(),
         modules: ModuleTree { modules: vec![Module {
@@ -15001,6 +15036,14 @@ fn register_trait(
         }
         assoc_types.push(AssocTyDecl { name: assoc.name.clone(), bounds, static_bound, span: assoc.name_span });
     }
+    // The bounds this declaration puts on its associated types, keyed by the name a
+    // projection row carries: `trait SeqAccess<'de> { type Error: Error; }` is what
+    // promises `Self::Error: Error`, and the query that asks it holds a `StrId`, not
+    // a name and not a `Store`.
+    for assoc in &assoc_types {
+        let name = store.intern_str(&assoc.name);
+        res.assoc_decl_bounds.push(((def, name), assoc.bounds.clone()));
+    }
     // The declarations go into the trait's row before any method is resolved: a
     // method's signature may name one (`&mut Self::Buffer`), and a name the row
     // does not carry yet would be rustc's E0220 on the declaration's own method.
@@ -16719,7 +16762,7 @@ fn implies_unargued(res: &Resolution, declared: DefId, wanted: DefId) -> bool {
 /// declaration has to put the asked bound, or one implying it, on that same name:
 /// `type Raw;` with no bound answers nothing, and a bound on a different name is
 /// about a different projection.
-fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: DefId, own: &[GenericParam]) -> bool {
+fn assoc_bound_declared(res: &Resolution, subject: Ty, wanted: DefId, wanted_args: &[Ty]) -> bool {
     let (self_ty, trait_def, name) = match subject {
         Ty::Assoc(id) => match res.projection_row(id) {
             Some(row) => (row.self_ty, row.trait_def, row.name),
@@ -16731,22 +16774,18 @@ fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: De
         },
         _ => return false,
     };
-    let index = match self_ty {
-        Ty::Param(index) => index,
-        Ty::ParamRef { index, .. } => index,
+    // A projection over a bare parameter exists only because a lookup through that
+    // parameter's own bounds found the trait that declares the name, so the row is
+    // the record of that promise and the carrier needs no second check. That is what
+    // answers for `Self` too: inside `trait SeqAccess<'de> { type Error: Error; }`
+    // the promise `Self::Error: Error` follows from `Self: SeqAccess` and the
+    // declaration, and the trait's `Self` is the one carrier that never writes its
+    // trait down as a bound.
+    match self_ty {
+        Ty::Param(_) | Ty::ParamRef { .. } => {}
         _ => return false,
-    };
-    let Some(mine) = own.get(index as usize) else { return false };
-    let carries = Resolution::bounds_written(&mine.bounds, &mine.applied)
-        .iter()
-        .any(|(declared, _)| *declared == trait_def || res.implies(*declared, trait_def));
-    if !carries {
-        return false;
     }
-    let Some(decl) = res.trait_of(trait_def) else { return false };
-    let Some(written) = store.get_str(name) else { return false };
-    let Some(assoc) = decl.assoc_types.iter().find(|assoc| assoc.name == written) else { return false };
-    assoc.bounds.iter().any(|bound| res.implies(bound.def, wanted))
+    res.assoc_decl_bound_holds(trait_def, name, wanted, wanted_args)
 }
 
 fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
@@ -16755,7 +16794,7 @@ fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, 
     // Wrap<T>` owes `Wrap<T>: Sealed`, which is a claim about the wrapper and only
     // an impl of `Sealed` for `Wrap` can answer it. A bound that names a supertrait
     // of the obligation discharges it too (`T: Sub`, `Sub: Sealed`).
-    if assoc_bound_declared(store, res, subject, bound, own) {
+    if assoc_bound_declared(res, subject, bound, &[]) {
         return true;
     }
     if let Ty::Param(index) = subject {
@@ -16912,10 +16951,7 @@ fn impl_header_bounds(
                 concrete => res.bound_holds_in(*concrete, bound, bound_args, &args),
             };
             if !satisfied {
-                let arg_name = match arg {
-                    Ty::Param(open) => own.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
-                    other => res.ty_name(*other),
-                };
+                let arg_name = obligation_name(store, res, *arg, own);
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
@@ -17022,10 +17058,7 @@ fn trait_arg_bounds(
                 concrete => res.bound_holds_in(*concrete, bound, bound_args, args),
             };
             if !satisfied {
-                let arg_name = match arg {
-                    Ty::Param(open) => own.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
-                    other => res.ty_name(*other),
-                };
+                let arg_name = obligation_name(store, res, *arg, own);
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
