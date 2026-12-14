@@ -4075,28 +4075,9 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let answer = self.res.bound_answer(ty, bound.trait_def, &bound.args, &[]);
-            if answer == busty_resolve::BoundAnswer::Overflow {
-                self.diags.error(
-                    Code::TRAIT_OVERFLOW,
-                    info.span,
-                    format!(
-                        "overflow evaluating the requirement `{}: {}`",
-                        self.shown(ty),
-                        self.res.trait_name(self.store, bound.trait_def)
-                    ),
-                );
-                continue;
-            }
-            if answer == busty_resolve::BoundAnswer::No {
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    info.span,
-                    format!(
-                        "the trait bound `{}: {}` is not satisfied",
-                        self.shown(ty),
-                        self.res.trait_name(self.store, bound.trait_def)
-                    ),
-                );
+            let name = self.res.trait_name(self.store, bound.trait_def);
+            if let Some((code, message)) = bound_failure(answer, self.shown(ty), name) {
+                self.diags.error(code, info.span, message);
                 continue;
             }
             for (name, want) in &bound.assoc {
@@ -5417,6 +5398,14 @@ impl<'a> Checker<'a> {
     /// instead of its `E0277`: `impl<T: Copy + Show> Show for T` given a `u8` asks
     /// its own parameter for the obligation it is answering, and rustc names that
     /// cycle rather than saying the type implements nothing.
+    /// The code and sentence one failed bound gets, in one place: a question the
+    /// resolver could not settle because it re-asks itself is rustc's `E0275`,
+    /// and a question it refuted is `E0277`. Every site that reports a bound
+    /// reads this rather than deciding for itself — the two answering "failed"
+    /// independently is what printed one obligation as `E0275` and `E0277` at the
+    /// same span.
+    /// The overflow half alone, for a site that has already decided the bound does
+    /// not hold and needs to know whether to name the cycle or the missing impl.
     fn report_overflow(
         &mut self,
         arg: Ty,
@@ -5426,18 +5415,15 @@ impl<'a> Checker<'a> {
         span: Span,
         params: &[busty_resolve::GenericParam],
     ) -> bool {
-        if self.res.bound_answer(arg, bound, bound_args, args) != busty_resolve::BoundAnswer::Overflow {
+        let answer = self.res.bound_answer(arg, bound, bound_args, args);
+        let name = self.res.bound_name(bound, bound_args, params);
+        let Some((code, message)) = bound_failure(answer, self.shown(arg), name) else {
+            return false;
+        };
+        if answer != busty_resolve::BoundAnswer::Overflow {
             return false;
         }
-        self.diags.error(
-            Code::TRAIT_OVERFLOW,
-            span,
-            format!(
-                "overflow evaluating the requirement `{}: {}`",
-                self.res.ty_name(arg),
-                self.res.bound_name(bound, bound_args, params)
-            ),
-        );
+        self.diags.error(code, span, message);
         true
     }
 
@@ -7511,14 +7497,9 @@ self.is_place(base)
         let want_name = self.res.ty_name(want);
         // A bound that re-asks itself is not a subject that implements nothing:
         // rustc names the cycle (E0275) and never reaches the binding question.
-        match self.res.bound_answer(arg, trait_def, &[], &[]) {
-            busty_resolve::BoundAnswer::Overflow => {
-                return (Code::TRAIT_OVERFLOW, format!("overflow evaluating the requirement `{arg_name}: {trait_name}`"));
-            }
-            busty_resolve::BoundAnswer::Holds => {}
-            busty_resolve::BoundAnswer::No => {
-                return (Code::TRAIT_NOT_IMPLEMENTED, format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"));
-            }
+        let answer = self.res.bound_answer(arg, trait_def, &[], &[]);
+        if let Some(reported) = bound_failure(answer, arg_name.clone(), trait_name.clone()) {
+            return reported;
         }
         match found {
             Some(found) => {
@@ -29832,16 +29813,12 @@ impl Finalize<'_> {
                 // names the cycle (E0275) instead of saying the type does not
                 // implement the trait (E0277), and a program it reports that way
                 // gets the same sentence here.
-                if self.res.bound_answer(*arg, bound, bound_args, &args) == busty_resolve::BoundAnswer::Overflow {
-                    self.diags.error(
-                        Code::TRAIT_OVERFLOW,
-                        span,
-                        format!(
-                            "overflow evaluating the requirement `{}: {}`",
-                            self.res.ty_name(*arg),
-                            self.res.bound_name(bound, bound_args, &params)
-                        ),
-                    );
+                let answer = self.res.bound_answer(*arg, bound, bound_args, &args);
+                if answer == busty_resolve::BoundAnswer::Overflow {
+                    let name = self.res.bound_name(bound, bound_args, &params);
+                    if let Some((code, message)) = bound_failure(answer, self.res.ty_name(*arg), name) {
+                        self.diags.error(code, span, message);
+                    }
                     self.ok = false;
                     continue;
                 }
@@ -31568,6 +31545,31 @@ fn settled_bound_args(res: &busty_resolve::Resolution, bound_args: &[Ty], subst:
 /// given two thirds of what it asked for, silently. `subst` is what the
 /// instantiation gave the item's parameters, which is how a placeholder naming one
 /// of them is spelled.
+/// The code and sentence one failed bound gets, decided once.
+///
+/// A question the resolver could not settle because it re-asks itself is rustc's
+/// `E0275`; a question it refuted is `E0277`. Every site that reports a bound
+/// reads this rather than deciding for itself — two sites answering "failed"
+/// independently is what printed one obligation as `E0275` and `E0277` at the
+/// same span.
+fn bound_failure(
+    answer: busty_resolve::BoundAnswer,
+    subject: String,
+    name: String,
+) -> Option<(Code, String)> {
+    match answer {
+        busty_resolve::BoundAnswer::Holds => None,
+        busty_resolve::BoundAnswer::Overflow => Some((
+            Code::TRAIT_OVERFLOW,
+            format!("overflow evaluating the requirement `{subject}: {name}`"),
+        )),
+        busty_resolve::BoundAnswer::No => Some((
+            Code::TRAIT_NOT_IMPLEMENTED,
+            format!("the trait bound `{subject}: {name}` is not satisfied"),
+        )),
+    }
+}
+
 fn report_unmet_bound(
     res: &busty_resolve::Resolution,
     diags: &mut Diags,
