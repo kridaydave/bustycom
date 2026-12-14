@@ -29065,6 +29065,60 @@ self.function_item_of(segments)
                             kind: TExprKind::Int(int.bits() as i128),
                         });
                     }
+                    // The rest of a float's own constants, of which rustc makes
+                    // four floats and six integers: `MAX`, `MIN`, `MIN_POSITIVE`
+                    // and `EPSILON` are values of the type itself, and `RADIX`,
+                    // `MANTISSA_DIGITS`, `DIGITS`, `MAX_EXP`, `MIN_EXP`,
+                    // `MAX_10_EXP` and `MIN_10_EXP` are counts — `u32` for the
+                    // first three and `i32` for the exponents — so a length that
+                    // writes one is a `usize` after the cast every crate writes.
+                    if let (2, Some(float), name) =
+                        (segments.len(), busty_store::FloatTy::from_name(&segments[0]), segments[1].as_str())
+                    {
+                        let wide = matches!(float, busty_store::FloatTy::F64);
+                        let unsigned = |value: u32| TExpr {
+                            ty: Ty::Int(busty_store::IntTy::U32),
+                            span,
+                            kind: TExprKind::Int(value as i128),
+                        };
+                        let signed = |value: i32| TExpr {
+                            ty: Ty::Int(busty_store::IntTy::I32),
+                            span,
+                            kind: TExprKind::Int(value as i128),
+                        };
+                        let counted = match name {
+                            "RADIX" => Some(unsigned(if wide { f64::RADIX } else { f32::RADIX })),
+                            "MANTISSA_DIGITS" => Some(unsigned(if wide {
+                                f64::MANTISSA_DIGITS
+                            } else {
+                                f32::MANTISSA_DIGITS
+                            })),
+                            "DIGITS" => Some(unsigned(if wide { f64::DIGITS } else { f32::DIGITS })),
+                            "MAX_EXP" => Some(signed(if wide { f64::MAX_EXP } else { f32::MAX_EXP })),
+                            "MIN_EXP" => Some(signed(if wide { f64::MIN_EXP } else { f32::MIN_EXP })),
+                            "MAX_10_EXP" => Some(signed(if wide { f64::MAX_10_EXP } else { f32::MAX_10_EXP })),
+                            "MIN_10_EXP" => Some(signed(if wide { f64::MIN_10_EXP } else { f32::MIN_10_EXP })),
+                            _ => None,
+                        };
+                        if let Some(counted) = counted {
+                            return Ok(counted);
+                        }
+                        let value = match name {
+                            "MAX" => Some(if wide { f64::MAX } else { f32::MAX as f64 }),
+                            "MIN" => Some(if wide { f64::MIN } else { f32::MIN as f64 }),
+                            "MIN_POSITIVE" => Some(if wide { f64::MIN_POSITIVE } else { f32::MIN_POSITIVE as f64 }),
+                            "EPSILON" => Some(if wide { f64::EPSILON } else { f32::EPSILON as f64 }),
+                            _ => None,
+                        };
+                        if let Some(value) = value {
+                            let bits = match float {
+                                busty_store::FloatTy::F32 => (value as f32).to_bits() as u64,
+                                busty_store::FloatTy::F64 => value.to_bits(),
+                            };
+                            let bits_expr = TExpr { ty: Ty::Int(busty_store::IntTy::U64), span, kind: TExprKind::Int(bits as i128) };
+                            return Ok(TExpr { ty: Ty::Float(float), span, kind: TExprKind::FloatFromBits { value: Box::new(bits_expr), float } });
+                        }
+                    }
                     // `f64::NAN` / `f64::INFINITY` / `f64::NEG_INFINITY` (and the
                     // `f32` three): a primitive's own constants, spelled as
                     // values with the bits rustc gives them.
