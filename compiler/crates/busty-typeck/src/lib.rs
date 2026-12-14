@@ -18191,8 +18191,9 @@ self.is_place(base)
                 // word, the same answer `&str` gives.
                 Ty::Array { .. } | Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::String | Ty::Vec { .. } => true,
                 // `v[i]` of a `Vec<Vec<T>>` is an element address; the vector it
-                // names is the sequence its length comes from.
-                Ty::PrimRef { elem, .. } => elem.owns_a_block() && elem != ElemTy::String,
+                // names is the sequence its length comes from. A vector element is
+                // the one out-of-line element whose `len` is its own.
+                Ty::PrimRef { elem, .. } => matches!(elem, ElemTy::Vec(_)),
                 _ => false,
             }
         };

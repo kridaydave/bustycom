@@ -1283,11 +1283,14 @@ impl ElemTy {
         }
     }
 
-    /// Whether this element's value owns a heap block: the three-word shapes —
-    /// a `String`'s buffer, a vector's block. A `&T` whose element is one of these
-    /// is the pointee-carrying `RefTo` row, never a `PrimRef` to the first word.
+    /// Whether this element's value is carried out of line: a `String`'s or a
+    /// vector's three words, or a nested option's tag and payload. A reference to
+    /// one of these is the pointee-carrying `RefTo` row, never a `PrimRef` to the
+    /// first word — the word would be a buffer's address rather than the value —
+    /// and a whole-value read of one hands its parts to a new owner, which is what
+    /// makes it move-only.
     pub fn owns_a_block(self) -> bool {
-        matches!(self, ElemTy::String | ElemTy::Vec(_))
+        matches!(self, ElemTy::String | ElemTy::Vec(_) | ElemTy::Option(_))
     }
 
     /// Whether the checker still has to settle this element.
