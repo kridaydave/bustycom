@@ -8357,7 +8357,7 @@ pub fn arch_intrinsic_message(name: &str) -> String {
         )
     } else {
         format!(
-            "the vector op `{name}` is not lowered in this build: the subset is `__m128i`'s sse2 loads, lane arithmetic, shifts, `cmpgt_epi8`, `movemask_epi8` and `shuffle_epi32`, and every name outside it — sse4.1 and later included — is refused by name"
+            "the vector op `{name}` is not lowered in this build: the subset is `__m128i`'s sse2 loads, lane arithmetic, shifts, `cmpgt_epi8`, `movemask_epi8`, `shuffle_epi32`, `set1_epi8`, `cmpeq_epi8` and `and_si128`, with `__m256i`'s `set1_epi8`, `cmpeq_epi8`, `and_si256`, `or_si256`, `loadu_si256`, `load_si256` and `movemask_epi8`, and every name outside it — sse4.1 and later included — is refused by name"
         )
     }
 }
