@@ -1830,6 +1830,7 @@ impl Resolution {
             Some(def_kind::TRAIT) => "trait",
             Some(def_kind::ALIAS) => "type alias",
             Some(def_kind::STRUCT) => "struct",
+            Some(def_kind::UNION) => "union",
             Some(def_kind::ENUM) => "enum",
             Some(def_kind::MOD) => "module",
             _ => "type",
@@ -5424,7 +5425,7 @@ impl Resolution {
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
                 def
             }
-            def_kind::STRUCT | def_kind::ENUM => {
+            def_kind::STRUCT | def_kind::UNION | def_kind::ENUM => {
                 let adt = self.adt(template)?.clone();
                 let mut variants = Vec::with_capacity(adt.variants.len());
                 for variant in &adt.variants {
@@ -5759,6 +5760,7 @@ fn noun_of(res: &Resolution, store: &Store, def: DefId) -> &'static str {
     match store.defs.get(def as usize).map(|row| row.kind) {
         Some(def_kind::FN) => "function",
         Some(def_kind::STRUCT) => "struct",
+        Some(def_kind::UNION) => "union",
         Some(def_kind::ENUM) => "enum",
         Some(def_kind::METHOD) => "method",
         Some(def_kind::ALIAS) => "type alias",
@@ -5885,6 +5887,7 @@ fn def_kind_of(item: &ItemTree) -> u8 {
         ItemData::Trait(_) => def_kind::TRAIT,
         ItemData::Impl(_) => def_kind::IMPL,
         ItemData::Struct(_) => def_kind::STRUCT,
+        ItemData::Union(_) => def_kind::UNION,
         ItemData::Enum(_) => def_kind::ENUM,
         ItemData::Mod(_) => def_kind::MOD,
         ItemData::Const(_) => def_kind::CONST,
@@ -5959,6 +5962,18 @@ fn register_items<'a>(
                         res.unit_structs.push(def);
                     }
                     pending.push((def, PendingItem::Struct(s), module));
+                }
+            }
+            // A union is a type like a struct and nothing else: it has no value
+            // of its own name (`union U { .. }` holds no `U` in the value
+            // namespace), so its fields are what a body reads.
+            (ItemData::Union(s), def_kind::UNION) => {
+                let shape = Shape::Struct { fields: s.fields.len() };
+                if judge_attrs(&s.attrs, shape, item.span, &s.name, res, diags)
+                    && structure_is_plain(&s.generics, item.span, diags)
+                {
+                    register_type_name(store, res, module, def, &s.name, &s.visibility, item.span, diags);
+                    pending.push((def, PendingItem::Union(s), module));
                 }
             }
             (ItemData::Enum(e), def_kind::ENUM) => {
@@ -7381,7 +7396,7 @@ fn narrow_vis(one: &Vis, other: &Vis) -> Vis {
 fn namespaces_of(res: &Resolution, store: &Store, def: DefId) -> Vec<Namespace> {
     let mut out: Vec<Namespace> = Vec::new();
     match kind_of(store, def) {
-        def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => out.push(Namespace::Type),
+        def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => out.push(Namespace::Type),
         def_kind::FN | def_kind::METHOD | def_kind::CONST => out.push(Namespace::Value),
         _ => {}
     }
@@ -8217,7 +8232,7 @@ fn bind(
         for def in target.defs {
             let synthetic = store.intern_str(&format!("\u{1}anon_{}_{def}", module as u32));
             let namespaces: &[Namespace] = if res.traits.iter().any(|decl| decl.def == def)
-                || matches!(kind_of(store, def), def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT)
+                || matches!(kind_of(store, def), def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT)
             {
                 &[Namespace::Type]
             } else if matches!(kind_of(store, def), def_kind::FN | def_kind::METHOD | def_kind::CONST) {
@@ -8376,7 +8391,7 @@ fn bind_item(
             // one module reads them through a `use` as often as through a path.
             let mut namespaces: Vec<Namespace> = Vec::new();
             match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
+                def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
                 // A type alias is a type-namespace name; an import binds it and a
                 // use of the bound name expands through the alias like a path does.
@@ -9142,7 +9157,7 @@ pub fn register(
             // into them: `struct S<T> where T: Show` constrains `T` exactly as
             // `struct S<T: Show>` does, and a clause about something that is not
             // a parameter is refused by name, as a function's is.
-            PendingItem::Struct(s) => adt_params(store, &mut res, *module, &s.generics, diags),
+            PendingItem::Struct(s) | PendingItem::Union(s) => adt_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => adt_params(store, &mut res, *module, &e.generics, diags),
             // A trait's parameter list is `Self` first and then what it declared:
             // `trait Carrier<K: Kernel>` has two, and a method's signature names
@@ -9365,7 +9380,7 @@ pub fn register(
     // waiting for a template this pass has not reached yet, and is retried.
     let mut remaining: Vec<(DefId, &PendingItem, ModuleId)> = pending
         .iter()
-        .filter(|(_, item, _)| matches!(item, PendingItem::Struct(_) | PendingItem::Enum(_)))
+        .filter(|(_, item, _)| matches!(item, PendingItem::Struct(_) | PendingItem::Union(_) | PendingItem::Enum(_)))
         .map(|(def, item, module)| (*def, item, *module))
         .collect();
     let mut deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
@@ -9978,6 +9993,12 @@ pub fn register(
     //    `void` member LLVM would reject.
     zero_sized_uses_are_plain(store, &res, diags);
     locate_builtins(store, &mut res);
+    // A union's field is read by copying it, so every field must be `Copy` (or
+    // hold something that is, behind `ManuallyDrop`) — rustc's E0740. It runs
+    // after `copy_impls_are_plain` because a field's own `Copy` impl may be
+    // declared below the union, and after `locate_builtins` because
+    // `ManuallyDrop` is the other half of the rule and is found there.
+    union_fields_are_copy(store, &res, diags);
     sort_places(&mut res);
     res
 }
@@ -10081,6 +10102,41 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
         // may read.
         if !refused {
             res.copies.insert(def);
+        }
+    }
+}
+
+/// Every union field must be `Copy` or wrapped in `ManuallyDrop`, which is what
+/// makes a field read a copy rather than a move out of bytes nobody owns. rustc's
+/// E0740, reported on the field that breaks the rule.
+fn union_fields_are_copy(store: &Store, res: &Resolution, diags: &mut Diags) {
+    for (def, adt) in res.adts.iter() {
+        if adt.kind != AdtKind::Union {
+            continue;
+        }
+        let params = res.params(*def);
+        for variant in &adt.variants {
+            for field in &variant.fields {
+                if copyable_field(store, res, *def, field.ty, &[], params) == FieldCopy::Copy {
+                    continue;
+                }
+                // `ManuallyDrop<T>` is the other half of the rule: it promises the
+                // end of a scope releases the value, so the union may hold one
+                // whatever it wraps.
+                if let Ty::Adt(head) = res.head(field.ty) {
+                    if matches!(res.builtin_kind(head), Some((busty_store::BuiltinKind::ManuallyDrop, _))) {
+                        continue;
+                    }
+                }
+                diags.error(
+                    Code::UNION_FIELD_NOT_COPY,
+                    field.span,
+                    format!(
+                        "field must implement `Copy` or be wrapped in `ManuallyDrop<...>` to be used in a union: `{}` is not `Copy`, and a union field with drop side-effects that nobody runs would leak what it holds",
+                        res.ty_name(field.ty)
+                    ),
+                );
+            }
         }
     }
 }
@@ -10293,6 +10349,7 @@ enum PendingItem<'a> {
     Fn(&'a FnTree),
     Const(&'a ConstTree),
     Struct(&'a StructTree),
+    Union(&'a StructTree),
     Enum(&'a EnumTree),
     Trait(&'a TraitTree),
     TypeAlias(&'a TypeAliasTree),
@@ -13126,8 +13183,8 @@ fn ty_of(
             if res.is_option_def(def) {
                 return option_ty(store, res, module, args, scope, what, span, diags);
             }
-            if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::ENUM)) {
-                refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct or an enum)"));
+            if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::UNION | def_kind::ENUM)) {
+                refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct, a union or an enum)"));
                 return None;
             }
             let expected = res.params(def).len();
@@ -13532,7 +13589,9 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     // The rest of this function's fallbacks are the compiler's own disagreement and
     // stay `BUSTY001`.
     let declared_without_layout = match store.defs.get(template as usize).map(|row| row.kind) {
-        Some(busty_store::def_kind::STRUCT) | Some(busty_store::def_kind::ENUM) => res.adt(template).is_none(),
+        Some(busty_store::def_kind::STRUCT)
+        | Some(busty_store::def_kind::UNION)
+        | Some(busty_store::def_kind::ENUM) => res.adt(template).is_none(),
         _ => false,
     };
     if declared_without_layout {
@@ -13658,6 +13717,38 @@ fn resolve_adt(
                     tuple: s.style == FieldsStyle::Tuple,
                     named: s.style == FieldsStyle::Named,
                 }],
+                align: repr_align(&s.attrs),
+            })
+        }
+        PendingItem::Union(s) => {
+            let fields = resolve_fields(store, res, module, &s.fields, scope, &format!("a field of `{}`", s.name), diags)?;
+            let elements: u64 = fields.iter().map(|field| aggregate_elements(res, field.ty)).sum();
+            if elements > busty_store::MAX_ARRAY_LEN {
+                refusal(
+                    diags,
+                    s.name_span,
+                    &format!(
+                        "a union whose arrays hold {} elements in total (more than the {} this backend lays out)",
+                        elements,
+                        busty_store::MAX_ARRAY_LEN
+                    ),
+                );
+                return None;
+            }
+            Some(AdtDef {
+                name: s.name.clone(),
+                kind: AdtKind::Union,
+                variants: vec![VariantDef {
+                    name: s.name.clone(),
+                    fields,
+                    tuple: false,
+                    named: true,
+                }],
+                // `#[repr(C)]` and `#[repr(transparent)]` say nothing a union
+                // does not already mean — every field starts at offset 0 — and
+                // no union is transparent: there is no "the one field with a
+                // size" in a type whose fields are all at the same place.
+                transparent: false,
                 align: repr_align(&s.attrs),
             })
         }
@@ -13855,6 +13946,7 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         // an alignment floor that a struct holding such an enum inherits — `struct
         // Outer { a: u8, e: One, b: u8 }` is 2 bytes aligned 1 in rustc.
         has_tag: adt.kind == AdtKind::Enum && adt.variants.len() > 1,
+        union: adt.kind == AdtKind::Union,
         variants: Vec::with_capacity(adt.variants.len()),
         align: adt.align,
         // Set by the driver for the one prelude type whose body rustc declares
@@ -14093,6 +14185,7 @@ fn transparent_layout(
     // no alignment floor to fold in.
     Some(AdtLayout {
         has_tag: false,
+        union: false,
         variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect() }],
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is

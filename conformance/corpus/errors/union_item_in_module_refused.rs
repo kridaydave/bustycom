@@ -1,12 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = ""
 // exit = 0
 //
-// The same item one module down, and the same answer: a `union` inside `mod inner`
-// is refused by name at its own span. The nesting must not decide whether a
-// program gets a diagnostic — an item kind is a fact about the tree, and the walk
-// that reads it visits a module's items exactly as it visits the crate's.
+// The same item one module down: a `union` inside `mod inner`, constructed there
+// and read from `main`. The nesting must not decide what a program means — an item
+// kind is a fact about the tree, and the walk that reads it visits a module's items
+// exactly as it visits the crate's. This began as a refusal case for the module
+// walk that dropped the item silently; the item is registered now, and the row
+// fails a build that drops it again at either depth: the name would not resolve
+// and nothing would print.
 // ---
 mod inner {
     pub union Bits {
