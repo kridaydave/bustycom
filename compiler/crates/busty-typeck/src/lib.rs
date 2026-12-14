@@ -11438,6 +11438,15 @@ self.is_place(base)
                 return self.check_variant_ctor(def, inst, variant, args, hint, span);
             }
         }
+        // `String::try_from("x")`: the blanket `TryFrom` over `From`, read at the
+        // associated-function spelling. A target no `From` impl reaches falls
+        // through to the ordinary lookup.
+        if item == "try_from" && args.len() == 1 {
+            if let Some(call) = self.probe_without_moving(|c| c.try_from_infallible(self_ty, &args[0], span))? {
+                let ty = self.expect(span, call.ty, hint)?;
+                return Ok(TExpr { ty, ..call });
+            }
+        }
         // `Unsigned::fmt(self, buf)`: the qualifier names a trait, not a type.
         // rustc reads the first argument as the receiver and dispatches the
         // trait's method on its type — the shape the `Sealed::write` impls are
@@ -12692,10 +12701,33 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `x.try_into()` where a `From` impl carries the value, in the
+        // `unwrap`/`expect` chain: rustc's blanket `impl<T, U> TryFrom<U> for T
+        // where U: Into<T>` cannot fail, so the chain shortens to the conversion.
+        // `let s: String = "x".try_into().unwrap()` is the shape.
+        if matches!(name, "unwrap" | "expect") && args.len() <= 1 {
+            if let Some(call) =
+                self.probe_without_moving(|c| c.try_into_unwrap_infallible(receiver, span, expected))?
+            {
+                return Ok(call);
+            }
+        }
         // An integer `try_into` after the slice one above: the target width is
-        // the `Result` payload the position wants.
+        // the `Result` payload the position wants. Probed like its siblings, or
+        // the receiver a non-integer leaves behind would read as moved for the
+        // blanket below.
         if name == "try_into" && args.is_empty() {
-            if let Some(call) = self.int_try_into(receiver, span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.int_try_into(receiver, span, expected))? {
+                return Ok(call);
+            }
+        }
+        // `x.try_into()` where a `From` impl carries the value, and the
+        // `try_into().unwrap()` chain over it: rustc's blanket
+        // `impl<T, U> TryFrom<U> for T where U: Into<T>` answers `Ok` and its only
+        // error is `Infallible`, which is what makes `String::try_from("x")` and
+        // `let s: String = "x".try_into().unwrap()` possible.
+        if name == "try_into" && args.is_empty() {
+            if let Some(call) = self.probe_without_moving(|c| c.try_into_infallible(receiver, span, expected))? {
                 return Ok(call);
             }
         }
@@ -16781,6 +16813,84 @@ self.is_place(base)
         Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } }))
     }
 
+    /// `core::convert::Infallible`, the floor's empty enum: the `Err` of a
+    /// conversion that cannot fail. `None` only when the floor lacks the name.
+    fn infallible_ty(&self, span: Span) -> Option<Ty> {
+        let path = ["core".to_owned(), "convert".to_owned(), "Infallible".to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, span).ok().map(Ty::Adt)
+    }
+
+    /// `Ok::<T, Infallible>(value)`, the shape every infallible conversion
+    /// answers: a `Result` whose `Err` payload is the empty enum, built from the
+    /// payload's own two constructors.
+    fn ok_infallible(&mut self, value: TExpr, target: Ty, infallible: Ty, span: Span) -> Option<TExpr> {
+        let prelude = self.store.prelude?;
+        let inst = vec![target, infallible];
+        let result_ty = self.res.app(prelude.result, inst.clone());
+        Some(TExpr {
+            ty: result_ty,
+            span,
+            kind: TExprKind::Struct { def: prelude.result, inst, variant: Some(prelude.ok), fields: vec![value] },
+        })
+    }
+
+    /// `T::try_from(v)` where the conversion cannot fail — rustc's blanket
+    /// `impl<T, U> TryFrom<U> for T where U: Into<T>`, whose `Error` is
+    /// `Infallible`. `String::try_from("x")` is the shape anyhow's macro and
+    /// serde's derived code write; a target no `From` impl reaches is not this
+    /// call, and the ordinary lookup reports the name.
+    fn try_from_infallible(&mut self, target: Ty, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(infallible) = self.infallible_ty(span) else { return Ok(None) };
+        let target = self.representative(target);
+        let probe = self.probe_without_moving(|c| c.into_call(arg, span, Some(target)))?;
+        let Some(converted) = probe else { return Ok(None) };
+        Ok(self.ok_infallible(converted, target, infallible, span))
+    }
+
+    /// `x.try_into()` answered by the blanket over `From`: the target is the
+    /// `Result` payload and the value is `Ok(x.into())`. A target this build
+    /// cannot convert to is left to the ordinary method lookup, which reports
+    /// rustc's `E0599`.
+    fn try_into_infallible(
+        &mut self,
+        receiver: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(infallible) = self.infallible_ty(span) else { return Ok(None) };
+        let Some((template, args)) = expected.and_then(|ty| self.decompose(ty)) else { return Ok(None) };
+        let Some(prelude) = self.store.prelude else { return Ok(None) };
+        if template != prelude.result || args.len() != 2 {
+            return Ok(None);
+        }
+        if self.representative(args[1]) != infallible {
+            return Ok(None);
+        }
+        let target = self.representative(args[0]);
+        let converted = self.probe_without_moving(|c| c.into_call(receiver, span, Some(target)))?;
+        let Some(converted) = converted else { return Ok(None) };
+        Ok(self.ok_infallible(converted, target, infallible, span))
+    }
+
+    /// `x.try_into().unwrap()` / `.expect(msg)` where the blanket over `From`
+    /// carries the value: the conversion cannot fail, so the chain is the
+    /// conversion and the message is never printed. The dispatch reaches this
+    /// with the `try_into()` call as the receiver and the type the position wants
+    /// as `expected`, because the `unwrap` itself has no type of its own.
+    fn try_into_unwrap_infallible(
+        &mut self,
+        receiver: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let ExprKind::MethodCall(inner) = &receiver.kind else { return Ok(None) };
+        if inner.name != "try_into" || !inner.args.is_empty() {
+            return Ok(None);
+        }
+        let Some(target) = expected.map(|ty| self.representative(ty)) else { return Ok(None) };
+        self.probe_without_moving(|c| c.into_call(&inner.receiver, span, Some(target)))
+    }
+
     /// `x.as_ref()`: the view the position wants is the expected type, and the
     /// answers are the receiver's own view (`String` as `str`), itself
     /// (`&str` as `str`, `T` as `T` — the reflexive blanket), or the one
@@ -17247,10 +17357,11 @@ self.is_place(base)
         Ok(Some((value, ty)))
     }
 
-    /// The `Err` payload `try_into` answers is `()` where rustc's is
-    /// `TryFromIntError`: the only readers of the `Err` this shape builds are
-    /// `unwrap` and `expect`, which panic on the tag and name the error in
-    /// their message, exactly as the slice sibling above does.
+    /// An integer conversion as a `Result`: the payload is the widened or
+    /// narrowed value, and the `Err` is rustc's — `TryFromIntError` when the
+    /// conversion can lose a value, `Infallible` when it cannot (the identity and
+    /// every pair `primitive_from` widens), which is `impl TryFrom<u32> for u64
+    /// { type Error = Infallible }` and the blanket over `Into`.
     fn int_try_into_result(
         &mut self,
         source: TExpr,
@@ -17261,7 +17372,22 @@ self.is_place(base)
         let Some(prelude) = self.store.prelude else { return Err(()) };
         let (result_def, ok, err) = (prelude.result, prelude.ok, prelude.err);
         let target = Ty::Int(target_ty);
-        let (err_ty, err_value) = self.try_from_int_error(span);
+        // A conversion that cannot lose a value is rustc's `Infallible` impl of
+        // `TryFrom` (`impl TryFrom<u32> for u64 { type Error = Infallible }`), not
+        // a range check with an error type: the widening table and the identity
+        // are the pairs with no bound to test.
+        let wider = source_ty == target_ty || primitive_from(source_ty, target_ty);
+        let err_ty = match wider {
+            true => self.infallible_ty(span),
+            false => None,
+        };
+        let (err_ty, err_value) = match err_ty {
+            Some(infallible) => (infallible, None),
+            None => {
+                let (err_ty, err_value) = self.try_from_int_error(span);
+                (err_ty, Some(err_value))
+            }
+        };
         let inst = vec![target, err_ty];
         let result_ty = self.res.app(result_def, inst.clone());
         let fits = self.int_fits(source.clone(), source_ty, target_ty, span);
@@ -17275,10 +17401,15 @@ self.is_place(base)
             span,
             kind: TExprKind::Struct { def: result_def, inst: inst.clone(), variant: Some(ok), fields: vec![converted] },
         };
-        let err_value = TExpr {
-            ty: result_ty,
-            span,
-            kind: TExprKind::Struct { def: result_def, inst, variant: Some(err), fields: vec![err_value] },
+        // A conversion with no bound to test answers the `Ok` alone: the `Err`
+        // arm would be unreachable and the type carries `Infallible` anyway.
+        let err_value = match err_value {
+            None => return Ok(ok_value),
+            Some(err_value) => TExpr {
+                ty: result_ty,
+                span,
+                kind: TExprKind::Struct { def: result_def, inst, variant: Some(err), fields: vec![err_value] },
+            },
         };
         Ok(TExpr {
             ty: result_ty,
