@@ -65,9 +65,24 @@ on:
 # run that climbs the whole memory ladder, which needs 11-30 minutes, and a
 # landing every 6-8 minutes cancelled every one of them while they shared
 # master's group (14 of 14 push runs, 88-1,772 s of ladder each).
+#
+# A **landing** is the second exception, and it is about being observable rather
+# than about time. `cancel-in-progress` reads "the newest run owns the group", and
+# at this wave's landing rate that meant no push run ever finished: on 14 Dec
+# every landing of the hour — `d4d977f`, `5f484fe`, `c832bd1` — was cancelled by
+# the next one before it built anything, so the trunk's own `build` and `selftest`
+# were never seen together. A green pull request is not a green master, and a run
+# that is always cancelled means the trunk has no verdict at all. So a push to
+# master takes a group of its own with cancellation off: the running landing
+# finishes (its `settle` stands it down in one poll if a newer landing owns the
+# tip, which is the decision it already makes), and the newest queued landing
+# verifies the trunk to completion. GitHub keeps one pending run per group, so a
+# burst costs one verifying run at a time, not one per landing — the same shape as
+# the nightly's exception above, for the same reason: a run that is never seen is
+# a gate that is not read.
 concurrency:
-  group: ${{ github.event_name == 'schedule' && format('busty-nightly-{0}', github.run_id) || format('busty-{0}', github.ref) }}
-  cancel-in-progress: true
+  group: ${{ (github.event_name == 'schedule' && format('busty-nightly-{0}', github.run_id)) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'busty-trunk-verify') || format('busty-{0}', github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
 
 permissions:
   contents: read
