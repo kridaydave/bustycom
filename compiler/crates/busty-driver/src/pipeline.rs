@@ -2439,6 +2439,36 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
             }
         }
 
+        /// `core::iter::Fuse`: the adapter a walk names when it must keep answering
+        /// `None` once it is spent, holding the iterator it fuses. Like `Rev`, it is
+        /// a declaration and not a lowering of its own: a chain in this build is a
+        /// sequence walked once, so it already stops at the first `None` and the
+        /// adapter adds no instruction — `.fuse()` is the checker's step, and the
+        /// value it builds is the chain's own vector.
+        ///
+        /// The struct is here because `serde_core` names it as a *type*: a field of
+        /// `SeqDeserializer` and one of `MapDeserializer` are `iter::Fuse<I>`, and a
+        /// path to a type nothing declares is refused before the constructor that
+        /// builds one is ever reached.
+        ///
+        /// `new` is private because `core`'s own is `pub(crate)`: `.fuse()` is the
+        /// only constructor a crate outside `core` can name, and a program that
+        /// writes `Fuse::new(..)` is refused here with the same `E0624` rustc gives
+        /// it. `into_inner` is public in `core` and is here.
+        pub struct Fuse<I> {
+            iter: I,
+        }
+
+        impl<I> Fuse<I> {
+            fn new(iter: I) -> Self {
+                Fuse { iter }
+            }
+
+            pub fn into_inner(self) -> I {
+                self.iter
+            }
+        }
+
 
         /// One value, as a vector of one — rustc's `iter::once` in the materialised
         /// model this build's adapters use: a build script chains it with the
