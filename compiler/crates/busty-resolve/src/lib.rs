@@ -821,12 +821,11 @@ pub struct Builtins {
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
     pub bytes: Option<DefId>,
-    /// `core::fmt::{lower_char, upper_char}`: the floor's one-scalar case
-    /// mappings, called by the checker for `char::to_lowercase` /
-    /// `char::to_uppercase`, whose rustc iterators also carry the
-    /// multi-scalar expansions this answer cannot spell.
-    pub char_lower: Option<DefId>,
-    pub char_upper: Option<DefId>,
+    /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
+    /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
+    /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
+    /// rather than dropped.
+    pub char_case: Option<DefId>,
     /// `core::fmt::{is_lowercase_char, is_uppercase_char, is_alphanumeric_char}`:
     /// the floor's case predicates, called by the checker for
     /// `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`.
@@ -6958,12 +6957,30 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 continue;
             };
             let trait_module = ensure_extern_modules(store, res, root, &trait_module_path);
-            let trait_def = res.modules.modules[trait_module as usize]
+            let mut trait_def = res.modules.modules[trait_module as usize]
                 .types
                 .iter()
                 .find(|entry| entry.name == store.intern_str(trait_name))
                 .map(|entry| entry.def)
                 .filter(|def| res.trait_of(*def).is_some());
+            // A trait the compiler ships — `core::clone::Clone`, the trait a
+            // `#[derive]` in a dependency implements — is not in the dependency's
+            // image: it is in the floor, and the path is the one a program writes.
+            if trait_def.is_none() && builtin_trait(trait_name) {
+                // A builtin trait this build synthesises — `Clone`, `Into`,
+                // `AsRef` — is no module's member and has no def until a crate
+                // mentions it, so the row is materialised here under the name a
+                // program writes.
+                trait_def = Some(ensure_builtin_trait(store, res, trait_name));
+            }
+            if trait_def.is_none() {
+                let mut segments = trait_module_path.clone();
+                segments.push(trait_name.to_owned());
+                trait_def = res
+                    .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+                    .ok()
+                    .filter(|def| res.trait_of(*def).is_some());
+            }
             let Some(trait_def) = trait_def else {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -9436,7 +9453,7 @@ pub fn register(
     //    header written below can name one.
     for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, false, diags) {
+            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, &[], false, diags) {
                 // A clause this build cannot fold has already been refused by name;
                 // the parameters stay registered so the signature below names the
                 // one mistake rather than adding a second complaint about them.
@@ -9458,7 +9475,7 @@ pub fn register(
             // already been refused by name; `Self` alone still goes in, so the
             // signatures below name one mistake rather than a second one about a
             // type the source did declare.
-            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), true, diags) {
+            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), &[], true, diags) {
                 Some(mut params) => {
                     params.insert(
                         0,
@@ -9509,7 +9526,7 @@ pub fn register(
             // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
             // 1 as written. A default on a trailing parameter is folded here, so
             // a use that omits it (`Result<T>`) takes it at the same pass.
-            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, false, diags) {
+            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, &[], false, diags) {
                 Some(mut params) => {
                     param_defaults(store, &mut res, *module, &a.generics, &mut params, DefaultSite::Alias, diags);
                     Some(params)
@@ -10530,8 +10547,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
     let bytes = lookup(res, &["core", "str", "Bytes"]);
-    let char_lower = lookup_value(res, &["core", "fmt", "lower_char"]);
-    let char_upper = lookup_value(res, &["core", "fmt", "upper_char"]);
+    let char_case = lookup(res, &["core", "fmt", "CaseMap"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
     let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
     let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
@@ -10557,8 +10573,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
     res.builtins.bytes = bytes;
-    res.builtins.char_lower = char_lower;
-    res.builtins.char_upper = char_upper;
+    res.builtins.char_case = char_case;
     res.builtins.char_is_lower = char_is_lower;
     res.builtins.char_is_upper = char_is_upper;
     res.builtins.char_is_alphanumeric = char_is_alphanumeric;
@@ -11026,6 +11041,13 @@ fn generic_params(
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     self_ty: Option<Ty>,
+    // The parameters of the item this list is nested in, in their final order —
+    // a method's are its trait's or its `impl` block's. A method-generic's bound
+    // may name one (`fn extend<T: IntoIterator<Item = A>>` under `trait
+    // Extend<A>`), and it resolves to the position that parameter holds in the
+    // *call's* list, which is this prefix followed by the written ones. Empty for
+    // a top-level item.
+    outer: &[GenericParam],
     // Whether the finished list begins with `Self`: a trait's does, and every
     // parameter's position — and so every `Ty::Param` a bound resolves to — is
     // the one it holds there, not the one it holds in the written list alone.
@@ -11040,7 +11062,8 @@ fn generic_params(
     // Every parameter is in scope in every bound, the way rustc has it: `fn
     // run<F: FnOnce() -> T, T>` names `T` before `T` is written, and resolving the
     // bounds in the order they appear refused it with `cannot find type T`.
-    let mut all: Vec<GenericParam> = Vec::with_capacity(generics.params.len() + 1);
+    let mut all: Vec<GenericParam> = Vec::with_capacity(outer.len() + generics.params.len() + 1);
+    all.extend_from_slice(outer);
     if self_first {
         all.push(GenericParam {
             name: "Self".to_owned(),
@@ -11073,8 +11096,9 @@ fn generic_params(
     }));
     // `Self` holds position 0 of a trait's list, so the n-th written parameter
     // holds position n+1 there: a bound written on it names that position, and the
-    // registered row has to agree or the argument shifts onto `Self`.
-    let offset = u32::from(self_first);
+    // registered row has to agree or the argument shifts onto `Self`. A nested
+    // item's list starts after the enclosing parameters for the same reason.
+    let offset = (outer.len() + usize::from(self_first)) as u32;
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for (index, param) in generics.params.iter().enumerate() {
         let mut bounds = Vec::new();
@@ -11727,7 +11751,7 @@ fn adt_params(
     generics: &busty_syntax::GenericsTree,
     diags: &mut Diags,
 ) -> Option<Vec<GenericParam>> {
-    let mut params = generic_params(store, res, module, generics, None, false, diags)?;
+    let mut params = generic_params(store, res, module, generics, None, &[], false, diags)?;
     where_bounds(store, res, module, generics, &mut params, None, None, &[], diags);
     // `struct Set<T, S = Mark>`: the default is a type the declaration names, read
     // in the parameter scope the list just built. A default that names an *earlier*
@@ -15078,7 +15102,12 @@ fn register_trait(
         let mut method_params = res.params(def).to_vec();
         let own_start = method_params.len();
         if !method.f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), false, diags) else { return };
+            // The trait's own parameters are in scope in a method-generic's bound:
+            // `trait Extend<A> { fn extend<T: IntoIterator<Item = A>>(…) }` names
+            // `A` from inside the method's list, at the position it holds in the
+            // call's list.
+            let enclosing = method_params.clone();
+            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), &enclosing, false, diags) else { return };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the
@@ -15234,7 +15263,7 @@ fn register_impl(
         refusal(diags, span, "a macro item inside an `impl` block this build did not expand");
         return;
     }
-    let mut params = match generic_params(store, res, module, &tree.generics, None, false, diags) {
+    let mut params = match generic_params(store, res, module, &tree.generics, None, &[], false, diags) {
         Some(params) => params,
         None => return,
     };
@@ -16026,7 +16055,11 @@ fn register_impl(
         // parameters keep the positions `self_ty` already refers to.
         let mut method_params = res.params(impl_def).to_vec();
         if !f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), false, diags) else { continue };
+            // The block's parameters are in scope in a method-generic's bound, at
+            // the positions they hold in the call's list: `impl<T> Rc<T> { fn
+            // extend<I: IntoIterator<Item = T>>(…) }` names `T`.
+            let enclosing = method_params.clone();
+            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), &enclosing, false, diags) else { continue };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the impl's

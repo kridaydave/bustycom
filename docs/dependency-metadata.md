@@ -178,19 +178,31 @@ rustc's `E0599`, which would claim no such method exists: a **generic** impl (a
 blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`) and a signature naming an
 associated type the floor cannot answer.
 
-One shape is an honest gap, not a refusal: **an `impl` of a shipped trait** —
-`#[derive(Clone)]` in the dependency, or a hand-written `impl Clone for S`. The
-writer has no path to spell `core::clone::Clone`, so no record is carried, and a
-dependent that calls `s.clone()` gets rustc's bare
+**An `impl` of a shipped trait** crosses too, when its methods' signatures are shapes
+the image spells: a dependency's `#[derive(Clone)]` is carried as
+`trait-method	Clone	S	clone	<symbol>	&self		S`, and a dependent's `s.clone()`
+runs the impl the dependency compiled. Two spellings of the trait's path are
+deliberate: a trait this build **synthesises** with no declaration of its own
+(`Clone`, `Default`, `PartialEq`, `AsRef`) is carried under the bare name a program
+writes, because it is in no module and has no def until something mentions it; a
+trait the floor **declares** (`alloc::borrow::ToOwned`) keeps the path its module
+gives it. The reader materialises the synthesised row on demand, which is the same
+row an `impl` of the name materialises in the crate's own source.
 
-    error[E0599]: no method named `clone` found for struct `S` in the current scope
+The floor's own impls — `Clone for i8`, `ToOwned for String` — are never carried:
+they are the dependent's already, and their symbols are not the dependency's.
 
-with no trait, no crate and no cause, where rustc compiles the program and prints
-its result. That is measured, not assumed (`cargo_plumbing.rs`,
-`a_derived_impl_of_a_shipped_trait_answers_e0599`), it predates the `trait-method`
-record, and the unit that lifts it is the canonical path of a **shipped** def — the
-same path a derived `Debug` needs. Until then the code for those two shapes is
-`E0599` and not `BUSTY002`, and a corpus case that expects otherwise is wrong.
+One shape is still an honest gap: **`Debug`**, whose method is
+`fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` — `Formatter` and
+`Result` are shipped types no `MetaTy` spells, so no record is carried and a
+`#[derive(Debug)]` in a dependency still refuses at the formatting site:
+
+    error[E0277]: `struct `S`` doesn't implement `Debug`
+
+where rustc prints the struct. That is measured (`cargo_plumbing.rs`,
+`a_derived_debug_of_a_dependency_still_answers_e0277`), it is the same limit that
+keeps a `fmt` parameter out of a `fn` record, and the unit that lifts it is a
+spelling for shipped types in a signature — not a new record kind.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the
