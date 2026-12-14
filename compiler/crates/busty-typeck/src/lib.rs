@@ -13634,8 +13634,17 @@ self.is_place(base)
                             return Err(());
                         }
                         writer(self)?;
-                        let other = self.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem }))?;
-                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
+                        // rustc's `Extend<T> for Vec<T>` takes any
+                        // `IntoIterator<Item = T>`, and the shape every caller writes is
+                        // a walk: another vector is the append `VecExtend` already
+                        // emits, and everything else — a range, a slice's borrow, an
+                        // iterator chain, a generic `I` — is that walk pushed element by
+                        // element. Probing the append first keeps the memcpy path for
+                        // the argument it was written for.
+                        if let Ok(other) = self.probe_rolled_back(|checked| checked.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem }))) {
+                            return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
+                        }
+                        return self.absorb_walk(receiver, &args[0], "push", span);
                     }
                     "sort" => {
                         if !args.is_empty() {
@@ -14479,6 +14488,18 @@ self.is_place(base)
                             span,
                             kind: TExprKind::StrFind { base: Box::new(view), pat: Box::new(pat) },
                         });
+                    }
+                    // rustc's `Extend<char> for String` (and its `&char` twin): the
+                    // string absorbs any walk of chars in place. The string's own
+                    // `push` is that absorb, per item, so the loop is the walk pushed
+                    // — the same shape `Vec::extend` writes.
+                    ("extend", 1) => {
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        return self.absorb_walk(receiver, &args[0], "push", span);
                     }
                     ("push_str", 1) | ("push", 1) => {
                         // A write through the three words: the receiver has to be a
@@ -19393,6 +19414,47 @@ self.is_place(base)
             return Err(());
         }
         Ok(None)
+    }
+
+    /// `c.extend(walk)` where `walk` is any `IntoIterator`: every item of the walk
+    /// goes through the container's own `method` (`push` on a `Vec` or a `String`),
+    /// which is rustc's `Extend<A> for C` written as the loop it is.
+    ///
+    /// The tree is checked as source, so the walk lowers through the same `for` this
+    /// build already walks — a `Vec`, a range, a slice's borrow, a chain or a
+    /// generic `I: IntoIterator` all arrive here, and the item's type is whatever
+    /// that walk binds. The receiver is written again in the body rather than held
+    /// in a temporary: it is a place the caller already proved writable, and a
+    /// second copy of a `Vec` would be a second owner.
+    fn absorb_walk(&mut self, receiver: &ExprTree, walk: &ExprTree, method: &str, span: Span) -> Result<TExpr, ()> {
+        let item = "<the item this extend absorbs>";
+        let read_item = ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+        };
+        let pushed = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(receiver.clone()),
+                name: method.to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: vec![read_item],
+            })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::For(Box::new(ForExpr {
+                binding: Some((item.to_owned(), span, false)),
+                second: None,
+                iter: Box::new(walk.clone()),
+                body: BodyTree {
+                    stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
+                    tail: None,
+                },
+            })),
+        };
+        self.check_expr(&desugared, Some(Ty::Unit))
     }
 
     /// One expression read and thrown away: the diagnostics, the locals, the move and
