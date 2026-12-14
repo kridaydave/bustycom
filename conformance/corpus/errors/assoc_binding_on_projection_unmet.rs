@@ -1,11 +1,13 @@
 // kind = "error"
 // code = "E0271"
 //
-// The other half of `where_clause_assoc_binding`: the clause pins `Key` to a type
-// the impl does not bind it to. `S::Item` is `N`, and `impl Pair for N` binds
-// `Key` to `i64`, so asking for `u8` is wrong in both carriers — once at the call,
-// where the open subject settles, and once at the declaration, where the closed
-// subject does. A rule that only checked that `N: Pair` holds would accept both.
+// The other half of `where_clause_assoc_binding`, open carrier: the clause pins
+// `Key` to a type the impl does not bind it to. `S::Item` is `N`, and `impl Pair
+// for N` binds `Key` to `i64`, so asking for `u8` at the call is rustc's `E0271`.
+// A rule that only checked that `N: Pair` holds would accept it. The closed
+// carrier has its own case, because a resolve-phase diagnostic stops the build
+// before the call is ever typed — one file holding both would prove only the
+// first one.
 // ---
 trait Pair {
     type Key;
@@ -46,26 +48,6 @@ where
     i.item()
 }
 
-trait Items {
-    type Item;
-}
-
-struct W {
-    q: i64,
-}
-
-impl Items for W {
-    type Item = N;
-}
-
-fn closed() -> i64
-where
-    <W as Items>::Item: Pair<Key = u8>,
-{
-    9
-}
-
 fn main() {
     println!("{}", open(S { v: 4 }));
-    println!("{}", closed());
 }
