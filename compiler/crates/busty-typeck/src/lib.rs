@@ -2710,6 +2710,14 @@ fn zero_is_default(ty: Ty) -> bool {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) => true,
         Ty::Array { elem, .. } => zero_is_default(elem.inline_ty().unwrap_or(Ty::Unit)),
+        // A `String` and a `Vec<T>` are three words — the buffer pointer, the live
+        // length and the capacity — and all-zero is an *empty* one: a null pointer
+        // with no length and no capacity, which this build's release frees nothing
+        // for (it frees on capacity, and capacity is zero) and which every read
+        // sees as empty. So `take` on a `&mut String`/`&mut Vec<T>` fills the slot
+        // with the same bytes `T::default()` would own, and the taken value keeps
+        // the original buffer.
+        Ty::String | Ty::Vec { .. } => true,
         _ => false,
     }
 }
