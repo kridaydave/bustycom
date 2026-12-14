@@ -30288,14 +30288,21 @@ self.function_item_of(segments)
                     );
                     return Err(());
                 }
-                // `[v; N]` needs `Copy`, and that is the same question a second
-                // read asks, of the same type: the element's own, at the
-                // instantiation inference settled. `[One { v1: 7u8 }; 3]` is
-                // `[One<u8>; 3]` and copies; `[One { v1: String::… }; 3]` does
-                // not, and the message names the type that was asked about rather
-                // than the template it was written from.
+                // `[v; N]` needs `Clone` — rustc's word, and its requirement: the
+                // value is cloned once per element after the first. `Copy` is a
+                // Clone, so a `Copy` type answers it; what is *not* an answer is
+                // "reading this value copies it", which is a fact about the
+                // representation and not about the type's impls — a zero-sized
+                // struct with no derives at all was accepted here while rustc
+                // refuses it, which is a program a reader would believe satisfies a
+                // bound it does not.
+                //
+                // A type that implements `Clone` without `Copy` is refused for now:
+                // this build's repeat copies its element and never calls `clone`,
+                // and answering it correctly is a separate change. The message names
+                // `Clone` either way, because that is the bound rustc asks for.
                 let element_ty = self.settled(value.ty);
-                if !self.copy_on_read(element_ty) {
+                if !self.res.is_copy(self.store, element_ty) {
                     let name = self.shown(element_ty);
                     self.diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
