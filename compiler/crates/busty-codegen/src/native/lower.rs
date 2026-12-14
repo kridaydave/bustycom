@@ -1724,7 +1724,56 @@ mod store_width_tests {
 }
 
 // ================= per-function lowering =================
-pub struct LoweredFn { pub code: Vec<u8>, pub relocs: Vec<Reloc>, pub func_size: u64 }
+pub struct LoweredFn {
+    pub code: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    pub func_size: u64,
+    /// The frame this pass laid out: a re-laid-out pool moves it and nothing else
+    /// outside the pool's own displacements.
+    pub frame: i32,
+    /// Where the prologue's `sub rsp, imm32` stored the frame, when it is one field.
+    pub frame_imm: Option<u32>,
+    /// Every disp32 field that addresses a pool slot, and the value in it.
+    pub pool_fields: Vec<(u32, i32)>,
+    /// The shallowest pool offset, so a field's slot can be read back out of it.
+    pub pool_top: Option<i32>,
+}
+
+/// The counting pass's code with the pool re-laid out, for a body where that is
+/// the whole of what a second pass would change.
+///
+/// `None` asks for the second pass, and is the honest answer for three cases: a
+/// frame that reaches the page probe (its prologue is a loop whose *length* follows
+/// the frame), a prologue that did not store its frame as one `imm32`, and an
+/// operand that addresses a slot from anywhere but the slot's own first byte — the
+/// last because two slots' cells can meet, and a field inside a cell is not a fact
+/// this pass can tell from a field at the next slot's address.
+fn relaid_pool(first: LoweredFn, pool: usize, sizes: &[u64], frame2: i32) -> Option<LoweredFn> {
+    let top = first.pool_top?;
+    let frame_imm = first.frame_imm?;
+    if first.frame >= 4096 || frame2 >= 4096 { return None; }
+    // The pass laid the pool at the floor: slot `i` sits at `-(base + 16*(i+1))`,
+    // where `base` is everything the frame holds ahead of the pool.
+    let base = -top - 16;
+    let mut offsets = Vec::with_capacity(pool);
+    let mut at = base as i64;
+    for i in 0..pool {
+        at += slot_bytes(sizes.get(i).copied().unwrap_or(0)) as i64;
+        offsets.push(-at as i32);
+    }
+    let mut code = first.code;
+    for (pos, d) in &first.pool_fields {
+        let rel = -d - base;
+        if rel <= 0 || rel % 16 != 0 { return None; }
+        let slot = (rel / 16 - 1) as usize;
+        let new = *offsets.get(slot)?;
+        let at = *pos as usize;
+        code.get_mut(at..at + 4)?.copy_from_slice(&new.to_le_bytes());
+    }
+    let at = frame_imm as usize;
+    code.get_mut(at..at + 4)?.copy_from_slice(&frame2.to_le_bytes());
+    Some(LoweredFn { code, frame: frame2, pool_fields: Vec::new(), ..first })
+}
 
 pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>) -> Result<LoweredFn, String> {
     // The temp pool's shape is only known once the body has been lowered — how
@@ -1752,8 +1801,19 @@ pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, 
     // named separately (`sizes.iter().all(|&v| v <= 16)` was the width half of
     // this written as a test on the widths rather than on the frame they lay out).
     let pool = (needed as usize).max(TEMP_POOL_MIN);
-    if pool_bytes(pool, &sizes) == pool_bytes(TEMP_POOL_MIN, &[]) {
+    let laid = pool_bytes(pool, &sizes);
+    if laid == pool_bytes(TEMP_POOL_MIN, &[]) {
         return Ok(first);
+    }
+    // The second pass lays out the pool and reads the body again, and the only
+    // bytes it can write differently are the pool's displacements and the frame in
+    // the prologue. This pass kept every field that addresses the pool, so where
+    // those are all the second pass would move, its code is already written.
+    if pool == TEMP_POOL_MIN {
+        let frame2 = first.frame + (laid as i64 - pool_bytes(TEMP_POOL_MIN, &[]) as i64) as i32;
+        if let Some(patched) = relaid_pool(first, pool, &sizes, frame2) {
+            return Ok(patched);
+        }
     }
     let (fnout, again, grown) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, pool, &sizes)?;
     if again as usize > pool { return Err(format!("{} outgrew its temp pool: {again} temps for {pool} slots", def.name)); }
@@ -1906,6 +1966,7 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     for s in &mut snap_gp { frame += 8; *s = -frame as i32; }
     let mut snap_xmm = [0i32; 8];
     for s in &mut snap_xmm { frame += 8; *s = -frame as i32; }
+    asm.pool_top = None;
     let mut tmp_slot: Vec<i32> = Vec::with_capacity(pool);
     for i in 0..pool {
         let sz = slot_bytes(tmp_sizes.get(i).copied().unwrap_or(0)) as i32;
@@ -1927,6 +1988,7 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     }
     let frame = align_up(frame as u64, 16) as i32;
     let frame_size = frame;
+    asm.pool_top = tmp_slot.first().copied();
     let is_main = def.name == "main";
     let ret_agg = is_main == false && is_agg_ty(&def.ret, layouts);
     let label_prefix = sanitize_label(&def.name);
@@ -1951,7 +2013,16 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     let fsz = ctx.asm.here() as u64;
     let needed = ctx.tmp_counter;
     ctx.asm.finish_fixups()?;
-    Ok((LoweredFn{ code: std::mem::take(&mut ctx.asm.code), relocs: ctx.asm.relocs.clone(), func_size: fsz }, needed, std::mem::take(&mut ctx.tmp_sizes)))
+    let out = LoweredFn {
+        code: std::mem::take(&mut ctx.asm.code),
+        relocs: ctx.asm.relocs.clone(),
+        func_size: fsz,
+        frame: frame_size,
+        frame_imm: ctx.asm.frame_imm,
+        pool_fields: std::mem::take(&mut ctx.asm.pool_fields),
+        pool_top: ctx.asm.pool_top,
+    };
+    Ok((out, needed, std::mem::take(&mut ctx.tmp_sizes)))
 }
 /// `__ntmp<n>`: the lowerer's name for one temporary, built without the
 /// `format!` that this name costs once per temp.
@@ -2600,7 +2671,11 @@ fn lower_fptosi(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
     ctx.load_val(val, from);
     if matches!(from,Ty::Float) { ctx.asm.cvttss2si(RAX,0); } else { ctx.asm.cvttsd2si(RAX,0); }
     mask_int(ctx,to,RAX);
-    // for narrow targets cvtt..si gives 64-bit then trunc below (undefined-on-overflow parity with llc: llc saturates? cvtt gives INT_MIN on overflow, mask truncates -- documented divergence risk, corpus has no such case observed)
+    // Only a value inside the target's range reaches here: the guards that
+    // saturate it and the NaN that becomes zero are in the IR
+    // (`cast_value`'s float-to-int arm), which is the one description both
+    // encoders read. `cvtt..si` truncates toward zero, which is what rustc's
+    // `as` does inside the range, and the mask is then a no-op.
     ctx.store_rax_to_slot(dest,to); Ok(())
 }
 fn lower_fptoui(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) -> Result<(),String> {
@@ -2638,7 +2713,9 @@ fn lower_fptoui(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
         ctx.asm.label(&ldone);
         ctx.store_rax_to_slot(dest,to); return Ok(());
     }
-    // narrow unsigned: compute in 64-bit then mask (neg -> 0 via above small path? negative cvtt gives negative i64, mask gives huge -- wrong vs saturate 0, but LLVM poison anyway; llc saturates to 0 for fptoui neg? Accept parity risk, corpus-clean per probes: casts.ll had (-3.7 as u32)=4294967293 from llc?? run showed 4294967293 = -3 mod 2^32. That's cvtt trunc+mask! So masking matches llc observed. Good: do cvtt+mask.)
+    // A narrow unsigned target: the value is in `0..2^w` by the IR's guards, so
+    // the 64-bit conversion is exact for it and the mask only clears the register
+    // above the type's width.
     ctx.load_val(val, from);
     if matches!(from,Ty::Float){ctx.asm.cvttss2si(RAX,0);}else{ctx.asm.cvttsd2si(RAX,0);}
     mask_int(ctx,to,RAX);
