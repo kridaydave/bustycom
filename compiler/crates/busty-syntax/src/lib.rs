@@ -171,6 +171,12 @@ pub enum ItemData {
     /// A `type Name<T> = RHS;` alias, nameable as a public path and expanded at
     /// each use.
     TypeAlias(TypeAliasTree),
+    /// A `union` item. Its shape is a struct's — a name, named fields, generics,
+    /// derives — and [`StructTree`] carries it, because every reader of a
+    /// struct's fields (registration, derives, the meta image) reads a union's
+    /// the same way. What differs is the layout and the rules on access, and
+    /// those are the later phases' to decide from the item kind.
+    Union(StructTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
     /// the item writes `extern crate name as alias;`).
@@ -2704,18 +2710,22 @@ impl SynFrontend {
     /// item's at once.
     ///
     /// `None` means this source is not one to cut up: a shape the split does not
-    /// read, a macro anywhere in it (whose tokens are read back after the parse
-    /// and would carry the piece's positions rather than the file's), a piece
-    /// `syn` rejects, or an unreadable header. The caller then parses the file
-    /// whole. Nothing is reported from here, so a file that fails is diagnosed by
-    /// the whole-file path and its message cannot drift.
+    /// read, a piece `syn` rejects, or an unreadable header. The caller then
+    /// parses the file whole. Nothing is reported from here, so a file that fails
+    /// is diagnosed by the whole-file path and its message cannot drift.
+    ///
+    /// A source holding a macro is cut up like any other. It used to be the one
+    /// shape refused here, because a macro's tokens are read back after the parse
+    /// and were said to carry the piece's positions rather than the file's. Neither
+    /// half of that holds now: an invocation's stream is stamped at the call site
+    /// ([`retained`]) and an item's own stream is matched as token trees, never read
+    /// as source text. `tests/piece_parse_diff.rs` pins the tree and the spans of
+    /// every shipped source both ways, and the corpus's macro cases are where that
+    /// claim would fail first.
     fn parse_pieces(&self, file: FileId, src: &str) -> Option<ParsedFile> {
         let end = src.len() as u32;
         let (header, pieces) = {
             let lexed = fast::lex(src, file, 0).ok()?;
-            if carries_a_macro(&lexed) {
-                return None;
-            }
             let Region { header, items } = split_pieces(&lexed, end)?;
             (header, items)
         };
@@ -4468,6 +4478,16 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 shift(&mut a.name_span, base);
                 generics(&mut a.generics, base);
             }
+            ItemData::Union(s) => {
+                shift(&mut s.name_span, base);
+                for field in s.fields.iter_mut() {
+                    shift(&mut field.span, base);
+                }
+                generics(&mut s.generics, base);
+                for derive in s.derives.iter_mut() {
+                    shift(&mut derive.span, base);
+                }
+            }
             ItemData::Macro(_) | ItemData::ExternCrate { .. } | ItemData::Other => {}
         }
     }
@@ -4534,22 +4554,6 @@ fn skip_group(tokens: &[fast::Token], mut i: usize) -> Option<usize> {
         }
         i += 1;
     }
-}
-
-/// Whether the region holds a macro invocation or a `macro_rules!` definition.
-///
-/// A macro's own token stream is read back as tokens after the parse, and those
-/// tokens' positions would be the piece's, not the file's. Nothing else in the
-/// tree carries a position that is not this front end's own, so a source with no
-/// macro in it is exactly the set the item-at-a-time parse cannot move, and a
-/// source with one is parsed whole.
-#[cfg(feature = "syn-frontend")]
-fn carries_a_macro(lexed: &fast::Lexed<'_>) -> bool {
-    lexed.tokens.windows(2).any(|pair| {
-        matches!(pair[0].kind, fast::Kind::Ident)
-            && matches!(pair[1].kind, fast::Kind::Punct)
-            && lexed.text(&pair[1]) == "!"
-    })
 }
 
 /// Where the item at token `i` stops, as far as its own keywords say.
@@ -5907,6 +5911,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
                 ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), &f.block, spans, file))
             }
             syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, attrs, spans, file, cfg)),
+            syn::Item::Union(u) => ItemData::Union(union_tree(u, attrs, spans, file, cfg)),
             syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, attrs, spans, file, cfg)),
             syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, attrs, spans, file, cfg)),
             syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, attrs, spans, file, cfg)),
@@ -6295,6 +6300,39 @@ fn struct_tree<S: SpanSource>(
         where_clause: s.generics.where_clause.is_some(),
         attrs,
         visibility: vis_of(&s.vis),
+        derives,
+        input,
+    }
+}
+
+/// A `union` item's shape. A union's fields are always named (`syn::ItemUnion`
+/// carries `FieldsNamed`), and every other fact — generics, derives, visibility
+/// — is a struct's, so the tree is a [`StructTree`] whose style is `Named`.
+#[cfg(feature = "syn-frontend")]
+fn union_tree<S: SpanSource>(
+    u: &syn::ItemUnion,
+    mut attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> StructTree {
+    use quote::ToTokens;
+    let derives = derives_of(&u.attrs, lines, file, cfg);
+    let (_, fields) = fields_tree(&syn::Fields::Named(u.fields.clone()), lines, file, cfg, &mut attrs);
+    let input = {
+        let mut stripped = u.clone();
+        stripped.attrs.retain(|attr| !attr.path().is_ident("derive"));
+        stripped.to_token_stream().to_string()
+    };
+    StructTree {
+        name: u.ident.to_string(),
+        name_span: lines.span_of(u.ident.span(), file),
+        style: FieldsStyle::Named,
+        fields,
+        generics: generics_tree(&u.generics, lines, file),
+        where_clause: u.generics.where_clause.is_some(),
+        attrs,
+        visibility: vis_of(&u.vis),
         derives,
         input,
     }
@@ -7088,8 +7126,10 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                     false => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                 }
             }
+            // The first bound is a lifetime or a modified trait: not an object this
+            // build names.
             _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
-        },
+        }
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }

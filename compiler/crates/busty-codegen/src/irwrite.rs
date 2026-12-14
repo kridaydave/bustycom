@@ -81,10 +81,9 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             out.push(']');
         }
         Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
-        // Neither an unsized `str` nor an unsized object type is ever a value:
-        // both are the pointee of something, and the shape of the pointer beside
-        // it is `Ty::Str` / `Ty::Dyn`. `void` is what the old dumper said for a
-        // type it never laid out, kept so a mistake here stays observable.
+        // `str` and `dyn Trait` are unsized: they are never values, so no LLVM
+        // type describes either, and a body that reaches here is a refusal the
+        // checker should have made.
         Ty::StrPointee | Ty::DynPointee { .. } => out.push_str("void"),
         Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
         Ty::String => out.push_str("{ ptr, i64, i64 }"),

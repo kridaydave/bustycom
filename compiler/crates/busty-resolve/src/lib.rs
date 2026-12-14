@@ -293,6 +293,11 @@ pub struct SubjectBound {
     pub bounds: Vec<DefId>,
     /// The argument list each bound was written at (`C: Carrier<K>`).
     pub applied: Vec<(DefId, Vec<Ty>)>,
+    /// What a bound pins on an associated type of the subject: `where I::Item:
+    /// Pair<Key = u8>` asks `Key` to be `u8` at every instantiation. Carried in
+    /// `GenericParam::assoc`' own shape and judged by the same arm, because it is
+    /// the same question — only the carrier of the bound differs.
+    pub assoc: Vec<AssocBound>,
     pub span: Span,
 }
 
@@ -1830,6 +1835,7 @@ impl Resolution {
             Some(def_kind::TRAIT) => "trait",
             Some(def_kind::ALIAS) => "type alias",
             Some(def_kind::STRUCT) => "struct",
+            Some(def_kind::UNION) => "union",
             Some(def_kind::ENUM) => "enum",
             Some(def_kind::MOD) => "module",
             _ => "type",
@@ -3177,7 +3183,8 @@ impl Resolution {
             | Ty::GenRef { .. }
             | Ty::Closure(_)
             | Ty::FnItem(_)
-            | Ty::Dyn { .. } => ty,
+            | Ty::Dyn { .. }
+            | Ty::DynPointee { .. } => ty,
         }
     }
 
@@ -3257,6 +3264,12 @@ impl Resolution {
             // so they share one head — otherwise an `impl Mk for str` would answer
             // only the spelling its receiver happened to be registered under.
             Ty::Str | Ty::StrMut => Ty::StrPointee,
+            // The object itself is what an `impl` for `dyn Trait` is keyed on, and
+            // both borrows of it are how a method is reached — the same rule the
+            // line above states for `str`. A boxed object is *not*: `Box<dyn T>` is
+            // askable about its own impls only, which is why rustc refuses
+            // `Box<dyn T>: Display` for a `dyn T` that has one.
+            Ty::Dyn { def, owned: false, markers, .. } => Ty::DynPointee { def, markers },
             other => other,
         }
     }
@@ -4868,32 +4881,58 @@ impl Resolution {
     ) -> Vec<(Ty, DefId, String, Ty, Option<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in params.iter().zip(args.iter()) {
-            // An argument that is still a parameter or a variable has no answer yet;
-            // everything else — a `Vec<T>` included, which `is_closed` does not read —
-            // is judged, because a builtin container's item is known.
-            let open = matches!(
-                self.representative_arg(*arg),
-                Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::IntVar(_) | Ty::FloatVar(_)
-            );
-            if param.assoc.is_empty() || open {
-                continue;
-            }
-            for binding in &param.assoc {
-                let found = self.assoc_unique(store, self.representative_arg(*arg), binding.trait_def, &binding.name);
-                // The binding's type is written in the template's own
-                // parameter space (`Item = T`): judged under the
-                // instantiation's arguments, not as spelled.
-                let want = self.subst_shape(store, binding.ty, args);
-                let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(want));
-                // One break, one diagnostic: the same instantiation is reached from
-                // the call and from the type it names.
-                let key = (*arg, binding.trait_def, binding.name.clone());
-                if !same && self.reported_assoc.as_ref() != Some(&key) {
-                    broken.push((*arg, binding.trait_def, binding.name.clone(), want, found));
+            self.broken_assoc_of(store, *arg, &param.assoc, args, &mut broken);
+            // A clause whose *subject* is a projection pins the name the same way:
+            // `where I::Item: Pair<Key = u8>` asks the binding of the type the
+            // instantiation's `Item` is, so it is judged here rather than in a
+            // second function. The subject settles under the same arguments the
+            // parameter's own `Item = …` does.
+            for predicate in &param.subject {
+                if predicate.assoc.is_empty() {
+                    continue;
                 }
+                let Some(subject) = self.subst_ty(store, predicate.ty, args) else { continue };
+                self.broken_assoc_of(store, subject, &predicate.assoc, args, &mut broken);
             }
         }
         broken
+    }
+
+    /// One carrier's bindings, judged against the type that answers them: the
+    /// instantiation's argument for a parameter's own clause, the substituted
+    /// subject for a `where I::Item: …` one.
+    fn broken_assoc_of(
+        &mut self,
+        store: &mut Store,
+        carrier: Ty,
+        bindings: &[AssocBound],
+        args: &[Ty],
+        broken: &mut Vec<(Ty, DefId, String, Ty, Option<Ty>)>,
+    ) {
+        // A type that is still a parameter or a variable has no answer yet;
+        // everything else — a `Vec<T>` included, which `is_closed` does not read —
+        // is judged, because a builtin container's item is known.
+        let open = matches!(
+            self.representative_arg(carrier),
+            Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::IntVar(_) | Ty::FloatVar(_)
+        );
+        if bindings.is_empty() || open {
+            return;
+        }
+        for binding in bindings {
+            let found = self.assoc_unique(store, self.representative_arg(carrier), binding.trait_def, &binding.name);
+            // The binding's type is written in the template's own parameter space
+            // (`Item = T`): judged under the instantiation's arguments, not as
+            // spelled.
+            let want = self.subst_shape(store, binding.ty, args);
+            let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(want));
+            // One break, one diagnostic: the same instantiation is reached from the
+            // call and from the type it names.
+            let key = (carrier, binding.trait_def, binding.name.clone());
+            if !same && self.reported_assoc.as_ref() != Some(&key) {
+                broken.push((carrier, binding.trait_def, binding.name.clone(), want, found));
+            }
+        }
     }
 
     /// The `where` predicates whose subject names none of the item's parameters,
@@ -4926,6 +4965,31 @@ impl Resolution {
                     Code::TRAIT_NOT_IMPLEMENTED,
                     predicate.span,
                     format!("the trait bound `{}: {wanted}` is not satisfied", self.ty_name(ty)),
+                );
+                ok = false;
+            }
+            // `where <W as Items>::Item: Pair<Key = u8>`: a subject with no
+            // parameter is settled here, so the binding its clause pins is settled
+            // here too. Answered by the impl that binds the name, and rustc's
+            // `E0271` when the two disagree — the same question the open subject
+            // asks at each call, judged at the one place this subject exists.
+            for binding in &predicate.assoc {
+                let found = self.assoc_unique(store, ty, binding.trait_def, &binding.name);
+                let Some(found) = found else { continue };
+                if self.representative_arg(found) == self.representative_arg(binding.ty) {
+                    continue;
+                }
+                diags.error(
+                    Code::ASSOC_TYPE_MISMATCH,
+                    predicate.span,
+                    format!(
+                        "the trait bound `{}: {}` is not satisfied: the associated type `{}` is `{}`, not `{}`",
+                        self.ty_name(ty),
+                        self.trait_name(store, binding.trait_def),
+                        binding.name,
+                        self.ty_name(found),
+                        self.ty_name(binding.ty)
+                    ),
                 );
                 ok = false;
             }
@@ -5428,7 +5492,7 @@ impl Resolution {
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
                 def
             }
-            def_kind::STRUCT | def_kind::ENUM => {
+            def_kind::STRUCT | def_kind::UNION | def_kind::ENUM => {
                 let adt = self.adt(template)?.clone();
                 let mut variants = Vec::with_capacity(adt.variants.len());
                 for variant in &adt.variants {
@@ -5607,6 +5671,11 @@ fn object_trait(
 fn ty_matched(res: &Resolution, ty: Ty) -> Ty {
     match ty {
         Ty::Ref { def, .. } => Ty::Adt(def),
+        // A borrowed object matches the impl registered for the object, the same
+        // way `&Pair` above matches an impl for `Pair`: `impl Display for dyn
+        // Expected` is what a `&dyn Expected` value is formatted through. A
+        // `Box<dyn Trait>` is left as itself, so that impl does not answer it.
+        Ty::Dyn { def, owned: false, markers, .. } => Ty::DynPointee { def, markers },
         other => {
             let _ = res;
             other
@@ -5847,6 +5916,7 @@ fn noun_of(res: &Resolution, store: &Store, def: DefId) -> &'static str {
     match store.defs.get(def as usize).map(|row| row.kind) {
         Some(def_kind::FN) => "function",
         Some(def_kind::STRUCT) => "struct",
+        Some(def_kind::UNION) => "union",
         Some(def_kind::ENUM) => "enum",
         Some(def_kind::METHOD) => "method",
         Some(def_kind::ALIAS) => "type alias",
@@ -5973,6 +6043,7 @@ fn def_kind_of(item: &ItemTree) -> u8 {
         ItemData::Trait(_) => def_kind::TRAIT,
         ItemData::Impl(_) => def_kind::IMPL,
         ItemData::Struct(_) => def_kind::STRUCT,
+        ItemData::Union(_) => def_kind::UNION,
         ItemData::Enum(_) => def_kind::ENUM,
         ItemData::Mod(_) => def_kind::MOD,
         ItemData::Const(_) => def_kind::CONST,
@@ -6047,6 +6118,18 @@ fn register_items<'a>(
                         res.unit_structs.push(def);
                     }
                     pending.push((def, PendingItem::Struct(s), module));
+                }
+            }
+            // A union is a type like a struct and nothing else: it has no value
+            // of its own name (`union U { .. }` holds no `U` in the value
+            // namespace), so its fields are what a body reads.
+            (ItemData::Union(s), def_kind::UNION) => {
+                let shape = Shape::Struct { fields: s.fields.len() };
+                if judge_attrs(&s.attrs, shape, item.span, &s.name, res, diags)
+                    && structure_is_plain(&s.generics, item.span, diags)
+                {
+                    register_type_name(store, res, module, def, &s.name, &s.visibility, item.span, diags);
+                    pending.push((def, PendingItem::Union(s), module));
                 }
             }
             (ItemData::Enum(e), def_kind::ENUM) => {
@@ -7469,7 +7552,7 @@ fn narrow_vis(one: &Vis, other: &Vis) -> Vis {
 fn namespaces_of(res: &Resolution, store: &Store, def: DefId) -> Vec<Namespace> {
     let mut out: Vec<Namespace> = Vec::new();
     match kind_of(store, def) {
-        def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => out.push(Namespace::Type),
+        def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => out.push(Namespace::Type),
         def_kind::FN | def_kind::METHOD | def_kind::CONST => out.push(Namespace::Value),
         _ => {}
     }
@@ -8305,7 +8388,7 @@ fn bind(
         for def in target.defs {
             let synthetic = store.intern_str(&format!("\u{1}anon_{}_{def}", module as u32));
             let namespaces: &[Namespace] = if res.traits.iter().any(|decl| decl.def == def)
-                || matches!(kind_of(store, def), def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT)
+                || matches!(kind_of(store, def), def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT)
             {
                 &[Namespace::Type]
             } else if matches!(kind_of(store, def), def_kind::FN | def_kind::METHOD | def_kind::CONST) {
@@ -8464,7 +8547,7 @@ fn bind_item(
             // one module reads them through a `use` as often as through a path.
             let mut namespaces: Vec<Namespace> = Vec::new();
             match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
+                def_kind::STRUCT | def_kind::UNION | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD | def_kind::CONST => namespaces.push(Namespace::Value),
                 // A type alias is a type-namespace name; an import binds it and a
                 // use of the bound name expands through the alias like a path does.
@@ -8663,6 +8746,13 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
             ("on_unimplemented", _) => Verdict::Refused(
                 "`#[diagnostic::on_unimplemented]` on an item that is not a trait declaration",
             ),
+            // A note withheld from one diagnostic: a bound that fails on this impl
+            // is reported without rustc's "consider recommending" hint. This build
+            // recommends no impl, so there is no hint to withhold — the attribute
+            // decides nothing it observes, which is what `Ignored` says.
+            ("do_not_recommend", _) => {
+                Verdict::Ignored("this build suggests no impl, so there is no recommendation to withhold")
+            }
             (_, _) => Verdict::Refused("this attribute of the `diagnostic` namespace"),
         };
     }
@@ -9230,7 +9320,7 @@ pub fn register(
             // into them: `struct S<T> where T: Show` constrains `T` exactly as
             // `struct S<T: Show>` does, and a clause about something that is not
             // a parameter is refused by name, as a function's is.
-            PendingItem::Struct(s) => adt_params(store, &mut res, *module, &s.generics, diags),
+            PendingItem::Struct(s) | PendingItem::Union(s) => adt_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => adt_params(store, &mut res, *module, &e.generics, diags),
             // A trait's parameter list is `Self` first and then what it declared:
             // `trait Carrier<K: Kernel>` has two, and a method's signature names
@@ -9453,7 +9543,7 @@ pub fn register(
     // waiting for a template this pass has not reached yet, and is retried.
     let mut remaining: Vec<(DefId, &PendingItem, ModuleId)> = pending
         .iter()
-        .filter(|(_, item, _)| matches!(item, PendingItem::Struct(_) | PendingItem::Enum(_)))
+        .filter(|(_, item, _)| matches!(item, PendingItem::Struct(_) | PendingItem::Union(_) | PendingItem::Enum(_)))
         .map(|(def, item, module)| (*def, item, *module))
         .collect();
     let mut deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
@@ -10078,6 +10168,12 @@ pub fn register(
     //    `void` member LLVM would reject.
     zero_sized_uses_are_plain(store, &res, diags);
     locate_builtins(store, &mut res);
+    // A union's field is read by copying it, so every field must be `Copy` (or
+    // hold something that is, behind `ManuallyDrop`) — rustc's E0740. It runs
+    // after `copy_impls_are_plain` because a field's own `Copy` impl may be
+    // declared below the union, and after `locate_builtins` because
+    // `ManuallyDrop` is the other half of the rule and is found there.
+    union_fields_are_copy(store, &res, diags);
     sort_places(&mut res);
     res
 }
@@ -10181,6 +10277,41 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
         // may read.
         if !refused {
             res.copies.insert(def);
+        }
+    }
+}
+
+/// Every union field must be `Copy` or wrapped in `ManuallyDrop`, which is what
+/// makes a field read a copy rather than a move out of bytes nobody owns. rustc's
+/// E0740, reported on the field that breaks the rule.
+fn union_fields_are_copy(store: &Store, res: &Resolution, diags: &mut Diags) {
+    for (def, adt) in res.adts.iter() {
+        if adt.kind != AdtKind::Union {
+            continue;
+        }
+        let params = res.params(*def);
+        for variant in &adt.variants {
+            for field in &variant.fields {
+                if copyable_field(store, res, *def, field.ty, &[], params) == FieldCopy::Copy {
+                    continue;
+                }
+                // `ManuallyDrop<T>` is the other half of the rule: it promises the
+                // end of a scope releases the value, so the union may hold one
+                // whatever it wraps.
+                if let Ty::Adt(head) = res.head(field.ty) {
+                    if matches!(res.builtin_kind(head), Some((busty_store::BuiltinKind::ManuallyDrop, _))) {
+                        continue;
+                    }
+                }
+                diags.error(
+                    Code::UNION_FIELD_NOT_COPY,
+                    field.span,
+                    format!(
+                        "field must implement `Copy` or be wrapped in `ManuallyDrop<...>` to be used in a union: `{}` is not `Copy`, and a union field with drop side-effects that nobody runs would leak what it holds",
+                        res.ty_name(field.ty)
+                    ),
+                );
+            }
         }
     }
 }
@@ -10297,6 +10428,8 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
         // `&mut str` is a mutable borrow and `str` has no size to copy: rustc's
         // marker bounds agree, and a `?Sized` field is refused before this.
+        // `str` and `dyn Trait` are unsized: neither has a size to copy, and a
+        // field of either is refused before this question is asked.
         Ty::StrMut | Ty::StrPointee | Ty::DynPointee { .. } => FieldCopy::NotCopy,
         Ty::Opaque(_) => FieldCopy::Unreadable("an opaque `impl Trait` type".to_owned()),
         Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
@@ -10393,6 +10526,7 @@ enum PendingItem<'a> {
     Fn(&'a FnTree),
     Const(&'a ConstTree),
     Struct(&'a StructTree),
+    Union(&'a StructTree),
     Enum(&'a EnumTree),
     Trait(&'a TraitTree),
     TypeAlias(&'a TypeAliasTree),
@@ -11438,14 +11572,16 @@ fn where_subject_bound(
             diags,
         )?;
     }
-    // A call signature or an associated binding on a subject that is not a
-    // parameter asks something this build has no row to judge per instantiation:
-    // `where &'a T: Fn(i64)` and `where I::Item: Pair<A = u8>` are refused by
-    // name rather than accepted and never checked. So is a lifetime binder: the
-    // record `for<'de> Deserialize<'de>` leaves is asked at a call against the
-    // parameter it was written on, and a subject that is not one has no slot.
-    if call.is_some() || !assoc.is_empty() || !higher_ranked.is_empty() {
-        refusal(diags, span, &format!("a `where` clause on `{text}` whose bound asks a call signature or an associated type"));
+    // A call signature on a subject that is not a parameter asks something this
+    // build has no row to judge per instantiation: `where &'a T: Fn(i64)` is
+    // refused by name rather than accepted and never checked. So is a lifetime
+    // binder: the record `for<'de> Deserialize<'de>` leaves is asked at a call
+    // against the parameter it was written on, and a subject that is not one has no
+    // slot. An associated binding is different — it is a promise about a type the
+    // impls bind, which `broken_assoc_bounds` already judges for a parameter's own
+    // clauses, so it is carried on the subject and read by that same arm.
+    if call.is_some() || !higher_ranked.is_empty() {
+        refusal(diags, span, &format!("a `where` clause on `{text}` whose bound asks a call signature or a lifetime binder"));
         return None;
     }
     let mut roots = Vec::new();
@@ -11456,14 +11592,14 @@ fn where_subject_bound(
         // crate's impls are registered, which is why it is carried to the end of
         // registration rather than judged here.
         [] => {
-            res.closed_subjects.push(SubjectBound { ty: subject, bounds: bound_ids, applied, span });
+            res.closed_subjects.push(SubjectBound { ty: subject, bounds: bound_ids, applied, assoc, span });
             Some(())
         }
         // One parameter to carry it: the predicate is judged again under each
         // instantiation's arguments.
         [index] => {
             let index = *index as usize;
-            params.get_mut(index)?.subject.push(SubjectBound { ty: subject, bounds: bound_ids, applied, span });
+            params.get_mut(index)?.subject.push(SubjectBound { ty: subject, bounds: bound_ids, applied, assoc, span });
             Some(())
         }
         // `where Result<T, E>: Show`: a subject over two parameters has no one
@@ -13226,8 +13362,8 @@ fn ty_of(
             if res.is_option_def(def) {
                 return option_ty(store, res, module, args, scope, what, span, diags);
             }
-            if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::ENUM)) {
-                refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct or an enum)"));
+            if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::UNION | def_kind::ENUM)) {
+                refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct, a union or an enum)"));
                 return None;
             }
             let expected = res.params(def).len();
@@ -13637,7 +13773,9 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     // The rest of this function's fallbacks are the compiler's own disagreement and
     // stay `BUSTY001`.
     let declared_without_layout = match store.defs.get(template as usize).map(|row| row.kind) {
-        Some(busty_store::def_kind::STRUCT) | Some(busty_store::def_kind::ENUM) => res.adt(template).is_none(),
+        Some(busty_store::def_kind::STRUCT)
+        | Some(busty_store::def_kind::UNION)
+        | Some(busty_store::def_kind::ENUM) => res.adt(template).is_none(),
         _ => false,
     };
     if declared_without_layout {
@@ -13763,6 +13901,38 @@ fn resolve_adt(
                     tuple: s.style == FieldsStyle::Tuple,
                     named: s.style == FieldsStyle::Named,
                 }],
+                align: repr_align(&s.attrs),
+            })
+        }
+        PendingItem::Union(s) => {
+            let fields = resolve_fields(store, res, module, &s.fields, scope, &format!("a field of `{}`", s.name), diags)?;
+            let elements: u64 = fields.iter().map(|field| aggregate_elements(res, field.ty)).sum();
+            if elements > busty_store::MAX_ARRAY_LEN {
+                refusal(
+                    diags,
+                    s.name_span,
+                    &format!(
+                        "a union whose arrays hold {} elements in total (more than the {} this backend lays out)",
+                        elements,
+                        busty_store::MAX_ARRAY_LEN
+                    ),
+                );
+                return None;
+            }
+            Some(AdtDef {
+                name: s.name.clone(),
+                kind: AdtKind::Union,
+                variants: vec![VariantDef {
+                    name: s.name.clone(),
+                    fields,
+                    tuple: false,
+                    named: true,
+                }],
+                // `#[repr(C)]` and `#[repr(transparent)]` say nothing a union
+                // does not already mean — every field starts at offset 0 — and
+                // no union is transparent: there is no "the one field with a
+                // size" in a type whose fields are all at the same place.
+                transparent: false,
                 align: repr_align(&s.attrs),
             })
         }
@@ -13960,6 +14130,7 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         // an alignment floor that a struct holding such an enum inherits — `struct
         // Outer { a: u8, e: One, b: u8 }` is 2 bytes aligned 1 in rustc.
         has_tag: adt.kind == AdtKind::Enum && adt.variants.len() > 1,
+        union: adt.kind == AdtKind::Union,
         variants: Vec::with_capacity(adt.variants.len()),
         align: adt.align,
         // Set by the driver for the one prelude type whose body rustc declares
@@ -14198,6 +14369,7 @@ fn transparent_layout(
     // no alignment floor to fold in.
     Some(AdtLayout {
         has_tag: false,
+        union: false,
         variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect() }],
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
@@ -15373,6 +15545,22 @@ fn register_impl(
         // receiver. Naming the reference here keyed the impl under one of the two
         // and left the other spelling unable to find it.
         (TySrc::Str, true) => Some(Ty::StrPointee),
+        // `impl Display for dyn Expected`: the impl is for the object itself, and
+        // `impl` is the one position rustc lets the unsized `dyn Trait` be named
+        // besides `Self`. It keys on the pointee row, not on `Ty::Dyn`, because an
+        // impl for `&dyn Trait` is a different impl rustc would refuse for
+        // overlapping with `impl<T> Trait for &T`; the receiver registration below
+        // turns the block's `&self` into the two-word object.
+        (TySrc::Dyn { path: segments, .. }, true) => object_trait(
+            store,
+            res,
+            module,
+            segments,
+            "the type an `impl` block is for",
+            tree.self_ty_span,
+            diags,
+        )
+        .map(|def| Ty::DynPointee { def, markers: busty_store::AutoTraits::default() }),
         _ => ty_of(
             store,
             res,
@@ -15928,6 +16116,12 @@ fn register_impl(
                     // never be called, and the numbers below would give it a `&str`
                     // that its body cannot write through.
                     (ReceiverKind::Ref, Ty::Str) | (ReceiverKind::Ref, Ty::StrMut) | (ReceiverKind::Ref, Ty::StrPointee) => Ty::Str,
+                    // `impl Display for dyn Expected`: a borrow of the object is
+                    // the two-word value a `&dyn Trait` parameter already is, so
+                    // the receiver is that row and the body's `Expected::fmt(self,
+                    // f)` dispatches through the table the caller's value carries.
+                    (ReceiverKind::Ref, Ty::DynPointee { def, markers }) => Ty::Dyn { def, mutable: false, owned: false, markers },
+                    (ReceiverKind::MutRef, Ty::DynPointee { def, markers }) => Ty::Dyn { def, mutable: true, owned: false, markers },
                     (ReceiverKind::MutRef, Ty::StrPointee) => Ty::StrMut,
                     (ReceiverKind::MutRef, Ty::Str) | (ReceiverKind::MutRef, Ty::StrMut) => Ty::StrMut,
                     // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
