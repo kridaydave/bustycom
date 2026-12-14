@@ -1719,9 +1719,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     where rustc's does; `p39_iter_lazy` is the case that holds that.
   - **A `Vec` is this build's iterator value**, so the adapters and consumers are
     also methods of `Vec` and consume it where rustc borrows: `v.next()` takes the
-    first element out of `v` and shifts the rest down, `v.iter()` copies the
-    elements into a new vector, and `vec.map(f)` compiles here where rustc has no
-    such method. `into_iter` moves a vector that is a *name* and is refused by name
+    first element out of `v` and shifts the rest down, `v.next_back()` takes the
+    last one out — `alloc::vec::IntoIter<T>` is an alias to that vector here, not a
+    cursor, so the name resolves and the take from the end is the vector's `pop`,
+    where rustc's answer to `v.next_back()` on a `Vec` is `E0599` — `v.iter()`
+    copies the elements into a new vector, and `vec.map(f)` compiles here where
+    rustc has no such method. `into_iter` moves a vector that is a *name* and is refused by name
     for a vector held in a field (`self.items.into_iter()`): moving one out of a
     field needs the field emptied, which this build has no place to do. `iter_mut`
     is refused by name instead of answered wrongly (`refusals/iter_mut_item.rs`)

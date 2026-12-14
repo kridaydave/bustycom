@@ -4622,6 +4622,27 @@ fn code_names(text: &str, word: &str) -> bool {
     false
 }
 
+/// Whether the crate names `core::iter::ExactSizeIterator`.
+///
+/// The trait is one declaration in the floor's `core::iter`, and a crate that
+/// never writes its name parses nothing of it: always-spliced, the pair cost
+/// `hello` +38 kB of page peak over 40 paired reps (8/40 negative), which is a
+/// large share of the row's margin. The wall it closes is real — `anyhow`
+/// implements it — so the trait is spliced for a crate that names it rather than
+/// dropped.
+pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
+}
+
+/// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
+///
+/// The name is rustc's type, which this build states as an alias to the `Vec` it
+/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
+/// module `use alloc::vec::Vec;` still needs and nothing else.
+pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "IntoIter"))
+}
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
