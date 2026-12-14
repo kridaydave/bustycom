@@ -181,7 +181,6 @@ array_len_generic_param.rs	BUSTY002	a generic parameter may not be used in a con
 glob_ambiguous_name.rs	E0659	`pick` is ambiguous
 glob_of_a_struct.rs	E0432	names a struct or a trait, not a module
 glob_ambiguous_module.rs	E0659	`deep` is ambiguous
-tuple_ordering.rs	BUSTY002	an ordering comparison (`<`, `<=`, `>`, `>=`) between two tuples
 tuple_clone_owned.rs	BUSTY002	a `clone` of a tuple whose elements own something
 tuple_field_name.rs	E0609	no field `x` on type
 wide_literal_overflow.rs	BUSTY003	literal out of range for `i128`

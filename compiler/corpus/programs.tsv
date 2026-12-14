@@ -178,3 +178,5 @@ p_saturating_shape	`Saturating<T>`: rustc's tuple-struct layout for `u8`/`u32`/`
 p_concat_over_stringify	`stringify!` over a keyword (`self`, `Self`, `crate`), `concat!` folding a `stringify!` argument, and `format!` whose format string is that whole `concat!`
 p_iter_fold_temporary	`fold` over a receiver that is not a place: an array literal, a vector built in place, and a `filter` above a `fold` over a temporary array
 p_option_type_parameter	`Option<T>` payloads an enclosing item's own type parameter, built by `Some(value)` and read back by `unwrap`
+p_tuple_order	a tuple's order, which is `PartialOrd` over the fields in declaration order: the first differing field decides, a tie defers to the next, `<=`/`>` are that order plus equality, and a nested tuple and a `&str` field order as their own types do
+p_cmp_min_max	`core::cmp::min` and `core::cmp::max` over `u8`, `i64`, `u128`, `char`, `&str` and `Ordering`, in both spellings (`core::cmp::max`, `std::cmp::min`), with the tie going to the first argument and both arguments still usable after the call
