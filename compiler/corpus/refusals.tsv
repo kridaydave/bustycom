@@ -248,3 +248,4 @@ sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
+std_slice_from_raw_parts.rs	BUSTY002	a path to `std::slice::from_raw_parts` is not implemented in this build

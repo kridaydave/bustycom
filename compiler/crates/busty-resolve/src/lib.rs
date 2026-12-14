@@ -2327,6 +2327,24 @@ impl Resolution {
             if let Some(reason) = self.extern_reason(module, last) {
                 return Err(PathError { code: Code::UNSUPPORTED, message: reason });
             }
+            // A name under a module this build ships and has not built is not a
+            // name that does not exist: rustc resolves `std::slice::from_raw_parts`
+            // and this build refuses it, so `E0425 cannot find value` stated
+            // something false about a legal program and left a build system a code
+            // it reads as a broken crate. The import path said this already
+            // ([`Resolution::import_leaf`]); a *path* — a call's callee, a constant
+            // read, a type's name — went through to the missing-name arm.
+            if self.is_floor(module) {
+                let written = segments.join("::");
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "a path to `{written}` is not implemented in this build: `{}` ships as a module and `{last}` is not built in it yet{}",
+                        self.module_name(module),
+                        not_built_reason(&written)
+                    ),
+                });
+            }
             // A missing type is `E0425`, the same code as a missing value: rustc
             // reports both from one resolution error (probed on 1.96 for a field
             // type, a parameter, a return type and a qualified field type).
@@ -8273,9 +8291,18 @@ pub fn resolve_leaf(
 /// case whose `phrase` is that clause, so a name that is modelled later fails its
 /// own case until the row is deleted with it.
 ///
-/// Empty today: `core::borrow::Borrow` was the last row, and it landed as a name,
-/// a `?Sized` trait argument and a blanket impl that answers a call.
-const NOT_BUILT_REASONS: &[(&str, &str)] = &[];
+/// One row: `slice::from_raw_parts`, whose absence is a decision rather than a
+/// pending name.
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[
+    (
+        "core::slice::from_raw_parts",
+        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
+    ),
+    (
+        "std::slice::from_raw_parts",
+        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
+    ),
+];
 
 /// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
 /// nothing at all for every other name.
