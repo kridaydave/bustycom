@@ -861,6 +861,12 @@ fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> b
             if seen.contains(&def) {
                 return false;
             }
+            // A union releases none of its fields: the bytes hold one value only
+            // when the program says so, and the type checker required every field
+            // to be `Copy` or `ManuallyDrop` for exactly that reason.
+            if item.layout(def).is_some_and(|layout| layout.union) {
+                return false;
+            }
             seen.push(def);
             let any = item.layout(def).is_some_and(|layout| {
                 layout
@@ -1224,6 +1230,20 @@ impl LlvmBackend {
             // A payload field of type `()` is a member with no value — `Ok(())`
             // is `{ i32, {}, %adtError }` — because a `void` member is not a
             // struct type at all.
+            // A union is not a struct with the fields laid end to end: every field
+            // starts at offset 0, so the type is the bytes its largest field needs
+            // and the program reaches a field through a pointer of that field's
+            // own type. `[N x i8]` is that type, and it is what makes the layout
+            // the type declaration says out loud the layout the checker computed.
+            if layout.union {
+                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples);
+                ir.push_str("%adt");
+                irwrite::dec(&mut ir, def as u64);
+                ir.push_str(" = type [");
+                irwrite::dec(&mut ir, size);
+                ir.push_str(" x i8]\n");
+                continue;
+            }
             // A zero-sized field is a member with no value too: `void` is only
             // allowed as a function result, so a `{ void, i16 }` row is a module
             // clang rejects while the value it describes has a layout like any
@@ -1521,6 +1541,12 @@ impl LlvmBackend {
                                 needed_libc.push(name);
                             }
                         }
+                        // A path or name buffer is clamped with `llvm.umin` by the
+                        // one helper that fills it, so every operation that uses
+                        // that helper declares it — from one list, not per arm.
+                        if os::uses_path_buffer(*intrinsic) && !needed_libc.contains(&"llvm.umin") {
+                            needed_libc.push("llvm.umin");
+                        }
                         if !used_intrinsics.contains(intrinsic) {
                             used_intrinsics.push(*intrinsic);
                         }
@@ -1624,6 +1650,7 @@ impl LlvmBackend {
                     | IntMethod::OverflowingAdd
                     | IntMethod::OverflowingSub
                     | IntMethod::OverflowingMul
+                    | IntMethod::NextPowerOfTwo
                     | IntMethod::CheckedNextPowerOfTwo
                     | IntMethod::CheckedPow
                     | IntMethod::OverflowingPow
@@ -1635,6 +1662,7 @@ impl LlvmBackend {
                             (IntMethod::CheckedAdd, false)
                             | (IntMethod::SaturatingAdd, false)
                             | (IntMethod::OverflowingAdd, false)
+                            | (IntMethod::NextPowerOfTwo, _)
                             | (IntMethod::CheckedNextPowerOfTwo, _) => "uadd",
                             (IntMethod::CheckedSub, true) | (IntMethod::SaturatingSub, true) | (IntMethod::OverflowingSub, true) => "ssub",
                             (IntMethod::CheckedSub, false) | (IntMethod::SaturatingSub, false) | (IntMethod::OverflowingSub, false) => "usub",
@@ -1657,6 +1685,24 @@ impl LlvmBackend {
         }
         for declaration in intrinsics {
             declares.push_str(&declaration);
+        }
+        // The one float method emitted as an LLVM intrinsic: `fabs`, at the
+        // width of the value it is called on. A module that uses it declares it,
+        // the same way the integer methods above do.
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                let Statement::Assign(_, Rvalue::FloatMethod { op: busty_mir::FloatMethod::Abs, value }) = statement
+                else {
+                    continue;
+                };
+                let declaration = match operand_ty(item, value) {
+                    Some(Ty::Float(FloatTy::F32)) => "declare float @llvm.fabs.f32(float)\n",
+                    _ => "declare double @llvm.fabs.f64(double)\n",
+                };
+                if !declares.contains(declaration) {
+                    declares.push_str(declaration);
+                }
+            }
         }
         if needs_panic_message {
             // A byte writer that does not read a `%` in the message as a
@@ -1904,8 +1950,24 @@ impl LlvmBackend {
             }
             declares.push_str(libc_declaration(name));
         }
+        // `env::args_os` reads the argument table `main` captured into these two
+        // globals. That resolves at link under the native encoder and is
+        // `use of undefined value '@busty_argc'` to an LLVM parser, so a module
+        // that is not `main` says where they come from.
+        if used_intrinsics.contains(&Intrinsic::ArgsOs) && item.symbol != "main" {
+            declares.push_str("@busty_argc = external global i32\n@busty_argv = external global ptr\n");
+        }
         ir.push_str(&declares);
         if !declares.is_empty() {
+            ir.push('\n');
+        }
+        // A body that starts a thread calls back through the closure's own shim,
+        // whose signature only the instantiation at the call site knows: the
+        // trampoline `pthread_create` starts is written beside the function that
+        // spawns, and its name carries this instantiation's.
+        let trampolines = thread_trampolines(item)?;
+        if !trampolines.is_empty() {
+            ir.push_str(&trampolines);
             ir.push('\n');
         }
 
@@ -2091,6 +2153,12 @@ impl LlvmBackend {
             irwrite::dec(&mut ir, index as u64);
             ir.push_str(" = alloca ");
             irwrite::ty(&mut ir, item, ty);
+            // A union is declared as a byte array, whose own alignment is 1: the
+            // alignment its fields need has to be written, or a `u64` field would be
+            // stored through a one-aligned pointer.
+            if matches!(ty, Ty::Adt(def) if item.layout(def).is_some_and(|layout| layout.union)) {
+                ir.push_str(&format!(", align {}", align_of(item, ty)));
+            }
             ir.push('\n');
         }
         for index in 0..item.mir.params {
@@ -3686,6 +3754,11 @@ impl LlvmBackend {
                                 | Intrinsic::ProcessExit
                                 | Intrinsic::RawAlloc
                                 | Intrinsic::RawDealloc
+                                | Intrinsic::CurrentDir
+                                | Intrinsic::ThreadStart
+                                | Intrinsic::ThreadJoin
+                                | Intrinsic::ThreadSleep
+                                | Intrinsic::AvailableParallelism
                                 | Intrinsic::RawAllocError),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
@@ -4153,6 +4226,31 @@ impl LlvmBackend {
             ));
         }
         ir.push_str(&glues.text);
+        // A module that names a symbol it never declares is one this build's own
+        // reader lowers and an LLVM parser refuses — `use of undefined value
+        // '@getcwd'` — so the two backends disagree about a program that compiles
+        // here. Saying so in the module's own terms turns a lane round trip into a
+        // build error, and it costs one scan of the text just written.
+        let missing = undeclared_symbols(&ir);
+        if !missing.is_empty() {
+            // The line that names it, so the refusal says where to look as well as
+            // what is missing.
+            let where_named = ir
+                .lines()
+                .find(|line| missing.iter().any(|symbol| line.contains(symbol.as_str())))
+                .map(|line| line.trim().to_owned())
+                .unwrap_or_default();
+            return Err(format!(
+                "{CODEGEN_REFUSAL}the module for `{}` names {} it never declares: {} (at `{}`)",
+                item.symbol,
+                match missing.len() {
+                    1 => "a symbol".to_owned(),
+                    count => format!("{count} symbols"),
+                },
+                missing.iter().take(3).cloned().collect::<Vec<String>>().join(", "),
+                where_named
+            ));
+        }
         Ok(())
     }
 }
@@ -4992,6 +5090,12 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
         Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } | Ty::OptRef { elem, .. } => Some(elem_ty(item, elem)),
         Ty::Ptr(row) => item.pointees.get(row as usize).copied(),
         Ty::Box(row) => item.pointees.get(row as usize).copied(),
+        // A source-level `&mut T` where `T` is a container (`String`, `Vec<T>`,
+        // `Option<T>`) or an array names its pointee by row in the same table
+        // `Ptr` and `Box` use. Without this arm `mem::swap`/`replace`/`take` on a
+        // `&mut String` read as "handed a reference that is not one" — the pointee
+        // is a real 24-byte struct, so the load/store is the same move.
+        Ty::RefTo { pointee, .. } => item.pointees.get(pointee as usize).copied(),
         _ => None,
     }
 }
@@ -6240,6 +6344,10 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
                 return false;
             }
             match item.layout(def) {
+                // A union's fields are `Copy` or `ManuallyDrop` by declaration, so
+                // none of them has a release: whatever the union owns is the
+                // `Drop::drop` the arm above already answered for.
+                Some(layout) if layout.union => false,
                 Some(layout) => layout
                     .variants
                     .iter()
@@ -6809,6 +6917,9 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
             fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::HandleTail { weak_at } });
             fields
         }
+        // A union's release is its own `Drop::drop` and nothing else: no field is
+        // known to be live, and every one of them is `Copy` or `ManuallyDrop`.
+        GlueShape::Adt(def) if item.layout(def).is_some_and(|layout| layout.union) => Vec::new(),
         GlueShape::Adt(def) => {
             let Some(layout) = item.layout(def) else {
                 return Err(format!("no layout for def {def}"));
@@ -9510,6 +9621,18 @@ fn place_address(
                 let Some(layout) = item.layout(def).cloned() else {
                     return Err(format!("no layout for def {def}"));
                 };
+                // Every union field starts at offset 0, so the field's address is
+                // the aggregate's own: with opaque pointers the type of the load or
+                // store through it is all that says which field this is.
+                if layout.union {
+                    ty = layout
+                        .variants
+                        .first()
+                        .and_then(|variant| variant.fields.get(*index as usize))
+                        .copied()
+                        .ok_or_else(|| format!("union def {def} has no field {index}"))?;
+                    continue;
+                }
                 let temp = temps.next();
                 ir.push_str("  %");
                 ir.push_str(&temp);
@@ -10839,6 +10962,141 @@ fn wrap_option(
 /// The declaration one libc function is called through. The signatures are the
 /// platform's own on x86_64 Linux, which is the only target this backend emits
 /// for; a call passes exactly these.
+/// The C entry points one body's `thread::spawn` calls start their threads on.
+///
+/// The body of a spawned closure is its shim: a function whose first parameter is
+/// the environment and whose answer is the closure's own return type, and two
+/// things only the instantiation that spawns knows. So a trampoline is written per
+/// *closure*, once per spawning function, and its name carries the closure's row
+/// as well as the function's — two spawns in one body are two trampolines, and a
+/// body that spawns nothing emits none. One block carries the answer's slot, the
+/// shim's address and the environment's, in that order; the trampoline loads them,
+/// calls the shim and stores what it answered where `JoinHandle::join` reads it.
+///
+/// `pthread_create`'s start routine answers a `void *`, so it answers null.
+fn thread_trampolines(item: &CodegenItem<'_>) -> Result<String, String> {
+    let mut started: Vec<Ty> = Vec::new();
+    for block in &item.mir.blocks {
+        for statement in &block.statements {
+            let Statement::Assign(_, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::ThreadStart), args }) =
+                statement
+            else {
+                continue;
+            };
+            if let Some(argument) = args.first() {
+                let ty = operand_ty(item, argument).unwrap_or(Ty::Unit);
+                if !started.contains(&ty) {
+                    started.push(ty);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for ty in started {
+        let Ty::Closure(id) = ty else {
+            return Err(format!(
+                "`thread::spawn` of a `{}`, which is not a closure this build can start",
+                ty.name()
+            ));
+        };
+        let Some(row) = item.closures.get(id as usize) else {
+            return Err(format!("a spawned closure of row {id}, which is not declared"));
+        };
+        let ret = item.llvm(row.sig.ret);
+        let mut body = String::new();
+        body.push_str("  %slot = load ptr, ptr %job\n");
+        body.push_str("  %shim_at = getelementptr i8, ptr %job, i64 8\n");
+        body.push_str("  %shim = load ptr, ptr %shim_at\n");
+        let arguments = match row.captures.is_empty() {
+            true => String::new(),
+            false => {
+                body.push_str("  %env_at = getelementptr i8, ptr %job, i64 16\n");
+                body.push_str("  %env = load ptr, ptr %env_at\n");
+                "ptr noundef %env".to_owned()
+            }
+        };
+        if ret == "void" {
+            body.push_str(&format!("  call void %shim({arguments})\n"));
+        } else {
+            body.push_str(&format!("  %answered = call {ret} %shim({arguments})\n"));
+            body.push_str(&format!("  store {ret} %answered, ptr %slot\n"));
+        }
+        body.push_str("  ret ptr null\n");
+        out.push_str(&format!("define ptr @{}(ptr %job) {{\nentry:\n{body}}}\n", thread_symbol(item, id)));
+    }
+    Ok(out)
+}
+
+/// The name one spawned closure's trampoline is written under: this function's
+/// symbol and the closure's row, which together are one instantiation.
+pub(crate) fn thread_symbol(item: &CodegenItem<'_>, closure: u32) -> String {
+    format!("{}$thread{closure}", item.symbol)
+}
+
+/// Every symbol a module text names and never names as defined or declared.
+///
+/// The two backends read one text and disagree about a call to a symbol nobody
+/// declared: this build's own reader lowers it and an LLVM parser refuses the
+/// module. That divergence is a `BUSTY001` in the `in-process` lane and nowhere
+/// else, so the census is taken here, where a local gate can see it — the same
+/// shape as the panic-helper scan, one line per symbol the module mentions.
+///
+/// A definition (`define`, `declare`, `@x = global …`, `@x = external …`) names a
+/// symbol; every other mention uses one. Quoted bytes are skipped, since a
+/// string constant may hold an `@` that is not a symbol.
+fn undeclared_symbols(module: &str) -> Vec<String> {
+    let mut named: Vec<&str> = Vec::new();
+    let mut used: Vec<&str> = Vec::new();
+    for line in module.lines() {
+        let mut at = line.trim_start();
+        // A definition or declaration starts its line with the keyword or with
+        // the symbol itself; everything else is an instruction that uses names.
+        let defining = at.starts_with("define ") || at.starts_with("declare ") || {
+            at = line;
+            at.starts_with('@') && at.contains(" = ")
+        };
+        for symbol in at_symbols(line) {
+            let into = match defining {
+                true => &mut named,
+                false => &mut used,
+            };
+            if !into.contains(&symbol) {
+                into.push(symbol);
+            }
+        }
+    }
+    used.into_iter().filter(|symbol| !named.contains(symbol)).map(str::to_owned).collect()
+}
+
+/// The `@name` tokens on one line, outside a quoted string.
+fn at_symbols(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut quoted = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => quoted = !quoted,
+            b'@' if !quoted => {
+                let mut end = at + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$' | b'.' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > at + 1 {
+                    out.push(&line[at..end]);
+                }
+                at = end;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    out
+}
+
 fn libc_declaration(name: &str) -> &'static str {
     match name {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
@@ -10856,6 +11114,11 @@ fn libc_declaration(name: &str) -> &'static str {
         "opendir" => "declare ptr @opendir(ptr noundef)\n",
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
+        // The one libc call this build makes whose symbol has no declaration of
+        // its own elsewhere: a call to an undeclared symbol is a module this build's
+        // own reader accepts and one LLVM refuses, which is `BUSTY001` on the
+        // in-process backend.
+        "getcwd" => "declare ptr @getcwd(ptr noundef, i64 noundef)\n",
         "strerror" => "declare ptr @strerror(i32 noundef)\n",
         "exit" => "declare void @exit(i32)\n",
         "getenv" => "declare ptr @getenv(ptr noundef)\n",
@@ -10870,6 +11133,13 @@ fn libc_declaration(name: &str) -> &'static str {
         "unsetenv" => "declare i32 @unsetenv(ptr noundef)\n",
         "_exit" => "declare void @_exit(i32 noundef)\n",
         "__errno_location" => "declare ptr @__errno_location()\n",
+        // `pthread_t` is a pointer-sized handle on the Linux targets this build
+        // runs on, and every one of these is a C function taking and returning it
+        // at that width.
+        "pthread_create" => "declare i32 @pthread_create(ptr noundef, ptr noundef, ptr noundef, ptr noundef)\n",
+        "pthread_join" => "declare i32 @pthread_join(i64 noundef, ptr noundef)\n",
+        "nanosleep" => "declare i32 @nanosleep(ptr noundef, ptr noundef)\n",
+        "sysconf" => "declare i64 @sysconf(i32 noundef)\n",
         _ => "",
     }
 }
@@ -12261,7 +12531,13 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                 | Statement::Assign(_, Rvalue::StrRepeat { .. })
                 | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                 | Statement::Push { .. }
-                | Statement::Reserve { .. } => {
+                | Statement::Reserve { .. }
+                // `extend` grows the buffer one element at a time, and the byte count
+                // it asks for is checked for `isize::MAX` exactly as a `push`'s is: a
+                // body whose only vector statement is an `extend` reaches
+                // `busty_panic_capacity` too, and a module that left the helper out did
+                // not link.
+                | Statement::VecExtend { .. } => {
                     panics.push("capacity");
                 }
                 Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
@@ -12466,6 +12742,22 @@ mod tests {
     use super::*;
     use busty_mir::{BasicBlock, Local};
     use busty_store::{FnSig, IntTy};
+
+    /// The undeclared-symbol census: a call to a symbol the module never named is
+    /// what the two backends disagree about, so it is found here rather than in
+    /// the LLVM lane. The red arm is the `@getcwd` case that took a lane round to
+    /// find: the same module with the declaration put back is clean.
+    #[test]
+    fn a_module_that_calls_a_symbol_it_never_declares_is_found() {
+        let red = "declare ptr @malloc(i64 noundef)\ndefine ptr @f() {\nentry:\n  %a = call ptr @getcwd(ptr null, i64 4096)\n  ret ptr %a\n}\n";
+        assert_eq!(undeclared_symbols(red), vec!["@getcwd".to_owned()]);
+        let green = "declare ptr @malloc(i64 noundef)\ndeclare ptr @getcwd(ptr noundef, i64 noundef)\ndefine ptr @f() {\nentry:\n  %a = call ptr @getcwd(ptr null, i64 4096)\n  ret ptr %a\n}\n";
+        assert!(undeclared_symbols(green).is_empty(), "{:?}", undeclared_symbols(green));
+        // A `@` inside a string constant is bytes, not a symbol, and a global's
+        // own definition counts as naming it.
+        let quoted = "@.s = private unnamed_addr constant [3 x i8] c\"a@b\"\n@argc = global i32 0\ndefine i32 @g() {\nentry:\n  %n = load i32, ptr @argc\n  ret i32 %n\n}\n";
+        assert!(undeclared_symbols(quoted).is_empty(), "{:?}", undeclared_symbols(quoted));
+    }
 
     /// A vector of `i64` filled by one `push` and freed at the end of the body:
     /// the three statements a `Vec`'s whole life lowers to.
@@ -12734,6 +13026,7 @@ mod tests {
             0u32,
             AdtLayout {
                 has_tag: true,
+                union: false,
                 variants: vec![
                     VariantLayout { first: 1, fields: Vec::new() },
                     VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool] },
@@ -12779,7 +13072,7 @@ mod tests {
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
