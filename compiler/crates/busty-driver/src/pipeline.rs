@@ -5219,7 +5219,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // a module elided while its re-export stands is an import no program wrote.
         wants.mem = named.contains(&"mem");
         wants.cmp = named.contains(&"cmp");
-        wants.ops = named.contains(&"ops");
+        // A range value walked by a `for` reaches `impl IntoIterator for Range<T>`,
+        // and the literal that builds it (`0..4`) is no word the scan can see.
+        wants.ops = named.contains(&"ops") || crate_texts(s).is_some_and(|t| crate::prelude::names_range_syntax(t.into_iter()));
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,

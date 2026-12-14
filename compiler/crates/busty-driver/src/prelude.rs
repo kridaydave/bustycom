@@ -5674,6 +5674,15 @@ const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
     ("ops", crate::pipeline::CORE_OPS),
 ];
 
+/// Whether any of these texts writes a range (`..`): a `for` loop over a range
+/// *value* reaches `impl IntoIterator for Range<T>`, which lives in `core::ops`,
+/// and `0..4` spells no identifier for a word scan to see. Read from the text
+/// rather than the word set, and eager — a `..` in a comment keeps a module the
+/// crate may not need, which costs peak and never a resolution.
+pub fn names_range_syntax<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| text.contains(".."))
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
