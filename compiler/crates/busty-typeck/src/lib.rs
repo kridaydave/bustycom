@@ -13103,26 +13103,15 @@ self.is_place(base)
                 }
             }
         }
-        // `hash` on a `String` mixes its bytes: the same missing `&self`
-        // receiver, answered by the `Hasher`'s own `write_str` on the view.
-        if name == "hash" && args.len() == 1 && base_ty == Ty::String {
-            let text = self.check_method_call(receiver, "as_str", name_span, &[], &[], span, Some(Ty::Str))?;
+        // `hash` on a `String` mixes its text and then `0xff`: rustc's
+        // `impl Hash for String` is the `str` impl on the view, and a `&self`
+        // receiver on `String` is not a reference this build can declare an impl
+        // with. `hash_into` states why the view is the shape, and a tuple goes
+        // through it because no impl of a trait over a tuple exists here.
+        if name == "hash" && args.len() == 1 && matches!(base_ty, Ty::String | Ty::Tuple(_)) {
+            let value = receiver_expr.clone();
             let state = self.check_expr(&args[0], None)?;
-            let state_base = match self.representative(state.ty) {
-                Ty::Ref { def, .. } => Ty::Adt(def),
-                Ty::AppRef { app, .. } => Ty::App(app),
-                Ty::PrimRef { elem, .. } => elem.ty(self.store),
-                other => other,
-            };
-            if let Lookup::Found(method, inst) = self.applicable_method(state_base, "write_str", span, true) {
-                let sig = self.shape_of_sig(&method.sig, &inst);
-                let checked = self.coerce(span, sig.params.first().copied().unwrap_or(Ty::Str), text)?;
-                return Ok(TExpr {
-                    ty: sig.ret,
-                    span,
-                    kind: TExprKind::MethodCall { callee: method.def, inst, receiver: Box::new(state), autoref: Some(true), args: vec![checked] },
-                });
-            }
+            return self.hash_into(value, state, span);
         }
         // `clone` on a value this build copies by reading it is the value
         // itself — the scalar/array/tuple leaves whose `Clone` is `Copy`'s
@@ -15386,6 +15375,117 @@ self.is_place(base)
             span,
             kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver_expr), autoref, args: checked },
         })
+    }
+
+    /// One value mixed into a hasher: the call rustc's `Hash` impl for its type
+    /// makes, in the bytes that impl writes.
+    ///
+    /// Two shapes are built here rather than found by a lookup, because neither
+    /// has an impl row this build can declare. A `String` mixes through its `str`
+    /// view — rustc's `impl Hash for String` is `(**self).hash(state)`, and a
+    /// `&self` receiver on `String` cannot be written here — and a tuple mixes
+    /// its members in order, which rustc writes as one impl per arity while a
+    /// trait impl's self type cannot be a tuple here. Both cases recurse, so a
+    /// tuple holding a `String` and a tuple holding a tuple reach them again.
+    /// Every other type is its own impl's method, found by the lookup a written
+    /// `.hash(state)` would make, so a crate's hand-written `Hash` is reached
+    /// the same way its own call would reach it.
+    fn hash_into(&mut self, value: TExpr, state: TExpr, span: Span) -> Result<TExpr, ()> {
+        let base = self.hash_base(self.representative(value.ty));
+        if base == Ty::String {
+            let view = TExpr {
+                ty: Ty::Str,
+                span,
+                kind: TExprKind::StrViewOf { value: Box::new(value), field: None },
+            };
+            return self.hash_into(view, state, span);
+        }
+        if let Ty::Tuple(index) = base {
+            let members = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+            let mut stmts = Vec::new();
+            let place = match value.kind {
+                TExprKind::Read { place } => place,
+                TExprKind::Local(local) => TPlace { local, projections: Vec::new() },
+                _ => {
+                    self.locals.push(LocalDecl {
+                        name: "<hash>".to_owned(),
+                        ty: value.ty,
+                        mutable: false,
+                        param: false,
+                        span,
+                        scope: *self.scopes.last().unwrap_or(&0),
+                        moved: false,
+                        moved_paths: Vec::new(),
+                        init: true,
+                        assigned: true,
+                        untyped: false,
+                    });
+                    let local = (self.locals.len() - 1) as LocalId;
+                    stmts.push(TStmt::Let { local, init: Some(value) });
+                    TPlace { local, projections: Vec::new() }
+                }
+            };
+            for (at, member) in members.iter().enumerate() {
+                let field = TExpr {
+                    ty: *member,
+                    span,
+                    kind: TExprKind::Read {
+                        place: TPlace {
+                            local: place.local,
+                            projections: [place.projections.clone(), vec![TProjection::Field(at as u32)]].concat(),
+                        },
+                    },
+                };
+                let one = self.hash_into(field, state.clone(), span)?;
+                stmts.push(TStmt::Expr(one));
+            }
+            let tail = TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit };
+            return Ok(TExpr {
+                ty: Ty::Unit,
+                span,
+                kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Unit, diverges: false }),
+            });
+        }
+        let Lookup::Found(method, inst) = self.applicable_method(base, "hash", span, true) else {
+            refusal(self.diags, span, &format!("hashing a `{}`, which has no `Hash` impl in this build", self.shown(base)));
+            return Err(());
+        };
+        // The receiver occupies `params[0]` of a method row's signature, so the
+        // one written argument is checked against the parameter after it — the
+        // `&mut H` rustc's `Hash::hash` declares. That parameter is the method's
+        // own generic, still an open variable, so the hasher's type settles it
+        // before the argument is coerced against the shape built from it.
+        let shape = self.shape_of_sig(&method.sig, &inst);
+        let want = shape.params.get(1).copied().unwrap_or(state.ty);
+        let _ = self.unify(want, self.representative(state.ty));
+        let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let shape = self.shape_of_sig(&method.sig, &inst);
+        let want = shape.params.get(1).copied().unwrap_or(state.ty);
+        let checked = self.coerce(span, want, state)?;
+        Ok(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::MethodCall {
+                callee: method.def,
+                inst,
+                receiver: Box::new(value),
+                autoref: Some(true),
+                args: vec![checked],
+            },
+        })
+    }
+
+    /// The type a `hash` call is looked up on: a reference names its referent,
+    /// which is the impl rustc's `Hash for &T` forwards to. One level, as the
+    /// general lookup's own base is.
+    fn hash_base(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(ty),
+            other => other,
+        }
     }
 
     /// One level of the `Deref`/`DerefMut` coercion: the call to the impl's method
