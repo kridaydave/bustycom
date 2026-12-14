@@ -943,31 +943,57 @@ pub mod core {
 
         /// `core::fmt::Write`: the sink a `Display` impl writes through.
         ///
-        /// rustc's trait also has a provided `write_fmt`; this build's `write!`
-        /// lowers straight to `Formatter`'s own leaves rather than through this
-        /// trait, so only the two required methods are declared here. A crate that
-        /// implements `Write` for its own type gets method dispatch on that type;
-        /// `write!(my_writer, …)` is still the `&mut Formatter` form the macro
-        /// checks, and `compiler/corpus/README.md` names that divergence.
+        /// `write_str` is the one method an impl must write; `write_char` is
+        /// rustc's provided method, encoding the scalar and handing it to
+        /// `write_str`, so a crate that declares the trait writes one method and
+        /// gets the other. rustc also provides `write_fmt`, which this build's
+        /// `write!` does not go through — it lowers straight to `Formatter`'s own
+        /// leaves — so that one is not declared. A crate that implements `Write`
+        /// for its own type gets method dispatch on that type; `write!(my_writer,
+        /// …)` is still the `&mut Formatter` form the macro checks, and
+        /// `compiler/corpus/README.md` names that divergence.
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
-            fn write_char(&mut self, c: char) -> Result;
+            /// One Unicode scalar, as UTF-8 bytes, through `write_str`.
+            fn write_char(&mut self, c: char) -> Result {
+                let mut code: u32 = c as u32;
+                let mut buf: [u8; 4] = [0; 4];
+                let mut len: usize = 1;
+                if code < 128 {
+                    buf[0] = code as u8;
+                } else if code < 2048 {
+                    buf[0] = (192 | (code >> 6)) as u8;
+                    buf[1] = (128 | (code & 63)) as u8;
+                    len = 2;
+                } else if code < 65536 {
+                    buf[0] = (224 | (code >> 12)) as u8;
+                    buf[1] = (128 | ((code >> 6) & 63)) as u8;
+                    buf[2] = (128 | (code & 63)) as u8;
+                    len = 3;
+                } else {
+                    buf[0] = (240 | (code >> 18)) as u8;
+                    buf[1] = (128 | ((code >> 12) & 63)) as u8;
+                    buf[2] = (128 | ((code >> 6) & 63)) as u8;
+                    buf[3] = (128 | (code & 63)) as u8;
+                    len = 4;
+                }
+                // The bytes this body just encoded are UTF-8 by construction, and
+                // `write_str` takes text: the unchecked sibling is the read, not a
+                // claim about the caller's bytes.
+                let text: &str = unsafe { crate::core::str::from_utf8_unchecked(&buf[0..len]) };
+                self.write_str(text)
+            }
         }
 
         /// `impl Write for String`: rustc's sink for text built up in memory, and
-        /// the receiver a crate renders into before it hands the bytes on. Both
-        /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
-        /// after the call propagates; rustc provides `write_char` on the trait and
-        /// this build declares it required, so the impl writes it.
+        /// the receiver a crate renders into before it hands the bytes on.
+        /// `write_str` appends and answers `Ok(())`, the `fmt::Result` a `?` after
+        /// the call propagates; `write_char` is the trait's own provided method,
+        /// which is why this impl does not write it.
         impl Write for String {
             fn write_str(&mut self, s: &str) -> Result {
                 self.push_str(s);
-                Result::Ok(())
-            }
-
-            fn write_char(&mut self, c: char) -> Result {
-                self.push(c);
                 Result::Ok(())
             }
         }
