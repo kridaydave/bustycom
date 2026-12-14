@@ -107,6 +107,11 @@ RECORDED = {
         "ratio": 7.04,
         "children_mb": 9.8,
         "children_floor_mb": 1.0,
+        # The class this reason's figures were written from: the two-vCPU cloud box this
+        # campaign measures on. Printed beside the run's own class, because the numbers
+        # in a reason are that machine's and a reader comparing them across classes is
+        # comparing two claims -- the 4-thread CI runner's own children are 14.9 MB.
+        "host_class": "AMD EPYC",
         "reason": ("links a binary, so both arms spawn the system linker: `cc`, `collect2` "
                    "and `ld` are 9.8 MB of bustc's 17.6 MB whole tree and 40.0 MB of "
                    "rustc's 124.4 MB. That child is the host's and a one-object link pays "
@@ -156,11 +161,95 @@ def _hwm_kb(row, arm):
     return _median(((row.get("arms") or {}).get(arm) or {}).get("process_peak_kb") or [])
 
 
+def host_class(payload):
+    """The CPU model, kernel and noise level an artifact was measured on.
+
+    The hosted fleet is at least two CPU classes -- an AMD EPYC 9V74 whose `hello` row
+    holds 3,096 kB of the compiler's own text and an Intel Xeon 6975P-C whose holds
+    4,592 kB, on two runs of the same job in the same hour -- so the CPU model is part
+    of what a ratio *is* rather than a footnote to it. `noise.level` rides beside it
+    because a `busy` reading is not a claim about anything.
+    """
+    host = (payload or {}).get("host") or {}
+    noise = host.get("noise") or {}
+    return {"cpu": host.get("cpu"), "kernel": host.get("kernel"),
+            "noise": noise.get("level")}
+
+
+def class_sentence(cls):
+    """`AMD EPYC 9V74, kernel 7.0.0-1020-azure, noise quiet`, naming what is missing."""
+    if not cls:
+        return "an unrecorded host class"
+    return "%s, kernel %s, noise %s" % (cls.get("cpu") or "an unnamed CPU",
+                                        cls.get("kernel") or "unrecorded",
+                                        cls.get("noise") or "unstated")
+
+
+def class_mismatch(payload, other):
+    """Why a before/after pair across two host classes is not a pair, or None.
+
+    Two rows that differ in `host.cpu` were measured on two machines, and the
+    difference between them carries the machine: the same compiler generation reads
+    3,096 kB of its own text on the EPYC runner and 4,592 kB on the Xeon one. A delta
+    taken across those is not attributable to the change, so it is refused by name
+    rather than subtracted and quoted.
+    """
+    here = host_class(payload).get("cpu")
+    there = other.get("cpu") if isinstance(other, dict) else None
+    if here and there and here != there:
+        return ("the pair is not attributable: this row was taken on `%s` and its base on "
+                "`%s`, and two host classes are two claims, not one delta" % (here, there))
+    return None
+
+
+def arm_class(row, arm, default=None):
+    """The CPU class one arm of a ratio was measured on.
+
+    The instrument records a host per sweep, so both arms usually carry the same one.
+    An arm that carries its own `host.cpu` -- a merged artifact, or an instrument that
+    measured the arms in separate sessions -- is read from it, because then the class is
+    a property of that arm and not of the run.
+    """
+    facts = (row.get("arms") or {}).get(arm) or {}
+    host = facts.get("host") or {}
+    if host.get("cpu"):
+        return host["cpu"]
+    return (default or {}).get("cpu") if isinstance(default, dict) else default
+
+
+def ends_mismatch(row, default=None):
+    """Why a ratio whose two ends ran on two CPU classes is not a ratio, or None.
+
+    The bar is a comparison of two peaks taken together, and a peak is a property of
+    the machine as much as of the compiler: `bin:hello` reads 9.15x on an AMD EPYC and
+    8.83x on an Intel Xeon for the same footprint. When the ends were not measured on
+    one class the quotient is a delta between machines, so it is refused by name rather
+    than compared with a threshold.
+    """
+    bustc = arm_class(row, "bustc", default)
+    rustc = arm_class(row, "rustc", default)
+    if bustc and rustc and bustc != rustc:
+        return ("the ratio is not attributable: its two ends were measured on `%s` (bustc) "
+                "and `%s` (rustc), and two host classes are two claims, not one ratio"
+                % (bustc, rustc))
+    return None
+
+
+def _two_classes(row):
+    """`bustc on A, rustc on B` when the arms disagree, else nothing."""
+    bustc = arm_class(row, "bustc", row.get("_class"))
+    rustc = arm_class(row, "rustc", row.get("_class"))
+    if bustc and rustc and bustc != rustc:
+        return " -- its two ends ran on different classes: bustc on `%s`, rustc on `%s`" % (bustc, rustc)
+    return ""
+
+
 def _row_line(row):
     """The rung, both bases, both arms' medians, the reps, and the basis judged.
 
     One line, because the message a failing gate prints is the whole of what the next
-    reader has to work from.
+    reader has to work from -- and the host class is on it, because the same rung reads
+    differently on each class the fleet runs.
     """
     own = row.get("own_ratio") or {}
     tree = row.get("ratio") or {}
@@ -172,7 +261,7 @@ def _row_line(row):
     # tree reads ~10.1x against the first and ~12.5x against the second.
     gap = _basis_gap(row)
     return ("%s: own %s%s (%s MB page / %s MB VmHWM, against %s MB / %s MB) against %s, "
-            "whole tree %s (%s MB / %s MB), %s, judged on `%s`%s"
+            "whole tree %s (%s MB / %s MB), %s, judged on `%s`, on %s%s"
             % (row.get("input"),
                "—" if own.get("value") is None else "%.2fx" % own["value"], spread,
                _mb(_own_kb(row, "bustc")), _mb(_hwm_kb(row, "bustc")),
@@ -181,7 +270,15 @@ def _row_line(row):
                "—" if tree.get("value") is None else "%.2fx" % tree["value"],
                _mb(((row.get("arms") or {}).get("rustc") or {}).get("median_kb")),
                _mb(((row.get("arms") or {}).get("bustc") or {}).get("median_kb")),
-               _reps_phrase(row, own), BASIS, gap))
+               _reps_phrase(row, own), BASIS, class_sentence(row.get("_class")),
+               gap + _two_classes(row)))
+
+
+def _recorded_elsewhere(row, rec):
+    """Whether this run's class differs from the class a recorded figure names."""
+    cls = rec.get("host_class")
+    here = (row.get("_class") or {}).get("cpu")
+    return bool(cls and here and cls != here)
 
 
 def _reps_phrase(row, own):
@@ -503,7 +600,8 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
 
     if not priced:
         return {"ok": False, "bar": bar, "basis": BASIS, "priced": 0, "skipped": skipped,
-                "rows": [], "not_covered": not_covered, "undecided": [],
+                "rows": [], "not_covered": not_covered, "undecided": [], "refused_pairs": [],
+                "refused_ends": [],
                 "problems": ["nothing was priced: every rung was skipped or produced no "
                              "compiler peak, and a gate that clears because it measured "
                              "nothing is worse than no check"] + skipped}
@@ -513,11 +611,14 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     host = ((payload or {}).get("host") or {}).get("hostname") or "an unrecorded host"
     out_rows = []
     pairable = []
+    refused_pairs = []
+    refused_ends = []
     for row in priced:
         own = row["own_ratio"]
         name = row.get("input")
         row["_reference"] = reference
         row["_host"] = host
+        row["_class"] = host_class(payload)
         verdict = "pass"
         rule = "exempt" if name in exempt else "unread"
         # Which clause produced the verdict, so the summary line can say why a lane went
@@ -526,13 +627,38 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
         clause = "exempt" if name in exempt else "own"
         note = None
         low, high = _spread(own)
+        split_ends = ends_mismatch(row, row.get("_class"))
         change = against.get(name)
+        if change is not None:
+            # A pair is only a pair when both sides were measured on one host class: the
+            # fleet runs at least an EPYC and a Xeon whose own-text class differs by
+            # 1.5 MB, so a delta across them carries the machine. Refused by name, and
+            # the row falls through to the absolute reading it did take.
+            not_a_pair = class_mismatch(payload, change.get("host"))
+            if not_a_pair:
+                refused_pairs.append("%s: %s" % (name, not_a_pair))
+                change = None
         if name in exempt:
             reason = (exempt[name] or {}).get("reason") or ""
             if not reason.strip():
                 problems.append("%s: an exemption with no reason is an exception nobody "
                                 "can review -- give it one or delete it" % name)
                 verdict = "failed"
+        elif split_ends:
+            # Not a shortfall and not a pass: two ends on two classes are two claims, so
+            # the row is refused with the sentence that says which classes it saw. This is
+            # the clause that keeps a bar verdict from being read off a mixed pair, and it
+            # exits 5 -- not decision-grade -- rather than condemning a tree whose
+            # footprint nobody measured against a bar.
+            problems.append("%s: not decision-grade -- %s. Re-measure both arms on one host "
+                            "class before reading this rung against the %gx bar. %s"
+                            % (name, split_ends, bar, _row_line(row)))
+            refused_ends.append("%s: %s" % (name, split_ends))
+            undecided.append(name)
+            verdict = "undecided"
+            clause = "classes"
+            rule = "the two ends of the ratio ran on different host classes"
+            note = split_ends
         elif not own.get("claimable"):
             problems.append("%s: the own-basis ratio is refused (%s); a rung whose "
                             "difference is inside the instrument's floor is not a pass. %s"
@@ -704,6 +830,13 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     return {"ok": not problems, "bar": bar, "basis": BASIS, "priced": len(priced),
             "skipped": skipped, "problems": problems, "rows": out_rows,
             "not_covered": not_covered, "undecided": undecided,
+            # Pairs the gate would not read because their two sides came from two host
+            # classes. Printed, never counted against the tree: the reading was refused,
+            # not the change.
+            "refused_pairs": refused_pairs,
+            # Ratios whose two ends ran on two CPU classes: refused, printed, and not
+            # counted as a shortfall.
+            "refused_ends": refused_ends,
             # Rows that block outright and would be answered by a base pair: main()
             # measures those too when `--against` is given, so a hostile host is asked
             # the same question a straddling row is.
@@ -899,6 +1032,11 @@ def main(argv=None):
              "rustc": ((payload or {}).get("rustc") or {}).get("vV", "").splitlines()[:1],
              "reps": (payload or {}).get("reps"), "warmup": (payload or {}).get("warmup")}
     if args.text:
+        print("measured on %s" % class_sentence(host_class(payload)))
+        for pair in verdict.get("refused_ends") or ():
+            print("refused ratio: %s" % pair)
+        for pair in verdict.get("refused_pairs") or ():
+            print("refused pair: %s" % pair)
         for row in verdict["rows"]:
             print("%-16s own %6s  tree %6s  %-24s %s  [%s]%s"
                   % (row["input"],
@@ -914,12 +1052,15 @@ def main(argv=None):
         for row in verdict["rows"]:
             rec = row.get("recorded") or {}
             if rec.get("basis"):
-                print("  %s: the record's %s is %.2fx with %.1f MB of children; this host "
-                      "measured %s with %s MB"
+                print("  %s: the record's %s is %.2fx with %.1f MB of children on `%s`; this "
+                      "host measured %s with %s MB%s"
                       % (row["input"], rec["basis"], rec.get("ratio") or 0.0,
                          rec.get("children_mb") or 0.0,
+                         rec.get("host_class") or "an unrecorded class",
                          "—" if row["tree"] is None else "%.2fx" % row["tree"],
-                         "—" if row.get("children_mb") is None else "%.1f" % row["children_mb"]))
+                         "—" if row.get("children_mb") is None else "%.1f" % row["children_mb"],
+                         " (the record was taken on another class: the two figures are printed "
+                         "side by side and not compared)" if _recorded_elsewhere(row, rec) else ""))
         for reason in verdict["skipped"]:
             print("skipped: %s" % reason)
         for name, reason in (verdict.get("not_covered") or {}).items():
@@ -929,7 +1070,8 @@ def main(argv=None):
 
 
 CLAUSES = {"own": "the own reading", "paired": "the paired window",
-           "inherited": "the base it lands on", "exempt": "an exemption"}
+           "inherited": "the base it lands on", "exempt": "an exemption",
+           "classes": "a ratio between two host classes"}
 
 
 def _summary(ok, problems, extra):
