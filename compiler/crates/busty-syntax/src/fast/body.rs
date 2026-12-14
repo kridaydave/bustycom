@@ -2346,12 +2346,30 @@ impl<'a> Parser<'a> {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let (trait_path, _l, _s) = self.pattern_path()?;
+        // `Tr<u8>`: the trait applied to arguments, which select the impl row the
+        // binding is read from. Lifetimes are erased here as they are everywhere
+        // else, and a list that held only those names no argument at all.
+        let mut trait_args = Vec::new();
+        if self.at_punct("<") {
+            self.bump();
+            while !self.at_close_angle() && !self.at_eof() {
+                if self.cur().kind == Kind::Lifetime {
+                    self.bump();
+                } else {
+                    trait_args.push(self.ty()?);
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close_angle()?;
+        }
         self.expect_close_angle()?;
         if !self.eat_punct("::") {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let name = self.expect_ident()?.to_owned();
-        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, name })
+        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, trait_args, name })
     }
 
     fn path_ty(&mut self) -> Result<TySrc, Refusal> {

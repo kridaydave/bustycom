@@ -6815,16 +6815,33 @@ self.is_place(base)
             }
             // `<T as Trait>::Item`: the trait is written, and the instantiation is
             // known here, so the binding is read rather than projected.
-            TySrc::Qualified { self_ty: inner, trait_path, name } => {
+            TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
                 let base = self.ty_of(inner, span)?;
-                let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
-                    self.diags.error(
-                        Code::TRAIT_NOT_FOUND,
-                        span,
-                        format!("cannot find trait `{}` in this scope", trait_path.join("::")),
-                    );
+                let written = trait_path.join("::");
+                // A prelude trait named by path is a row synthesised on first
+                // mention, and a body may be the first place it is written.
+                let trait_def = match self.res.trait_path(self.store, self.module, &written) {
+                    Some(def) => Some(def),
+                    None => self
+                        .res
+                        .ensure_builtin_trait(&mut *self.store, trait_path.last().map(String::as_str).unwrap_or("")),
+                };
+                let Some(trait_def) = trait_def else {
+                    self.diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{written}` in this scope"));
                     return None;
                 };
+                // `<T as Tr<u8>>::Out` names one instantiation: the written
+                // arguments select the impl row, as they do in a declaration.
+                if !trait_args.is_empty() {
+                    let mut args = Vec::with_capacity(trait_args.len());
+                    for arg in trait_args {
+                        args.push(self.ty_of(arg, span)?);
+                    }
+                    let base = self.projection(base);
+                    if let Some(ty) = self.res.assoc_binding_for(&mut *self.store, base, trait_def, &args, name) {
+                        return Some(ty);
+                    }
+                }
                 self.assoc_binding_in(base, trait_def, name, span)
             }
             TySrc::Path(segments) => match self.type_path_of(segments, span) {
