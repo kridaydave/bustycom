@@ -42,7 +42,6 @@ deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep
 overflow_after_if.rs	BUSTY003	this arithmetic operation will overflow `i8`
 deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
 deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators
-match_guard.rs	BUSTY002	a `match` arm with a guard
 recursive_type.rs	E0072	recursive type `Node` has infinite size
 unknown_type.rs	E0425	cannot find type `Nope` in this scope
 missing_field.rs	E0063	missing field `y` in initializer of `P`
@@ -233,7 +232,6 @@ static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed
 path_file_name_temporary.rs	BUSTY002	a temporary path
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
-option_type_parameter.rs	BUSTY002	an `Option` of `{type parameter}`
 range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
 negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`

@@ -366,6 +366,14 @@ fn parse_global(line: &str) -> Result<Option<Global>, String> {
     // ty then init: init is last token(s). Find by scanning: type parser consumes prefix.
     let (ty, rest2) = parse_type_prefix(after)?;
     let init_str = rest2.trim_ascii();
+    // An `external` global with no initialiser is a symbol this module names and
+    // does not own, whatever its type — not a zero of that type. Reading it as a
+    // zero definition was the `ptr`-only special case above leaking into every
+    // other type: two modules naming `@busty_argc = external global i32` then both
+    // defined it and the link refused the program.
+    if init_str.is_empty() && linkage == "external" {
+        return Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty, init: Init::External }));
+    }
     let init = parse_init(&ty, init_str)?;
     Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty, init }))
 }
@@ -411,7 +419,9 @@ pub fn decode_c_string(s: &str) -> Result<Vec<u8>, String> {
                 _ => {
                     let h1 = chars.next().ok_or("bad escape")?;
                     let h2 = chars.next().ok_or("bad escape")?;
-                    let hex = format!("{}{}", h1, h2);
+                    let mut hex = String::with_capacity(2);
+                    hex.push(h1);
+                    hex.push(h2);
                     out.push(u8::from_str_radix(&hex, 16).map_err(|_| "bad hex escape")?);
                 }
             }
@@ -1063,7 +1073,7 @@ pub struct FnCtx<'a> {
     // varargs/external knowledge
     pub declares: &'a FxHashMap<&'a str, &'a Declare>,
     pub defines_sig: &'a FxHashMap<&'a str, (&'a Ty, Vec<&'a Ty>, bool)>, // name -> (ret, params, variadic)
-    pub globals_set: &'a FxHashSet<String>,
+    pub globals_set: &'a FxHashSet<&'a str>,
     pub phi_map: FxHashMap<String, Vec<(String, Ty, Vec<(Operand,String)>)>>,
     pub cur_block: String,
     pub alloca_vars: FxHashSet<&'a str>,
@@ -1123,11 +1133,18 @@ impl<'a> FnCtx<'a> {
         }
         *self.slots.get(name).unwrap_or(&0)
     }
-    pub fn tmp(&mut self) -> String { let n = self.tmp_counter; self.tmp_counter+=1; format!("__ntmp{n}") }
+    pub fn tmp(&mut self) -> String { let n = self.tmp_counter; self.tmp_counter+=1; ntmp(n) }
     pub fn tmp_id(&mut self) -> u32 { let n = self.tmp_counter; self.tmp_counter += 1; n }
-    pub fn tmp_name(&self, id: u32) -> String { format!("__ntmp{id}") }
+    pub fn tmp_name(&self, id: u32) -> String { ntmp(id) }
     pub fn tmp_off(&self, id: u32) -> i32 { self.tmp_slot.get(id as usize).copied().unwrap_or(0) }
-    pub fn fresh_label(&mut self) -> String { self.label_counter+=1; format!("{}.L{}", self.label_prefix, self.label_counter) }
+    pub fn fresh_label(&mut self) -> String {
+        self.label_counter+=1;
+        let mut out = String::with_capacity(self.label_prefix.len() + 12);
+        out.push_str(&self.label_prefix);
+        out.push_str(".L");
+        crate::irwrite::dec(&mut out, self.label_counter as u64);
+        out
+    }
     pub fn is_agg(&self, t: &Ty) -> bool {
         match t { Ty::Void => false, Ty::Float|Ty::Double => false, Ty::Ptr => false,
             Ty::I1|Ty::I8|Ty::I16|Ty::I32|Ty::I64 => false,
@@ -1611,7 +1628,7 @@ fn llvm_name(ty: &Ty) -> String {
         Ty::Ptr => "ptr".to_owned(),
         Ty::Float => "float".to_owned(),
         Ty::Double => "double".to_owned(),
-        Ty::Named(name) => format!("%{name}"),
+        Ty::Named(name) => { let mut out = String::with_capacity(name.len() + 1); out.push('%'); out.push_str(name); out }
         Ty::Struct(members) => {
             let mut out = String::from("{ ");
             for (at, member) in members.iter().enumerate() {
@@ -1621,7 +1638,16 @@ fn llvm_name(ty: &Ty) -> String {
             out.push_str(" }");
             out
         }
-        Ty::Array(count, elem) => format!("[{count} x {}]", llvm_name(elem)),
+        Ty::Array(count, elem) => {
+            let text = llvm_name(elem);
+            let mut out = String::with_capacity(text.len() + 12);
+            out.push('[');
+            crate::irwrite::dec(&mut out, *count as u64);
+            out.push_str(" x ");
+            out.push_str(&text);
+            out.push(']');
+            out
+        }
         Ty::EmptyStruct => "{}".to_owned(),
     }
 }
@@ -1700,26 +1726,35 @@ mod store_width_tests {
 // ================= per-function lowering =================
 pub struct LoweredFn { pub code: Vec<u8>, pub relocs: Vec<Reloc>, pub func_size: u64 }
 
-pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>) -> Result<LoweredFn, String> {
+pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>) -> Result<LoweredFn, String> {
     // The temp pool's shape is only known once the body has been lowered — how
     // many temps it asks for and how wide each one is — and a body that outgrows
     // its pool would write past the frame into the saved registers. So lay the
     // body out once to learn both, then again with a pool that fits. The first
     // pass's code is discarded; only the count and the widths are kept.
     //
-    // The first pass lays its pool out at the 16-byte floor, so when the body
-    // asked for no more than TEMP_POOL_MIN temps and no temp ever held more
-    // than 16 bytes, the second pass would lay out the identical frame and
-    // emit identical code — in that case the first pass *is* the shipping
-    // pass and the redundant re-lowering (half of all lowering on ordinary
-    // scalar functions) is skipped. Temps are numbered from 0 so the count
-    // is the pool size with no offset; the prologue's snapshot/sret slots
-    // live in a reserved region ahead of the pool, never inside it.
+    // The first pass lays its pool out at TEMP_POOL_MIN slots of the floor
+    // width, so when the second pass would lay out the same bytes of frame it
+    // would also emit the same code — in that case the first pass *is* the
+    // shipping pass and the redundant re-lowering (84% of the item pass's
+    // lowering at `tier:10k`) is skipped. What decides it is the pool the second
+    // pass would occupy, not the two facts that shape it; see `pool_bytes`.
+    // Temps are numbered from 0 so the count is the pool size with no offset;
+    // the prologue's snapshot/sret slots live in a reserved region ahead of the
+    // pool, never inside it.
     let (first, needed, sizes) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, TEMP_POOL_MIN, &[])?;
-    if (needed as usize) <= TEMP_POOL_MIN && sizes.iter().all(|&v| v <= 16) {
+    // The second pass asks for `needed` slots at the widths the body materialized
+    // into them, and lays out nothing else differently: the widths only move the
+    // offsets of the slots behind them, and a slot past the floor pool is a slot
+    // the counting pass had no room for. So the counting pass is already the
+    // shipping pass exactly when the two pools come out the same size — the
+    // count and the widths are both in that one comparison, and neither has to be
+    // named separately (`sizes.iter().all(|&v| v <= 16)` was the width half of
+    // this written as a test on the widths rather than on the frame they lay out).
+    let pool = (needed as usize).max(TEMP_POOL_MIN);
+    if pool_bytes(pool, &sizes) == pool_bytes(TEMP_POOL_MIN, &[]) {
         return Ok(first);
     }
-    let pool = (needed as usize).max(TEMP_POOL_MIN);
     let (fnout, again, grown) = lower_define_pass(def, layouts, declares, defines_sig, globals_set, pool, &sizes)?;
     if again as usize > pool { return Err(format!("{} outgrew its temp pool: {again} temps for {pool} slots", def.name)); }
     // A slot is sized from what the counting pass saw it hold; a second pass that
@@ -1758,7 +1793,25 @@ pub const MAX_FRAME_BYTES: i64 = 5 * 1024 * 1024;
 
 const TEMP_POOL_MIN: usize = 64;
 
-fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
+/// The width a pool slot takes when it holds nothing wider than this. A slot is
+/// never packed beside another, so this is also the granularity the pool is laid
+/// out in: a value wider than the floor takes the whole slot it rounds up to.
+const TEMP_SLOT_MIN: u64 = 16;
+
+/// The bytes one pool slot takes for a value `bytes` wide: the floor, rounded up
+/// to a whole slot.
+fn slot_bytes(bytes: u64) -> u64 {
+    bytes.max(TEMP_SLOT_MIN).next_multiple_of(TEMP_SLOT_MIN)
+}
+
+/// The frame a pool of `pool` slots occupies when the body materialized these
+/// widths into them. This is the whole of what a second pass can lay out
+/// differently, so two pools with the same bytes are two passes that agree.
+fn pool_bytes(pool: usize, widths: &[u64]) -> u64 {
+    (0..pool).map(|i| slot_bytes(widths.get(i).copied().unwrap_or(0))).sum()
+}
+
+fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
     let mut asm = Asm::new();
     // Prepass: collect slots for params, allocas and SSA dests, then the
     // reserved prologue region, then the `__ntmpN` temp pool. The pool's
@@ -1855,8 +1908,7 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     for s in &mut snap_xmm { frame += 8; *s = -frame as i32; }
     let mut tmp_slot: Vec<i32> = Vec::with_capacity(pool);
     for i in 0..pool {
-        let need = tmp_sizes.get(i).copied().unwrap_or(16).max(16);
-        let sz = need.next_multiple_of(16).max(16) as i32;
+        let sz = slot_bytes(tmp_sizes.get(i).copied().unwrap_or(0)) as i32;
         frame += sz as i64;
         tmp_slot.push(-frame as i32);
         // No slot_ty entry for pool slots: the only readers look up MIR
@@ -1901,6 +1953,26 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     ctx.asm.finish_fixups()?;
     Ok((LoweredFn{ code: std::mem::take(&mut ctx.asm.code), relocs: ctx.asm.relocs.clone(), func_size: fsz }, needed, std::mem::take(&mut ctx.tmp_sizes)))
 }
+/// `__ntmp<n>`: the lowerer's name for one temporary, built without the
+/// `format!` that this name costs once per temp.
+fn ntmp(n: u32) -> String {
+    let mut out = String::with_capacity(14);
+    out.push_str("__ntmp");
+    crate::irwrite::dec(&mut out, n as u64);
+    out
+}
+
+/// `<from>.phi_to_<label>`: one edge-copy block's name, built without the
+/// `format!` that this name costs on every phi edge.
+fn phi_to(from: &str, label: &str) -> String {
+    let clean = sanitize_label(label);
+    let mut out = String::with_capacity(from.len() + clean.len() + 8);
+    out.push_str(from);
+    out.push_str(".phi_to_");
+    out.push_str(&clean);
+    out
+}
+
 fn sanitize_label(s: &str) -> String {
     // One byte out per byte in, so the capacity is known: `collect` would grow
     // from empty and reallocate, and this runs on every phi edge.
@@ -2595,8 +2667,8 @@ fn lower_br(ctx: &mut FnCtx, cond: Option<&Operand>, t: &str, f: Option<&str>) -
         (Some(c), Some(fl)) => {
             ctx.load_val(c, &Ty::I1);
             ctx.asm.cmp_r64_imm32(RAX,0);
-            let tt = format!("{}.phi_to_{}", from, sanitize_label(t));
-            let ft = format!("{}.phi_to_{}", from, sanitize_label(fl));
+            let tt = phi_to(&from, t);
+            let ft = phi_to(&from, fl);
             ctx.asm.jcc_label(cc_ne(), &tt);
             ctx.asm.jmp_label(&ft);
             ctx.asm.label(&tt);
@@ -2629,14 +2701,14 @@ fn lower_switch(ctx: &mut FnCtx, ty: &Ty, val: &Operand, def: &str, cases: &[(i1
         ctx.asm.mov_r64_r64(RAX, R11);
         ctx.asm.mov_r64_imm64(RCX, (*v as u64) & mask);
         ctx.asm.cmp_r64_r64(RAX, RCX);
-        let tl = format!("{}.phi_to_{}", from, sanitize_label(lab));
+        let tl = phi_to(&from, lab);
         ctx.asm.jcc_label(cc_e(), &tl);
         targets.push(lab.clone());
     }
-    let dtl = format!("{}.phi_to_{}", from, sanitize_label(def));
+    let dtl = phi_to(&from, def);
     ctx.asm.jmp_label(&dtl);
     for lab in &targets {
-        let tl = format!("{}.phi_to_{}", from, sanitize_label(lab));
+        let tl = phi_to(&from, lab);
         ctx.asm.label(&tl);
         emit_edge_copies(ctx, &from, lab)?;
         ctx.asm.jmp_label(lab);
@@ -3081,7 +3153,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
     match callee {
         Callee::Sym(name) => {
             // in-module defines: call internal label (same section, rel32 local fixup via label resolution at link within object: emit PLT32 reloc to symbol name? For internal (STB_LOCAL) symbols, object-local call: use label fixup to .text offset if defined here, else PLT32 sym reloc.
-            if ctx.defines_sig.contains_key(name.as_str()) && !ctx.globals_set.contains(name) {
+            if ctx.defines_sig.contains_key(name.as_str()) && !ctx.globals_set.contains(name.as_str()) {
                 // same .text: use label name = sanitize? labels are per-block within fn; cross-fn labels collide. Use sym reloc PLT32 to function symbol (linker resolves locally). Correct & simple.
                 ctx.asm.call_sym(name);
             } else {
