@@ -3,18 +3,44 @@ use core::any::TypeId;
 pub struct E;
 pub struct F;
 
-pub fn identity_of_e() -> bool {
-    TypeId::of::<E>() == TypeId::of::<E>()
+pub enum Kind {
+    One,
+    Two,
 }
 
-pub fn is_e_folded_twice() -> bool {
-    identity_of_e() && (TypeId::of::<E>() == TypeId::of::<E>())
+pub mod inner {
+    pub struct Deep;
 }
 
-pub fn e_id_differs_from_f() -> bool {
-    TypeId::of::<E>() == TypeId::of::<E>() && TypeId::of::<E>() != TypeId::of::<F>()
+pub struct Tagged {
+    pub id: TypeId,
+    pub value: u8,
 }
 
-pub fn e_equals_f() -> bool {
-    TypeId::of::<E>() == TypeId::of::<F>()
+pub fn e_id() -> TypeId {
+    TypeId::of::<E>()
+}
+
+pub fn f_id() -> TypeId {
+    TypeId::of::<F>()
+}
+
+pub fn is_e(id: TypeId) -> bool {
+    id == TypeId::of::<E>()
+}
+
+pub fn kind_id() -> TypeId {
+    TypeId::of::<Kind>()
+}
+
+pub fn deep_id() -> TypeId {
+    TypeId::of::<inner::Deep>()
+}
+
+pub fn u8_id() -> TypeId {
+    TypeId::of::<u8>()
+}
+
+pub fn tagged(id: TypeId) -> Tagged {
+    Tagged { id, value: 7 }
 }
