@@ -1137,7 +1137,11 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
-    ) || matches!(head, Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } if elem.is_open())
+    ) || matches!(
+        head,
+        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. }
+            if elem.is_open()
+    )
         // Every `Ty::Box` is a blanket head: its pointee is a row in the store, and
         // this predicate has no store to ask whether that row is still open. A box
         // impl is a handful per crate, so a by-name list is the right price for not

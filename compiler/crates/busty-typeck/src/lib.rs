@@ -1685,6 +1685,21 @@ fn register_environment(
 /// inference, and rewrite its environment when a capture's width changed.
 fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: u32, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) {
     let Some(row) = store.closures.get(id as usize).cloned() else { return };
+    // The closure's own signature is finalised here too: an unannotated parameter
+    // the body left as an open width (`|x| x * 2`) is settled by the use sites that
+    // followed it, and one nothing settled is the body's `i32`/`f64` fallback —
+    // exactly the rule every other type in the body gets at this point.
+    let settled_sig = FnSig {
+        unsafety: row.sig.unsafety,
+        params: row.sig.params.iter().map(|param| resolve_ty(store, *param, vars, generic)).collect(),
+        ret: resolve_ty(store, row.sig.ret, vars, generic),
+    };
+    if settled_sig.params != row.sig.params || settled_sig.ret != row.sig.ret {
+        if let Some(store_row) = store.closures.get_mut(id as usize) {
+            store_row.sig = settled_sig.clone();
+        }
+        res.sigs.push(row.shim, settled_sig);
+    }
     let mut changed = false;
     let mut captures = row.captures.clone();
     for capture in captures.iter_mut() {
@@ -12284,6 +12299,24 @@ self.is_place(base)
                 applies.push(method);
             }
         }
+        // A raw pointer's own impl is chosen before the coercion: `impl<T> P for
+        // *const T` and `impl<T> P for *mut T` both fit a `*mut` receiver, because a
+        // `*mut` unifies with a `*const` — which is a coercion and not a match.
+        // rustc's probe takes the exact spelling first, so a receiver that has its
+        // own impl is that impl's method; only a receiver with none falls through to
+        // the const spelling's.
+        if applies.len() > 1 {
+            if let Ty::RawPtr { mutable, .. } = ty {
+                let exact: Vec<busty_resolve::Method> = applies
+                    .iter()
+                    .filter(|method| matches!(method.self_ty, Ty::RawPtr { mutable: own, .. } if own == mutable))
+                    .cloned()
+                    .collect();
+                if exact.len() == 1 {
+                    applies = exact;
+                }
+            }
+        }
         // An inherent method wins over a trait method of the same name. Two trait
         // methods of different traits on one type are rustc's E0034, not a choice.
         let chosen = match applies.iter().find(|method| method.trait_def.is_none()) {
@@ -21866,6 +21899,12 @@ self.is_place(base)
     ) -> Result<TExpr, ()> {
         let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(params.len()), ret: Ty::Unit };
         let mut written: Vec<Option<Ty>> = Vec::with_capacity(params.len());
+        // Parameters whose type nothing has written yet: an open variable the body's
+        // own calls settle — `|b| self.confirm(b)` is a `u8` because `confirm` takes
+        // one — and one nothing settles is still the missing annotation this build
+        // reported before the variable existed. rustc's rule, and the two cases are
+        // the same program written two ways.
+        let mut open_params: Vec<usize> = Vec::new();
         for (index, param) in params.iter().enumerate() {
             let ty = match &param.ty {
                 Some(ty) => match self.ty_of(ty, param.span) {
@@ -21875,12 +21914,8 @@ self.is_place(base)
                 None => match expected.and_then(|sig| sig.params.get(index).copied()) {
                     Some(ty) => ty,
                     None => {
-                        self.diags.error(
-                            Code::TYPE_ANNOTATION_NEEDED,
-                            param.span,
-                            format!("type annotations needed: the parameter `{}` of this closure has no type", param.name),
-                        );
-                        return Err(());
+                        open_params.push(index);
+                        self.fresh_generic(param.span)
                     }
                 },
             };
@@ -22215,6 +22250,33 @@ self.is_place(base)
             }
             None => body_ty,
         };
+        // What the body settled each unannotated parameter to. A width stays open
+        // here: `let f = |x| x * 2; call(f)` with a `Fn(i64)` parameter is an `i64`
+        // closure in rustc, and the body only made it an integer — the use site is
+        // still to come, so the fallback to `i32` belongs at the end of the creating
+        // body (`refresh_captures`), not here. A parameter the body never touched at
+        // all is a different answer: nothing can settle it, and rustc reports the
+        // missing annotation the source wrote.
+        let mut unsettled: Option<(Span, String)> = None;
+        for &index in &open_params {
+            let settled = sub.representative(sig.params[index]);
+            match settled {
+                Ty::GenVar(_) => {
+                    if unsettled.is_none() {
+                        unsettled = Some((params[index].span, params[index].name.clone()));
+                    }
+                }
+                other => sig.params[index] = other,
+            }
+        }
+        if let Some((span, name)) = unsettled {
+            sub.diags.error(
+                Code::TYPE_ANNOTATION_NEEDED,
+                span,
+                format!("type annotations needed: the parameter `{name}` of this closure has no type"),
+            );
+            return Err(());
+        }
         // The `?` uses that could not see the return type when they were checked:
         // the tail has settled the slot now, so each one is either an `Option` the
         // operator may propagate out of, a type it cannot be used in, or still open
@@ -22298,6 +22360,20 @@ self.is_place(base)
                     }
                 }
                 None => self.vars.push(*cell),
+            }
+        }
+
+        // A parameter the body settled is a type now, and the open variable it was
+        // before the body is not something a caller can be compared against: the row
+        // the creating body reads at the use site is rewritten, so `take(confirm)`
+        // compares `u8` with the `u8` its own bound names.
+        if !open_params.is_empty() {
+            let settled = FnSig { unsafety: sig.unsafety, params: sig.params.clone(), ret: sig.ret };
+            if let Some(row) = self.res.sigs.get_mut(shim) {
+                *row = settled.clone();
+            }
+            if let Some(row) = self.store.closures.get_mut(id as usize) {
+                row.sig = settled;
             }
         }
 
