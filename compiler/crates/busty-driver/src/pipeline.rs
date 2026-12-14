@@ -3074,39 +3074,40 @@ pub(crate) fn core_prelude(
     with_atomic: bool,
     with_proc_macro: bool,
 ) -> String {
+    let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
-        CORE_PRELUDE.len()
-            + CORE_PRELUDE_AFTER_SYNC.len()
-            + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
-            + if with_atomic { CORE_ATOMIC.len() } else { 0 }
-            + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
-            + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
-            + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
-            + if with_proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
+        stripped(CORE_PRELUDE)
+            + stripped(CORE_PRELUDE_AFTER_SYNC)
+            + if with_alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
+            + if with_atomic { stripped(CORE_ATOMIC) } else { 0 }
+            + if alloc.sync { stripped(ALLOC_CRATE_SYNC) } else { 0 }
+            + if alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
+            + if alloc.ffi { stripped(ALLOC_CRATE_FFI) } else { 0 }
+            + if with_proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 }
             + CORE_PRELUDE_TAIL.len(),
     );
-    text.push_str(CORE_PRELUDE);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
     if with_atomic {
-        text.push_str(CORE_ATOMIC);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
-    text.push_str(CORE_PRELUDE_AFTER_SYNC);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
     if with_alloc_rc {
-        text.push_str(ALLOC_CRATE_RC);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
     }
     if alloc.sync {
-        text.push_str(ALLOC_CRATE_SYNC);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_SYNC);
     }
     if alloc.collections {
-        text.push_str(ALLOC_CRATE_COLLECTIONS);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_COLLECTIONS);
     }
     if alloc.ffi {
-        text.push_str(ALLOC_CRATE_FFI);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_FFI);
     }
     text.push_str(CORE_PRELUDE_TAIL);
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if with_proc_macro {
-        text.push_str(crate::prelude::PROC_MACRO_CRATE);
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
     }
     text
 }
