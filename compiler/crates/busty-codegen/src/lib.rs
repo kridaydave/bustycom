@@ -181,6 +181,11 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
+    /// Every `static` with storage, by the row a body's global local names: the
+    /// declared type and the value the initialiser folded to. A static is one
+    /// place for the program, so each body that names it emits the same
+    /// `linkonce_odr` global and the linker keeps one.
+    pub globals: &'a [busty_store::Global],
     /// The instantiations the crate built, by the def each one became: the type
     /// arguments a `size_of`/`align_of`/`BTreeEntry` emitter needs. A crate
     /// intrinsic is emitted at its call site, so the size of a `T` is not a number
@@ -1150,6 +1155,173 @@ impl Backend for LlvmBackend {
     }
 }
 
+/// The linker symbol one `static`'s storage has: the crate's prefix and the def,
+/// never the Rust name — two modules may declare the same name, and a static is
+/// one place for the whole program.
+pub(crate) fn global_symbol(item: &CodegenItem<'_>, def: busty_store::DefId) -> String {
+    format!("{}.static.{}", item.prefix, def)
+}
+
+/// The row of [`CodegenItem::globals`] a local stands for, when it is a `static`
+/// rather than a frame slot.
+fn global_local(item: &CodegenItem<'_>, local: u32) -> Option<u32> {
+    item.mir.globals.iter().find(|(slot, _)| slot.0 == local).map(|(_, row)| *row)
+}
+
+/// One member of a constant aggregate, typed for its place in the struct:
+/// `i32 zeroinitializer` rather than a bare zero, so the member's type is the
+/// layout's and not a reader's guess.
+fn zero_member(item: &CodegenItem<'_>, ty: Ty) -> String {
+    let mut text = String::new();
+    irwrite::value_ty(&mut text, item, ty);
+    text.push_str(" zeroinitializer");
+    text
+}
+
+/// Register one read-only array for a `static` initialiser and answer its label.
+/// The label is a function of the bytes alone, so a static's text and a body's
+/// literal with the same bytes are the same array — and the linker keeps one.
+fn blob_label(
+    arrays: &mut Vec<(String, Vec<u8>)>,
+    written: &mut std::collections::HashSet<String>,
+    literal: busty_mir::Literal,
+) -> String {
+    let label = literal.label();
+    if written.insert(label.clone()) {
+        arrays.push((label.clone(), literal.emitted().collect()));
+    }
+    label
+}
+
+/// One `static`'s folded value as an LLVM constant of the type it declares.
+///
+/// The tree is untyped; the type says where each part goes, exactly as the
+/// aggregate emitter does for a value built at run time. Bytes are the one shape
+/// whose spelling depends on the type: a `&str` is an address beside a length, a
+/// `[u8; N]` is the bytes themselves, and a `&[u8]` / `&[u8; N]` is an address
+/// into read-only data.
+fn const_data_ir(
+    item: &CodegenItem<'_>,
+    ty: Ty,
+    data: &busty_store::ConstData,
+    arrays: &mut Vec<(String, Vec<u8>)>,
+    written: &mut std::collections::HashSet<String>,
+) -> Result<(String, String), String> {
+    use busty_store::{ConstData, ElemTy};
+    let mut ty_text = String::new();
+    irwrite::value_ty(&mut ty_text, item, ty);
+    if irwrite::is_void(item, ty) {
+        return Ok((ty_text, "zeroinitializer".to_owned()));
+    }
+    match (ty, data) {
+        (Ty::Bool, ConstData::Bool(value)) => Ok(("i1".to_owned(), u8::from(*value).to_string())),
+        (Ty::Char, ConstData::Char(value)) => Ok(("i32".to_owned(), value.to_string())),
+        (Ty::Int(_), ConstData::Int(value)) => Ok((ty_text, value.to_string())),
+        (Ty::Adt(def), _) => {
+            let Some(layout) = item.layout(def).cloned() else {
+                return Err("a static of an ADT whose layout registration never computed".to_owned());
+            };
+            let (tag, payload) = match (layout.has_tag, data) {
+                (false, ConstData::Agg(fields)) => (None, fields.as_slice()),
+                (true, ConstData::Variant(tag, fields)) => (Some(*tag), fields.as_slice()),
+                _ => return Err(format!("a static of def {def} whose value is not the aggregate its layout describes")),
+            };
+            let mut members = Vec::new();
+            if let Some(tag) = tag {
+                members.push(format!("i32 {tag}"));
+            }
+            // A struct has one variant and no tag: its fields are the value. An
+            // enum's tag says which variant's payload is the value and which
+            // variants' slots stay zero.
+            let chosen_variant = tag.unwrap_or(0);
+            for (index, variant) in layout.variants.iter().enumerate() {
+                let chosen = index as u32 == chosen_variant;
+                for (field, field_ty) in variant.fields.iter().enumerate() {
+                    match (chosen, payload.get(field)) {
+                        (true, Some(value)) => {
+                            let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, written)?;
+                            members.push(format!("{member_ty} {member}"));
+                        }
+                        _ => members.push(zero_member(item, *field_ty)),
+                    }
+                }
+            }
+            if members.is_empty() {
+                return Err("a static of an aggregate with no member".to_owned());
+            }
+            Ok((ty_text, format!("{{ {} }}", members.join(", "))))
+        }
+        (Ty::Tuple(row), ConstData::Agg(elements)) => {
+            let Some(fields) = item.tuples.get(row as usize).cloned() else {
+                return Err("a static of a tuple with no row".to_owned());
+            };
+            if fields.len() != elements.len() {
+                return Err(format!("a tuple constant with {} element(s), where the type has {}", elements.len(), fields.len()));
+            }
+            let mut members = Vec::new();
+            for (field_ty, value) in fields.iter().zip(elements) {
+                let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, written)?;
+                members.push(format!("{member_ty} {member}"));
+            }
+            Ok((ty_text, format!("{{ {} }}", members.join(", "))))
+        }
+        (Ty::Array { elem, len }, ConstData::Agg(elements)) => {
+            if elements.len() as u64 != len {
+                return Err(format!("an array constant of {} element(s), where the type has {len}", elements.len()));
+            }
+            let element_ty = elem_ty(item, elem);
+            let mut members = Vec::new();
+            for value in elements {
+                let (member_ty, member) = const_data_ir(item, element_ty, value, arrays, written)?;
+                members.push(format!("{member_ty} {member}"));
+            }
+            Ok((ty_text, format!("[{}]", members.join(", "))))
+        }
+        (Ty::Array { elem, len }, ConstData::Repeat(value, count)) => {
+            if *count != len {
+                return Err(format!("an array constant repeated {count} time(s), where the type has {len}"));
+            }
+            // A repeated zero is the type's own zero: one `zeroinitializer` says
+            // what `len` spelled-out members say, without the bytes.
+            if matches!(**value, ConstData::Int(0) | ConstData::Bool(false) | ConstData::Unit) {
+                return Ok((ty_text, "zeroinitializer".to_owned()));
+            }
+            let element_ty = elem_ty(item, elem);
+            let (member_ty, member) = const_data_ir(item, element_ty, value, arrays, written)?;
+            let members = std::iter::repeat(format!("{member_ty} {member}")).take(len as usize).collect::<Vec<_>>();
+            Ok((ty_text, format!("[{}]", members.join(", "))))
+        }
+        (Ty::Array { elem: ElemTy::Int(busty_store::IntTy::U8), len }, ConstData::Bytes(bytes)) => {
+            if bytes.len() as u64 != len {
+                return Err(format!("an array constant of {} byte(s), where the type has {len}", bytes.len()));
+            }
+            let members = bytes.iter().map(|byte| format!("i8 {byte}")).collect::<Vec<_>>();
+            Ok((ty_text, format!("[{}]", members.join(", "))))
+        }
+        (Ty::Str, ConstData::Bytes(bytes)) => {
+            let text = std::str::from_utf8(bytes).map_err(|_| "a `static` whose text is not UTF-8")?;
+            let label = blob_label(arrays, written, busty_mir::Literal::text(text));
+            Ok(("{ ptr, i64 }".to_owned(), format!("{{ ptr @{label}, i64 {} }}", bytes.len())))
+        }
+        (Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), .. }, ConstData::Bytes(bytes)) => {
+            let label = blob_label(arrays, written, busty_mir::Literal::data(bytes.clone()));
+            Ok(("{ ptr, i64 }".to_owned(), format!("{{ ptr @{label}, i64 {} }}", bytes.len())))
+        }
+        (Ty::RefTo { pointee, .. }, ConstData::Bytes(bytes)) => {
+            let Some(target) = item.pointees.get(pointee as usize).copied() else {
+                return Err("a static whose reference has no pointee row".to_owned());
+            };
+            match target {
+                Ty::Array { elem: ElemTy::Int(busty_store::IntTy::U8), len } if len as usize == bytes.len() => {}
+                _ => return Err("a `static` holding a reference to bytes that are not its own array".to_owned()),
+            }
+            let label = blob_label(arrays, written, busty_mir::Literal::data(bytes.clone()));
+            Ok(("ptr".to_owned(), format!("@{label}")))
+        }
+        (other, _) => Err(format!("a `static` of `{}` whose initialiser this backend cannot place", other.name())),
+    }
+}
+
 /// A float constant, written with enough decimal digits that its round trip is
 /// exact: 17 significant digits for `f64` and 9 for `f32` are the widths those
 /// formats need to name every value they have, and LLVM's parser rounds a decimal
@@ -1248,23 +1420,48 @@ impl LlvmBackend {
 
         // Each literal is one read-only array, labelled by its content. The name is
         // the same in every module that holds those bytes, and `linkonce_odr` lets
-        // the link keep one of them, which is what makes a `static` — materialised
-        // in each body that reads it — have one address. Two entries this module
-        // emits identically are written once.
+        // the link keep one of them, which is what makes a `static` — one place for
+        // the whole program — reachable from every body that names it. Two entries
+        // this module emits identically are written once.
         let mut written = std::collections::HashSet::new();
+        let mut arrays: Vec<(String, Vec<u8>)> = Vec::new();
         for literal in &item.mir.literals {
             let label = literal.label();
-            if !written.insert(label.clone()) {
+            if written.insert(label.clone()) {
+                arrays.push((label, literal.emitted().collect()));
+            }
+        }
+        // A static's value is data. Its bytes are emitted beside the body's own
+        // literals, and the global names them: the storage has one address, and an
+        // initialiser that points at read-only data points at the same array the
+        // program's own literals do.
+        let mut storage = String::new();
+        for (_, row) in &item.mir.globals {
+            let Some(global) = item.globals.get(*row as usize) else {
+                return Err(format!("a static names row {row}, which the store does not hold"));
+            };
+            let symbol = global_symbol(item, global.def);
+            let (ty, value) = const_data_ir(item, global.ty, &global.value, &mut arrays, &mut written)?;
+            if irwrite::is_void(item, global.ty) {
+                // A zero-sized static has no bytes to hold; one does not need any,
+                // and LLVM has no global of a type with no size.
+                storage.push_str(&format!("@{symbol} = linkonce_odr global i8 0\n"));
                 continue;
             }
-            let bytes: Vec<u8> = literal.emitted().collect();
-            let escaped = escape_c_bytes(&bytes);
+            storage.push_str(&format!("@{symbol} = linkonce_odr global {ty} {value}\n"));
+        }
+        for (label, bytes) in &arrays {
+            let escaped = escape_c_bytes(bytes);
             ir.push_str(&format!(
                 "@{label} = linkonce_odr unnamed_addr constant [{} x i8] c\"{escaped}\"\n",
                 bytes.len()
             ));
         }
-        if !item.mir.literals.is_empty() {
+        if !arrays.is_empty() {
+            ir.push('\n');
+        }
+        if !storage.is_empty() {
+            ir.push_str(&storage);
             ir.push('\n');
         }
 
@@ -2089,6 +2286,16 @@ impl LlvmBackend {
             }
             ir.push_str("  %l");
             irwrite::dec(&mut ir, index as u64);
+            // A `static`'s local is not a frame slot: it is the address of the one
+            // global the whole program shares, so every read and write through the
+            // local reaches that place rather than a copy of it.
+            if let Some(row) = global_local(item, index as u32) {
+                let global = item.globals.get(row as usize).ok_or_else(|| format!("a static names row {row}, which the store does not hold"))?;
+                ir.push_str(" = getelementptr i8, ptr @");
+                ir.push_str(&global_symbol(item, global.def));
+                ir.push_str(", i64 0\n");
+                continue;
+            }
             ir.push_str(" = alloca ");
             irwrite::ty(&mut ir, item, ty);
             ir.push('\n');
@@ -12484,6 +12691,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
+            globals: Vec::new(),
             unwind: Vec::new(),
         };
         let mut block = BasicBlock::default();
@@ -12522,6 +12730,7 @@ mod tests {
             builtin: empty_builtins(),
             drops: empty_drops(),
             externs: empty_strings(),
+            globals: &[],
             instance_args: empty_instance_args(),
         }
     }
@@ -12590,6 +12799,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
+            globals: Vec::new(),
             unwind: Vec::new(),
         };
         let mut block = BasicBlock::default();
@@ -12661,6 +12871,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: vec![busty_mir::Literal::text("hello\n")],
+            globals: Vec::new(),
             unwind: Vec::new(),
         };
         let mut block = BasicBlock::default();
@@ -12677,7 +12888,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -12702,7 +12913,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -12723,7 +12934,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -12753,7 +12964,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -12804,6 +13015,7 @@ mod tests {
             builtin: empty_builtins(),
             drops: &drops,
             externs: empty_strings(),
+            globals: &[],
             instance_args: empty_instance_args(),
         };
         let text = backend.module_text(&item).expect("a module");

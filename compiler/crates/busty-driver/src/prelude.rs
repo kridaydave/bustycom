@@ -172,7 +172,7 @@ pub mod std {
             }
 
             impl AtomicBool {
-                pub fn new(value: bool) -> AtomicBool {
+                pub const fn new(value: bool) -> AtomicBool {
                     AtomicBool { v: value }
                 }
 
@@ -205,7 +205,7 @@ pub mod std {
             }
 
             impl AtomicUsize {
-                pub fn new(value: usize) -> AtomicUsize {
+                pub const fn new(value: usize) -> AtomicUsize {
                     AtomicUsize { v: value }
                 }
 
@@ -246,7 +246,7 @@ pub mod std {
             }
 
             impl AtomicU64 {
-                pub fn new(value: u64) -> AtomicU64 {
+                pub const fn new(value: u64) -> AtomicU64 {
                     AtomicU64 { v: value }
                 }
 
@@ -291,7 +291,7 @@ pub mod std {
             }
 
             impl AtomicU8 {
-                pub fn new(value: u8) -> AtomicU8 {
+                pub const fn new(value: u8) -> AtomicU8 {
                     AtomicU8 { v: value }
                 }
 
@@ -336,7 +336,7 @@ pub mod std {
             }
 
             impl AtomicI8 {
-                pub fn new(value: i8) -> AtomicI8 {
+                pub const fn new(value: i8) -> AtomicI8 {
                     AtomicI8 { v: value }
                 }
 
@@ -381,7 +381,7 @@ pub mod std {
             }
 
             impl AtomicU16 {
-                pub fn new(value: u16) -> AtomicU16 {
+                pub const fn new(value: u16) -> AtomicU16 {
                     AtomicU16 { v: value }
                 }
 
@@ -426,7 +426,7 @@ pub mod std {
             }
 
             impl AtomicI16 {
-                pub fn new(value: i16) -> AtomicI16 {
+                pub const fn new(value: i16) -> AtomicI16 {
                     AtomicI16 { v: value }
                 }
 
@@ -471,7 +471,7 @@ pub mod std {
             }
 
             impl AtomicU32 {
-                pub fn new(value: u32) -> AtomicU32 {
+                pub const fn new(value: u32) -> AtomicU32 {
                     AtomicU32 { v: value }
                 }
 
@@ -516,7 +516,7 @@ pub mod std {
             }
 
             impl AtomicI32 {
-                pub fn new(value: i32) -> AtomicI32 {
+                pub const fn new(value: i32) -> AtomicI32 {
                     AtomicI32 { v: value }
                 }
 
@@ -624,7 +624,7 @@ pub mod std {
             }
 
             impl AtomicIsize {
-                pub fn new(value: isize) -> AtomicIsize {
+                pub const fn new(value: isize) -> AtomicIsize {
                     AtomicIsize { v: value }
                 }
 
@@ -665,7 +665,7 @@ pub mod std {
             }
 
             impl AtomicI64 {
-                pub fn new(value: i64) -> AtomicI64 {
+                pub const fn new(value: i64) -> AtomicI64 {
                     AtomicI64 { v: value }
                 }
 
@@ -1181,7 +1181,7 @@ pub mod std {
         }
 
         impl<T> UnsafeCell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 UnsafeCell { value }
             }
 
@@ -1200,7 +1200,7 @@ pub mod std {
         }
 
         impl<T: Copy> Cell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 Cell { value }
             }
 
@@ -1241,7 +1241,7 @@ pub mod std {
         }
 
         impl<T> RefCell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 RefCell { borrow: Cell::new(0), value: UnsafeCell::new(value) }
             }
 
@@ -3904,7 +3904,11 @@ pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for line in body.lines() {
         let line = line.trim_start();
-        let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub fn ", "pub const ", "pub mod "]
+        // `pub const fn ` comes before `pub const `: a `const fn` declares the
+        // *function's* name, and reading it under the constant head declares `fn`,
+        // which every crate writes — so one fragment's `const fn` kept every
+        // fragment that has one.
+        let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub const fn ", "pub fn ", "pub const ", "pub mod "]
             .iter()
             .find_map(|head| line.strip_prefix(head));
         let Some(rest) = rest else { continue };

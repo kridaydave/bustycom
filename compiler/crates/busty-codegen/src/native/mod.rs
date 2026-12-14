@@ -156,7 +156,71 @@ fn global_size(g: &Global, layouts: &Layouts) -> u64 {
     match &g.init {
         Init::Str(b) => b.len() as u64,
         Init::PtrList(l) => (l.len() * 8) as u64,
+        Init::Arr(elem, elements) => layouts.size_align(elem, &mut Vec::new()).0 * elements.len() as u64,
         _ => { let mut s = Vec::new(); layouts.size_align(&g.ty, &mut s).0 }
+    }
+}
+
+/// The bytes of one constant of `ty`, and the relocations its address members
+/// need. `base` is where the constant sits in its section, so a member's reloc
+/// lands at the member's own offset.
+fn init_bytes(ty: &lower::Ty, init: &Init, base: u64, relas: &mut Vec<Reloc>, layouts: &Layouts) -> Result<Vec<u8>, String> {
+    let (size, _) = layouts.size_align(ty, &mut Vec::new());
+    match init {
+        // An external global is storage some other object provides, so this one
+        // emits nothing for it. `null` is a value — a null pointer — and its bytes
+        // are as wide as the type, which is what keeps the next global from
+        // starting inside it.
+        Init::External => Ok(Vec::new()),
+        Init::Null | Init::Zero => Ok(vec![0u8; size as usize]),
+        Init::Int(value, _) => {
+            let mut out = vec![0u8; size.max(1) as usize];
+            for i in 0..(size as usize).min(16) {
+                out[i] = ((*value >> (8 * i)) & 0xff) as u8;
+            }
+            Ok(out)
+        }
+        Init::Str(bytes) => Ok(bytes.clone()),
+        Init::Ptr(name) => {
+            relas.push(Reloc { offset: base as u32, kind: RelocKind::Abs64, sym: name.clone(), addend: 0 });
+            Ok(vec![0u8; 8])
+        }
+        Init::PtrList(names) => {
+            let mut out = Vec::new();
+            for (index, name) in names.iter().enumerate() {
+                if name == "null" {
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                } else {
+                    relas.push(Reloc { offset: (base as usize + index * 8) as u32, kind: RelocKind::Abs64, sym: name.clone(), addend: 0 });
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                }
+            }
+            Ok(out)
+        }
+        Init::Agg(members) => {
+            let mut out = vec![0u8; size as usize];
+            let mut offset = 0u64;
+            for (member_ty, member) in members {
+                let (member_size, member_align) = layouts.size_align(member_ty, &mut Vec::new());
+                offset = align_up(offset, member_align.max(1));
+                let bytes = init_bytes(member_ty, member, base + offset, relas, layouts)?;
+                let end = (offset as usize).saturating_add(bytes.len()).min(out.len());
+                if end > offset as usize {
+                    out[offset as usize..end].copy_from_slice(&bytes[..end - offset as usize]);
+                }
+                offset += member_size;
+            }
+            Ok(out)
+        }
+        Init::Arr(elem, elements) => {
+            let (element_size, _) = layouts.size_align(elem, &mut Vec::new());
+            let mut out = Vec::new();
+            for (index, element) in elements.iter().enumerate() {
+                let bytes = init_bytes(elem, element, base + index as u64 * element_size, relas, layouts)?;
+                out.extend_from_slice(&bytes);
+            }
+            Ok(out)
+        }
     }
 }
 fn emit_global_init(g: &Global, layouts: &Layouts, relas_ro: &mut Vec<Reloc>, relas_data: &mut Vec<Reloc>, sec_idx: usize) -> Result<Vec<u8>, String> {
@@ -164,30 +228,8 @@ fn emit_global_init(g: &Global, layouts: &Layouts, relas_ro: &mut Vec<Reloc>, re
     let base = match sec_idx { 1 => { /* rodata current len unknown here - caller passes via offset calc: reloc offsets computed by caller? We need current buffer len. Workaround: caller appends after; we return bytes + relocs with placeholder offsets adjusted by caller via delta. Simpler: emit_global_init receives base from closure? See build_object: relas offsets set relative to this global start (0-based) and caller fixes by adding off. */ 0u32 }, _ => 0u32 };
     let _ = base;
     match &g.init {
-        Init::External | Init::Zero | Init::Null => {
-            let mut v = vec![0u8; global_size(g, layouts) as usize];
-            if matches!(g.init, Init::External) { v.clear(); }
-            Ok(v)
-        }
-        Init::Int(v, _ty) => {
-            let sz = global_size(g, layouts) as usize;
-            let mut out = vec![0u8; sz.max(1)];
-            for i in 0..sz.min(16) { out[i] = ((*v >> (8 * i)) & 0xff) as u8; }
-            Ok(out)
-        }
-        Init::Str(bytes) => Ok(bytes.clone()),
-        Init::PtrList(names) => {
-            let mut out = Vec::new();
-            for (i, n) in names.iter().enumerate() {
-                if n == "null" { out.extend_from_slice(&0u64.to_le_bytes()); }
-                else {
-                    let off = (i * 8) as u32;
-                    out.extend_from_slice(&0u64.to_le_bytes());
-                    relas.push(Reloc { offset: off, kind: RelocKind::Abs64, sym: n.clone(), addend: 0 });
-                }
-            }
-            Ok(out)
-        }
+        Init::External => Ok(Vec::new()),
+        _ => init_bytes(&g.ty, &g.init, 0, relas, layouts),
     }
 }
 

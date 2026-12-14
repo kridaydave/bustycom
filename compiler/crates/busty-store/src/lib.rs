@@ -1931,6 +1931,43 @@ pub enum AdtKind {
     Enum,
 }
 
+/// One `static`'s compile-time initialiser, as a value tree.
+///
+/// A `static`'s initialiser is evaluated where it is declared, not where it is
+/// read: the value it starts with is data in the object, and every body that
+/// names the static reads that one place. The tree is untyped — the declared
+/// [`Ty`](crate::Ty) and the type's layout say where each part goes — so an
+/// aggregate is its fields in declaration order, exactly as codegen lays them
+/// out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstData {
+    Int(i128),
+    Bool(bool),
+    Char(u32),
+    Unit,
+    /// A struct's fields in declaration order, a tuple's elements, an array's.
+    Agg(Vec<ConstData>),
+    /// An enum value: the variant's index, then that variant's payload in
+    /// declaration order.
+    Variant(u32, Vec<ConstData>),
+    /// `[value; len]`: one value repeated.
+    Repeat(Box<ConstData>, u64),
+    /// The bytes of a string or byte-string literal. How they are spelled is the
+    /// *type's* answer — a `&str` is the array's address beside its length, a
+    /// `[u8; N]` is the bytes themselves, a `&[u8]` / `&[u8; N]` is an address —
+    /// so the value stays the bytes and the emitter places them.
+    Bytes(Vec<u8>),
+}
+
+/// One module-level `static` with real storage: its declared type and the value
+/// it is initialised with.
+#[derive(Clone, Debug)]
+pub struct Global {
+    pub def: DefId,
+    pub ty: Ty,
+    pub value: ConstData,
+}
+
 #[derive(Clone, Debug)]
 pub struct FieldDef {
     /// The field's name: `None` for a tuple field, which is reached by index.
@@ -2185,6 +2222,13 @@ pub struct Store {
     pub bytes_view: Vec<(DefId, u32)>,
     /// The prelude's own types, once registration has resolved them.
     pub prelude: Option<Prelude>,
+    /// Every module-level `static` that has storage: its declared type and the
+    /// value its initialiser folded to. A `static` is one place for the whole
+    /// program, so its initialiser is evaluated at compile time and the value is
+    /// emitted as the global's initialiser — one address, no per-body copy. Like
+    /// `vtables` this is never truncated, because a body emitted later names the
+    /// same row.
+    pub globals: Vec<Global>,
     /// The methods the prelude declares and this build does not build, as
     /// `(def, owner, method, why)`: a call to one refuses **at the call site**,
     /// naming the method the program wrote — `Duration::checked_add`, not the
@@ -2240,6 +2284,23 @@ impl Store {
     pub fn add_def(&mut self, row: DefRow) -> DefId {
         self.defs.push(row);
         (self.defs.len() - 1) as DefId
+    }
+
+    /// The row of [`Store::globals`] a `static`'s def was given storage in.
+    pub fn global_of(&self, def: DefId) -> Option<u32> {
+        self.globals.iter().position(|global| global.def == def).map(|index| index as u32)
+    }
+
+    /// Give a `static` storage, or answer the row it already has. A static is
+    /// evaluated once, where it is declared; a second reader names the same row.
+    pub fn add_global(&mut self, global: Global) -> u32 {
+        match self.global_of(global.def) {
+            Some(index) => index,
+            None => {
+                self.globals.push(global);
+                (self.globals.len() - 1) as u32
+            }
+        }
     }
 
     pub fn push_hir(&mut self, node: HirNode) -> HirId {

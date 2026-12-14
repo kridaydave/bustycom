@@ -266,6 +266,10 @@ pub struct CheckedBody {
     /// The row of [`Store::closures`] this body belongs to, for the body of a
     /// closure and `None` for an item's.
     pub closure: Option<u32>,
+    /// Each `static` this body names, as its local and the row of
+    /// [`Store::globals`] that local *is*: a static is one place for the program,
+    /// so its local has no frame slot — it is the global's address.
+    pub statics: Vec<(LocalId, u32)>,
     /// The open generic arguments this body's types were written in: the creating
     /// body's prefix plus whatever the body itself opened. A closure in a closure is
     /// finalised against the same space its own types were written in, not against
@@ -2901,6 +2905,10 @@ struct Checker<'a> {
     /// Each module-level constant this body reads, and the local that holds its
     /// value: a constant is a value with a place, so `TABLE[1]` indexes it.
     const_locals: Vec<(DefId, LocalId)>,
+    /// Each `static` this body names, as its local and the row of
+    /// [`Store::globals`] the storage is: a static's local is not a frame slot —
+    /// it is the global's address — so codegen gives it no `alloca`.
+    statics: Vec<(LocalId, u32)>,
     /// The `let` statements that initialise those locals. They are prepended to
     /// the body's outermost block, in dependency order, before its own code.
     preset: Vec<TStmt>,
@@ -3303,6 +3311,7 @@ pub fn check_body(
     let deferred_none = std::mem::take(&mut checker.deferred_none);
     let mut checked = CheckedBody {
         closure: None,
+        statics: std::mem::take(&mut checker.statics),
         generic: Vec::new(),
         owner: row.owner,
         body,
@@ -3528,6 +3537,7 @@ impl<'a> Checker<'a> {
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
+            statics: Vec::new(),
             preset: Vec::new(),
             unsafe_depth: 0,
             opaque_needed: false,
@@ -5068,6 +5078,18 @@ impl<'a> Checker<'a> {
         found
     }
 
+    /// A use of a `static mut` is an `unsafe` operation — the read, the write and
+    /// the borrow alike — because the place it names is one the whole program
+    /// shares and a data race is not something a type can rule out.
+    fn note_static_use(&mut self, local: LocalId, name: &str, span: Span) -> Result<(), ()> {
+        let Some((_, row)) = self.statics.iter().find(|(slot, _)| *slot == local) else { return Ok(()) };
+        let Some(global) = self.store.globals.get(*row as usize) else { return Ok(()) };
+        if !self.res.value_item(global.def).is_some_and(|item| item.mutable) {
+            return Ok(());
+        }
+        self.require_unsafe(span, &format!("use of mutable static `{name}`"))
+    }
+
     /// A whole-value read of a struct or an enum moves it; a second read is
     /// rustc's E0382. Numbers, `bool`s and references are `Copy` and never move.
     fn move_out(&mut self, local: LocalId, span: Span) -> Result<(), ()> {
@@ -5088,6 +5110,19 @@ impl<'a> Checker<'a> {
             .and_then(|(def, _)| self.res.value_item(*def))
             .is_some_and(|item| !item.is_static)
         {
+            return Ok(());
+        }
+        // A `static` is one place for the whole program, so a read of it is a read
+        // of that place: moving the value out would leave the static empty for
+        // every other body. rustc's E0507, for a type that is not `Copy`; a
+        // `Copy` static's read is a copy of it, exactly as rustc reads one.
+        if self.statics.iter().any(|(slot, _)| *slot == local) {
+            let ty = self.representative(self.locals[local as usize].ty);
+            if !self.is_copy_ty(ty) {
+                let name = self.locals[local as usize].name.clone();
+                self.diags.error(Code::MOVE_OUT_OF_REF, span, format!("cannot move out of static item `{name}`"));
+                return Err(());
+            }
             return Ok(());
         }
         // A by-value type parameter that declares no `Copy` is one value for the
@@ -6109,7 +6144,10 @@ self.is_place(base)
 
     fn local_of(&mut self, name: &str, span: Span) -> Result<LocalId, ()> {
         match self.lookup_local(name) {
-            Some(local) => Ok(local),
+            Some(local) => {
+                self.note_static_use(local, name, span)?;
+                Ok(local)
+            }
             // A name this body does not declare may belong to the body around it:
             // a closure captures it rather than failing to find it.
             None if self.capture(name, span).is_some() => Ok(self.locals.len() as LocalId - 1),
@@ -21008,6 +21046,7 @@ self.is_place(base)
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
+            statics: Vec::new(),
             preset: Vec::new(),
             const_cycle: false,
             failed_consts: Vec::new(),
@@ -21242,6 +21281,7 @@ self.is_place(base)
         let body_id = self.store.add_body(busty_store::BodyData { owner: shim, first_hir: 0, end_hir: 0, stmts: 0 });
         let mut checked = CheckedBody {
             closure: Some(id),
+            statics: Vec::new(),
             generic: generic.clone(),
             owner: shim,
             body: body_id,
@@ -22316,6 +22356,14 @@ self.is_place(base)
         if self.const_locals.iter().any(|(seen, _)| *seen == def) {
             return;
         }
+        // A `static` is one place for the whole program. Its initialiser was
+        // evaluated where it was declared, and the body names that one place: no
+        // copy of the initialiser belongs in a frame, and two functions that read
+        // the name must see one address.
+        if is_static {
+            self.materialize_static(def, name, scope);
+            return;
+        }
         // Already refused, at the item pass or earlier in this body: the error is
         // reported once.
         if self.failed_consts.contains(&def) {
@@ -22391,6 +22439,49 @@ self.is_place(base)
         });
         self.const_locals.push((def, local));
         self.preset.push(TStmt::Let { local, init: Some(checked) });
+    }
+
+    /// Give one `static` storage and name that storage in this body.
+    ///
+    /// The value is the item's own, folded when it was declared: a `static`'s
+    /// initialiser is data in the object, evaluated once, and every body that
+    /// reads the name reads that one place. A mutable static is a place writes
+    /// reach, and rustc's rule is the one this build states: a write — and a read
+    /// of a `static mut` — is an `unsafe` operation.
+    fn materialize_static(&mut self, def: DefId, name: &str, scope: usize) {
+        let Some(item) = self.res.value_item(def) else { return };
+        let (ty, item_span, mutable) = (item.ty, item.span, item.mutable);
+        let Some(data) = item.folded.clone() else {
+            // The reason the item's initialiser could not be computed is the one
+            // refusal: rustc's "constant expression required", naming the shape.
+            if !self.failed_consts.contains(&def) {
+                let reason = item.fold_refusal.clone().unwrap_or_else(|| "an expression that is not a constant".to_owned());
+                self.diags.error(
+                    Code::UNSUPPORTED,
+                    item_span,
+                    format!("constant expression required: `{name}` is initialised with {reason}"),
+                );
+                self.failed_consts.push(def);
+            }
+            return;
+        };
+        let global = self.store.add_global(busty_store::Global { def, ty, value: data });
+        let local = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl {
+            name: name.to_owned(),
+            ty,
+            mutable,
+            param: false,
+            span: item_span,
+            scope,
+            moved: false,
+            moved_paths: Vec::new(),
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
+        self.const_locals.push((def, local));
+        self.statics.push((local, global));
     }
 
     /// Materialise one module-level constant the body names, its dependencies
@@ -31735,8 +31826,14 @@ body.collect(out)
             }
             ExprKind::Try(value) => value.collect(out),
             ExprKind::Assign(payload) => {
-                let AssignExpr { value, .. } = &**payload;
-value.collect(out)
+                let AssignExpr { place, value, .. } = &**payload;
+                // The place's base is a name too: `N = 1` in a body that never
+                // reads `N` still names the `static`, and a name the body writes
+                // has to be materialised before its first statement.
+                if place.derefs == 0 && place.fields.is_empty() {
+                    out.push(place.base.clone());
+                }
+                value.collect(out)
             },
             ExprKind::Macro(payload) => {
                 let MacroExpr { args, .. } = &**payload;

@@ -82,7 +82,21 @@ pub struct Module {
 #[derive(Clone, Debug)]
 pub struct Global { pub name: String, pub linkage: String, pub kind: String, pub ty: Ty, pub init: Init }
 #[derive(Clone, Debug)]
-pub enum Init { Null, Zero, Int(u128, Ty), Str(Vec<u8>), PtrList(Vec<String>), External }
+pub enum Init {
+    Null,
+    Zero,
+    Int(u128, Ty),
+    Str(Vec<u8>),
+    PtrList(Vec<String>),
+    External,
+    /// `ptr @name`: one address, relocated at link time.
+    Ptr(String),
+    /// `{ <ty> <init>, … }`: a struct or enum constant, one member at a time, each
+    /// placed at the offset its type lays out.
+    Agg(Vec<(Ty, Init)>),
+    /// `[<ty> <init>, …]`: an array constant, every element the same type.
+    Arr(Ty, Vec<Init>),
+}
 #[derive(Clone, Debug)]
 pub struct Declare { pub ret: Ty, pub name: String, pub params: Vec<Ty>, pub variadic: bool }
 #[derive(Clone, Debug)]
@@ -373,6 +387,25 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
     if s == "null" { return Ok(Init::Null); }
     if s == "zeroinitializer" { return Ok(Init::Zero); }
     if s == "undef" { return Ok(Init::Zero); }
+    // A struct or enum constant: every member is `Type Value`, and the member's
+    // type says where it sits.
+    if s.starts_with('{') && s.ends_with('}') {
+        let mut members = Vec::new();
+        for part in split_top(&s[1..s.len() - 1], ',') {
+            let part = part.trim_ascii();
+            if part.is_empty() { continue; }
+            let (member_ty, rest) = parse_type_prefix(part)?;
+            let init = parse_init(&member_ty, rest.trim_ascii())?;
+            members.push((member_ty, init));
+        }
+        return Ok(Init::Agg(members));
+    }
+    // `ptr @name` at a member's own position, and `@name` once a member's type
+    // token has been consumed (`{ ptr, i64 } { ptr @x, i64 6 }`).
+    let address = s.strip_prefix("ptr @").or_else(|| s.strip_prefix('@'));
+    if let Some(name) = address {
+        return Ok(Init::Ptr(name.trim_ascii().to_string()));
+    }
     // string constant c"..."
     if s.starts_with("c\"") {
         let bytes = decode_c_string(s)?;
@@ -382,16 +415,37 @@ fn parse_init(ty: &Ty, s: &str) -> Result<Init, String> {
     if let Ok(v) = s.parse::<i128>() { return Ok(Init::Int(v as u128, ty.clone())); }
     if s == "true" { return Ok(Init::Int(1, ty.clone())); }
     if s == "false" { return Ok(Init::Int(0, ty.clone())); }
-    // array of ptrs: [ptr @a, ptr @b, ...]
-    if s.starts_with('[') {
-        let inner = s.trim_start_matches('[').trim_end_matches(']');
-        let mut lst = Vec::new();
-        for part in split_top(inner, ',') {
+    // array of ptrs: [i8 0, i8 1, ...] is typed; [ptr @a, ptr @b, ...] is the
+    // untyped table a vtable is.
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        let parts = split_top(inner, ',');
+        if parts.iter().all(|part| {
             let p = part.trim_ascii();
-            if let Some(at) = p.rfind('@') { lst.push(p[at+1..].trim_ascii().to_string()); }
-            else if p == "null" { lst.push("null".to_string()); }
+            p.starts_with("ptr @") || p == "null"
+        }) {
+            let mut lst = Vec::new();
+            for part in parts {
+                let p = part.trim_ascii();
+                if let Some(at) = p.rfind('@') { lst.push(p[at+1..].trim_ascii().to_string()); }
+                else { lst.push("null".to_string()); }
+            }
+            return Ok(Init::PtrList(lst));
         }
-        return Ok(Init::PtrList(lst));
+        let Ty::Array(_, elem) = ty else {
+            return Err(format!("an array initialiser for the non-array type `{ty:?}`"));
+        };
+        let mut elements = Vec::new();
+        for part in parts {
+            let part = part.trim_ascii();
+            if part.is_empty() { continue; }
+            let (element_ty, rest) = parse_type_prefix(part)?;
+            let init = parse_init(&element_ty, rest.trim_ascii())?;
+            let _ = &elem;
+            elements.push((element_ty, init));
+        }
+        let elem = elements.first().map(|(ty, _)| ty.clone()).unwrap_or_else(|| *elem.clone());
+        return Ok(Init::Arr(elem, elements.into_iter().map(|(_, init)| init).collect()));
     }
     Ok(Init::Zero)
 }
