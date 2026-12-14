@@ -28,6 +28,7 @@ method	Point	new	busty_dep_<hash>_61	-		Point
 method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
 trait-method	Named	Point	title	busty_dep_<hash>_63	&self	String
 trait-method	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
+struct	Slot	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
 struct	Point	Point{+x=i64|+y=i64}
 mod	geo
@@ -40,6 +41,16 @@ withheld	pair	unspellable
 A field is `+name=type` for a public field and `-name=type` for a private one,
 joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
 (`[i64; 4]`, `geo::Point`, `Vec<u8>`) can never be split inside itself.
+
+An `opaque:<size>/<align>` field type is a type the image could not name, carried
+as the layout it has. It appears **only** on a private field: a dependent may not
+read that field or construct one, so the field's name is nothing to it, while the
+size and alignment are everything — they are what lays out the struct that holds
+it. `ryu::Buffer` is the case (`bytes: [MaybeUninit<u8>; 24]`), and one layout is
+one placeholder def in the dependent, so two private fields of a shape share it. A
+public field of an unnameable type is a different question and still takes the
+whole type out of the image: a dependent could have written that name, and
+answering it with a shape that has no name would be an answer to something else.
 
 Each `fn` record is the path a dependent spells, the **symbol** the dependency
 exported, and the registered signature. Types are one token each (`i64`, `str`,
@@ -107,9 +118,10 @@ an impl inherits without writing. Only the method rows an impl block writes are
 carried, because a carried row names the symbol of a body this crate emitted; a
 defaulted method's body is the declaration's, and a call to one through a
 dependency's impl still refuses **by name** — `BUSTY002`, naming the trait and the
-crate — rather than answering `E0599` for a method rustc resolves. An `impl` of a **shipped** trait (`Clone`, `Debug`) is not
-carried yet: its trait has no path this writer can spell, so the derived impls a
-`#[derive]` in a dependency writes still refuse.
+crate — rather than answering `E0599` for a method rustc resolves. (An `impl` of a
+**shipped** trait — `Clone`, `Debug` — is carried by the next commit on this line;
+here it has no path this writer spells yet, so a `#[derive]` in a dependency still
+refuses.)
 
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not
@@ -191,20 +203,21 @@ the same reason. Both are stated limits, not silent ones.
 A public item inside a **private module** is not in the image, and a dependent that
 writes the path gets the same `E0603` rustc gives.
 
-A published type is carried only if every type its fields name is carried too: a
-private field type, a type from another crate, or one already left out makes the
-whole type unrepresentable, and a public function whose signature names such a
-type is withheld with it. The crate's own build warns for each public type or
+A published type is carried only if every type its **public** fields name is
+carried too, or if the field is private and its layout is known — which is always,
+since the layout is this compiler's own. A public field of a type from another
+crate, or of one already left out, makes the whole type unrepresentable, and a
+public function whose signature names such a type is withheld with it. The crate's own build warns for each public type or
 function it withholds **for that reason**, and the name is in the image as a
 `withheld` record so a dependent is told the shape rather than "cannot find".
 
 rustc carries a `pub struct Pub { helper: Helper }` in full even when `Helper`
 is private — a private *field* type is not a `private_interfaces` lint — so a
-dependent may name `Pub`; where rustc does lint (`pub fn worse() -> Helper`), the
-dependent gets a hard "type is private" error. This image carries neither shape:
-it withholds the type and any function whose signature names one, and a dependent
-that names one is told which shape withheld it. That divergence is stated here
-rather than papered over.
+dependent may name `Pub`. This image now does the same, through the layout rather
+than the name. Where rustc lints (`pub fn worse() -> Helper`), the dependent gets a
+hard "type is private" error; this image withholds the function and answers a
+dependent that names one with the shape that withheld it. That divergence is
+stated here rather than papered over.
 
 ## The rlib
 

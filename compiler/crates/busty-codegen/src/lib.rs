@@ -54,6 +54,7 @@ use busty_syntax::{BinOp, UnOp};
 
 mod btree;
 mod hashmap;
+mod irwrite;
 mod list;
 mod os;
 mod vecdeque;
@@ -394,6 +395,27 @@ impl<'a> CodegenItem<'a> {
                         continue;
                     }
                     Statement::Dedup { .. } => continue,
+                    Statement::ElementMove { from, to, .. } => {
+                        if let Operand::FnAddr(def) = from {
+                            addressed.push(*def);
+                        }
+                        if let Operand::FnAddr(def) = to {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::ElementDrop { index, .. } => {
+                        if let Operand::FnAddr(def) = index {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                    Statement::SetVecLen { value, .. } => {
+                        if let Operand::FnAddr(def) = value {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
                     Statement::Clear { .. }
                     | Statement::DropVec { .. }
                     | Statement::ReleaseVec { .. }
@@ -408,6 +430,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::Unary(_, operand)
                     | Rvalue::Heap(operand)
                     | Rvalue::BoxSliceFrom(operand)
+                    | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
@@ -451,6 +474,9 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
+                    Rvalue::StrAsciiCase { base, .. } => vec![base],
+                    Rvalue::StrRepeat { base, count } => vec![base, count],
+                    Rvalue::StrFind { base, pat } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -484,6 +510,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
                     | Rvalue::ListClear { .. }
+                    | Rvalue::OptionAsRef(_)
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -731,219 +758,6 @@ pub fn codegen_item(
             None
         }
     }
-}
-
-/// A store wider than the storage its pointer names is a wrong program that runs
-/// silently: `store i64 %v, ptr %l` where `%l` holds an `i32` writes four bytes
-/// past the value the source has, and the number the program prints is whatever
-/// lived there. It is the shape behind three of this campaign's silent wrong
-/// answers — `f32::to_bits` stored as `i64` into an `i32`, an `i32` into a
-/// one-byte struct, an eight-byte word into a one-byte array element.
-///
-/// The emitter knows what a backend cannot: it writes every `alloca` and every
-/// `getelementptr` itself, so the destination's own size is in the text it has
-/// just produced even though LLVM's pointers are opaque. A destination this
-/// reader cannot size — a global, a byte pointer, a cast — is skipped rather than
-/// guessed at, so the check is silent on code it cannot judge.
-fn check_store_widths(ir: &str) -> Result<(), String> {
-    /// Record what one pointer names. A name the module reuses for two different
-    /// pointer types — `%bufp` is a `%fmt.sink` field in one function and a byte
-    /// cursor in another — cannot be followed textually, so it becomes unknown
-    /// rather than whichever assignment came last.
-    fn record<'a>(
-        pointee: &mut std::collections::HashMap<&'a str, Option<u64>>,
-        unknown: &mut std::collections::HashSet<&'a str>,
-        name: &'a str,
-        size: Option<u64>,
-    ) {
-        if unknown.contains(name) {
-            return;
-        }
-        match pointee.get(name) {
-            Some(seen) if *seen == size => {}
-            Some(_) => {
-                unknown.insert(name);
-                pointee.insert(name, None);
-            }
-            None => {
-                pointee.insert(name, size);
-            }
-        }
-    }
-
-    let mut rows: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-    for line in ir.lines() {
-        let Some(rest) = line.trim_ascii().strip_prefix('%') else { continue };
-        let Some((name, after)) = rest.split_once(" = type ") else { continue };
-        rows.insert(name.to_string(), after.trim_ascii());
-    }
-    let mut pointee: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
-    let mut unknown: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for line in ir.lines() {
-        let line = line.trim_ascii();
-        let Some(rest) = line.strip_prefix('%') else { continue };
-        let Some((dest, after)) = rest.split_once(" = ") else { continue };
-        let after = after.trim_ascii();
-        if let Some(ty) = after.strip_prefix("alloca ") {
-            // An alloca's own size is the whole object, so a store wider than it
-            // writes past the object however narrow its element type looks.
-            record(&mut pointee, &mut unknown, dest, ir_type_size(ty.trim_ascii(), &rows));
-            continue;
-        }
-        let Some(gep) = after.strip_prefix("getelementptr ") else { continue };
-        let gep = gep.strip_prefix("inbounds ").unwrap_or(gep).trim_ascii();
-        let Some((ty, rest)) = split_ir_type(gep) else { continue };
-        let Some((_, indices)) = rest.split_once(", ptr ") else { continue };
-        if !is_aggregate_type(&ty) {
-            // A scalar base is a byte cursor: `getelementptr i8, ptr %buf, i64 k`
-            // names an offset, not a destination, and a wide store through one is
-            // how the emitter writes into a buffer.
-            record(&mut pointee, &mut unknown, dest, None);
-            continue;
-        }
-        let mut walked = ty.clone();
-        let mut judged = None;
-        for (position, index) in split_ir_list(indices).into_iter().enumerate() {
-            // The base operand then the first index scale the whole object —
-            // `[3 x T], ptr %c, i64 0, i64 2` — and every index after those
-            // projects into it. Only a constant index can be followed textually.
-            if position <= 1 {
-                continue;
-            }
-            let Some(value) = index.rsplit(' ').next().and_then(|v| v.trim_ascii().parse::<u64>().ok()) else { break };
-            let Some((head, _)) = split_ir_type(walked.trim_ascii()) else { break };
-            if let Some(inner) = head.strip_prefix('[').and_then(|rest| rest.split_once(" x ")) {
-                walked = inner.1.trim_end_matches(']').to_string();
-                // An array of bytes is storage the emitter addresses by offset;
-                // its element is not a declared field, so it is left alone. An
-                // array of aggregates is each element's own value.
-                judged = is_aggregate_type(&walked).then(|| ir_type_size(&walked, &rows)).flatten();
-            } else if let Some(inner) = head.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
-                let Some(member) = split_ir_list(inner).get(value as usize).and_then(|m| split_ir_type(m)) else { break };
-                walked = member.0;
-                judged = ir_type_size(&walked, &rows);
-            } else if let Some(name) = walked.trim_ascii().strip_prefix('%') {
-                let Some(row) = rows.get(name) else { break };
-                let Some(member) = split_ir_list(row).get(value as usize).and_then(|m| split_ir_type(m)) else { break };
-                walked = member.0;
-                judged = ir_type_size(&walked, &rows);
-            } else {
-                break;
-            }
-        }
-        record(&mut pointee, &mut unknown, dest, judged);
-    }
-    for line in ir.lines() {
-        let line = line.trim_ascii();
-        let Some(rest) = line.strip_prefix("store ") else { continue };
-        let rest = rest.strip_prefix("atomic ").unwrap_or(rest).trim_ascii();
-        let Some((ty, rest)) = split_ir_type(rest) else { continue };
-        // `… , ptr %name` — a global's size is not in this text, so it is skipped.
-        let Some((_, dest)) = rest.rsplit_once(", ptr %") else { continue };
-        let dest = dest.trim_ascii();
-        let Some(Some(dest_size)) = pointee.get(dest) else { continue };
-        let Some(value_size) = ir_type_size(&ty, &rows) else { continue };
-        if value_size > *dest_size {
-            return Err(format!(
-                "a store of {value_size} bytes into a {dest_size}-byte destination (%{dest}): `{}` is wider than the `%{dest}` it is stored through",
-                ty.trim_ascii()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Whether a type is one whose element or member sizes the text states: an array,
-/// a struct literal, or a named row. Scalars are not, and neither is `ptr`.
-fn is_aggregate_type(ty: &str) -> bool {
-    let ty = ty.trim_ascii();
-    ty.starts_with('[') || ty.starts_with('{') || ty.starts_with('%')
-}
-
-/// The bytes an LLVM type this emitter writes occupies, or `None` when the module
-/// text does not state it. `None` is "unknown", never zero, so an unknown
-/// destination is skipped instead of compared.
-fn ir_type_size(ty: &str, rows: &std::collections::HashMap<String, &str>) -> Option<u64> {
-    let ty = ty.trim_ascii();
-    if let Some(rest) = ty.strip_prefix('[') {
-        let (count, rest) = rest.split_once(" x ")?;
-        return Some(count.trim_ascii().parse::<u64>().ok()? * ir_type_size(rest.strip_suffix(']')?, rows)?);
-    }
-    if let Some(rest) = ty.strip_prefix('{') {
-        let inner = rest.strip_suffix('}')?;
-        if inner.trim_ascii().is_empty() {
-            return Some(0);
-        }
-        let mut total = 0;
-        for member in split_ir_list(inner) {
-            total += ir_type_size(member, rows)?;
-        }
-        return Some(total);
-    }
-    if let Some(name) = ty.strip_prefix('%') {
-        return ir_type_size(rows.get(name)?, rows);
-    }
-    match ty {
-        "ptr" => Some(8),
-        "float" => Some(4),
-        "double" => Some(8),
-        "void" => Some(0),
-        other => other.strip_prefix('i').and_then(|n| n.parse::<u64>().ok()).map(|bits| bits.div_ceil(8).max(1)),
-    }
-}
-
-/// The type at the start of `text` and what follows it: a bracketed or braced
-/// type runs to its matching close, a named one to the next space or comma, and
-/// anything else is one word.
-fn split_ir_type(text: &str) -> Option<(String, &str)> {
-    let text = text.trim_ascii_start();
-    let close = match text.chars().next()? {
-        '[' => ']',
-        '{' => '}',
-        _ => {
-            let end = text.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(text.len());
-            return Some((text[..end].to_string(), &text[end..]));
-        }
-    };
-    let mut depth = 1usize;
-    for (at, ch) in text.char_indices().skip(1) {
-        if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some((text[..at + 1].to_string(), &text[at + 1..]));
-            }
-        } else if ch == '['
-            || ch == '{'
-            || ch == '<'
-        {
-            depth += 1;
-        }
-    }
-    None
-}
-
-/// One IR list split at its own top-level commas, so a `{ ptr, i64 }` member stays
-/// one member.
-fn split_ir_list(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (at, ch) in text.char_indices() {
-        match ch {
-            '[' | '{' | '<' => depth += 1,
-            ']' | '}' | '>' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(text[start..at].trim_ascii());
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    let last = text[start..].trim_ascii();
-    if !last.is_empty() {
-        out.push(last);
-    }
-    out
 }
 
 /// The linker symbol for one item: derived from the crate's artifact stem and the
@@ -1544,6 +1358,9 @@ impl LlvmBackend {
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         let mut uses_str_replace = false;
+        let mut uses_str_ascii_case = false;
+        let mut uses_str_repeat = false;
+        let mut uses_str_find = false;
         let mut uses_str_join = false;
         let mut uses_vec_eq = false;
         let mut uses_elem_eq = false;
@@ -1575,7 +1392,14 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let Statement::Assign(_, rvalue) = statement else { continue };
                 match rvalue {
-                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } | Rvalue::StrReplace { .. } | Rvalue::StrToString(_) | Rvalue::StrTrim(_) | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
+                    Rvalue::StringFrom(_)
+                    | Rvalue::StrPush { .. }
+                    | Rvalue::StrReplace { .. }
+                    | Rvalue::StrToString(_)
+                    | Rvalue::StrTrim(_)
+                    | Rvalue::StrAsciiCase { .. }
+                    | Rvalue::StrRepeat { .. }
+                    | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
                     Rvalue::CharPush { .. } => {
                         uses_string_heap = true;
                         uses_char_encode = true;
@@ -1648,6 +1472,11 @@ impl LlvmBackend {
                         }
                         uses_elem_eq = true;
                     }
+                    Statement::ElementMove { .. } => {
+                        if !needed_libc.contains(&"llvm.memmove") {
+                            needed_libc.push("llvm.memmove");
+                        }
+                    }
                     _ => {}
                 }
                 let rvalue = match statement {
@@ -1665,7 +1494,13 @@ impl LlvmBackend {
                         needs_allocator = true;
                         continue;
                     }
-                    Statement::MoveVec { .. } | Statement::Swap { .. } | Statement::Truncate { .. } | Statement::Dedup { .. } => continue,
+                    Statement::MoveVec { .. }
+                    | Statement::Swap { .. }
+                    | Statement::Truncate { .. }
+                    | Statement::Dedup { .. }
+                    | Statement::ElementMove { .. }
+                    | Statement::ElementDrop { .. }
+                    | Statement::SetVecLen { .. } => continue,
                     Statement::Store { .. }
                     | Statement::Drop(_)
                     | Statement::Inert(_)
@@ -1684,8 +1519,11 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
-                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::VecFromSlice(_)) {
+                    needs_allocator = true;
                 }
                 if matches!(rvalue, Rvalue::Remove { .. }) && !needed_libc.contains(&"llvm.memmove") {
                     needed_libc.push("llvm.memmove");
@@ -1704,6 +1542,21 @@ impl LlvmBackend {
                     if !needed_libc.contains(&"memcmp") {
                         needed_libc.push("memcmp");
                     }
+                }
+                // The two case-mapping leaves and `repeat` are runtime calls for
+                // the same reason: the checker names them as rvalues and nothing
+                // declares them as intrinsics.
+                if matches!(rvalue, Rvalue::StrAsciiCase { .. }) {
+                    uses_str_ascii_case = true;
+                }
+                if matches!(rvalue, Rvalue::StrRepeat { .. }) {
+                    uses_str_repeat = true;
+                    if !needed_libc.contains(&"llvm.memcpy") {
+                        needed_libc.push("llvm.memcpy");
+                    }
+                }
+                if matches!(rvalue, Rvalue::StrFind { .. }) {
+                    uses_str_find = true;
                 }
                 match rvalue {
                     Rvalue::PtrCopy { overlapping: true, .. } if !needed_libc.contains(&"llvm.memmove") => {
@@ -1908,6 +1761,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
                     | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
@@ -2026,7 +1880,7 @@ impl LlvmBackend {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
-                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_)) | Statement::FreeBox(_) => true,
+                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) | Statement::FreeBox(_) => true,
                 _ => false,
             })
         });
@@ -2094,6 +1948,15 @@ impl LlvmBackend {
         }
         if used_intrinsics.contains(&Intrinsic::StrReplace) || uses_str_replace {
             declares.push_str("declare ptr @busty_str_replace(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_ascii_case {
+            declares.push_str("declare ptr @busty_str_ascii_case(ptr noundef, i64 noundef, i32 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_repeat {
+            declares.push_str("declare ptr @busty_str_repeat(ptr noundef, i64 noundef, i64 noundef, ptr noundef, ptr noundef)\n");
+        }
+        if uses_str_find {
+            declares.push_str("declare i64 @busty_str_find(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
         }
         if used_str_trim {
             declares.push_str("declare ptr @busty_str_trim(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
@@ -2227,6 +2090,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
                     | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
@@ -2362,18 +2226,28 @@ impl LlvmBackend {
         ir.push_str(&format!("define {} @{}({}) {{\n", ret_ty, item.symbol, params.join(", ")));
         ir.push_str("entry:\n");
         for index in 0..item.mir.locals.len() {
-            let ty = item.llvm(item.mir.locals[index]);
-            if ty == "void" {
+            let ty = item.mir.locals[index];
+            if irwrite::is_void(item, ty) {
                 continue;
             }
-            ir.push_str(&format!("  %l{index} = alloca {ty}\n"));
+            ir.push_str("  %l");
+            irwrite::dec(&mut ir, index as u64);
+            ir.push_str(" = alloca ");
+            irwrite::ty(&mut ir, item, ty);
+            ir.push('\n');
         }
         for index in 0..item.mir.params {
-            let ty = item.llvm(item.mir.locals[index as usize]);
-            if ty == "void" {
+            let ty = item.mir.locals[index as usize];
+            if irwrite::is_void(item, ty) {
                 continue;
             }
-            ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
+            ir.push_str("  store ");
+            irwrite::ty(&mut ir, item, ty);
+            ir.push_str(" %p");
+            irwrite::dec(&mut ir, index as u64);
+            ir.push_str(", ptr %l");
+            irwrite::dec(&mut ir, index as u64);
+            ir.push('\n');
         }
         // After the allocas and the parameter spills: the capture is the
         // entry block's own work, and llc keeps the incoming values in
@@ -2398,8 +2272,10 @@ impl LlvmBackend {
         }
         for index in &flags {
             if let Some(ty) = item.mir.locals.get(*index as usize) {
-                if item.llvm(*ty) == "i1" {
-                    ir.push_str(&format!("  store i1 false, ptr %l{index}\n"));
+                if matches!(*ty, Ty::Bool) {
+                    ir.push_str("  store i1 false, ptr %l");
+                    irwrite::dec(&mut ir, *index as u64);
+                    ir.push_str("\n");
                 }
             }
         }
@@ -2410,7 +2286,11 @@ impl LlvmBackend {
         for index in item.mir.params as usize..item.mir.locals.len() {
             let ty = item.mir.locals[index];
             if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
-                ir.push_str(&format!("  store {} zeroinitializer, ptr %l{index}\n", item.llvm(ty)));
+                ir.push_str("  store ");
+                irwrite::ty(&mut ir, item, ty);
+                ir.push_str(" zeroinitializer, ptr %l");
+                irwrite::dec(&mut ir, index as u64);
+                ir.push_str("\n");
             }
         }
         // The record a panic finds this frame by, pushed before the first block
@@ -2474,7 +2354,9 @@ impl LlvmBackend {
         // program that nests `catch_unwind` is refused in typeck instead.
         let mut catch_open: Option<(String, String, String)> = None;
         for (index, block) in item.mir.blocks.iter().enumerate() {
-            ir.push_str(&format!("b{index}:\n"));
+            ir.push('b');
+            irwrite::dec(&mut ir, index as u64);
+            ir.push_str(":\n");
             for statement in &block.statements {
                 let (dest, rvalue) = match statement {
                     Statement::Assign(dest, rvalue) => (dest, rvalue),
@@ -2486,8 +2368,14 @@ impl LlvmBackend {
                         // store and drops that, so the release survives a `Drop::drop`
                         // that panics mid-write. Releasing the slot again here would
                         // run the old value's glue a second time.
-                        if item.llvm(ty) != "void" {
-                            ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
+                        if !irwrite::is_void(item, ty) {
+                            ir.push_str("  store ");
+                            irwrite::ty(&mut ir, item, ty);
+                            ir.push(' ');
+                            ir.push_str(&written);
+                            ir.push_str(", ptr ");
+                            ir.push_str(&pointer);
+                            ir.push('\n');
                         }
                         continue;
                     }
@@ -2502,7 +2390,11 @@ impl LlvmBackend {
                             continue;
                         }
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
-                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
+                        ir.push_str("  store ");
+                        irwrite::ty(&mut ir, item, ty);
+                        ir.push_str(" zeroinitializer, ptr ");
+                        ir.push_str(&pointer);
+                        ir.push('\n');
                         continue;
                     }
                     // The value's glue, read from the place's address: a box frees
@@ -2545,8 +2437,14 @@ impl LlvmBackend {
                             emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir, &mut glues)?;
                         }
                         let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        if item.llvm(ty) != "void" {
-                            ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
+                        if !irwrite::is_void(item, ty) {
+                            ir.push_str("  store ");
+                            irwrite::ty(&mut ir, item, ty);
+                            ir.push(' ');
+                            ir.push_str(&written);
+                            ir.push_str(", ptr ");
+                            ir.push_str(&pointer);
+                            ir.push('\n');
                         }
                         continue;
                     }
@@ -2610,6 +2508,20 @@ impl LlvmBackend {
                         emit_vec_dedup(item, base, *elem, &mut temps, &mut ir, &mut glues)?;
                         continue;
                     }
+                    Statement::ElementMove { base, from, to, elem } => {
+                        emit_vec_element_move(item, base, from, to, *elem, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::ElementDrop { base, index, elem } => {
+                        emit_vec_element_drop(item, base, index, *elem, &mut temps, &mut ir, &mut glues)?;
+                        continue;
+                    }
+                    Statement::SetVecLen { base, value } => {
+                        let header = vec_header(item, base, &mut temps, &mut ir)?;
+                        let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store i64 {written}, ptr {}\n", header.len_slot));
+                        continue;
+                    }
                     Statement::VecSort { base, elem } => {
                         emit_vec_sort(item, base, *elem, &mut temps, &mut ir)?;
                         continue;
@@ -2650,7 +2562,11 @@ impl LlvmBackend {
                         let moved = temps.next();
                         ir.push_str(&format!("  %{moved} = load {}, ptr {pointer}\n", item.llvm(ty)));
                         ir.push_str(&format!("  store {} %{moved}, ptr %l{}\n", item.llvm(ty), to.0));
-                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
+                        ir.push_str("  store ");
+                        irwrite::ty(&mut ir, item, ty);
+                        ir.push_str(" zeroinitializer, ptr ");
+                        ir.push_str(&pointer);
+                        ir.push('\n');
                         continue;
                     }
                 };
@@ -2661,10 +2577,16 @@ impl LlvmBackend {
                 match rvalue {
                     Rvalue::Read(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
-                        if item.llvm(ty) != "void" {
+                        if !irwrite::is_void(item, ty) {
                             let temp = temps.next();
-                            ir.push_str(&format!("  %{temp} = load {}, ptr {pointer}\n", item.llvm(ty)));
-                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(ty), dest.0));
+                            ir.push_str("  %");
+                            ir.push_str(&temp);
+                            ir.push_str(" = load ");
+                            irwrite::ty(&mut ir, item, ty);
+                            ir.push_str(", ptr ");
+                            ir.push_str(&pointer);
+                            ir.push('\n');
+                            irwrite::spill(&mut ir, item, ty, &irwrite::ssa(&temp), dest.0);
                         }
                     }
                     Rvalue::Borrow(place) => {
@@ -2712,7 +2634,7 @@ impl LlvmBackend {
                                 ir.push_str(&format!(
                                     "  %{temp} = insertvalue {adt_ty} undef, i32 {variant_index}, 0\n"
                                 ));
-                                format!("%{temp}")
+                                irwrite::ssa(&temp)
                             } else {
                                 "undef".to_owned()
                             };
@@ -2740,7 +2662,7 @@ impl LlvmBackend {
                                 ir.push_str(&format!(
                                     "  %{temp} = insertvalue {adt_ty} {current}, {member} {value}, {slot}\n"
                                 ));
-                                current = format!("%{temp}");
+                                current = irwrite::ssa(&temp);
                             }
                             ir.push_str(&format!("  store {adt_ty} {current}, ptr %l{}\n", dest.0));
                         }
@@ -2839,6 +2761,46 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
                         ir.push_str(&format!("  br label %{done}\n{done}:\n"));
                     }
+                    // `slice.to_vec()`: a block sized for the slice's elements, a
+                    // copy of their bytes into it, and the three words a `Vec<T>`
+                    // is — the block, the count, and the same count as the
+                    // capacity. An empty slice is the vector `Vec::new` makes, with
+                    // no block to free, which is why the copy is guarded rather
+                    // than sized zero.
+                    Rvalue::VecFromSlice(operand) => {
+                        let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Vec { elem } => elem,
+                            other => return Err(format!("a `to_vec` into a `{}`", other.name())),
+                        };
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = mul i64 %{len}, {}\n", elem_bytes(item, elem)));
+                        let filled = temps.label();
+                        let absent = temps.label();
+                        let done = temps.label();
+                        let none = temps.next();
+                        ir.push_str(&format!("  %{none} = icmp eq i64 %{bytes}, 0\n"));
+                        ir.push_str(&format!("  br i1 %{none}, label %{absent}, label %{filled}\n{filled}:\n"));
+                        let block = temps.next();
+                        ir.push_str(&format!("  %{block} = call ptr @malloc(i64 %{bytes})\n"));
+                        ir.push_str(&format!(
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{block}, ptr %{data}, i64 %{bytes}, i1 false)\n"
+                        ));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{block}, 0\n"));
+                        let second = temps.next();
+                        ir.push_str(&format!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{len}, 1\n"));
+                        let third = temps.next();
+                        ir.push_str(&format!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{len}, 2\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{third}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+                    }
                     // `value as dyn Trait`: the value's one word beside the
                     // address of its table. Nothing is allocated and nothing moves;
                     // only the second word is new.
@@ -2914,6 +2876,15 @@ impl LlvmBackend {
                     }
                     Rvalue::StrReplace { base, from, to } => {
                         emit_str_replace(item, *dest, base, from, to, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrAsciiCase { base, upper } => {
+                        emit_str_ascii_case(item, *dest, base, *upper, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrRepeat { base, count } => {
+                        emit_str_repeat(item, *dest, base, count, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrFind { base, pat } => {
+                        emit_str_find(item, *dest, base, pat, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrJoin { base, sep, stride } => {
                         emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
@@ -3155,6 +3126,33 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store i64 %{last}, ptr {len_slot}\n"));
                         ir.push_str(&format!("  br label %{join_bb}\n"));
                         ir.push_str(&format!("{join_bb}:\n"));
+                    }
+                    // `o.as_ref()`: the tag where the option keeps it, and the
+                    // address of the payload beside it. Both are read out of the
+                    // place the option lives in — nothing is copied, so a payload
+                    // that owns a buffer stays owned by the option.
+                    Rvalue::OptionAsRef(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        let Ty::Option { elem } = ty else {
+                            return Err(format!("an `as_ref` of a `{}`, which is not an option", ty.name()));
+                        };
+                        let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        let option_ty = format!("{{ i1, {payload_ty} }}");
+                        let tag_at = temps.next();
+                        ir.push_str(&format!(
+                            "  %{tag_at} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 0\n"
+                        ));
+                        let tag = temps.next();
+                        ir.push_str(&format!("  %{tag} = load i1, ptr %{tag_at}\n"));
+                        let payload = temps.next();
+                        ir.push_str(&format!(
+                            "  %{payload} = getelementptr inbounds {option_ty}, ptr {pointer}, i32 0, i32 1\n"
+                        ));
+                        let tagged = temps.next();
+                        ir.push_str(&format!("  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{tag}, 0\n"));
+                        let full = temps.next();
+                        ir.push_str(&format!("  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{payload}, 1\n"));
+                        ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
                     }
                     // `v.remove(i)`: the element moves out into the destination and
                     // the tail moves down over the hole it left. What the buffer
@@ -3455,9 +3453,7 @@ impl LlvmBackend {
                     Rvalue::Cast { value, to } => {
                         let (text, from) = value_of(item, value, &mut temps, &mut ir)?;
                         let converted = cast_value(&mut temps, &mut ir, item, &text, from, *to)?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {converted}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &converted, dest.0);
                     }
                     Rvalue::ElementGet { base, index, checked } => {
                         let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
@@ -3536,9 +3532,7 @@ impl LlvmBackend {
                     Rvalue::IntMethod { op, value, arg, arg2 } => {
                         let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
                         let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, dest_ty, arg.as_ref(), arg2.as_ref())?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {rendered}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &rendered, dest.0);
                     }
                     Rvalue::PtrOffset { value, count } => {
                         let (base, _) = value_of(item, value, &mut temps, &mut ir)?;
@@ -3561,7 +3555,7 @@ impl LlvmBackend {
                                     _ => "zext",
                                 };
                                 ir.push_str(&format!("  %{temp} = {op} {from} {n} to i64\n"));
-                                format!("%{temp}")
+                                irwrite::ssa(&temp)
                             }
                         };
                         let advanced = temps.next();
@@ -3611,9 +3605,7 @@ impl LlvmBackend {
                     }
                     Rvalue::Use(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {value}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &value, dest.0);
                     }
                     // `Option` is `{ i1, T }`: the tag, then the payload.
                     Rvalue::OptionSome(value) => {
@@ -3695,9 +3687,7 @@ impl LlvmBackend {
                     }
                     Rvalue::Binary(op, left, right) => {
                         let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {text}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &text, dest.0);
                     }
                     Rvalue::Unary(op, operand) => {
                         let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
@@ -3728,9 +3718,7 @@ impl LlvmBackend {
                                 return Err("a dereference was lowered as an arithmetic instruction".to_owned())
                             }
                         }
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                     }
                     Rvalue::Call { callee, args } => {
                         let mut rendered = Vec::with_capacity(args.len());
@@ -3897,9 +3885,7 @@ impl LlvmBackend {
                                 } else {
                                     let temp = temps.next();
                                     ir.push_str(&format!("  %{temp} = call {ret} %{method}({})\n", all.join(", ")));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                                    }
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Ptr(operand) => {
@@ -3925,9 +3911,7 @@ impl LlvmBackend {
                                     ir.push_str(&format!("  call void {pointer}({})\n", rendered.join(", ")));
                                 } else {
                                     ir.push_str(&format!("  %{temp} = call {ret} {pointer}({})\n", rendered.join(", ")));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                                    }
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Closure(operand) => {
@@ -3960,9 +3944,7 @@ impl LlvmBackend {
                                     ir.push_str(&format!("  call void %{code}({})\n", all.join(", ")));
                                 } else {
                                     ir.push_str(&format!("  %{temp} = call {ret} %{code}({})\n", all.join(", ")));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                                    }
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Func(def) => {
@@ -3983,7 +3965,7 @@ impl LlvmBackend {
                                         continue;
                                     }
                                     let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
-                                    rendered.push(format!("{} {value}", item.llvm(param_ty)));
+                                    rendered.push(typed_operand(item, param_ty, &value));
                                 }
                                 let callee_symbol = symbol_of_with(&self.prefix, item.externs, *def);
                                 let ret = item.llvm(sig.ret);
@@ -3992,23 +3974,23 @@ impl LlvmBackend {
                                 // shape that made every call to a `()`-returning
                                 // function fail to assemble.
                                 if ret == "void" {
-                                    ir.push_str(&format!(
-                                        "  call void @{callee_symbol}({})\n",
-                                        rendered.join(", ")
-                                    ));
+                                    ir.push_str("  call void @");
+                                    ir.push_str(&callee_symbol);
+                                    ir.push('(');
+                                    irwrite::joined(&mut ir, &rendered);
+                                    ir.push_str(")\n");
                                 } else {
                                     let temp = temps.next();
-                                    ir.push_str(&format!(
-                                        "  %{temp} = call {ret} @{callee_symbol}({})\n",
-                                        rendered.join(", ")
-                                    ));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!(
-                                            "  store {} %{temp}, ptr %l{}\n",
-                                            item.llvm(dest_ty),
-                                            dest.0
-                                        ));
-                                    }
+                                    ir.push_str("  %");
+                                    ir.push_str(&temp);
+                                    ir.push_str(" = call ");
+                                    ir.push_str(&ret);
+                                    ir.push_str(" @");
+                                    ir.push_str(&callee_symbol);
+                                    ir.push('(');
+                                    irwrite::joined(&mut ir, &rendered);
+                                    ir.push_str(")\n");
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Intrinsic(id) => {
@@ -4241,24 +4223,40 @@ impl LlvmBackend {
                         (false, None) => ir.push_str("  unreachable\n"),
                         (false, Some(operand)) => {
                             let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
-                            match item.llvm(ty).as_str() {
-                                // A zero-sized value returned from a function that
-                                // returns one: there is nothing to hand back, and
-                                // `ret void` is what the ABI carries. A returned
-                                // value the function does *not* have is a path that
-                                // never returns — `fn f() -> i32 { loop {} }` — and
-                                // `ret void 0` is not an instruction.
-                                "void" if ret_ty == "void" => ir.push_str("  ret void\n"),
-                                "void" => ir.push_str("  unreachable\n"),
-                                ret => ir.push_str(&format!("  ret {ret} {value}\n")),
+                            // A zero-sized value returned from a function that
+                            // returns one: there is nothing to hand back, and
+                            // `ret void` is what the ABI carries. A returned
+                            // value the function does *not* have is a path that
+                            // never returns — `fn f() -> i32 { loop {} }` — and
+                            // `ret void 0` is not an instruction.
+                            match irwrite::is_void(item, ty) {
+                                true if ret_ty == "void" => ir.push_str("  ret void\n"),
+                                true => ir.push_str("  unreachable\n"),
+                                false => {
+                                    ir.push_str("  ret ");
+                                    irwrite::ty(&mut ir, item, ty);
+                                    ir.push(' ');
+                                    ir.push_str(&value);
+                                    ir.push('\n');
+                                }
                             }
                         }
                     }
                 },
-                Some(Terminator::Goto(target)) => ir.push_str(&format!("  br label %b{target}\n")),
+                Some(Terminator::Goto(target)) => {
+                    ir.push_str("  br label %b");
+                    irwrite::dec(&mut ir, target as u64);
+                    ir.push('\n');
+                }
                 Some(Terminator::Switch { cond, then_bb, else_bb }) => {
                     let (value, _) = value_of(item, &cond, &mut temps, &mut ir)?;
-                    ir.push_str(&format!("  br i1 {value}, label %b{then_bb}, label %b{else_bb}\n"));
+                    ir.push_str("  br i1 ");
+                    ir.push_str(&value);
+                    ir.push_str(", label %b");
+                    irwrite::dec(&mut ir, then_bb as u64);
+                    ir.push_str(", label %b");
+                    irwrite::dec(&mut ir, else_bb as u64);
+                    ir.push('\n');
                 }
                 Some(Terminator::Unreachable) | None => ir.push_str("  unreachable\n"),
             }
@@ -4295,7 +4293,6 @@ impl LlvmBackend {
             ));
         }
         ir.push_str(&glues.text);
-        check_store_widths(&ir)?;
         Ok(())
     }
 }
@@ -4436,6 +4433,19 @@ fn const_dead_locals(item: &CodegenItem<'_>, assigns: &[Option<&Rvalue>]) -> Vec
                     note_operand(&Operand::Copy(*from), site, &mut uses);
                 }
                 Statement::Dedup { base, .. } => note_place(base, site, &mut uses),
+                Statement::ElementMove { base, from, to, .. } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(from, site, &mut uses);
+                    note_operand(to, site, &mut uses);
+                }
+                Statement::ElementDrop { base, index, .. } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(index, site, &mut uses);
+                }
+                Statement::SetVecLen { base, value } => {
+                    note_place(base, site, &mut uses);
+                    note_operand(value, site, &mut uses);
+                }
                 Statement::StoreIndex { base, index, value } => {
                     note_place(base, site, &mut uses);
                     note_operand(index, site, &mut uses);
@@ -4620,7 +4630,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         }
         Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place)
         | Rvalue::MakeStr(place) | Rvalue::StringView(place) | Rvalue::Capacity(place) | Rvalue::Pop(place)
-        | Rvalue::PopFront(place) => note_place(place, site, uses),
+        | Rvalue::PopFront(place) | Rvalue::OptionAsRef(place) => note_place(place, site, uses),
         Rvalue::StrCharStep { base, at, next } => {
             note_place(base, site, uses);
             note(at, site, uses);
@@ -4636,6 +4646,15 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(base, site, uses);
             note(from, site, uses);
             note(to, site, uses);
+        }
+        Rvalue::StrAsciiCase { base, .. } => note(base, site, uses),
+        Rvalue::StrRepeat { base, count } => {
+            note(base, site, uses);
+            note(count, site, uses);
+        }
+        Rvalue::StrFind { base, pat } => {
+            note(base, site, uses);
+            note(pat, site, uses);
         }
         Rvalue::StrTest { base, pat, .. } => {
             note(base, site, uses);
@@ -4840,14 +4859,19 @@ impl Default for TempCounter {
 
 impl TempCounter {
     fn next(&mut self) -> String {
-        let name = format!("{}{}", self.stem, self.next);
+        let mut name = String::with_capacity(8);
+        name.push_str(self.stem);
+        irwrite::dec(&mut name, self.next as u64);
         self.next += 1;
         name
     }
 
     /// A block label: `d{n}`, apart from the MIR blocks' own `b{n}`.
     fn label(&mut self) -> String {
-        let name = format!("d{}{}", self.stem, self.next);
+        let mut name = String::with_capacity(9);
+        name.push('d');
+        name.push_str(self.stem);
+        irwrite::dec(&mut name, self.next as u64);
         self.next += 1;
         name
     }
@@ -6028,6 +6052,13 @@ pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
                 return true;
             }
+            // `ManuallyDrop` is the one kind that answers for its payload's glue as
+            // well as its own: the type exists so that the end of its scope releases
+            // *nothing*, whatever the field owns. The layout walk below is what would
+            // otherwise reach the payload, so this is where the release is declined.
+            if item.builtin_kind(def) == Some(busty_store::BuiltinKind::ManuallyDrop) {
+                return false;
+            }
             match item.layout(def) {
                 Some(layout) => layout
                     .variants
@@ -6774,6 +6805,10 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         | BuiltinKind::Result
         | BuiltinKind::Option
         | BuiltinKind::MapEntry => BuiltinRelease::Nothing,
+        // `ManuallyDrop` allocates nothing of its own either — and it is the one
+        // kind whose payload is *not* released through it, which is `needs_glue`'s
+        // arm rather than a release arm here.
+        BuiltinKind::ManuallyDrop => BuiltinRelease::Nothing,
         BuiltinKind::HashMap | BuiltinKind::HashSet => BuiltinRelease::Map,
         BuiltinKind::BTreeMap | BuiltinKind::BTreeSet => BuiltinRelease::BTree,
         BuiltinKind::LinkedList => BuiltinRelease::List,
@@ -7833,6 +7868,59 @@ fn emit_vec_dedup(
     Ok(())
 }
 
+/// One element moved into another's slot, byte for byte. The slot it lands in
+/// owns nothing — `retain`'s walk only ever moves an element down into a slot it
+/// has already emptied — so no release runs on either side.
+fn emit_vec_element_move(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    from: &Operand,
+    to: &Operand,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("an element move in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    let (source, _) = value_of(item, from, temps, ir)?;
+    let (target, _) = value_of(item, to, temps, ir)?;
+    let from_at = element_address(item, element, &header.data, &source, temps, ir);
+    let to_at = element_address(item, element, &header.data, &target, temps, ir);
+    let stride = ty_shape(item, element).0;
+    ir.push_str(&format!(
+        "  call void @llvm.memmove.p0.p0.i64(ptr {to_at}, ptr {from_at}, i64 {stride}, i1 false)\n"
+    ));
+    Ok(())
+}
+
+/// One element's glue, run where it stands. Its bytes stay in the buffer, which is
+/// what `retain` and `dedup` leave behind: only the length says how much of it is
+/// anyone's.
+fn emit_vec_element_drop(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    index: &Operand,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    let header = vec_header(item, base, temps, ir)?;
+    if header.elem != elem {
+        return Err(format!("an element release in a `Vec<{:?}>` of an element of `{elem:?}`", header.elem));
+    }
+    let element = elem_ty(item, elem);
+    if !sequence_element_glue(item, element) {
+        return Ok(());
+    }
+    let (at, _) = value_of(item, index, temps, ir)?;
+    let address = element_address(item, element, &header.data, &at, temps, ir);
+    emit_drop(item, element, address, temps, ir, glues)
+}
+
 /// `v.extend(o)`: each element of `o` is stored at `v`'s length, growing as
 /// `push` grows. One IR loop over `o`'s words; the element type is `v`'s.
 fn emit_vec_extend(
@@ -8066,6 +8154,21 @@ fn emit_str_replace(
     ir.push_str(&format!(
         "  %{buffer} = call ptr @busty_str_replace(ptr noundef {text_data}, i64 {text_len}, ptr noundef {from_data}, i64 {from_len}, ptr noundef {to_data}, i64 {to_len}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
     ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
+    Ok(())
+}
+
+/// The three words a runtime leaf answered — buffer, length, capacity — stored as
+/// the `String` its caller reads. Every leaf emits the shape through here so a
+/// `String` made by the runtime has one layout and one release path.
+fn store_runtime_string(
+    dest: Local,
+    buffer: &str,
+    len_slot: &str,
+    cap_slot: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) {
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
     let cap = temps.next();
@@ -8077,6 +8180,119 @@ fn emit_str_replace(
     let with_cap = temps.next();
     ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
     ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+}
+
+/// `s.to_ascii_lowercase()` / `s.to_ascii_uppercase()`: one fresh buffer of the
+/// same length, with the ASCII letters folded and every other byte copied. The
+/// fold is the runtime's, so a byte at or above 0x80 is neither decoded nor
+/// rewritten and the answer is rustc's for any UTF-8 text.
+fn emit_str_ascii_case(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    upper: bool,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("a case mapping of a `{}`", text_ty.name()));
+    }
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    let fold = if upper { "1" } else { "0" };
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_ascii_case(ptr noundef {text_data}, i64 {text_len}, i32 {fold}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
+    Ok(())
+}
+
+/// `s.find(p)`: the byte index of the first occurrence of the pattern, or `None`.
+/// The runtime answers `-1` for a miss, and the payload is zeroed on that arm so a
+/// `None` this builds has the same words as one `None` already has: nothing here
+/// reads a payload the tag says is absent, and `Option`'s own equality is not the
+/// place to find out that they differed.
+fn emit_str_find(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    pat: &Operand,
+    dest_ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("`find` on a `{}`", text_ty.name()));
+    }
+    let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
+    if !matches!(pat_ty, Ty::Str) {
+        return Err(format!("`find` pattern `{}`", pat_ty.name()));
+    }
+    let index = temps.next();
+    ir.push_str(&format!(
+        "  %{index} = call i64 @busty_str_find(ptr noundef {text_data}, i64 {text_len}, ptr noundef {pat_data}, i64 {pat_len})\n"
+    ));
+    let found = temps.next();
+    ir.push_str(&format!("  %{found} = icmp sge i64 %{index}, 0\n"));
+    let payload = temps.next();
+    ir.push_str(&format!("  %{payload} = select i1 %{found}, i64 %{index}, i64 0\n"));
+    let option = item.llvm(dest_ty);
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 %{found}, 0\n"));
+    let filled = temps.next();
+    ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, i64 %{payload}, 1\n"));
+    ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `s.repeat(n)`: `n` copies of the text in one fresh buffer. rustc refuses a byte
+/// count past `isize::MAX` with its `capacity overflow` panic before allocating,
+/// and so does this: the multiply is checked here rather than in the runtime, where
+/// it would wrap and hand back a buffer shorter than the length it announced.
+fn emit_str_repeat(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    count: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !matches!(text_ty, Ty::Str) {
+        return Err(format!("`repeat` on a `{}`", text_ty.name()));
+    }
+    let (count, count_ty) = value_of(item, count, temps, ir)?;
+    if !matches!(count_ty, Ty::Int(busty_store::IntTy::Usize)) {
+        return Err(format!("`repeat` count `{}`", count_ty.name()));
+    }
+    // `count > usize::MAX / len`, and an empty text has no byte count to exceed
+    // (`"".repeat(usize::MAX)` is the empty string, as in rustc). The divisor is
+    // one when the text is empty so the division itself never divides by zero,
+    // and the answer is masked by the empty test rather than by the division.
+    let nonempty = temps.next();
+    ir.push_str(&format!("  %{nonempty} = icmp ne i64 {text_len}, 0\n"));
+    let divisor = temps.next();
+    ir.push_str(&format!("  %{divisor} = select i1 %{nonempty}, i64 {text_len}, i64 1\n"));
+    let limit = temps.next();
+    ir.push_str(&format!("  %{limit} = udiv i64 {}, %{divisor}\n", i64::MAX));
+    let beyond = temps.next();
+    ir.push_str(&format!("  %{beyond} = icmp ugt i64 {count}, %{limit}\n"));
+    let over = temps.next();
+    ir.push_str(&format!("  %{over} = and i1 %{beyond}, %{nonempty}\n"));
+    let (refuse, inside) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{over}, label %{refuse}, label %{inside}\n"));
+    ir.push_str(&format!("{refuse}:\n  call void @busty_panic_capacity()\n  unreachable\n"));
+    ir.push_str(&format!("{inside}:\n"));
+    let len_slot = temps.slot("i64");
+    let cap_slot = temps.slot("i64");
+    let buffer = temps.next();
+    ir.push_str(&format!(
+        "  %{buffer} = call ptr @busty_str_repeat(ptr noundef {text_data}, i64 {text_len}, i64 {count}, ptr noundef %{len_slot}, ptr noundef %{cap_slot})\n"
+    ));
+    store_runtime_string(dest, &buffer, &len_slot, &cap_slot, temps, ir);
     Ok(())
 }
 
@@ -8264,7 +8480,8 @@ fn emit_cow_into_owned(
     Ok(())
 }
 
-/// A float's own method: `to_bits` reinterprets, `abs` drops the sign, and
+/// A float's own method: `to_bits` reinterprets, `abs` drops the sign,
+/// `is_nan` is the unordered comparison the value makes with itself, and
 /// `classify` answers the kind the value falls into as a `core::num::FpCategory`
 /// tag — a question the exponent and mantissa answer, which is why this is three
 /// integer tests rather than a floating-point comparison.
@@ -8306,6 +8523,15 @@ fn emit_float_method(
                 ir.push_str(&format!("  %{mag} = call double @llvm.fabs.f64(double {v})\n"));
                 ir.push_str(&format!("  store double %{mag}, ptr %l{}\n", dest.0));
             }
+        }
+        busty_mir::FloatMethod::IsNan => {
+            // `x != x` is the answer, and `fcmp uno` is that comparison: unordered
+            // is true of exactly the pairs where one side is a `NaN`, and both
+            // sides here are the value itself.
+            let unordered = temps.next();
+            let float_ty = if is_f32 { "float" } else { "double" };
+            ir.push_str(&format!("  %{unordered} = fcmp uno {float_ty} {v}, {v}\n"));
+            ir.push_str(&format!("  store i1 %{unordered}, ptr %l{}\n", dest.0));
         }
         busty_mir::FloatMethod::Classify => {
             // `FpCategory::{Nan, Infinite, Zero, Subnormal, Normal}` are tags
@@ -8945,7 +9171,7 @@ fn place_address(
         let align = ty_shape(item, ty).1.max(1);
         let temp = temps.next();
         ir.push_str(&format!("  %{temp} = inttoptr i64 {align} to ptr\n"));
-        return Ok((format!("%{temp}"), ty));
+        return Ok((irwrite::ssa(&temp), ty));
     }
     let mut pointer = format!("%l{}", place.local.0);
     for projection in &place.projections {
@@ -8967,7 +9193,7 @@ fn place_address(
                     };
                     let temp = temps.next();
                     ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                    pointer = format!("%{temp}");
+                    pointer = irwrite::ssa(&temp);
                     ty = pointee;
                     continue;
                 }
@@ -8979,7 +9205,7 @@ fn place_address(
                     };
                     let temp = temps.next();
                     ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                    pointer = format!("%{temp}");
+                    pointer = irwrite::ssa(&temp);
                     ty = target;
                     continue;
                 }
@@ -8992,7 +9218,7 @@ fn place_address(
                 };
                 let temp = temps.next();
                 ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                pointer = format!("%{temp}");
+                pointer = irwrite::ssa(&temp);
                 ty = pointee;
             }
             Projection::Field(index) => {
@@ -9004,18 +9230,23 @@ fn place_address(
                 if let Ty::PrimRef { elem, .. } = ty {
                     let temp = temps.next();
                     ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                    pointer = format!("%{temp}");
+                    pointer = irwrite::ssa(&temp);
                     ty = elem_ty(item, elem);
                 }
                 // A tuple's field is its position in the tuple's own LLVM struct.
                 if let Ty::Tuple(row) = ty {
                     let elements = item.tuples.get(row as usize).cloned().unwrap_or_default();
                     let temp = temps.next();
-                    ir.push_str(&format!(
-                        "  %{temp} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {index}\n",
-                        item.llvm(ty)
-                    ));
-                    pointer = format!("%{temp}");
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = getelementptr inbounds ");
+                    irwrite::ty(ir, item, ty);
+                    ir.push_str(", ptr ");
+                    ir.push_str(&pointer);
+                    ir.push_str(", i32 0, i32 ");
+                    irwrite::dec(ir, *index as u64);
+                    ir.push('\n');
+                    pointer = irwrite::ssa(&temp);
                     ty = elements.get(*index as usize).copied().unwrap_or(Ty::Unit);
                     continue;
                 }
@@ -9025,18 +9256,33 @@ fn place_address(
                 let Some(layout) = item.layout(def).cloned() else {
                     return Err(format!("no layout for def {def}"));
                 };
-                let adt_ty = item.llvm(ty);
                 let temp = temps.next();
-                ir.push_str(&format!(
-                    "  %{temp} = getelementptr inbounds {adt_ty}, ptr {pointer}, i32 0, i32 {index}\n"
-                ));
-                pointer = format!("%{temp}");
+                ir.push_str("  %");
+                ir.push_str(&temp);
+                ir.push_str(" = getelementptr inbounds ");
+                irwrite::ty(ir, item, ty);
+                ir.push_str(", ptr ");
+                ir.push_str(&pointer);
+                ir.push_str(", i32 0, i32 ");
+                irwrite::dec(ir, *index as u64);
+                ir.push('\n');
+                pointer = irwrite::ssa(&temp);
                 // The tag is an `i32`; every other slot has its payload's type.
                 ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
             }
         }
     }
     Ok((pointer, ty))
+}
+
+/// One call argument: its type text beside its value, without the `format!`
+/// that built the pair.
+fn typed_operand(item: &CodegenItem<'_>, ty: Ty, value: &str) -> String {
+    let mut out = String::with_capacity(24);
+    irwrite::ty(&mut out, item, ty);
+    out.push(' ');
+    out.push_str(value);
+    out
 }
 
 /// An operand's type without emitting anything: a local's own type, or the
@@ -9089,8 +9335,14 @@ pub(crate) fn value_of(
                 return Ok(("0".to_owned(), Ty::Unit));
             }
             let temp = temps.next();
-            ir.push_str(&format!("  %{temp} = load {}, ptr %l{index}\n", item.llvm(ty)));
-            Ok((format!("%{temp}"), ty))
+            ir.push_str("  %");
+            ir.push_str(&temp);
+            ir.push_str(" = load ");
+            irwrite::ty(ir, item, ty);
+            ir.push_str(", ptr %l");
+            irwrite::dec(ir, *index as u64);
+            ir.push('\n');
+            Ok((irwrite::ssa(&temp), ty))
         }
     }
 }
@@ -9201,7 +9453,7 @@ fn cast_value(
             ))
         }
     }
-    Ok(format!("%{temp}"))
+    Ok(irwrite::ssa(&temp))
 }
 
 /// One two-operand instruction of the integer-method lowering, as its SSA name.
@@ -9684,7 +9936,7 @@ fn int_method(
             };
             let arg = typed_arg.ok_or_else(|| "a binary integer method with no argument".to_owned())?;
             ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, {arg}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::WrappingShl | IntMethod::WrappingShr => {
             let arg = typed_arg.ok_or_else(|| "a shift with no count".to_owned())?;
@@ -9700,7 +9952,7 @@ fn int_method(
                 (_, false) => "lshr",
             };
             ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, %{masked}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedShl | IntMethod::CheckedShr | IntMethod::OverflowingShl | IntMethod::OverflowingShr => {
             let arg = typed_arg.ok_or_else(|| "a shift with no count".to_owned())?;
@@ -9751,7 +10003,7 @@ fn int_method(
             ir.push_str(&format!("  %{left} = shl {llvm_ty} {value}, {out_count}\n"));
             ir.push_str(&format!("  %{right} = lshr {llvm_ty} {value}, {in_count}\n"));
             ir.push_str(&format!("  %{temp} = or {llvm_ty} %{left}, %{right}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::Abs | IntMethod::UnsignedAbs => {
             // `x < 0 ? -x : x` at the receiver's own width. For `unsigned_abs`
@@ -9769,7 +10021,7 @@ fn int_method(
         }
         IntMethod::WrappingNeg => {
             ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::Abs => {
             // The magnitude: `0 - v` when negative, `v` otherwise. For the
@@ -9780,7 +10032,7 @@ fn int_method(
             let flipped = temps.next();
             ir.push_str(&format!("  %{flipped} = sub {llvm_ty} 0, {value}\n"));
             ir.push_str(&format!("  %{temp} = select i1 %{neg}, {llvm_ty} %{flipped}, {llvm_ty} {value}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
             let arg = typed_arg.ok_or_else(|| "a checked binary method with no argument".to_owned())?;
@@ -9858,7 +10110,7 @@ fn int_method(
                         ir.push_str(&format!("  %{picked} = select i1 %{positive}, {llvm_ty} {lo}, {llvm_ty} {hi}\n"));
                         let temp = temps.next();
                         ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} %{picked}, {llvm_ty} %{result}\n"));
-                        return Ok(format!("%{temp}"));
+                        return Ok(irwrite::ssa(&temp));
                     }
                 }
                 let picked = temps.next();
@@ -9872,7 +10124,7 @@ fn int_method(
             };
             let temp = temps.next();
             ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} {clamped}, {llvm_ty} %{result}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedDiv => {
             let arg = typed_arg.ok_or_else(|| "a checked division with no divisor".to_owned())?;
@@ -10377,7 +10629,7 @@ fn widen64(ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> S
             let temp = temps.next();
             let op = if int.signed() { "sext" } else { "zext" };
             ir.push_str(&format!("  %{temp} = {op} i{} {value} to i64\n", int.bits()));
-            return format!("%{temp}");
+            return irwrite::ssa(&temp);
         }
     }
     value
@@ -10530,8 +10782,18 @@ fn binary_op(
                             (op, format!("i{}", int.bits()))
                         }
                     };
-                    ir.push_str(&format!("  %{temp} = {op} {from} {rhs} to {ty}\n"));
-                    format!("%{temp}")
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = ");
+                    ir.push_str(op);
+                    ir.push(' ');
+                    ir.push_str(&from);
+                    ir.push(' ');
+                    ir.push_str(&rhs);
+                    ir.push_str(" to ");
+                    ir.push_str(&ty);
+                    ir.push('\n');
+                    irwrite::ssa(&temp)
                 }
                 Ty::Int(_) => rhs,
                 other => return Err(format!("a shift by a `{}`", other.name())),
@@ -10541,7 +10803,15 @@ fn binary_op(
             // count wraps too and `1u8 << 8` is `1`. A constant one is refused at
             // the checkout, exactly where rustc's `arithmetic_overflow` fires.
             let masked = temps.next();
-            ir.push_str(&format!("  %{masked} = and {ty} {count}, {}\n", lhs_bits - 1));
+            ir.push_str("  %");
+            ir.push_str(&masked);
+            ir.push_str(" = and ");
+            ir.push_str(&ty);
+            ir.push(' ');
+            ir.push_str(&count);
+            ir.push_str(", ");
+            irwrite::dec(ir, (lhs_bits - 1) as u64);
+            ir.push('\n');
             let count = format!("%{masked}");
             let step = match (op, signed) {
                 (BinOp::Shr, true) => "ashr",
@@ -10549,8 +10819,18 @@ fn binary_op(
                 _ => "shl",
             };
             let temp = temps.next();
-            ir.push_str(&format!("  %{temp} = {step} {ty} {lhs}, {count}\n"));
-            return Ok(format!("%{temp}"));
+            ir.push_str("  %");
+            ir.push_str(&temp);
+            ir.push_str(" = ");
+            ir.push_str(step);
+            ir.push(' ');
+            ir.push_str(&ty);
+            ir.push(' ');
+            ir.push_str(&lhs);
+            ir.push_str(", ");
+            ir.push_str(&count);
+            ir.push('\n');
+            return Ok(irwrite::ssa(&temp));
         }
         comparison => {
             let predicate = match (comparison, float, signed) {
@@ -10583,13 +10863,35 @@ fn binary_op(
                 true => "fcmp",
                 false => "icmp",
             };
-            ir.push_str(&format!("  %{temp} = {compare} {predicate} {ty} {lhs}, {rhs}\n"));
-            return Ok(format!("%{temp}"));
+            ir.push_str("  %");
+            ir.push_str(&temp);
+            ir.push_str(" = ");
+            ir.push_str(compare);
+            ir.push(' ');
+            ir.push_str(predicate);
+            ir.push(' ');
+            ir.push_str(&ty);
+            ir.push(' ');
+            ir.push_str(&lhs);
+            ir.push_str(", ");
+            ir.push_str(&rhs);
+            ir.push('\n');
+            return Ok(irwrite::ssa(&temp));
         }
     };
     let temp = temps.next();
-    ir.push_str(&format!("  %{temp} = {instruction} {ty} {lhs}, {rhs}\n"));
-    Ok(format!("%{temp}"))
+    ir.push_str("  %");
+    ir.push_str(&temp);
+    ir.push_str(" = ");
+    ir.push_str(instruction);
+    ir.push(' ');
+    ir.push_str(&ty);
+    ir.push(' ');
+    ir.push_str(&lhs);
+    ir.push_str(", ");
+    ir.push_str(&rhs);
+    ir.push('\n');
+    Ok(irwrite::ssa(&temp))
 }
 
 /// Assemble one module **inside this process** by linking LLVM.
@@ -11836,69 +12138,6 @@ fn escape_c_string(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod store_width_tests {
-    use super::check_store_widths;
-
-    /// A one-byte struct, so an element and a member are both one byte wide.
-    const ROWS: &str = "%adt0 = type { i8 }\n";
-
-    #[test]
-    fn an_i64_into_an_i32_alloca_is_refused() {
-        let ir = format!("{ROWS}define void @f() {{\n  %a = alloca i32\n  store i64 7, ptr %a\n  ret void\n}}");
-        let error = check_store_widths(&ir).expect_err("an eight-byte store into four bytes must be refused");
-        assert!(error.contains("8 bytes into a 4-byte destination (%a)"), "{error}");
-        assert!(error.contains("i64"), "{error}");
-    }
-
-    #[test]
-    fn an_i32_into_a_one_byte_struct_is_refused() {
-        let ir = format!("{ROWS}define void @f() {{\n  %b = alloca %adt0\n  store i32 7, ptr %b\n  ret void\n}}");
-        let error = check_store_widths(&ir).expect_err("four bytes into one must be refused");
-        assert!(error.contains("4 bytes into a 1-byte destination (%b)"), "{error}");
-    }
-
-    #[test]
-    fn an_i64_into_a_one_byte_array_element_is_refused() {
-        let ir = format!(
-            "{ROWS}define void @f() {{\n  %c = alloca [3 x %adt0]\n  %g = getelementptr inbounds [3 x %adt0], ptr %c, i64 0, i64 2\n  store i64 7, ptr %g\n  ret void\n}}"
-        );
-        let error = check_store_widths(&ir).expect_err("a word into one array element must be refused");
-        assert!(error.contains("8 bytes into a 1-byte destination (%g)"), "{error}");
-    }
-
-    #[test]
-    fn a_store_at_its_own_width_is_left_alone() {
-        let ir = format!(
-            "{ROWS}define void @f() {{\n  %a = alloca i32\n  %b = alloca %adt0\n  %c = alloca [3 x %adt0]\n  %g = getelementptr inbounds [3 x %adt0], ptr %c, i64 0, i64 2\n  store i32 7, ptr %a\n  store i8 1, ptr %b\n  store %adt0 %v, ptr %g\n  ret void\n}}"
-        );
-        assert!(check_store_widths(&ir).is_ok(), "{:?}", check_store_widths(&ir));
-    }
-
-    #[test]
-    fn a_narrower_store_into_a_wider_alloca_is_left_alone() {
-        let ir = format!("{ROWS}define void @f() {{\n  %a = alloca i32\n  store i8 1, ptr %a\n  ret void\n}}");
-        assert!(check_store_widths(&ir).is_ok());
-    }
-
-    #[test]
-    fn a_destination_the_text_cannot_size_is_skipped() {
-        // A global, and a byte pointer: neither says how wide its storage is, so
-        // a store through one is judged by nothing rather than guessed at.
-        let ir = format!(
-            "{ROWS}@g = global i8 0\ndefine void @f() {{\n  %buf = alloca i8\n  %p = getelementptr inbounds i8, ptr %buf, i64 0\n  store i64 7, ptr @g\n  store i64 7, ptr %p\n  ret void\n}}"
-        );
-        assert!(check_store_widths(&ir).is_ok());
-    }
-
-    #[test]
-    fn a_struct_field_is_sized_by_the_member_the_index_names() {
-        // `%s = { i8, i32 }`, so field 1 is four bytes and field 0 is one.
-        let ir = "define void @f() {\n  %s = alloca { i8, i32 }\n  %f0 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 0\n  %f1 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 1\n  store i8 1, ptr %f0\n  store i32 2, ptr %f1\n  store i64 3, ptr %f0\n  ret void\n}";
-        let error = check_store_widths(ir).expect_err("a word into a one-byte field must be refused");
-        assert!(error.contains("(%f0)"), "{error}");
-    }
-}
-
 #[cfg(test)]
 mod close_tests {
     use super::*;

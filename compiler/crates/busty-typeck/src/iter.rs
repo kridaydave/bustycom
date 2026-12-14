@@ -44,9 +44,11 @@ use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPla
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 6] = ["map", "filter", "take", "skip", "rev", "enumerate"];
+const ADAPTERS: [&str; 7] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip"];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 7] = ["collect", "count", "sum", "for_each", "last", "next", "find"];
+const CONSUMERS: [&str; 11] = [
+    "collect", "count", "sum", "for_each", "last", "next", "find", "fold", "any", "all", "position",
+];
 
 /// Where a chain's elements come from.
 enum Source {
@@ -83,6 +85,11 @@ enum Step {
     /// `enumerate`: the item becomes the pair `(usize, item)`, kept by the row the
     /// store interns for that tuple so every mention of the pair is one type.
     Enumerate { tuple: u32 },
+    /// `zip`: the item becomes the pair `(left, right)`. The second sequence is
+    /// collected into a vector where the adapter is written — this build's chain
+    /// is a sequence, not a cursor — and the loop that walks the first reads that
+    /// vector by an index of its own, stopping when it runs out.
+    Zip { vec: TExpr, elem: ElemTy, tuple: u32 },
     Rev,
 }
 
@@ -113,6 +120,7 @@ impl Chain {
             let next = match step {
                 Step::Map { to, .. } => *to,
                 Step::Enumerate { tuple } => ElemTy::Tuple(*tuple),
+                Step::Zip { tuple, .. } => ElemTy::Tuple(*tuple),
                 _ => *elems.last().unwrap_or(&self.source.elem()),
             };
             elems.push(next);
@@ -137,6 +145,14 @@ enum Ask {
     Next,
     /// Remember the first one the closure answers `true` for, and stop.
     Find(TExpr),
+    /// Carry a value through every item: `fold(init, f)` calls `f(acc, item)`.
+    Fold { init: TExpr, f: TExpr },
+    /// Whether any item passes the closure's test, stopping at the first that does.
+    Any(TExpr),
+    /// Whether every item passes it, stopping at the first that does not.
+    All(TExpr),
+    /// The position of the first item the closure answers `true` for.
+    Position(TExpr),
 }
 
 /// One step after the block's declarations are laid down: each closure and each
@@ -149,6 +165,9 @@ enum Prepared {
     /// The index this item is about to be paired with, held in a local of the
     /// block so it survives from one turn of the loop to the next.
     Enumerate { count: LocalId },
+    /// `zip`: the collected second sequence and the position in it this item is
+    /// paired with.
+    Zip { vec: LocalId, elem: ElemTy, index: LocalId },
     Rev,
 }
 
@@ -161,6 +180,14 @@ enum Terminal {
     Last { r: LocalId },
     Next { r: LocalId },
     Find { r: LocalId, f: LocalId, f_ty: Ty },
+    /// The accumulator `fold` carries, and the closure that steps it.
+    Fold { acc: LocalId, f: LocalId, f_ty: Ty },
+    /// The answer `any`/`all` starts at and the closure that can turn it over.
+    Any { r: LocalId, f: LocalId, f_ty: Ty },
+    All { r: LocalId, f: LocalId, f_ty: Ty },
+    /// The answer `position` starts at (no item yet), the test, and the counter
+    /// it answers with.
+    Position { r: LocalId, f: LocalId, f_ty: Ty, count: LocalId },
 }
 
 /// What a loop walks: the chain's own source, or the vector `rev` materialised.
@@ -289,6 +316,12 @@ impl<'a> Checker<'a> {
                 None => return Ok(None),
             },
             _ if is_adapter(name) || is_consumer(name) => match self.representative(receiver.ty) {
+                // `last` is not a `Vec`'s iterator consumer here: `v.last()` in
+                // rustc is `[T]::last` reached by deref, and its answer is an
+                // `Option<&T>` over the element where it sits. The iterator's
+                // `last` is a copy of the element, which is `v.iter().last()`'s
+                // answer and stays that path's — a chain carried to a vector.
+                Ty::Vec { .. } if name == "last" => return Ok(None),
                 Ty::Vec { elem } => {
                     let source = self.vec_source(&mut prelude, &receiver, elem, false, span)?;
                     let bound = match &receiver.kind {
@@ -558,8 +591,56 @@ match name.as_str() {
                 });
                 Ok(())
             }
+            "zip" => {
+                let (vec, elem) = self.collect_operand(&args[0], span)?;
+                // The pair is built by reading the second vector by index, which
+                // releases nothing: an element that owns its buffer would be
+                // copied out of a slot it still owns. rustc's `zip` pairs by
+                // reference for the same reason, and the item here is a value.
+                if !self.copies_by_read(elem.ty(self.store)) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `zip` whose right side owns something (`{}`): this build pairs items by value",
+                            self.shown(elem.ty(self.store))
+                        ),
+                    );
+                    return Err(());
+                }
+                let tuple = self.store.intern_tuple(&[item, elem.ty(self.store)]);
+                chain.steps.push(Step::Zip { vec, elem, tuple });
+                Ok(())
+            }
             _ => unreachable!("push_step takes an adapter only"),
         }
+    }
+
+    /// The second sequence of a `zip`, collected into a vector: a chain read from
+    /// the syntax down (`b.iter().map(f)`), or a sequence value (`b`), which
+    /// rustc's `zip` takes through `IntoIterator`.
+    fn collect_operand(&mut self, expr: &ExprTree, span: Span) -> Result<(TExpr, ElemTy), ()> {
+        let mut prelude = Vec::new();
+        let chain = match self.chain_of(&mut prelude, expr)? {
+            Some(mut chain) => {
+                chain.prelude = prelude;
+                chain
+            }
+            None => {
+                let value = self.check_expr(expr, None)?;
+                let mut own = Vec::new();
+                match self.sequence_source(&mut own, value, false, span)? {
+                    Some(source) => Chain { source, steps: Vec::new(), prelude: own, bound: None },
+                    None => {
+                        refusal(self.diags, span, "a `zip` of something that is not a sequence");
+                        return Err(());
+                    }
+                }
+            }
+        };
+        let elem = chain.elem();
+        let vec = self.chain_block(chain, Ask::Collect, span, Some(Ty::Vec { elem }))?;
+        Ok((vec, elem))
     }
 
     /// A closure — or a name, a function item or a function pointer — checked
@@ -658,11 +739,19 @@ match name.as_str() {
         }
     }
 
+    /// A value type settled the way an item is: what `fold`'s accumulator is typed
+    /// by when the closure above it did not name one.
+    fn settled_value(&mut self, ty: Ty) -> Ty {
+        match ElemTy::of(self.store, self.representative(ty)) {
+            Some(elem) => self.settle_elem(elem).ty(self.store),
+            None => self.representative(ty),
+        }
+    }
+
     /// A call's answer type, once inference has had its say: a literal variable
     /// falls back as rustc's does, and a generic argument nothing determined is
     /// E0282 — the closure was written with no way to know what it returns.
-    fn settle(&mut self, ty: Ty, span: Span) -> Result<Ty, ()> {
-        match self.representative(ty) {
+    fn settle(&mut self, ty: Ty, span: Span) -> Result<Ty, ()> {        match self.representative(ty) {
             Ty::GenVar(_) => {
                 self.diags.error(
                     Code::TYPE_ANNOTATION_NEEDED,
@@ -770,6 +859,41 @@ match name.as_str() {
                     }
                 }
                 self.chain_block(chain, Ask::Next, span, expected)
+            }
+            "fold" => {
+                if args.len() != 2 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 2 arguments but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                // The initial value is what the accumulator's type is: rustc's
+                // `fold<B>` takes `B` from it, so a closure whose second answer is
+                // something else is E0308 rather than a second guess.
+                let init = self.check_expr(&args[0], None)?;
+                let want = FnSig { unsafety: false, params: vec![init.ty, elem], ret: init.ty };
+                let (f, _) = self.iter_closure(&args[1], &want, span)?;
+                self.chain_block(chain, Ask::Fold { init, f }, span, expected)
+            }
+            "any" | "all" | "position" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                let want = FnSig { unsafety: false, params: vec![elem], ret: Ty::Bool };
+                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                let ask = match name {
+                    "any" => Ask::Any(f),
+                    "all" => Ask::All(f),
+                    _ => Ask::Position(f),
+                };
+                self.chain_block(chain, ask, span, expected)
             }
             _ => unreachable!("apply_iter takes an iterator name only"),
         }
@@ -925,6 +1049,33 @@ match name.as_str() {
                 };
                 (terminal, Ty::Option { elem: item })
             }
+            Ask::Fold { init, f } => {
+                // The accumulator's type is the initial value's, settled as an item
+                // is: `fold(0, |a, x| a + x)` over `i64`s is an `i64` because the
+                // addition says so.
+                let acc_ty = self.settled_value(init.ty);
+                let init = self.coerce(span, acc_ty, init)?;
+                let acc = self.mint(acc_ty, true, span);
+                block.push(TStmt::Let { local: acc, init: Some(init) });
+                let f_ty = f.ty;
+                let local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local, init: Some(f) });
+                (Terminal::Fold { acc, f: local, f_ty }, acc_ty)
+            }
+            Ask::Any(f) => self.flag_terminal(f, false, &mut block, span),
+            Ask::All(f) => self.flag_terminal(f, true, &mut block, span),
+            Ask::Position(f) => {
+                let f_ty = f.ty;
+                let local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local, init: Some(f) });
+                let elem = ElemTy::Int(IntTy::Usize);
+                let r = self.mint(Ty::Option { elem }, true, span);
+                let none = TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } };
+                block.push(TStmt::Let { local: r, init: Some(none) });
+                let count = self.mint(usize_ty(), true, span);
+                block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
+                (Terminal::Position { r, f: local, f_ty, count }, Ty::Option { elem })
+            }
         };
         self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
         let tail = match ty {
@@ -934,13 +1085,30 @@ match name.as_str() {
                     Terminal::Collect { out } => *out,
                     Terminal::Count { n } => *n,
                     Terminal::Sum { acc } => *acc,
+                    Terminal::Fold { acc, .. } => *acc,
                     Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } => *r,
+                    Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
                     Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
                 };
                 Some(Box::new(read(result, ty, span)))
             }
         };
         Ok(TExpr { ty, span, kind: TExprKind::Block(TBlock { stmts: block, tail, ty, diverges: false }) })
+    }
+
+    /// The declarations `any` and `all` need: the test, and the answer it starts
+    /// at — `false` for `any`, `true` for `all`.
+    fn flag_terminal(&mut self, f: TExpr, start: bool, block: &mut Vec<TStmt>, span: Span) -> (Terminal, Ty) {
+        let f_ty = f.ty;
+        let local = self.mint(f_ty, true, span);
+        block.push(TStmt::Let { local, init: Some(f) });
+        let r = self.mint(Ty::Bool, true, span);
+        block.push(TStmt::Let { local: r, init: Some(flag(start, span)) });
+        let terminal = match start {
+            true => Terminal::All { r, f: local, f_ty },
+            false => Terminal::Any { r, f: local, f_ty },
+        };
+        (terminal, Ty::Bool)
     }
 
     /// The block's own declarations. Every closure, bound and counter is held in a
@@ -974,6 +1142,13 @@ match name.as_str() {
                     let count = self.mint(usize_ty(), true, span);
                     block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
                     Prepared::Enumerate { count }
+                }
+                Step::Zip { vec, elem, .. } => {
+                    let local = self.mint(vec.ty, true, span);
+                    block.push(TStmt::Let { local, init: Some(vec.clone()) });
+                    let index = self.mint(usize_ty(), true, span);
+                    block.push(TStmt::Let { local: index, init: Some(int(0, usize_ty(), span)) });
+                    Prepared::Zip { vec: local, elem: *elem, index }
                 }
                 Step::Rev => Prepared::Rev,
             });
@@ -1114,6 +1289,44 @@ match name.as_str() {
                     cur_ty = next.ty(self.store);
                 }
                 Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
+                Prepared::Zip { vec, elem: held, index } => {
+                    // Both sides are pulled one item per turn, and the loop stops
+                    // when the shorter one runs out — read here as the second
+                    // vector's length, because the first is what the loop walks.
+                    let held_ty = Ty::Vec { elem: *held };
+                    let len = TExpr {
+                        ty: usize_ty(),
+                        span,
+                        kind: TExprKind::Len(Box::new(read(*vec, held_ty, span))),
+                    };
+                    let spent = compare(BinOp::Ge, read(*index, usize_ty(), span), len, span);
+                    body.push(if_stmt(
+                        spent,
+                        TBlock {
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Break, span))],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: true,
+                        },
+                        false,
+                        span,
+                    ));
+                    let right = TExpr {
+                        ty: held.ty(self.store),
+                        span,
+                        kind: TExprKind::Index { base: place(*vec), index: Box::new(read(*index, usize_ty(), span)) },
+                    };
+                    let pair = TExpr {
+                        ty: next.ty(self.store),
+                        span,
+                        kind: TExprKind::Tuple(vec![read(cur, cur_ty, span), right]),
+                    };
+                    let y = self.mint(next.ty(self.store), false, span);
+                    body.push(TStmt::Let { local: y, init: Some(pair) });
+                    body.push(assign(*index, add(read(*index, usize_ty(), span), int(1, usize_ty(), span), span), span));
+                    cur = y;
+                    cur_ty = next.ty(self.store);
+                }
             }
         }
         let value = read(cur, cur_ty, span);
@@ -1158,6 +1371,64 @@ match name.as_str() {
                     false,
                     span,
                 ));
+            }
+            // `fold`: the accumulator is stepped by the closure, which rustc hands
+            // the accumulator and the item in that order.
+            Terminal::Fold { acc, f, f_ty } => {
+                let acc_ty = self.locals[*acc as usize].ty;
+                let stepped = call2(read(*f, *f_ty, span), read(*acc, acc_ty, span), value, acc_ty, span);
+                body.push(assign(*acc, stepped, span));
+            }
+            // `any`/`all`: the answer is only ever turned over, and the loop stops
+            // the first time it is.
+            Terminal::Any { r, f, f_ty } => {
+                let hit = call(read(*f, *f_ty, span), value, Ty::Bool, span);
+                body.push(if_stmt(
+                    hit,
+                    TBlock {
+                        stmts: vec![assign(*r, flag(true, span), span), TStmt::Expr(diverging(TExprKind::Break, span))],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    },
+                    false,
+                    span,
+                ));
+            }
+            Terminal::All { r, f, f_ty } => {
+                // Written as `if hit { } else { r = false; break }` so the build's
+                // negation of a closure's `bool` is never a second construct.
+                let hit = call(read(*f, *f_ty, span), value, Ty::Bool, span);
+                body.push(if_stmt(
+                    hit,
+                    TBlock {
+                        stmts: vec![assign(*r, flag(false, span), span), TStmt::Expr(diverging(TExprKind::Break, span))],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    },
+                    true,
+                    span,
+                ));
+            }
+            // `position`: the counter is stepped after the test, so the item that
+            // matched answers with the number of items before it — and a `filter`
+            // above it counts only what it let through.
+            Terminal::Position { r, f, f_ty, count } => {
+                let hit = call(read(*f, *f_ty, span), value, Ty::Bool, span);
+                let at = some(read(*count, usize_ty(), span), ElemTy::Int(IntTy::Usize), span);
+                body.push(if_stmt(
+                    hit,
+                    TBlock {
+                        stmts: vec![assign(*r, at, span), TStmt::Expr(diverging(TExprKind::Break, span))],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    },
+                    false,
+                    span,
+                ));
+                body.push(assign(*count, add(read(*count, usize_ty(), span), int(1, usize_ty(), span), span), span));
             }
         }
         let block = TBlock { stmts: body, tail: None, ty: Ty::Unit, diverges: false };
@@ -1350,6 +1621,14 @@ fn compare(op: BinOp, left: TExpr, right: TExpr, span: Span) -> TExpr {
 
 fn call(callee: TExpr, arg: TExpr, ret: Ty, span: Span) -> TExpr {
     TExpr { ty: ret, span, kind: TExprKind::CallValue { callee: Box::new(callee), args: vec![arg] } }
+}
+
+fn call2(callee: TExpr, first: TExpr, second: TExpr, ret: Ty, span: Span) -> TExpr {
+    TExpr { ty: ret, span, kind: TExprKind::CallValue { callee: Box::new(callee), args: vec![first, second] } }
+}
+
+fn flag(value: bool, span: Span) -> TExpr {
+    TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(value) }
 }
 
 /// `if cond { body }`, or `if cond { } else { body }` — the shape a `continue`

@@ -194,6 +194,10 @@ pub struct Target {
     /// Every item of that name the path reached, in the type and value namespaces:
     /// `struct x` beside `fn x` is two declarations, and one `use` binds both.
     pub defs: Vec<DefId>,
+    /// The enum and variant index, when the path named a variant. A variant is
+    /// not an item and has no def of its own, so a `use` of one binds here rather
+    /// than in `defs`.
+    pub variants: Vec<(DefId, u32)>,
 }
 
 /// The namespace a final path segment is looked up in.
@@ -552,6 +556,18 @@ pub struct TraitDef {
     /// methods it lists are names only, because the impl a call would run lives in
     /// the crate that wrote it, and its symbol is not in this image.
     pub foreign: Option<String>,
+    /// Whether this row's `methods` are the declaration's whole list.
+    ///
+    /// A crate-declared trait gets a row before its methods are read — a field
+    /// written between the two passes may name the trait, and a signature may name
+    /// its associated types — and `register_trait` fills the methods in last. When
+    /// it stops early on a member it cannot read, that placeholder row is what the
+    /// trait keeps for the rest of the compile: no methods, every associated type.
+    /// An `impl` of it is then compared against a list that was never read, so the
+    /// member check would report every method the impl declares as `E0407`. A
+    /// declaration this build could not read whole cannot judge its impls'
+    /// members, and it has already reported the member that stopped it.
+    pub methods_read: bool,
 }
 
 /// The four lists an `impl` header carries, together.
@@ -790,18 +806,21 @@ pub struct Builtins {
     pub linkedlist: Option<DefId>,
     /// `std::collections::VecDeque`.
     pub vecdeque: Option<DefId>,
+    /// `core::mem::ManuallyDrop`: the wrapper whose end of scope releases nothing.
+    pub manually_drop: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
     pub std_result: Option<DefId>,
     pub option: Option<DefId>,
     pub poison_error: Option<DefId>,
-    /// `core::str::{CharIndices, Chars}`: the text iterators a `&str`'s own
-    /// `char_indices()`/`chars()` answers, constructed by the checker through
-    /// their `from_text` constructors (an inherent `impl str` is not a shape
-    /// registration accepts).
+    /// `core::str::{CharIndices, Chars, Bytes}`: the text iterators a `&str`'s own
+    /// `char_indices()`/`chars()`/`bytes()` answers, constructed by the checker
+    /// through their `from_text` constructors (an inherent `impl str` is not a
+    /// shape registration accepts).
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
+    pub bytes: Option<DefId>,
     /// `core::fmt::{lower_char, upper_char}`: the floor's one-scalar case
     /// mappings, called by the checker for `char::to_lowercase` /
     /// `char::to_uppercase`, whose rustc iterators also carry the
@@ -818,7 +837,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 17] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 18] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -837,6 +856,7 @@ impl Builtins {
             (self.hashset, BuiltinKind::HashSet),
             (self.linkedlist, BuiltinKind::LinkedList),
             (self.vecdeque, BuiltinKind::VecDeque),
+            (self.manually_drop, BuiltinKind::ManuallyDrop),
         ]
     }
 }
@@ -1491,6 +1511,11 @@ pub struct Resolution {
     /// The enum variants a glob brought into a module, by the name it brought
     /// them under: `use a::E::*;` makes a bare `V` a value of `a::E`.
     glob_variants: Vec<(ModuleId, String, DefId, u32)>,
+    /// The enum variants a `use` named one at a time: `use a::E::V;` binds the
+    /// same bare name a glob would, and an explicit import wins over a glob
+    /// wherever the two name the same thing. Kept apart from the table above for
+    /// that reason alone — one accessor answers both.
+    variant_imports: Vec<(ModuleId, String, DefId, u32)>,
 }
 
 impl Resolution {
@@ -1921,12 +1946,20 @@ impl Resolution {
         self.ambiguous.iter().any(|(at, seen, namespace)| *at == module && *namespace == ns && seen == name)
     }
 
-    /// The enum and variant index a glob brought into `module` under `name`.
-    pub fn glob_variant(&self, module: ModuleId, name: &str) -> Option<(DefId, u32)> {
-        self.glob_variants
+    /// The enum and variant index a bare name in `module` means, brought there by
+    /// an explicit `use a::E::V;` or by a glob: both bind the variant, and the
+    /// explicit import is the one that wins, as it does over any glob.
+    pub fn variant_binding(&self, module: ModuleId, name: &str) -> Option<(DefId, u32)> {
+        self.variant_imports
             .iter()
+            .chain(self.glob_variants.iter())
             .find(|(at, seen, _, _)| *at == module && seen == name)
             .map(|(_, _, def, index)| (*def, *index))
+    }
+
+    /// Whether an explicit `use a::E::V;` bound `name` in `module`.
+    fn variant_imported(&self, module: ModuleId, name: &str) -> bool {
+        self.variant_imports.iter().any(|(at, seen, _, _)| *at == module && seen == name)
     }
 
     /// One function's signature, or `None` for a def that is not a function.
@@ -5516,6 +5549,16 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // kind, so one shape answers both spellings. `memchr` asks for this at a
         // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
         Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<&String>`, `Option<&Vec<T>>`: a reference to a builtin
+        // container is `Ty::RefTo` — one word over a named pointee — and its
+        // payload is that pointee read as an element. It is the shape
+        // `Option::as_ref` answers and the one serde_derive writes as a return
+        // type; an `Option<&Option<T>>` has no element row and is refused with
+        // the rest.
+        Ty::RefTo { pointee, mutable } => match *store.pointees.get(pointee as usize)? {
+            Ty::Option { .. } => None,
+            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
+        },
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),
@@ -6028,6 +6071,7 @@ fn register_items<'a>(
                         auto: false,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
+                        methods_read: false,
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -6310,6 +6354,104 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
     }
 }
 
+/// The floor items rustc declares at one path and this build declares at the
+/// other. `Duration` is `core::time`'s in rustc and `std::time`'s here, and a
+/// crate writes either spelling of one item; both have to answer, and with the
+/// same def — a second declaration would be a second type under a second path.
+///
+/// Each row is (the path this build declares the names at, another path rustc
+/// answers them at, the names both paths answer). The names are listed rather
+/// than copied from the module whole: a name that lands in `std::str` tomorrow
+/// is not thereby a name rustc answers at `core::str`.
+const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
+    ("std::cell", "core::cell", &["BorrowError", "BorrowMutError", "Cell", "Ref", "RefCell", "RefMut"]),
+    ("std::time", "core::time", &["Duration"]),
+    ("std::panic", "core::panic", &["Location"]),
+    ("std::str", "core::str", &["Split", "from_utf8"]),
+    // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,
+    // and the re-export is one of the imports this pass runs before — so the row
+    // names the module that holds the item rather than the one that will.
+    ("std::io", "core::str", &["Utf8Error"]),
+    ("core::str", "alloc::str", &["CharIndices", "Chars", "FromStr"]),
+    ("std::str", "alloc::str", &["Split", "from_utf8", "from_utf8_unchecked"]),
+    ("std::io", "alloc::str", &["Utf8Error"]),
+    ("std::ffi", "alloc::ffi", &["NulError"]),
+    // `Display`, `Formatter` and `Result` are the three `alloc::fmt` names the
+    // floor's own text re-exports from `core::fmt`; these five are the rest of what
+    // rustc's `alloc::fmt` carries.
+    ("core::fmt", "alloc::fmt", &["Alignment", "Arguments", "Debug", "Error", "Write"]),
+];
+
+/// Bind [`FLOOR_MIRRORS`]' names at the second path, so one item answers to both
+/// spellings rustc gives it.
+///
+/// A binding, not a declaration: the name resolves to the def the first path
+/// holds, which is what makes `core::time::Duration` and `std::time::Duration`
+/// one type. The module is created when the floor table stands none up
+/// (`alloc::str`), so the path answers even before its item does; and a row is
+/// skipped when the module holding the item is one this crate's splice left out —
+/// there is no `Cell` for `core::cell` to name in a surface without `std::cell`.
+fn mirror_floor_items(store: &mut Store, res: &mut Resolution) {
+    let segments =
+        |path: &str| -> Vec<String> { path.split("::").map(str::to_owned).collect::<Vec<String>>() };
+    for (declared, spelled, names) in FLOOR_MIRRORS {
+        let Ok(source) = res.module_path(store, CRATE_ROOT, &segments(declared), false, Span::DUMMY) else {
+            continue;
+        };
+        if res.is_unspliced(source) {
+            continue;
+        }
+        let Some(target) = floor_module_or_create(store, res, &segments(spelled)) else { continue };
+        if res.is_unspliced(target) {
+            continue;
+        }
+        for name in *names {
+            for ns in [Namespace::Type, Namespace::Value] {
+                let Some((def, vis)) = res.binding(store, source, name, ns).map(|entry| (entry.def, entry.vis.clone())) else {
+                    continue;
+                };
+                if res.binding(store, target, name, ns).is_some() {
+                    break;
+                }
+                let bound = Name { name: store.intern_str(name), def, vis, imported: true, owner: None };
+                if ns == Namespace::Type {
+                    res.modules.modules[target as usize].types.push(bound);
+                } else {
+                    res.modules.modules[target as usize].values.push(bound);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// The module a floor path names, created below its shipped root when the floor
+/// table has no node for it (`alloc::str`). `None` when the root itself is not
+/// bound — an `alloc::` path in a crate with no `extern crate alloc;` is not a
+/// module this crate has, and standing one up would answer a path the crate
+/// cannot write.
+fn floor_module_or_create(store: &mut Store, res: &mut Resolution, segments: &[String]) -> Option<ModuleId> {
+    let (root_name, rest) = segments.split_first()?;
+    let mut module = res.floor_roots.iter().find(|(name, _)| name == root_name).map(|(_, id)| *id)?;
+    for name in rest {
+        module = match res.child(store, module, name) {
+            Some(child) => child.module,
+            None => {
+                let child = push_floor_module(res, module, name);
+                res.modules.modules[module as usize].children.push(Child {
+                    name: store.intern_str(name),
+                    module: child,
+                    vis: Vis::Public,
+                    imported: false,
+                });
+                mark_floor(res, child);
+                child
+            }
+        };
+    }
+    Some(module)
+}
+
 /// Bind the name an `extern crate` item introduces.
 ///
 /// A `--extern` dependency is already a module at the crate root and a spliced
@@ -6473,6 +6615,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 },
             );
         }
+        // A private field whose type the image could not name arrives as its
+        // layout; the defs those make are registered once these loops are done,
+        // because registering one borrows the resolver this walk is reading.
+        let mut opaques = Opaques::default();
         for structure in &krate.structs {
             let Some(def) = adts.get(&structure.path).copied() else { continue };
             let mut variants: Vec<VariantDef> = Vec::new();
@@ -6480,7 +6626,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 let mut fields: Vec<FieldDef> = Vec::new();
                 let mut failed = None;
                 for field in &variant.fields {
-                    match resolve_meta_ty(store, &field.ty, &adts) {
+                    match resolve_meta_ty(store, &field.ty, &adts, &mut opaques) {
                         Some(ty) => fields.push(FieldDef {
                             name: match structure.kind {
                                 busty_meta::MetaKind::Struct if !variant.tuple => Some(field.name.clone()),
@@ -6549,7 +6695,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(function.params.len());
             let mut failed = None;
             for param in &function.params {
-                match resolve_meta_ty(store, param, &adts) {
+                match resolve_meta_ty(store, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -6557,7 +6703,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &function.ret, &adts);
+            let ret = resolve_meta_ty(store, &function.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6606,7 +6752,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(method.params.len());
             let mut failed = None;
             for param in &method.params {
-                match resolve_meta_ty(store, param, &adts) {
+                match resolve_meta_ty(store, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -6614,7 +6760,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &method.ret, &adts);
+            let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6673,7 +6819,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
-            let Some(ty) = resolve_meta_ty(store, &constant.ty, &adts) else {
+            let Some(ty) = resolve_meta_ty(store, &constant.ty, &adts, &mut opaques) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -6764,14 +6910,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 auto: false,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
+                methods_read: true,
             });
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
             }
         }
-        // The names the dependency re-exported under a second path. They are bound
-        // after the items they name exist, in a fixpoint because one re-export may
-        // name another's path.
         // A carried trait impl's methods: `impl ToKebabCase for str` in a
         // dependency is the body `"FooBar".to_kebab_case()` runs, and the image
         // carries no impls at all. Each row is bound as a method of the trait the
@@ -6834,7 +6978,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(method.params.len());
             let mut failed = None;
             for param in &method.params {
-                match resolve_meta_ty(store, param, &adts) {
+                match resolve_meta_ty(store, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -6842,7 +6986,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &method.ret, &adts);
+            let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6910,6 +7054,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 provided: None,
             });
         }
+        for (def, adt) in opaques.pending {
+            res.set_adt(def, adt);
+        }
+        // The names the dependency re-exported under a second path. They are bound
+        // after the items they name exist, in a fixpoint because one re-export may
+        // name another's path.
         bind_extern_reexports(store, res, root, &krate.reexports);
         res.extern_images.push(ExternImage {
             krate: krate.name.clone(),
@@ -7048,7 +7198,12 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
-fn resolve_meta_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<Ty> {
+fn resolve_meta_ty(
+    store: &mut Store,
+    ty: &busty_meta::MetaTy,
+    adts: &HashMap<String, DefId>,
+    opaques: &mut Opaques,
+) -> Option<Ty> {
     use busty_meta::MetaTy;
     match ty {
         MetaTy::Unit => Some(Ty::Unit),
@@ -7062,15 +7217,86 @@ fn resolve_meta_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<St
         },
         MetaTy::Adt(path) => adts.get(path).copied().map(Ty::Adt),
         MetaTy::Ref { path, mutable } => adts.get(path).copied().map(|def| Ty::Ref { def, mutable: *mutable }),
-        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts)?, mutable: *mutable }),
-        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts)?, len: *len }),
-        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts)? }),
-        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts)? }),
+        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts, opaques)?, mutable: *mutable }),
+        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts, opaques)?, len: *len }),
+        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
+        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
+        // A raw pointer is one type in this build's store (there is no const/mut
+        // distinction in `Ty::Ptr`), so the mood is carried for the reader that
+        // would need it and does not change the type it rebuilds.
+        MetaTy::Ptr { pointee, mutable } => {
+            Some(Ty::RawPtr { elem: resolve_elem_ty(store, pointee, adts, opaques)?, mutable: *mutable })
+        }
+        // A type the image could not name, carried as its layout: a private field's
+        // shape. The def made here is a placeholder nobody writes — its name is not
+        // a path, and it never appears in a signature — but it has the size and
+        // alignment the writer measured, which is the whole of what a dependent
+        // needs to lay the struct that holds it out.
+        MetaTy::Opaque { size, align } => opaque_def(store, opaques, *size, *align).map(Ty::Adt),
     }
 }
 
-fn resolve_elem_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<ElemTy> {
-    let ty = resolve_meta_ty(store, ty, adts)?;
+/// The placeholder a `MetaTy::Opaque` resolves to: a one-field struct whose field
+/// is `[u8; size]`, laid out at `align`. Named for its shape, so two private
+/// fields of one layout are one def.
+///
+/// It is registered by the caller, which holds the resolver: this is a def no
+/// source writes, and a struct's row is only needed once the reader has stopped
+/// borrowing the resolver mutably.
+fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -> Option<DefId> {
+    if let Some(def) = opaques.known.get(&(size, align)) {
+        return Some(*def);
+    }
+    let name = format!("__busty_opaque_{size}_{align}");
+    let def = push_extern_def(store, &name, def_kind::STRUCT);
+    opaques.pending.push((
+        def,
+        AdtDef {
+            name,
+            kind: AdtKind::Struct,
+            variants: vec![VariantDef {
+                name: String::new(),
+                // A zero-sized layout is a struct with **no field at all**, not a
+                // field of `[u8; 0]` or `()`: either one gives the placeholder a
+                // byte in this build's layout, and a struct holding it then comes
+                // out one byte (or one alignment step) too wide. A private
+                // `PhantomData`-shaped ZST is the commonest private field a crate
+                // hands out, so the representation has to be able to *say* zero.
+                fields: match size {
+                    0 => Vec::new(),
+                    size => vec![FieldDef {
+                        name: None,
+                        ty: Ty::Array { elem: ElemTy::Int(IntTy::U8), len: size },
+                        span: Span::DUMMY,
+                        vis: FieldVis::Private,
+                    }],
+                },
+                tuple: size != 0,
+                named: false,
+            }],
+            transparent: false,
+            align,
+        },
+    ));
+    opaques.known.insert((size, align), def);
+    Some(def)
+}
+
+/// The placeholders an image asked for, by layout, and the struct rows they still
+/// owe the resolver.
+#[derive(Default)]
+struct Opaques {
+    known: HashMap<(u64, u64), DefId>,
+    pending: Vec<(DefId, AdtDef)>,
+}
+
+fn resolve_elem_ty(
+    store: &mut Store,
+    ty: &busty_meta::MetaTy,
+    adts: &HashMap<String, DefId>,
+    opaques: &mut Opaques,
+) -> Option<ElemTy> {
+    let ty = resolve_meta_ty(store, ty, adts, opaques)?;
     ElemTy::of(store, ty)
 }
 
@@ -7099,11 +7325,6 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
             false => pending.push((module, vis, leaf)),
         }
     }
-    // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
-    // `use core::str::FromStr;`) is not declared in the crate, so the import has to
-    // find a row before it can bind a name. Materialise those rows first, and bind
-    // each name in the module the path walks through.
-    materialise_imported_traits(store, res, &pending);
     // A `use` may name a name another `use` binds — `pub use crate::shapes::Point;`
     // in one module and `use crate::shapes::Point;` in another, in either order — so
     // the pass runs to a fixpoint: a full round that binds nothing leaves only
@@ -7112,7 +7333,15 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     // it brings in may be the first segment of another `use`'s path.
     let mut ledger = GlobLedger::default();
     loop {
-        let mut progress = 0usize;
+        // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
+        // `use core::str::FromStr;`) is not declared in the crate, so the import has to
+        // find a row before it can bind a name. Materialise those rows first, and bind
+        // each name in the module the path walks through — every round, because the
+        // module a `std::…` spelling walks through is itself another import's answer:
+        // `std::ops` is the floor's `pub use crate::core::ops;`, so `use std::ops::Deref;`
+        // written alone had no module to bind into on the first round and was refused
+        // as an item `core::ops` does not build.
+        let mut progress = materialise_imported_traits(store, res, &pending);
         let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
         for (module, vis, leaf) in std::mem::take(&mut pending) {
             match resolve_leaf(res, store, module, &vis, &leaf) {
@@ -7534,7 +7763,8 @@ fn importable_trait_module(name: &str, qualifier: &str) -> bool {
 /// `FromStr`, …) has no def until something mentions it. An `impl` materialises
 /// one at registration; a `use` runs earlier, so it does here: a row, then a name
 /// in the source module, so `resolve_leaf` finds a binding like any other import.
-fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) {
+fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) -> usize {
+    let mut bound = 0usize;
     for (from, _, leaf) in pending {
         let Some((last, path)) = leaf.segments.split_last() else { continue };
         if path.is_empty() {
@@ -7554,7 +7784,13 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
             def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
-            && res.lookup_trait(store, last).is_none()
+            // A trait of this name the crate or the floor *declares* is found in
+            // its own module and must not be bound here. A row this build
+            // synthesises is not a declaration: it is the row the import is for,
+            // and asking `lookup_trait` instead answered on the round a `std::…`
+            // spelling first walked — the row exists from the round before, the
+            // name does not, and the import never bound.
+            && !res.traits.iter().any(|declared| !declared.builtin && declared.name == *last)
         {
             ensure_builtin_trait(store, res, last)
         } else {
@@ -7564,8 +7800,10 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         if res.binding(store, module, last, Namespace::Type).is_none() {
             let name = store.intern_str(last);
             res.modules.modules[module as usize].types.push(Name { name, def, vis: Vis::Public, imported: true, owner: None });
+            bound += 1;
         }
     }
+    bound
 }
 
 /// The row a builtin trait gets when a crate mentions it: its name, and the
@@ -7597,6 +7835,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -7722,11 +7961,33 @@ pub fn resolve_leaf(
     if segments.is_empty() {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
     }
-    if enum_variant_import(res, store, from, segments, leaf.leading_colon) {
-        return Err(PathError {
-            code: Code::UNSUPPORTED,
-            message: "importing an enum variant is not implemented in this build".to_owned(),
-        });
+    // A `use` whose last segment names an enum's variant binds the variant, not
+    // the type: `use core::result::Result::Err;` makes a bare `Err` a value, a
+    // constructor and a pattern of `Result` — the same binding `use
+    // core::result::Result::*;` makes, made by one name instead of a set. rustc
+    // decides the path through the type's own visibility, and a re-export may not
+    // reach wider than the type it reaches through.
+    if let Some(found) = variant_leaf(res, store, from, segments, leaf.leading_colon) {
+        let VariantLeaf { at, ty_name, def, index, vis: ty_vis } = found;
+        if !res.visible(&ty_vis, at, from) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("enum `{ty_name}` is private") });
+        }
+        if wider_than(res, vis, from, &ty_vis, at) {
+            let name = leaf.alias.clone().unwrap_or_else(|| segments[segments.len() - 1].clone());
+            if name_held_here(res, store, from, &name) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{name}` is defined multiple times"),
+                });
+            }
+            return Err(widening_error(store, def, &ty_name));
+        }
+        let scope = export_scope(res, from, vis)?;
+        if !res.visible(&ty_vis, at, scope) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("enum `{ty_name}` is private") });
+        }
+        let name = leaf.alias.clone().unwrap_or_else(|| segments[segments.len() - 1].clone());
+        return Ok((Target { module: None, defs: Vec::new(), variants: vec![(def, index)] }, name));
     }
     // `use crate as r;`: the leaf names a module and the alias names it. A keyword
     // is not a name a `use` may bind, so the alias is required — rustc answers
@@ -7739,7 +8000,7 @@ pub fn resolve_leaf(
             });
         };
         let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
-        return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+        return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
     }
     // `use crate::a::{self}` imports the module itself, under its own name.
     if segments.last().is_some_and(|last| last == "self") {
@@ -7767,7 +8028,7 @@ pub fn resolve_leaf(
                     message: format!("the name `{alias}` is defined multiple times"),
                 });
             }
-            return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+            return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
         }
         let parent = leaf_modules(res, store, from, &path[..path.len() - 1], leaf.leading_colon)?;
         let child = res.child(store, parent, module_name).ok_or_else(|| PathError {
@@ -7810,7 +8071,7 @@ pub fn resolve_leaf(
         // `{self}` names the module and nothing else: where a function shares the
         // module's name, rustc still binds only the module, and `b()` is then
         // "expected function, found module `b`".
-        return Ok((Target { module: Some(child.module), defs: Vec::new() }, name));
+        return Ok((Target { module: Some(child.module), defs: Vec::new(), variants: Vec::new() }, name));
     }
     let Some((last, path)) = segments.split_last() else {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
@@ -7851,7 +8112,7 @@ pub fn resolve_leaf(
         // The twins carry their *own* visibility — rustc neither widens nor refuses
         // them here, it binds them as they are declared.
         let defs = holders(res, store, module, last);
-        return Ok((Target { module: Some(child.module), defs }, name));
+        return Ok((Target { module: Some(child.module), defs, variants: Vec::new() }, name));
     }
     let defs = holders(res, store, module, last);
     if !defs.is_empty() {
@@ -7882,7 +8143,7 @@ pub fn resolve_leaf(
                 });
             }
         }
-        return Ok((Target { module: None, defs }, name));
+        return Ok((Target { module: None, defs, variants: Vec::new() }, name));
     }
     // `use alloc::vec::Vec;` and its `String`/`Box` siblings: the three are
     // builtins of this build rather than declarations, so the import binds nothing
@@ -7890,7 +8151,7 @@ pub fn resolve_leaf(
     // uses. Restricting it to the module that really carries the name keeps
     // `use crate::vec::Vec;` on a crate's own empty module an error.
     if builtin_type_import(res, module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `use alloc::format;`, `use core::{concat, stringify};`: a `use` whose last
     // segment names a macro this build expands. A macro is a name in a namespace of
@@ -7899,7 +8160,7 @@ pub fn resolve_leaf(
     // module may answer this: a name missing from a crate's own module is the
     // crate's own mistake, and rustc's `E0432` is the truth about it.
     if res.is_floor(module) && busty_syntax::is_builtin_macro(last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `use dep::name;` for a `#[macro_export]` macro `dep`'s image carried the arms
     // of. A macro is a name in a namespace of its own — there is no item row to
@@ -7907,7 +8168,7 @@ pub fn resolve_leaf(
     // import binds nothing here and expansion has already registered the arms under
     // the bound name, which is where an invocation of it is answered.
     if res.extern_macro_with_arms(module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `pub use anyhow as format_err;` — an import of a macro *this* crate wrote.
     // A `#[macro_export]` definition is a name at the crate root's macro
@@ -7917,7 +8178,7 @@ pub fn resolve_leaf(
     // item row, so nothing is bound here and expansion has already put the arms
     // under the bound name.
     if res.macro_named(module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
@@ -7930,7 +8191,7 @@ pub fn resolve_leaf(
         && written[1] == "arch"
         && written[2] == "asm"
     {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `core::arch` is different from the rest of the floor: its content is a
     // *declared* subset, so a name missing from it is one this build chose not
@@ -8215,21 +8476,31 @@ fn leaf_modules(
     Ok(module)
 }
 
-fn enum_variant_import(
+/// One `use` path whose last segment names a variant of the enum its parent
+/// segments name, and everything binding it needs: the module the type was found
+/// in, that type's own visibility, the def and the variant's index.
+struct VariantLeaf {
+    at: ModuleId,
+    ty_name: String,
+    def: DefId,
+    index: u32,
+    vis: Vis,
+}
+
+fn variant_leaf(
     res: &Resolution,
     store: &Store,
     from: ModuleId,
     segments: &[String],
     leading: bool,
-) -> bool {
-    let Some((last, path)) = segments.split_last() else { return false };
-    let Some((type_name, modules)) = path.split_last() else { return false };
-    let Ok(module) = leaf_modules(res, store, from, modules, leading) else { return false };
-    let Some(def) = res.lookup_type(store, module, type_name) else { return false };
-    res.enum_variants
-        .iter()
-        .find(|(def_id, _)| *def_id == def)
-        .is_some_and(|(_, variants)| variants.iter().any(|variant| variant == last))
+) -> Option<VariantLeaf> {
+    let (last, path) = segments.split_last()?;
+    let (ty_name, modules) = path.split_last()?;
+    let at = leaf_modules(res, store, from, modules, leading).ok()?;
+    let entry = res.binding(store, at, ty_name, Namespace::Type)?;
+    let (_, variants) = res.enum_variants.iter().find(|(seen, _)| *seen == entry.def)?;
+    let index = variants.iter().position(|variant| variant == last)?;
+    Some(VariantLeaf { at, ty_name: ty_name.clone(), def: entry.def, index: index as u32, vis: entry.vis.clone() })
 }
 
 fn bind(
@@ -8304,6 +8575,38 @@ fn bind(
     for def in target.defs {
         bind_item(store, res, module, name, name_id, def, vis, span, diags);
     }
+    for (def, index) in target.variants {
+        bind_variant(store, res, module, name, def, index, span, diags);
+    }
+}
+
+/// Bind one enum variant an explicit `use` named, in the value namespace.
+///
+/// A variant has no def of its own, so it is held in the variant table rather
+/// than in a `Name` row, and a reader of a bare name asks
+/// [`Resolution::variant_binding`] for it and for a glob's alike. The name is
+/// already the leaf's own: the enum's visibility was decided where the leaf
+/// resolved, and an alias was applied there.
+fn bind_variant(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    name: &str,
+    def: DefId,
+    index: u32,
+    span: Span,
+    diags: &mut Diags,
+) {
+    if let Some(existing) = res.binding(store, module, name, Namespace::Value) {
+        let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+        diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+        return;
+    }
+    if res.variant_imported(module, name) {
+        diags.error(Code::DUPLICATE_IMPORT, span, format!("the name `{name}` is defined multiple times"));
+        return;
+    }
+    res.variant_imports.push((module, name.to_owned(), def, index));
 }
 
 fn holders(res: &Resolution, store: &Store, module: ModuleId, name: &str) -> Vec<DefId> {
@@ -9052,6 +9355,7 @@ pub fn register(
         foreign_methods: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
+        variant_imports: Vec::new(),
     };
     // Lowering creates one def per item, in item order, before this pass runs. The
     // two lists are walked together so a signature is always attached to the def
@@ -9104,6 +9408,12 @@ pub fn register(
     //     the floor, so a dependency named `std` cannot shadow the shipped one.
     register_externs(store, &mut res, externs, diags);
     bind_extern_crates(store, &mut res, &extern_crates, diags);
+    // 1c. The floor items rustc declares at two paths, bound at the second: they
+    //     are `pub use`s rustc writes and this build's surface does not, so
+    //     `use core::time::Duration;` answered and `use std::time::Duration;` —
+    //     the spelling a crate actually writes — was refused as an item the floor
+    //     had not built. Before the imports, because a `use` is what reads it.
+    mirror_floor_items(store, &mut res);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
@@ -10215,9 +10525,11 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let hashset = lookup(res, &["std", "collections", "HashSet"]);
     let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
+    let manually_drop = lookup(res, &["core", "mem", "ManuallyDrop"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
+    let bytes = lookup(res, &["core", "str", "Bytes"]);
     let char_lower = lookup_value(res, &["core", "fmt", "lower_char"]);
     let char_upper = lookup_value(res, &["core", "fmt", "upper_char"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
@@ -10240,9 +10552,11 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.hashset = hashset;
     res.builtins.linkedlist = linkedlist;
     res.builtins.vecdeque = vecdeque;
+    res.builtins.manually_drop = manually_drop;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
+    res.builtins.bytes = bytes;
     res.builtins.char_lower = char_lower;
     res.builtins.char_upper = char_upper;
     res.builtins.char_is_lower = char_is_lower;
@@ -10307,10 +10621,18 @@ fn reference_pointee(ty: Ty) -> bool {
 /// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
 /// such a self type cannot be keyed against a concrete receiver (see the refusal in
 /// [`register_impl`]).
-fn open_container_element(ty: Ty) -> bool {
+fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
         Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
+        // A box whose pointee is still the impl's own parameter — `impl<T> Serialize
+        // for Box<T>`, serde's own header. A method is reached through the head of
+        // its self type, and an open `Box<T>` is not a row a call settles either:
+        // left unrefused, the call carried no emission this backend has and the
+        // program left with an internal error instead of a named surface.
+        Ty::Box(pointee) => store.pointee_of(pointee).is_some_and(|row| {
+            matches!(row, Ty::Param(_)) || matches!(row, Ty::App(_)) || matches!(row, Ty::GenVar(_))
+        }),
         _ => false,
     }
 }
@@ -12930,11 +13252,12 @@ fn ty_of(
                 return Some(store.intern_box_slice(elem));
             }
             let pointee = match pointee {
-                // Monomorphisation substitutes a parameter in a signature; a
-                // pointee row is a type the substitution rewrites, and this build
-                // has not learned that rewrite yet, so a box of a generic is
-                // refused by name rather than mis-lowered.
-                Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
+                // A box of an *open application* — `Box<T::Buffer>`, a projection
+                // this build cannot name a layout through — is refused by name.
+                // A box of the bare parameter is not: `Box<T>` is one address
+                // whatever `T` turns out to be, so the pointee row carries the
+                // parameter and `subst_shape` rewrites it at each instantiation.
+                Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
                     refusal(diags, span, "a `Box` whose pointee is a generic argument (`Box<T>`)");
                     return None;
                 }
@@ -14484,6 +14807,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -14575,6 +14899,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     res.push_params(def, Vec::new());
     Some(def)
@@ -14696,6 +15021,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: false,
         }),
     }
 
@@ -14853,7 +15179,10 @@ fn register_trait(
     // The row was written before the methods were resolved, assoc types and
     // supertraits and all (a signature may name one); here it takes the bodies.
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => declared.methods = methods,
+        Some(declared) => {
+            declared.methods = methods;
+            declared.methods_read = true;
+        }
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
@@ -14866,6 +15195,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: true,
         }),
     }
 }
@@ -15119,8 +15449,18 @@ fn register_impl(
     // told the method does not exist (`E0599`). Refused at the header, naming the
     // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
     // this build cannot answer.
-    if trait_def.is_some() && open_container_element(self_ty) {
-        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
+    if trait_def.is_some() && open_container_element(store, self_ty) {
+        // A box is named by what it points at, which needs the pointee row this
+        // module's `ty_name` cannot see: `Box<{type parameter}>` is the header serde
+        // writes, and a reader is owed the parameter rather than `{struct}`.
+        let named = match self_ty {
+            Ty::Box(pointee) => match store.pointee_of(pointee) {
+                Some(row) => format!("Box<{}>", res.ty_name(row)),
+                None => "Box<{struct}>".to_owned(),
+            },
+            other => res.ty_name(other),
+        };
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {named}"));
         return;
     }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
@@ -15269,8 +15609,16 @@ fn register_impl(
     // method of that name here is a clash between two items rather than a name the
     // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
     // this check leaves it alone rather than claiming the member does not exist.
+    //
+    // A declaration this build stopped reading part way carries no methods at all
+    // ([`TraitDef::methods_read`]), and every method the impl wrote would look like
+    // a name the trait never had: `serde_core`'s `Serializer` loses its member list
+    // to one associated-type bound it cannot read, and 31 impls then report 31
+    // `E0407`s between them for methods the declaration does name. The declaration
+    // has already reported what stopped it, so nothing is judged here against a
+    // list that was never read.
     if let Some(trait_def) = trait_def {
-        if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|declared| declared.methods_read) {
             let mut seen: Vec<&str> = Vec::new();
             for method in &tree.methods {
                 if seen.contains(&method.name.as_str()) {

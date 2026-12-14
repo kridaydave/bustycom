@@ -36,7 +36,7 @@ use busty_span::{FileId, Span};
 use busty_store::{FieldName, IntTy};
 
 use crate::{
-    AssignExpr, BinOp, BodyTree, CallExpr, ExprKind, ExprTree, FieldExpr, LetStmt, MethodCallExpr, PathExpr,
+    AssignExpr, BinOp, BodyTree, CallExpr, CallValueExpr, ExprKind, ExprTree, FieldExpr, LetStmt, MethodCallExpr, PathExpr,
     PlaceTree, StmtForm, StmtTree, UnOp,
 };
 
@@ -534,15 +534,18 @@ impl Tree {
                 ExprKind::Binary(op, Box::new(self.to_expr(lhs)), Box::new(self.to_expr(rhs)))
             }
             Node::Unary { op, operand } => ExprKind::Unary(op, Box::new(self.to_expr(operand))),
-            Node::Call { callee, callee_span, args } => ExprKind::Call(Box::new(CallExpr {
-                callee: match self.node(callee) {
-                    Node::Path { segments } => segments.into_iter().map(|s| s.to_owned()).collect(),
-                    _ => Vec::new(),
-                },
-                callee_span,
-                type_args: Vec::new(),
-                args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
-            })),
+            Node::Call { callee, callee_span, args } => match self.node(callee) {
+                Node::Path { segments } => ExprKind::Call(Box::new(CallExpr {
+                    callee: segments.into_iter().map(|s| s.to_owned()).collect(),
+                    callee_span,
+                    type_args: Vec::new(),
+                    args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
+                })),
+                _ => ExprKind::CallValue(Box::new(CallValueExpr {
+                    callee: Box::new(self.to_expr(callee)),
+                    args: args.into_iter().map(|arg| self.to_expr(arg)).collect(),
+                })),
+            },
             Node::MethodCall { receiver, name, name_span, args } => {
                 ExprKind::MethodCall(Box::new(MethodCallExpr {
                     receiver: Box::new(self.to_expr(receiver)),
@@ -717,6 +720,22 @@ impl Builder {
         slots.push(callee.0);
         slots.extend(args.iter().map(|arg| arg.0));
         let word = self.name_word(span, callee_span);
+        slots.push(word);
+        let small = (slots.len() - 1) as u8;
+        Ok(self.add(Kind::Call, small, &slots, span))
+    }
+
+    /// `(self.call)(args)`: the callee is a value, so the node it names is kept
+    /// beside the arguments and the shape decides at [`Tree::to_expr`] whether it
+    /// rebuilds as a call by name or a call through a value.
+    pub fn call_value(&mut self, span: Span, callee: NodeId, args: &[NodeId]) -> Built<NodeId> {
+        if args.len() + 1 > MAX_ARITY {
+            return Err(Refusal { why: format!("a call of {} arguments", args.len()), span });
+        }
+        let mut slots: Vec<u32> = Vec::with_capacity(args.len() + 1);
+        slots.push(callee.0);
+        slots.extend(args.iter().map(|arg| arg.0));
+        let word = self.name_word(span, span);
         slots.push(word);
         let small = (slots.len() - 1) as u8;
         Ok(self.add(Kind::Call, small, &slots, span))

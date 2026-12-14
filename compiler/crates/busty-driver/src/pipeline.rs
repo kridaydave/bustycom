@@ -152,6 +152,40 @@ pub mod core {
             }
         }
 
+        /// `core::mem::ManuallyDrop`: a `T` that is never dropped.
+        ///
+        /// The type is one field and its size and alignment are the payload's, which
+        /// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
+        /// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
+        /// the payload leaves by a move out of `into_inner` or by being read through
+        /// a pointer, and the owner releases it itself, so the end of a scope must
+        /// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
+        /// the payload owns, which is the one rule the field's own type cannot state.
+        pub struct ManuallyDrop<T> {
+            value: T,
+        }
+
+        impl<T> ManuallyDrop<T> {
+            pub fn new(value: T) -> Self {
+                ManuallyDrop { value }
+            }
+
+            /// Declared with rustc's own signature — the payload by value and not
+            /// `self`, which is why `m.into_inner()` is a miss in rustc too — and
+            /// not built: handing the field out by value is the one move this build
+            /// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
+            /// read and is here; a non-`Copy` one is refused the same way). The
+            /// registrar names the call in its table, so a program that makes it
+            /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
+            pub fn into_inner(slot: ManuallyDrop<T>) -> T {
+                __busty_manually_drop_into_inner_not_built()
+            }
+        }
+
+        fn __busty_manually_drop_into_inner_not_built<T>() -> T {
+            loop {}
+        }
+
         fn __busty_size_of<T>() -> usize {
             loop {}
         }
@@ -1038,6 +1072,32 @@ pub mod core {
             }
         }
 
+        /// `core::str::Bytes`: the UTF-8 bytes of a text, one per step — rustc's
+        /// return type for `str::bytes`, which `proc-macro2`'s parser names
+        /// (`src/parse.rs: use core::str::{Bytes, CharIndices, Chars};`) and builds
+        /// as a value rather than a `for` head. One byte per step is the whole
+        /// contract: a byte reader never decodes, so a text's bytes are its bytes.
+        #[derive(Clone, Debug)]
+        pub struct Bytes<'a> {
+            text: &'a str,
+            index: usize,
+        }
+
+        impl<'a> Bytes<'a> {
+            pub fn as_str(&self) -> &'a str {
+                &self.text[self.index..]
+            }
+
+            pub fn next(&mut self) -> Option<u8> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let byte = self.text.as_bytes()[self.index];
+                self.index += 1;
+                Some(byte)
+            }
+        }
+
         /// A one-step lookahead over char indices: `peek` caches the next
         /// item by value (a borrowed peek cannot be spelled here), `next`
         /// hands the cache back first.
@@ -1104,14 +1164,26 @@ pub mod core {
                 Chars { text, index: 0 }
             }
         }
+
+        /// The constructor a `&str`'s own `bytes()` reads, spelled by the checker
+        /// the way `chars()` reads `Chars::from_text` (an inherent `impl str` is not
+        /// a shape registration accepts).
+        impl<'a> Bytes<'a> {
+            pub fn from_text(text: &'a str) -> Bytes<'a> {
+                Bytes { text, index: 0 }
+            }
+        }
     }
 
     /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
-    /// `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
+    /// `NonZeroU8`, `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
     /// build of them is an ordinary value with a field, `get` reads it back, and
     /// `new` answers `None` for zero. rustc's versions carry a niche optimisation
     /// this build's layouts do not; `compiler/corpus/README.md` names that.
+    /// `NonZeroU8` is the one `proc-macro2`'s literal escaper reaches
+    /// (`src/rustc_literal_escaper.rs`: the byte half of an escape comes back as
+    /// `NonZeroU8::new(byte)` and is read with `get()`).
     pub mod num {
         pub struct Wrapping<T> {
             pub value: T,
@@ -1139,6 +1211,37 @@ pub mod core {
         /// `E0277 no implementation for Saturating<u8>: Add` rather than a
         /// wrapping add that quietly answers the wrong number.
         pub struct Saturating<T>(pub T);
+
+        #[derive(Copy, Clone)]
+        pub struct NonZeroU8 {
+            value: u8,
+        }
+
+        impl NonZeroU8 {
+            pub fn new_unchecked(value: u8) -> NonZeroU8 {
+                NonZeroU8 { value }
+            }
+
+            pub fn new(value: u8) -> Option<NonZeroU8> {
+                if value == 0 {
+                    None
+                } else {
+                    Some(NonZeroU8 { value })
+                }
+            }
+
+            pub fn get(&self) -> u8 {
+                self.value
+            }
+
+            pub fn leading_zeros(&self) -> u32 {
+                self.value.leading_zeros()
+            }
+
+            pub fn trailing_zeros(&self) -> u32 {
+                self.value.trailing_zeros()
+            }
+        }
 
         #[derive(Copy, Clone)]
         pub struct NonZeroU64 {
@@ -1973,22 +2076,15 @@ pub mod core {
     pub mod option {
         pub use crate::std::option::Option;
     }
+"#;
 
-    /// `core::sync::atomic`: rustc's defining module for the atomics, which this
-    /// build models at every width it has — declared here under `std` for the same
-    /// reason `Result` is. The re-export names each item rather than globbing, so a
-    /// width added under `std` is invisible here until it is written out: the six
-    /// sub-word widths landed without this line and `core::sync::atomic::AtomicU32`
-    /// stayed refused while `std::sync::atomic::AtomicU32` compiled.
-    pub mod sync {
-        pub mod atomic {
-            pub use crate::std::sync::atomic::{
-                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
-                AtomicU8, AtomicUsize, Ordering,
-            };
-        }
-    }
-
+/// The rest of `core`, from the item after the demand-only `sync` re-export.
+///
+/// Split here rather than at the end of the module so the re-export stays the item
+/// it always was, in the place `core::sync` has always been declared: the block is
+/// spliced back between these two texts when a crate names an atomic, and left out
+/// of the floor when it does not.
+const CORE_PRELUDE_AFTER_SYNC: &str = r#"
     /// `core::alloc::Layout`: a size and an alignment, declared beside the
     /// allocator that allocates with it so one item serves `core::alloc`,
     /// `alloc::alloc` and `std::alloc`.
@@ -2079,22 +2175,50 @@ const ALLOC_CRATE_FFI: &str = r#"
 
 "#;
 
+/// `core::sync::atomic`: rustc's defining module for the atomics, which this build
+/// models at every width it has — declared under `std` for the same reason `Result`
+/// is. The re-export names each item rather than globbing, so a width added under
+/// `std` is invisible here until it is written out: the six sub-word widths landed
+/// without this line and `core::sync::atomic::AtomicU32` stayed refused while
+/// `std::sync::atomic::AtomicU32` compiled.
+///
+/// Spliced by the same scan that decides the `"sync"` fragment (see
+/// [`crate::prelude::names_atomic`]), because this re-export names
+/// `crate::std::sync::atomic`: an always-spliced floor that carried it kept 963 lines
+/// of atomics, `Mutex`, `RwLock` and their kernel stubs in every crate's parse,
+/// which a `fn main()` that names none of them paid for on every compile.
+const CORE_ATOMIC: &str = r#"
+    pub mod sync {
+        pub mod atomic {
+            pub use crate::std::sync::atomic::{
+                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+                AtomicU8, AtomicUsize, Ordering,
+            };
+        }
+    }
+
+"#;
+
 /// The floor text this crate is built with: the `alloc` crate's `rc` module is
 /// spliced only when the crate reaches `std::rc`.
 ///
 /// An always-spliced floor may not name a demand-only module: `alloc::rc` is
-/// `pub use crate::std::rc::{Rc, Weak}`, and resolution walks that import
-/// whether or not a program wrote it — so the re-export and the module it
-/// reaches have to be decided together, by the same word scan that decides the
-/// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
+/// `pub use crate::std::rc::{Rc, Weak}` and `core::sync::atomic` is a re-export of
+/// `crate::std::sync::atomic`, and resolution walks those imports whether or not a
+/// program wrote them — so each re-export and the module it reaches have to be
+/// decided together, by the same word scan that decides the fragment. A crate that
+/// never names `Rc`, `Weak` or an atomic pays for none of them.
 pub(crate) fn core_prelude(
     with_alloc_rc: bool,
     alloc: crate::prelude::AllocModules,
+    with_atomic: bool,
     with_proc_macro: bool,
 ) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
+            + CORE_PRELUDE_AFTER_SYNC.len()
             + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
+            + if with_atomic { CORE_ATOMIC.len() } else { 0 }
             + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
             + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
             + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
@@ -2102,6 +2226,10 @@ pub(crate) fn core_prelude(
             + CORE_PRELUDE_TAIL.len(),
     );
     text.push_str(CORE_PRELUDE);
+    if with_atomic {
+        text.push_str(CORE_ATOMIC);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_SYNC);
     if with_alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
     }
@@ -3496,16 +3624,17 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let (alloc_rc, alloc_modules, proc_macro) = match crate_texts(s) {
+        let (alloc_rc, alloc_modules, atomic, proc_macro) = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 let rc = crate::prelude::names_rc(texts.clone());
+                let atomic = crate::prelude::names_atomic(texts.clone());
                 let proc_macro = crate::prelude::names_proc_macro(texts.clone());
-                (rc, crate::prelude::alloc_modules(texts), proc_macro)
+                (rc, crate::prelude::alloc_modules(texts), atomic, proc_macro)
             }
-            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true),
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true, true),
         };
-        let floor = core_prelude(alloc_rc, alloc_modules, proc_macro);
+        let floor = core_prelude(alloc_rc, alloc_modules, atomic, proc_macro);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -4834,10 +4963,18 @@ fn metadata_image(
         let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
         let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
         for (def, _) in &kept {
+            // A **private** field is representable however its type is spelled: what
+            // a dependent needs from it is the layout, not the name (`ryu::Buffer`'s
+            // `[MaybeUninit<u8>; 24]`), and `meta_struct_of` writes that instead. A
+            // public field is a name a dependent could write, so an unspellable one
+            // still takes the whole type out.
             let representable = res.adt(*def).is_some_and(|adt| {
-                adt.variants
-                    .iter()
-                    .all(|variant| variant.fields.iter().all(|field| ty_to_meta(field.ty, &name).is_some()))
+                adt.variants.iter().all(|variant| {
+                    variant.fields.iter().all(|field| {
+                        ty_to_meta(field.ty, &name, store).is_some()
+                            || !matches!(field.vis, busty_store::FieldVis::Public)
+                    })
+                })
             });
             keep.push(representable);
         }
@@ -4894,7 +5031,7 @@ fn metadata_image(
     }
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name) {
+        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name, &*store) {
             index.structs.push(structure);
         }
     }
@@ -4925,7 +5062,7 @@ fn metadata_image(
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
             let path = item_path.join("::");
-            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name)).collect::<Option<Vec<_>>>() else {
+            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name, store)).collect::<Option<Vec<_>>>() else {
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
@@ -4936,7 +5073,7 @@ fn metadata_image(
                 ));
                 continue;
             };
-            let Some(ret) = ty_to_meta(sig.ret, &published_name) else {
+            let Some(ret) = ty_to_meta(sig.ret, &published_name, store) else {
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
@@ -4987,7 +5124,7 @@ fn metadata_image(
                 });
                 continue;
             }
-            let spell = |ty: Ty| ty_to_meta(ty, &published_name);
+            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
             let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
             let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
                 index.opaque.push(busty_meta::MetaOpaque {
@@ -5058,7 +5195,7 @@ fn metadata_image(
         }
     }
     for (path, item) in &const_candidates {
-        let Some(ty) = ty_to_meta(item.ty, &published_name) else {
+        let Some(ty) = ty_to_meta(item.ty, &published_name, store) else {
             index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Unspellable });
             diags.push(busty_diag::Diagnostic::warning(
                 None,
@@ -5290,7 +5427,7 @@ fn metadata_image(
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name)) {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -5298,7 +5435,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name));
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 trait_path: trait_path.clone(),
@@ -5316,7 +5453,14 @@ fn metadata_image(
             });
         }
     }
-    publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
+    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
+    // A type's inherent methods come last, and cover every type the image ended up
+    // carrying: a type published under a `pub use` path is reachable exactly like
+    // one declared in a public module, and `ryu`'s `Buffer` is one. The walk reads
+    // the types, so it runs once both lists are known.
+    let mut method_types: Vec<(DefId, String)> = kept.clone();
+    method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
+    publish_methods(&mut index, &*store, &*res, &prefix, &method_types, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
@@ -5340,7 +5484,7 @@ fn publish_reexports(
     public_module: &[bool],
     preludes: &[FileId],
     prefix: &str,
-) {
+) -> Vec<(busty_store::DefId, String)> {
     // Collected before anything is written: resolving a re-export borrows the
     // resolver, and publishing to it borrows the store mutably.
     let mut written: Vec<(Vec<String>, busty_resolve::Reexport)> = Vec::new();
@@ -5455,7 +5599,7 @@ fn publish_reexports(
                         published.push((*def, path));
                     }
                     busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => {
-                        match meta_struct_of(res, *def, &path, &published_name) {
+                        match meta_struct_of(res, *def, &path, &published_name, store) {
                             Some(structure) => {
                                 published.push((*def, path));
                                 new_structs.push(structure);
@@ -5473,9 +5617,9 @@ fn publish_reexports(
                             let params = sig
                                 .params
                                 .iter()
-                                .map(|ty| ty_to_meta(*ty, &published_name))
+                                .map(|ty| ty_to_meta(*ty, &published_name, store))
                                 .collect::<Option<Vec<_>>>();
-                            let ret = ty_to_meta(sig.ret, &published_name);
+                            let ret = ty_to_meta(sig.ret, &published_name, store);
                             match (params, ret) {
                                 (Some(params), Some(ret)) => {
                                     new_fns.push(busty_meta::MetaFn {
@@ -5495,7 +5639,7 @@ fn publish_reexports(
                     },
                     busty_store::def_kind::CONST => match res.value_item(*def).cloned() {
                         Some(item) if !item.is_static => {
-                            let ty = ty_to_meta(item.ty, &published_name);
+                            let ty = ty_to_meta(item.ty, &published_name, store);
                             let value = busty_resolve::const_scalar_value(store, res, item.module, &item.value);
                             match (ty, value) {
                                 (Some(ty), busty_resolve::ScalarFold::Int(value)) => {
@@ -5536,6 +5680,79 @@ fn publish_reexports(
     index.traits.extend(new_traits);
     index.fns.extend(new_fns);
     index.consts.extend(new_consts);
+    published
+}
+
+/// One carried type's inherent methods and associated functions.
+///
+/// A type is reached through its own name rather than through a module:
+/// `Buffer::new` is no entry in any module's value namespace, so the function
+/// walk cannot see it however public it is. Each row names the type it hangs from
+/// and the symbol this crate emitted for it, and its signature is written
+/// receiver-first, the way a call lowers the receiver into argument zero.
+///
+/// Two shapes are left out and said out loud: a method that declares type
+/// parameters of its own (or sits in an `impl` that does — the image carries no
+/// generics), and one whose signature names a type the image cannot spell. Both
+/// are what a free function with the same shape is refused by.
+fn publish_methods(
+    index: &mut busty_meta::MetaIndex,
+    store: &Store,
+    res: &busty_resolve::Resolution,
+    prefix: &str,
+    types: &[(DefId, String)],
+    diags: &mut Diags,
+) {
+    let published_name = |def: DefId| types.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+    for (def, type_path) in types {
+        let self_ty = Ty::Adt(*def);
+        for method in res.methods.with_head(self_ty) {
+            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
+                continue;
+            }
+            let item_path = format!("{type_path}::{}", method.name);
+            if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: it or its `impl` declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                    ),
+                ));
+                index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::Generic });
+                continue;
+            }
+            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
+            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
+            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
+                index.opaque.push(busty_meta::MetaOpaque {
+                    path: item_path.clone(),
+                    shape: busty_meta::MetaShape::Unspellable,
+                });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: a parameter's or the return type is not a type this image can spell, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
+            index.methods.push(busty_meta::MetaMethod {
+                ty: type_path.clone(),
+                name: method.name.clone(),
+                symbol: busty_codegen::item_symbol(prefix, method.def),
+                receiver: match method.receiver {
+                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                    None => busty_meta::MetaReceiver::None,
+                },
+                params,
+                ret,
+            });
+        }
+    }
 }
 
 /// One struct or enum as the image spells it, under `path`. `None` is a type with
@@ -5546,6 +5763,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     def: DefId,
     path: &str,
     adt_name: &F,
+    store: &Store,
 ) -> Option<busty_meta::MetaStruct> {
     let adt = res.adt(def)?;
     let mut structure = busty_meta::MetaStruct {
@@ -5559,11 +5777,22 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     for variant in &adt.variants {
         let mut fields: Vec<busty_meta::MetaField> = Vec::new();
         for field in &variant.fields {
-            fields.push(busty_meta::MetaField {
-                name: field.name.clone().unwrap_or_default(),
-                ty: ty_to_meta(field.ty, adt_name)?,
-                public: matches!(field.vis, busty_store::FieldVis::Public),
-            });
+            let public = matches!(field.vis, busty_store::FieldVis::Public);
+            // A private field's *type* is not something a dependent may write —
+            // it may not read the field, nor construct one — so a type this image
+            // cannot spell is carried as the layout it gives the struct. A public
+            // field is a different question and still withholds the type: a
+            // dependent could have written that name, and answering it with a
+            // shape that has no name would be an answer to something else.
+            let ty = match ty_to_meta(field.ty, adt_name, store) {
+                Some(ty) => ty,
+                None if !public => busty_meta::MetaTy::Opaque {
+                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples),
+                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples),
+                },
+                None => return None,
+            };
+            fields.push(busty_meta::MetaField { name: field.name.clone().unwrap_or_default(), ty, public });
         }
         structure.variants.push(busty_meta::MetaVariant {
             name: variant.name.clone(),
@@ -5578,7 +5807,11 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
 /// One type as this compiler's metadata image spells it. `None` is a type the
 /// image has no spelling for — a closure, a generic, a function pointer — which
 /// is a function kept out of the public surface rather than written down wrong.
-fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<busty_meta::MetaTy> {
+fn ty_to_meta(
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+    store: &Store,
+) -> Option<busty_meta::MetaTy> {
     use busty_meta::MetaTy;
     let elem = |ty: ElemTy| -> Option<MetaTy> {
         match ty {
@@ -5622,6 +5855,13 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
         Ty::Array { elem: element, len } => Some(MetaTy::Array { elem: Box::new(elem(element)?), len }),
         Ty::Vec { elem: element } => Some(MetaTy::Vec { elem: Box::new(elem(element)?) }),
         Ty::Option { elem: element } => Some(MetaTy::Option { elem: Box::new(elem(element)?) }),
+        // `*mut T` / `*const T`: carried because a pointer's representation is its
+        // own and the pointee never crosses. `ryu::raw::format64(f, result: *mut u8)`
+        // is the signature this exists for — without it a dependent can construct a
+        // `Buffer` and never format anything into it.
+        Ty::RawPtr { elem: element, mutable } => {
+            Some(MetaTy::Ptr { mutable, pointee: Box::new(elem(element)?) })
+        }
         _ => None,
     }
 }
@@ -7992,8 +8232,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true, crate::prelude::AllocModules::default(), false);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
+        let with = core_prelude(true, crate::prelude::AllocModules::default(), false, false);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -8004,7 +8244,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false)).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -8013,7 +8253,59 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false)).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"));
+    }
+
+    /// The `core::sync::atomic` re-export and the `"sync"` fragment are one
+    /// decision, on the same rule as `alloc::rc`: a crate that names no atomic keeps
+    /// neither, and a crate that names one keeps both. Before this the floor named
+    /// `crate::std::sync::atomic` in every crate's text, and `demanded_by` keeps a
+    /// module the floor names — so a `fn main()` parsed and laid out 963 lines of
+    /// atomics, `Mutex`, `RwLock` and their kernel stubs it never mentions.
+    #[test]
+    fn the_atomic_re_export_and_the_sync_module_are_spliced_together() {
+        let none = crate::prelude::AllocModules::default();
+        let with = core_prelude(false, none, true, false);
+        let without = core_prelude(false, none, false, false);
+        assert!(with.contains("pub use crate::std::sync::atomic::{"), "the demanded floor lacks the atomic re-export");
+        assert!(!without.contains("crate::std::sync"), "the elided floor still names `std::sync`");
+
+        assert!(crate::prelude::names_atomic(std::iter::once("use std::sync::atomic::AtomicUsize;\n")));
+        assert!(crate::prelude::names_atomic(std::iter::once("static N: AtomicU32 = AtomicU32::new(0);\n")));
+        assert!(crate::prelude::names_atomic(std::iter::once("use core::sync;\n")), "the module word alone is a use");
+        // `std::cmp::Ordering` is a different type with the same name: a crate that
+        // writes it needs no atomic, and a crate writing an atomic names its width.
+        assert!(!crate::prelude::names_atomic(std::iter::once("use std::cmp::Ordering;\n")));
+
+        // A crate that names an atomic keeps the fragment its re-export reaches.
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words("use std::sync::atomic::AtomicUsize;\n", &mut words);
+        assert!(
+            crate::prelude::demanded_by(&words, &core_prelude(false, crate::prelude::AllocModules::default(), true, false))
+                .contains(&"sync"),
+            "the floor re-exports `crate::std::sync::atomic` but `sync` was demanded away"
+        );
+    }
+
+    /// What a three-line `fn main()` materialises, pinned as a set: the `core` floor,
+    /// the `std` floor, and the one `std` module its `println!` reaches. Every other
+    /// module this build declares is a name the program never writes, so it is text
+    /// no compile of `hello` has a reason to parse — and the floor may not name one
+    /// of them, because a floor that names a module keeps it for every crate.
+    #[test]
+    fn a_hello_program_materialises_only_the_module_it_names() {
+        let plain = "fn main() { println!(\"hello, rustc\"); }\n";
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words(plain, &mut words);
+        let demanded = crate::prelude::demanded_by(
+            &words,
+            &core_prelude(false, crate::prelude::AllocModules::default(), false, false),
+        );
+        assert_eq!(demanded, vec!["io"], "`hello` keeps more than the `io` its `println!` reaches");
+        let text = crate::prelude::source(&demanded);
+        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os"] {
+            assert!(!text.contains(&format!("pub mod {elided} ")), "`{elided}` is spliced into a bare `fn main()`");
+        }
     }
 
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
@@ -8022,8 +8314,8 @@ mod tests {
     /// surface, and every other crate pays nothing for it.
     #[test]
     fn the_proc_macro_crate_is_spliced_only_when_a_crate_names_it() {
-        let with = core_prelude(false, crate::prelude::AllocModules::default(), true);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
+        let with = core_prelude(false, crate::prelude::AllocModules::default(), false, true);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
         assert!(with.contains("pub mod __busty_proc_macro_crate"), "the demanded floor lacks the `proc_macro` crate");
         assert!(with.contains("pub fn is_available() -> bool"), "the `proc_macro` crate lacks `is_available`");
         assert!(!without.contains("__busty_proc_macro_crate"), "the elided floor still declares `proc_macro`");
@@ -8056,12 +8348,12 @@ mod tests {
             "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
-        let floor = core_prelude(false, none, false);
+        let floor = core_prelude(false, none, false, false);
         for line in elided {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false);
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false, false);
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -8075,7 +8367,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false)).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false, false)).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";

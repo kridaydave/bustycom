@@ -176,3 +176,4 @@ p_system_time_shape	`SystemTime`'s shape with no clock reading: its width, `UNIX
 p_vec_len_temporary	a vector temporary answering `len`/`is_empty`, released where the statement ends
 p_saturating_shape	`Saturating<T>`: rustc's tuple-struct layout for `u8`/`u32`/`u64`, the field reached through a blanket impl over the parameter, and `std::num`/`core::num` proven to be one type
 p_concat_over_stringify	`stringify!` over a keyword (`self`, `Self`, `crate`), `concat!` folding a `stringify!` argument, and `format!` whose format string is that whole `concat!`
+p_iter_fold_temporary	`fold` over a receiver that is not a place: an array literal, a vector built in place, and a `filter` above a `fold` over a temporary array

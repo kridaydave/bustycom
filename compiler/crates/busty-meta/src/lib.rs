@@ -96,8 +96,32 @@ pub enum MetaTy {
     Option { elem: Box<MetaTy> },
     /// A struct or enum of the crate that wrote the image, by its public path.
     Adt(String),
+    /// A type the image cannot name, carried as the layout it has.
+    ///
+    /// A dependent never needs to *name* a private field's type — it can neither
+    /// read the field nor construct one — but it does need the size and alignment
+    /// the field gives the struct it sits in. `ryu::Buffer` is the case this
+    /// exists for: `bytes: [MaybeUninit<u8>; 24]` names a shipped generic, and a
+    /// dependent that only ever sees `Buffer::new()` must still lay 24 bytes out.
+    /// A field the image cannot spell is therefore carried as `(size, align)`
+    /// rather than withheld with the struct that holds it.
+    ///
+    /// Only a **private** field is spelled this way: a public one is a type a
+    /// dependent could write, and answering it with a shape that has no name would
+    /// be an answer to a different question.
+    Opaque { size: u64, align: u64 },
     /// `&T` / `&mut T` where `T` is one of that crate's ADTs.
     Ref { path: String, mutable: bool },
+    /// `*mut T` / `*const T`: a raw pointer by its pointee and mood.
+    ///
+    /// The first pointer this image carries, and the reason it is safe to carry is
+    /// that a pointer's *representation* is its own: the pointee never crosses, so
+    /// nothing about it is validated on the way out and nothing needs to be. The
+    /// obligation is the caller's, exactly as it is inside one crate — an `unsafe`
+    /// block — and this image is not the right place to be more conservative than
+    /// the language. `ryu::raw::format64(f: f64, result: *mut u8) -> u32` is what
+    /// it exists for: a non-generic formatter a dependent can actually call.
+    Ptr { mutable: bool, pointee: Box<MetaTy> },
 }
 
 impl MetaTy {
@@ -117,8 +141,11 @@ impl MetaTy {
             MetaTy::Vec { elem } => format!("Vec<{}>", elem.encode()),
             MetaTy::Option { elem } => format!("Option<{}>", elem.encode()),
             MetaTy::Adt(path) => path.clone(),
+            MetaTy::Opaque { size, align } => format!("opaque:{size}/{align}"),
             MetaTy::Ref { path, mutable: false } => format!("&{path}"),
             MetaTy::Ref { path, mutable: true } => format!("&mut {path}"),
+            MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
+            MetaTy::Ptr { mutable: true, pointee } => format!("*mut {}", pointee.encode()),
         }
     }
 
@@ -139,6 +166,12 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
         | "f32" | "f64" => Some(MetaTy::Primitive(text.to_owned())),
         _ => {
+            if let Some(rest) = text.strip_prefix("*mut ") {
+                return Some(MetaTy::Ptr { mutable: true, pointee: Box::new(decode_ty(rest)?) });
+            }
+            if let Some(rest) = text.strip_prefix("*const ") {
+                return Some(MetaTy::Ptr { mutable: false, pointee: Box::new(decode_ty(rest)?) });
+            }
             if let Some(rest) = text.strip_prefix("&mut ") {
                 return Some(MetaTy::Ref { path: rest.to_owned(), mutable: true });
             }
@@ -153,6 +186,10 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
                     return Some(MetaTy::Array { elem: Box::new(decode_ty(elem)?), len: len.trim().parse().ok()? });
                 }
                 return Some(MetaTy::Slice { elem: Box::new(decode_ty(inner)?), mutable: false });
+            }
+            if let Some(rest) = text.strip_prefix("opaque:") {
+                let (size, align) = rest.split_once('/')?;
+                return Some(MetaTy::Opaque { size: size.parse().ok()?, align: align.parse().ok()? });
             }
             if let Some(inner) = text.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
                 return Some(MetaTy::Vec { elem: Box::new(decode_ty(inner)?) });
@@ -1150,6 +1187,56 @@ mod tests {
         assert_eq!(decoded.methods_of("Point").count(), 4);
         assert_eq!(decoded.methods_of("Triangle").count(), 0);
         assert!(decoded.fns.is_empty(), "a method is not a module-level function record");
+    }
+
+    /// A raw pointer survives as its pointee and its mood: the token a dependent
+    /// rebuilds the exact type from, not an opaque word.
+    #[test]
+    fn a_raw_pointer_carries_its_pointee_and_mood() {
+        let mutable = MetaTy::Ptr { mutable: true, pointee: Box::new(MetaTy::Primitive("u8".to_owned())) };
+        let constant = MetaTy::Ptr { mutable: false, pointee: Box::new(mutable.clone()) };
+        assert_eq!(mutable.encode(), "*mut u8");
+        assert_eq!(constant.encode(), "*const *mut u8");
+        assert_eq!(MetaTy::decode("*mut u8"), Some(mutable));
+        assert_eq!(MetaTy::decode("*const *mut u8"), Some(constant));
+        // A pointer to a carried type spells that type's path, so the reader can
+        // rebuild the same pointer rather than a pointer to nothing.
+        let to_adt = MetaTy::Ptr { mutable: true, pointee: Box::new(MetaTy::Array {
+            elem: Box::new(MetaTy::Adt("Point".to_owned())),
+            len: 4,
+        }) };
+        assert_eq!(to_adt.encode(), "*mut [Point;4]");
+        assert_eq!(MetaTy::decode("*mut [Point;4]"), Some(to_adt));
+    }
+
+    /// A private field whose type has no spelling crosses as its layout, and the
+    /// struct that holds it is carried rather than withheld: `ryu::Buffer`'s
+    /// `bytes: [MaybeUninit<u8>; 24]` is the case, and 24/1 is the whole of what
+    /// a dependent needs to place it.
+    #[test]
+    fn an_opaque_private_field_round_trips_as_its_layout() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        index.structs.push(MetaStruct {
+            path: "Buffer".to_owned(),
+            kind: MetaKind::Struct,
+            variants: vec![MetaVariant {
+                name: "Buffer".to_owned(),
+                tuple: false,
+                named: true,
+                fields: vec![MetaField {
+                    name: "bytes".to_owned(),
+                    ty: MetaTy::Opaque { size: 24, align: 1 },
+                    public: false,
+                }],
+            }],
+        });
+        let bytes = write_meta(&index);
+        assert_eq!(read_meta(&bytes).unwrap(), index);
+        // The spelling is one token: no space, no comma, so it cannot be split by
+        // the field or parameter separators.
+        assert_eq!(MetaTy::Opaque { size: 24, align: 1 }.encode(), "opaque:24/1");
+        assert_eq!(MetaTy::decode("opaque:24/1"), Some(MetaTy::Opaque { size: 24, align: 1 }));
+        assert_eq!(MetaTy::decode("opaque:24"), None);
     }
 
     /// A field's type may itself contain the field record's old separators:

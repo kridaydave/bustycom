@@ -12,6 +12,8 @@ cases are synthetic artifacts shaped exactly like the ones `head_to_head.py` wri
   python3 scripts/test_check_bar.py -v
 """
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -50,12 +52,17 @@ def _payload(rows):
 
 
 def _change(ratio=1.000, claimable=False, increases=False, reps=5, delta=0.0, floor=180.0,
-            refused=None, absolute=None, rustc_kb=79_700, branch_kb=8_000):
+            refused=None, absolute=None, rustc_kb=79_700, branch_kb=8_000,
+            base_absolute=None, base_kb=None):
     change = {"value": ratio, "claimable": claimable, "increases": increases,
               "paired_reps": reps, "delta_kb": delta, "noise_floor_kb": floor,
               "range": [ratio, ratio], "refused": refused}
     if absolute is not None:
         change.update({"absolute": absolute, "rustc_kb": rustc_kb, "branch_kb": branch_kb})
+    if base_kb is not None:
+        change["base_kb"] = base_kb
+    if base_absolute is not None:
+        change["base_absolute"] = base_absolute
     return change
 
 
@@ -321,6 +328,81 @@ class TheSpreadDecides(unittest.TestCase):
                              "%r fired, not %r" % (verdict["rows"][0]["rule"], expected))
 
 
+class TheReadingDecides(unittest.TestCase):
+    """A row that meets the bar is not vetoed by a pair that re-divides the same medians.
+
+    #675's `bin:hello` read 10.003x on the compiler's own peak (spread 9.80--10.21 over 8
+    paired reps, 83.5 MB against 8.4 MB), the artifact published `claimable: true` and
+    `ten_x: met`, and the lane went red anyway: a second clause recomputed 9.99x from
+    those same two medians and read it as a shortfall. A paired window exists to attribute
+    a change -- to say whether *this diff* moved the row -- not to veto a row that is
+    already above the line. Six pull requests were blocked on it.
+    """
+
+    HELLO = dict(own=10.003, own_range=(9.80, 10.21), own_reps=8)
+
+    def test_a_row_that_meets_the_bar_survives_an_unchanged_paired_window(self):
+        verdict = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.000, claimable=False, reps=8,
+                                          delta=-0.4, floor=180.0, absolute=9.99)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        row = verdict["rows"][0]
+        self.assertEqual(row["verdict"], "pass")
+        self.assertEqual(row["clause"], "own",
+                         "the absolute reading met the bar, so the own clause decides")
+        self.assertEqual(row["rule"],
+                         "meets the bar on its reading, and the pair is inside the floor")
+        self.assertIn("did not move this row", row["note"])
+
+    def test_the_same_row_still_fails_when_the_pair_is_a_real_regression(self):
+        # The one way the pair still fails a row that met the bar: the delta is outside
+        # the floor and in the wrong direction.
+        verdict = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.012, claimable=True, increases=True,
+                                          reps=8, delta=97.0)})
+        self.assertFalse(verdict["ok"], "a resolved regression must still block")
+        self.assertEqual(verdict["rows"][0]["clause"], "paired")
+        self.assertIn("costs +1.2% more", " ".join(verdict["problems"]))
+
+    def test_a_reading_under_the_bar_is_still_short_in_the_paired_window(self):
+        # The absolute rule is untouched wherever the reading itself is short: 9.96x on
+        # the point, 9.72x in the window, an unchanged pair -- a shortfall the pair does
+        # not explain away.
+        verdict = check_bar.judge(
+            _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+            against={"bin:hello": _change(ratio=1.0, claimable=False, absolute=9.72)})
+        self.assertFalse(verdict["ok"])
+
+    def test_a_row_under_on_every_rep_is_not_bought_by_a_flat_pair(self):
+        verdict = check_bar.judge(
+            _payload([_row(own=9.48, own_range=(9.38, 9.58))]),
+            against={"bin:hello": _change(ratio=1.0, claimable=False, delta=0.0)})
+        self.assertFalse(verdict["ok"], "an unchanged A/B does not license a shortfall")
+        self.assertEqual(verdict["rows"][0]["rule"],
+                         "under the bar, paired, and the pair is inside the floor")
+
+    def test_the_summary_names_the_clause_that_decided(self):
+        passing = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.000, claimable=False, reps=8, absolute=9.99)})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            check_bar._report(passing["ok"], passing["problems"], True, dict(passing))
+        self.assertIn("ok: every priced rung clears 10x on the compiler's own peak "
+                      "(1 on the own reading)", out.getvalue())
+
+        failing = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.012, claimable=True, increases=True,
+                                          reps=8, delta=97.0)})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            check_bar._report(failing["ok"], failing["problems"], True, dict(failing))
+        self.assertIn("failed: bin:hello on the paired window", out.getvalue(),
+                      "a red lane has to say which clause to argue with")
+
     def test_the_row_line_names_the_reference_compiler_beside_the_ratio(self):
         # rustc 1.96.1 at ~84 MB and rustc 1.99.0 at ~116 MB give the same tree two
         # different ratios; a row has to say which one it was taken against.
@@ -333,6 +415,111 @@ class TheSpreadDecides(unittest.TestCase):
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]))
         message = " ".join(verdict["problems"])
         self.assertIn("spread 9.81--10.14x", message)
+
+
+class TheBaseIsRead(unittest.TestCase):
+    """Kriday's rule: a correctness fix may land under 10x if the pair is inside the floor.
+
+    Seven pull requests were held tonight by a row that reads 9.8--9.95x on a hosted runner
+    while the tree they land on reads the same. A shortfall a change did not cause is a fact
+    about master, and the only way to say so is the base binary's own reading, taken in the
+    session the pair already runs in. The bar still blocks anything that costs real pages:
+    a base over the line with a head under it is a regression, and so is any delta outside
+    the floor in the wrong direction.
+    """
+
+    def _pair(self, **kwargs):
+        # The pair the memory lane measured on a blocked pull request: inside the floor,
+        # 9.84x in the window, with the base's own reading recorded beside the head's.
+        base = dict(ratio=1.0, claimable=False, reps=9, delta=-0.4, floor=180.0,
+                    absolute=9.84, branch_kb=8_336, rustc_kb=82_400,
+                    base_absolute=9.62, base_kb=8_566)
+        base.update(kwargs)
+        return _change(**base)
+
+    def test_a_shortfall_the_base_also_reads_is_inherited(self):
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair()})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        row = verdict["rows"][0]
+        self.assertEqual(row["verdict"], "pass")
+        self.assertEqual(row["clause"], "inherited")
+        self.assertEqual(row["rule"], "under the bar, and the base it lands on is under it too")
+
+    def test_the_inherited_note_carries_head_base_and_the_paired_delta(self):
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair()})
+        note = verdict["rows"][0]["note"]
+        for fragment in ("8336", "8566", "-0.4 kB", "180.0 kB", "9 reps", "0.45 kB"):
+            self.assertIn(fragment, note,
+                          "the note must let a reader a week from now see what the row read, what "
+                          "its base read and how far the pair moved; %r is missing from %r"
+                          % (fragment, note))
+
+    def test_a_base_over_the_bar_by_more_than_the_floor_is_a_regression(self):
+        # 10.62x on the base and 9.81x on the head: the base was clear of the line and
+        # this tree is not, so the drop is the change's whatever the pair reads.
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair(base_absolute=10.62,
+                                                                   base_kb=7_760,
+                                                                   rustc_kb=82_400)})
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["rows"][0]["clause"], "own")
+
+    def test_a_base_over_the_bar_within_the_floor_is_the_bars_own_coin(self):
+        # The bar is 1-2% wide on this row: a base at 10.08x is 20 kB short of the line
+        # against a 180 kB floor, and the pair moved 0 kB, so "the base is over and the
+        # head is under" is the resolution of the instrument, not a regression.
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair(base_absolute=10.08,
+                                                                   base_kb=8_175,
+                                                                   rustc_kb=82_400)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["clause"], "inherited")
+
+    def test_a_base_over_the_bar_makes_it_a_regression(self):
+        # The head is under and the base is over: the change put the row under the line.
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair(base_absolute=10.62,
+                                                                     base_kb=7_760)})
+        self.assertFalse(verdict["ok"], "a base reading over the bar cannot license a shortfall")
+        self.assertEqual(verdict["rows"][0]["clause"], "own")
+        self.assertIn("both under the 10x bar", " ".join(verdict["problems"]))
+
+    def test_a_real_regression_fails_whatever_the_base_reads(self):
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair(ratio=1.03, claimable=True,
+                                                                     increases=True, delta=250.0,
+                                                                     absolute=10.4, base_absolute=9.62)})
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["rows"][0]["clause"], "paired")
+        self.assertIn("costs +3.0% more", " ".join(verdict["problems"]))
+
+    def test_a_flat_pair_with_no_base_reading_keeps_the_old_verdict(self):
+        # An artifact that never recorded the base cannot claim inheritance, so the row
+        # blocks exactly as it did before this clause existed.
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": _change(ratio=1.0, claimable=False,
+                                                                absolute=9.84)})
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["rows"][0]["clause"], "own")
+
+    def test_a_straddle_inherited_from_its_base_passes(self):
+        # #676's own second mint: 9.95x on the point, 9.76--10.17 on the spread.
+        verdict = check_bar.judge(_payload([_row(own=9.95, own_range=(9.76, 10.17))]),
+                                  against={"bin:hello": self._pair(absolute=9.94)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["clause"], "inherited")
+        self.assertEqual(verdict["rows"][0]["rule"],
+                         "straddles the bar, and the base it lands on is under it too")
+
+    def test_the_summary_counts_the_inherited_clause(self):
+        passing = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair()})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            check_bar._report(passing["ok"], passing["problems"], True, dict(passing))
+        self.assertIn("(1 on the base it lands on)", out.getvalue())
 
 
 class ThePairedChange(unittest.TestCase):
