@@ -1428,7 +1428,14 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
             }
         }
     }
+"#;
 
+/// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
+///
+/// Split out of [`CORE_PRELUDE_AFTER_FMT`] the way [`CORE_ARCH`] and the case map were,
+/// so the text stays where it was inside `pub mod core`. Twelve of its bodies exist so a
+/// crate can `parse`; a crate that spells none of them pays for none of it.
+const CORE_STR: &str = r#"
     /// `core::str`: the from-string trait every parser implements.
     ///
     /// rustc's `FromStr` names its error as an associated type (`type Err`), and so
@@ -1789,7 +1796,10 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
                 4
             }
         }
-    }
+    }"#;
+
+/// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
+const CORE_PRELUDE_AFTER_STR: &str = r#"
 
     /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
@@ -3134,6 +3144,9 @@ pub(crate) struct Floor {
     pub casemap: bool,
     /// The concrete hashers `core::hash` carries.
     pub hash: bool,
+    /// `core::str` and the surface's `std::str` copy of it: one decision, because that
+    /// fragment re-exports this module.
+    pub text: bool,
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
@@ -3152,6 +3165,7 @@ impl Floor {
             casemap: true,
             hash: true,
             builders: true,
+            text: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
@@ -3174,6 +3188,8 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + CORE_PRELUDE_AFTER_CASEMAP.len()
             + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_FMT.len()
+            + CORE_PRELUDE_AFTER_STR.len()
+            + if wants.text { CORE_STR.len() } else { 0 }
             + CORE_PRELUDE_AFTER_HASHES.len()
             + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
             + if wants.hash { CORE_HASHERS.len() } else { 0 }
@@ -3200,6 +3216,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_FMT_BUILDERS);
     }
     text.push_str(CORE_PRELUDE_AFTER_FMT);
+    if wants.text {
+        text.push_str(CORE_STR);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_STR);
     if wants.hash {
         text.push_str(CORE_HASHERS);
     }
@@ -4602,7 +4622,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let wants = match crate_texts(s) {
+        let mut wants = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 Floor {
@@ -4612,12 +4632,26 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
+                    // Decided once the surface demand is known, just below: the floor's
+                    // `core::str` and the surface's `std::str` are one decision.
+                    text: false,
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
             }
             None => Floor::every(),
         };
+        // The floor's `core::str` and the surface's `std::str` are spliced together or not
+        // at all, and the surface's demand is read from the crate's own words — so the
+        // answer is taken against a floor without `core::str` and carried into both.
+        let crate_files_now = s.crate_files.clone();
+        let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants));
+        let text = match crate_texts(s) {
+            Some(texts) => crate::prelude::names_text(texts.into_iter()),
+            None => true,
+        } || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
+        let demanded_now = crate::prelude::close_text(named, text);
+        wants.text = text;
         let floor = core_prelude(wants);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
@@ -4661,7 +4695,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
         let spliced =
-            crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor, wants.arch);
+            crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now, wants.arch);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -9489,9 +9523,9 @@ mod tests {
             &words,
             &core_prelude(Floor::default()),
         );
-        assert_eq!(demanded, vec!["io"], "`hello` keeps more than the `io` its `println!` reaches");
+        assert!(demanded.is_empty(), "`hello` keeps modules it does not name: {demanded:?}");
         let text = crate::prelude::source(&demanded);
-        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os"] {
+        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os", "io", "str"] {
             assert!(!text.contains(&format!("pub mod {elided} ")), "`{elided}` is spliced into a bare `fn main()`");
         }
     }
@@ -10717,9 +10751,9 @@ mod tests {
     fn registered(s: &mut Session, source: &str) -> busty_resolve::Resolution {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
-        let (_, demanded) =
-            crate::prelude::splice(&mut s.sources, &[file], &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE, false)
-                .expect("the prelude splices");
+        let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
+        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, false)
+            .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
             &mut s.store,
