@@ -2596,10 +2596,87 @@ impl Resolution {
         }
     }
 
+    /// The argument list a name written with **no argument list** takes from the
+    /// declaration's own defaults: `struct Proxy<T = ()>` written bare is
+    /// `Proxy<()>`, while `struct Pair<T, S = T>` written bare is still rustc's
+    /// `E0107` because its first position has no default.
+    ///
+    /// A use that writes no arguments writes no parameter scope either, so a
+    /// default naming another parameter substitutes nothing into it; the list is
+    /// the declaration's own, which is where rustc resolves it too. `None` after
+    /// reporting the missing arguments, with the count rustc names: "at least N"
+    /// when a declared default sits behind a required position, the whole list
+    /// otherwise.
+    pub fn bare_defaults(
+        &mut self,
+        store: &mut Store,
+        def: DefId,
+        name: &str,
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<Vec<Ty>> {
+        let expected = self.params(def).len();
+        let mut concrete = Vec::with_capacity(expected);
+        self.fill_defaults(store, def, &mut concrete);
+        if concrete.len() == expected {
+            return Some(concrete);
+        }
+        let required = expected - self.defaulted_slots(def);
+        let count = if required < expected { format!("at least {required}") } else { expected.to_string() };
+        let plural = if required == 1 { "" } else { "s" };
+        diags.error(
+            Code::GENERIC_ARGS,
+            span,
+            format!("missing generics for struct `{name}`: expected {count} generic argument{plural}, found 0"),
+        );
+        None
+    }
+
+    /// The tail every application of a type shares, whether its arguments were
+    /// written by the crate (`Pair<i64>`) or filled from the declaration's own
+    /// defaults (`Proxy`): instantiate the template, record the site the
+    /// instantiation was named at — a declaration names one before the impls that
+    /// answer for it are read, and the bound that breaks is reported there once
+    /// they are — and refuse a value this backend cannot lay out.
+    fn finish_application(
+        &mut self,
+        store: &mut Store,
+        def: DefId,
+        concrete: &[Ty],
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<Ty> {
+        match self.instantiate(store, def, concrete) {
+            Some(clone) => {
+                self.pending_sites.insert(clone, span);
+                // Substitution composes, so the bound is measured on the
+                // instance: `Pair<[i64; 40000]>` is 80000 elements although
+                // every length in the source is small.
+                let elements = aggregate_elements(self, Ty::Adt(clone));
+                if elements > busty_store::MAX_ARRAY_LEN {
+                    refusal(
+                        diags,
+                        span,
+                        &format!(
+                            "an instance holding {} elements in total (more than the {} this backend lays out)",
+                            elements,
+                            busty_store::MAX_ARRAY_LEN
+                        ),
+                    );
+                    return None;
+                }
+                Some(Ty::Adt(clone))
+            }
+            None => {
+                report_instantiation_failure(store, self, def, span, diags);
+                None
+            }
+        }
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
-            return params.as_slice();
-        }
+            return params.as_slice();        }
         // An instantiation has no row of its own: its body is checked against its
         // template's parameters, stripped of the bounds the template's row keeps
         // (those were a promise about the template, not about this argument list).
@@ -2906,6 +2983,9 @@ impl Resolution {
             // `Box<str>` names no parameter of its own: both of its words are fixed
             // by the length of the text, so substitution has nothing to rewrite.
             Ty::BoxStr => ty,
+            // The object type names its trait and its markers; neither is one of
+            // this list's parameters.
+            Ty::DynPointee { .. } => ty,
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             // A const parameter's value, and an array whose length is one, fold the
             // same way they do in `subst_ty`: a literal builds its field types from
@@ -2973,50 +3053,16 @@ impl Resolution {
                 None => ty,
             },
             Ty::ParamRef { index, mutable } => match args.get(index as usize).copied() {
-                Some(Ty::Adt(def)) => Ty::Ref { def, mutable },
-                Some(Ty::App(id)) => Ty::AppRef { app: id, mutable },
-                Some(Ty::Param(index)) => Ty::ParamRef { index, mutable },
+                // `&T` at a parameter not yet settled stays open for its position
+                // to settle: `fn f<T>(x: &T)` at `f(&3)`, where the argument is the
+                // only thing that can say what the element is.
                 Some(Ty::GenVar(var)) => Ty::GenRef { var, mutable },
-                // A number, a `bool`, a `char` or a tuple: `&T` at `T = i32` is the
-                // reference a written `&i32` resolves to, so a field of type `&T`
-                // — a guard's `value: &'a T` — reads as `&i32` at that
-                // instantiation and not as an open parameter. Without this case
-                // the pointee stayed `ParamRef` and every read of it was E0308
-                // "expected `&i32`, found `&{type parameter}`", which is what kept
-                // `RefCell`'s guard unusable.
-                // `&T` at `T = str` is the fat pair, and which of the two it is
-                // comes from the `&` this parameter was written with. It is the
-                // one argument a `reference_pointee` row cannot carry: that row is
-                // a thin one-word pointer.
-                Some(Ty::StrPointee) => match mutable {
-                    true => Ty::StrMut,
-                    false => Ty::Str,
-                },
-                Some(other) => match ElemTy::of(store, other) {
-                    // A closed element — a number, a `bool`, a `char` — is the
-                    // reference a written `&i32` resolves to, and an element
-                    // inference has not settled is the same reference left **open**
-                    // for its position to settle: `fn f<T>(x: &T)` at `f(&3)` and
-                    // `(1..=3).contains(&2)`, where the argument is the only thing
-                    // that can say what the element is. Answering an open element
-                    // with the bare parameter instead leaves a `&{type parameter}`
-                    // that nothing downstream recognises as a reference at all.
-                    // A `String` is a three-word value, not a scalar the borrow
-                    // points at word by word: `&T` at `T = String` is the `RefTo`
-                    // row below, the same one a written `&String` resolves to.
-                    Some(elem) if !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
-                    // `&T` at `T = Vec<u8>` or `T = String`: a reference to a
-                    // container this build names but which has no reference variant
-                    // of its own, which is exactly the `RefTo` row a written
-                    // `&Vec<u8>` resolves to.
-                    _ if reference_pointee(other) => {
-                        Ty::RefTo { pointee: store.intern_pointee(other), mutable }
-                    }
-                    // A `&T` at a `T` no reference here can name (a `str`, a
-                    // reference itself) stays open, and the mismatch that reports
-                    // it is the one a written `&&str` already gets.
-                    _ => ty,
-                },
+                // Every other argument is the reference `referenced` names — the
+                // one function a written `&T`, a place borrow and this
+                // substitution all answer through, so a pointee that is itself a
+                // reference (`&&str`, `&&[T]`) is a pointer to the value and not
+                // the value.
+                Some(other) => referenced(store, other, mutable).unwrap_or(ty),
                 None => ty,
             },
             Ty::AppRef { app, mutable } => match self.apps.get(app as usize).map(|(d, a)| (*d, a.to_vec())) {
@@ -4330,6 +4376,17 @@ impl Resolution {
                 }
             }
         }
+        // A slice satisfies `Debug` through the same leaf that prints rustc's
+        // `[a, b]`, which is `impl<T: Debug> Debug for [T]` spelled without an impl
+        // row. `Display` has no such leaf — `[u8]: Display` is rustc's E0277 — so
+        // only `Debug` is answered here; the leaf names an element it cannot print.
+        if bound_args.is_empty() && matches!(self.head(arg), Ty::Slice { .. }) {
+            if let Some(decl) = self.trait_of(bound) {
+                if decl.name == "Debug" {
+                    return true;
+                }
+            }
+        }
         self.implements_args(arg, bound, bound_args, &[], subst)
     }
 
@@ -5467,6 +5524,32 @@ fn dyn_object(
     object_trait(store, res, module, path, what, span, diags).map(|def| (def, markers))
 }
 
+/// The object type a declaration's right-hand side names, when it writes `dyn
+/// Trait` itself — `type Target = dyn StdError + Send + Sync;`. `Ok(None)` means
+/// the source is not an object and the caller resolves it normally; `Err(())` is a
+/// refusal already reported.
+///
+/// Three positions may name an unsized object with no value behind it: a free
+/// alias's right-hand side, a trait's associated-type binding, and
+/// `Deref::Target`. They all ask here, so the exception is written once — the
+/// shape the `str` target already has, where `type Target = str;` is the one place
+/// `str` names a type without a `&` in front of it.
+fn object_type(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    src: &busty_syntax::TySrc,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Result<Option<Ty>, ()> {
+    let busty_syntax::TySrc::Dyn { path, bounds } = src else { return Ok(None) };
+    match dyn_object(store, res, module, path, bounds, what, span, diags) {
+        Some((def, markers)) => Ok(Some(Ty::DynPointee { def, markers })),
+        None => Err(()),
+    }
+}
+
 /// The trait a `dyn Trait` names, checked in the one place every spelling of a
 /// trait object passes through: it must be a trait this build declares, and it
 /// must be one a vtable can be built for.
@@ -5620,9 +5703,15 @@ impl Footprint for Resolution {
 /// The `Option` a written payload type names: the tag-and-payload shape
 /// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
 /// payload is an address — `&T`, and the `__ptr<T>` the prelude spells an
-/// address with. `None` when the payload is a shape an option cannot hold: a
-/// bare type parameter stands here for an argument only an instantiation knows,
-/// and no option this build lays out carries one.
+/// address with. `None` when the payload is a shape an option cannot hold.
+///
+/// A bare type parameter is a payload an option *does* hold, in a template:
+/// `fn give<T>(x: T) -> Option<T>` is serde's generated `Some(value)` shape, and
+/// [`ElemTy::Param`] is the element that stands for the argument. The slot is as
+/// wide as the argument at the call — [`busty_store::size_of`] sizes it from the
+/// element, so a template reads one word and an instantiation reads its own
+/// width — and [`Resolution::subst_ty`] replaces the element before any body
+/// reaches MIR, which is the same rule `Vec<T>` already follows.
 pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
         Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
@@ -5658,10 +5747,7 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // never the one-word `OptRef` a `Box`-shaped payload is. This is the shape
         // an error chain's `next` field holds.
         Ty::Dyn { def, mutable, owned, markers } => Some(Ty::Option { elem: ElemTy::Dyn { def, mutable, owned, markers } }),
-        other => match ElemTy::of(store, other) {
-            Some(ElemTy::Param(_)) | None => None,
-            Some(elem) => Some(Ty::Option { elem }),
-        },
+        other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
     }
 }
 
@@ -9435,23 +9521,17 @@ pub fn register(
                 .get(def as usize)
                 .map(|row| Span::new(row.file, row.span_lo, 0))
                 .unwrap_or(Span::DUMMY);
-            // `type Target = dyn StdError + Send + Sync;`: an alias naming the
-            // unsized object type itself. rustc has that type; this build's
-            // `Ty::Dyn` is always a pointer *beside* an object, so there is no row
-            // for the object alone. Refused at the alias, naming it, rather than
-            // reaching the reader as a value that has no size — nothing here is a
-            // value.
-            if let TySrc::Dyn { path, bounds } = &tree.rhs {
-                diags.error(
-                    Code::UNSUPPORTED,
-                    span,
-                    format!(
-                        "`type {} = {};` is an alias for a trait object itself, and this build names one only behind `&`, `&mut` or `Box`: write the reference or the `Box` in the alias",
-                        tree.name,
-                        dyn_spelling(path, bounds)
-                    ),
-                );
-                continue;
+            // `type Target = dyn StdError + Send + Sync;` names the unsized object
+            // type itself: one of the three positions an object may sit with no
+            // value behind it.
+            match object_type(store, &mut res, module, &tree.rhs, "a type alias", span, diags) {
+                Ok(Some(rhs)) => {
+                    res.aliases.push(def, AliasDef { rhs });
+                    resolved_any = true;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(()) => continue,
             }
             let mut scratch = Diags::new();
             match ty_of(store, &mut res, module, &tree.rhs, &scope, "a type alias", span, &mut scratch) {
@@ -10217,7 +10297,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
         // `&mut str` is a mutable borrow and `str` has no size to copy: rustc's
         // marker bounds agree, and a `?Sized` field is refused before this.
-        Ty::StrMut | Ty::StrPointee => FieldCopy::NotCopy,
+        Ty::StrMut | Ty::StrPointee | Ty::DynPointee { .. } => FieldCopy::NotCopy,
         Ty::Opaque(_) => FieldCopy::Unreadable("an opaque `impl Trait` type".to_owned()),
         Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
@@ -12823,14 +12903,12 @@ fn ty_of(
                     if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
                         return expand_alias(store, res, def, &[], name, span, diags);
                     }
-                    let expected = res.params(def).len();
-                    if expected > 0 {
-                        diags.error(
-                            Code::GENERIC_ARGS,
-                            span,
-                            format!("missing generics for struct `{name}`: expected {expected} generic argument, found 0"),
-                        );
-                        return None;
+                    // A name written with no argument list takes the
+                    // declaration's defaults when they complete it, and is
+                    // `E0107` when they do not.
+                    if !res.params(def).is_empty() {
+                        let concrete = res.bare_defaults(store, def, name, span, diags)?;
+                        return res.finish_application(store, def, &concrete, span, diags);
                     }
                     Some(Ty::Adt(def))
                 }
@@ -12941,17 +13019,12 @@ fn ty_of(
                     if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
                         return expand_alias(store, res, def, &[], &segments.join("::"), span, diags);
                     }
-                    let expected = res.params(def).len();
-                    if expected > 0 {
-                        diags.error(
-                            Code::GENERIC_ARGS,
-                            span,
-                            format!(
-                                "missing generics for struct `{}`: expected {expected} generic argument, found 0",
-                                segments.join("::")
-                            ),
-                        );
-                        return None;
+                    // The same rule at a path: `m::Proxy` written bare takes the
+                    // declaration's defaults, and a position without one is
+                    // `E0107` naming the path the crate wrote.
+                    if !res.params(def).is_empty() {
+                        let concrete = res.bare_defaults(store, def, &segments.join("::"), span, diags)?;
+                        return res.finish_application(store, def, &concrete, span, diags);
                     }
                     Some(Ty::Adt(def))
                 }
@@ -13191,35 +13264,7 @@ fn ty_of(
                 );
                 return None;
             }
-            match res.instantiate(store, def, &concrete) {
-                Some(clone) => {
-                    // A declaration names an instantiation before the impls that
-                    // answer for it are read; the site is kept so the bound that
-                    // breaks can be reported there once they are.
-                    res.pending_sites.insert(clone, span);
-                    // Substitution composes, so the bound is measured on the
-                    // instance: `Pair<[i64; 40000]>` is 80000 elements although
-                    // every length in the source is small.
-                    let elements = aggregate_elements(res, Ty::Adt(clone));
-                    if elements > busty_store::MAX_ARRAY_LEN {
-                        refusal(
-                            diags,
-                            span,
-                            &format!(
-                                "an instance holding {} elements in total (more than the {} this backend lays out)",
-                                elements,
-                                busty_store::MAX_ARRAY_LEN
-                            ),
-                        );
-                        return None;
-                    }
-                    Some(Ty::Adt(clone))
-                }
-                None => {
-                    report_instantiation_failure(store, res, def, span, diags);
-                    None
-                }
-            }
+            res.finish_application(store, def, &concrete, span, diags)
         }
         // `&str` is a value of two words — a pointer and a length — and not a
         // reference to a sized pointee, so it is its own type. A `&mut str` is
@@ -13245,31 +13290,25 @@ fn ty_of(
             // `&mut Self::Buffer`: the reference its binding names is what the
             // instantiation makes of it, so the projection is carried, not refused.
             Some(Ty::Assoc(assoc)) => Some(Ty::AssocRef { assoc, mutable: *mutable }),
-            // `&u8`, `&bool`, `&i64`: a pointer the pointee's own layout sizes. It
-            // is the type a slice's `get` hands back and the one `unwrap_or`'s
-            // default argument has.
-            // `&Self::Target` where the block bound `Target = str`: the reference is
-            // the `&str` view itself, which is this build's spelling of the type.
-            Some(Ty::Str) if !*mutable => Some(Ty::Str),
-            Some(Ty::Str) => Some(Ty::StrMut),
-            // `&Self::Target` where the block bound `Target = [u8]`: a slice is its
-            // fat pointer here, so a reference to one is the slice itself, exactly
-            // as `&str` above is the string and `*const [T]` below is the pair.
-            // memchr writes its `deref` this way, and left as a reference-to-unsized
-            // pointee it compared `&&[u8]` against the `&[u8]` the body answers.
-            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
-            Some(other) => match ElemTy::of(store, other) {
-                Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable: *mutable }),
-                // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
-                // type this build does name, but which has no reference variant of
-                // its own. The pointee goes in the interned table `Ty::Ptr` and
-                // `Ty::Box` already use, so the layout is one word and a
-                // dereference is the row it names — the referent the checker already
-                // knows, rather than a shape it refuses.
-                _ if reference_pointee(other) => {
-                    Some(Ty::RefTo { pointee: store.intern_pointee(other), mutable: *mutable })
-                }
-                _ => {
+            // Every other pointee is the reference `referenced` names — the one
+            // recursive answer a written `&T`, a place borrow and a `&T`
+            // substitution share, so `&&str` is a thin pointer to the two-word pair
+            // and not the pair itself. A scalar is a `PrimRef`, a container a
+            // `RefTo`, and a pointee that is itself a reference is a pointer to the
+            // value.
+            Some(other) => match referenced(store, other, *mutable) {
+                // An associated type bound to the unsized `str` (`impl Deref for
+                // Name { type Target = str; }`) reads back as `Ty::Str`, this build's
+                // two-word text value, so `&Self::Target` is that same `&str` and not
+                // a pointer to it. The pointee is a written reference only when it
+                // spells one (`&&str`), and then `referenced` has already made it a
+                // thin pointer to the pair.
+                Some(_) if other == Ty::Str && !matches!(of.as_ref(), TySrc::Ref { .. }) => Some(match *mutable {
+                    true => Ty::StrMut,
+                    false => Ty::Str,
+                }),
+                Some(reference) => Some(reference),
+                None => {
                     refusal(
                         diags,
                         span,
@@ -13394,9 +13433,11 @@ fn ty_of(
             sig.ret = ty_of(store, res, module, ret, scope, what, span, diags)?;
             Some(Ty::FnPtr(store.intern_fn_ptr(sig)))
         }
-        // `dyn Trait` on its own is unsized: there is no storage for a value whose
-        // size the vtable owns, and rustc refuses it for the same reason. It is
-        // nameable only behind a `&`, a `&mut` or a `Box`.
+        // `dyn Trait` on a value of its own is unsized: there is no storage a value
+        // could sit in, which is rustc's `E0277` for `fn f(x: dyn T)`. It is
+        // nameable behind `&`, `&mut` or `Box` and as a type alias's right-hand
+        // side — the alias is read by `register` below, which is the one place an
+        // object type with no value behind it is allowed.
         TySrc::Dyn { path, bounds } => {
             diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
@@ -13443,31 +13484,76 @@ fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span)
     res.item_path(store, module, &path, false, Namespace::Type, span).ok()
 }
 
-/// The type a `&U` parameter becomes at `U = arg`: the row a written reference to
-/// `arg` resolves to, or `None` for an argument this build has no reference to at
-/// all — a `&U` at such an argument cannot be instantiated rather than silently
-/// wrong.
-fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
+/// The type of `&arg` / `&mut arg` — the one answer every borrow spells, whether
+/// it is a `&T` parameter instantiated at `T = arg`, a written annotation, or a
+/// place borrow in a body.
+///
+/// It recurses over the *pointee*, because a reference to a reference is a
+/// pointer to a value whose own type is a reference. `&(&str)` names a thin word
+/// whose deref reads the two-word pair back whole, never the pair itself: the
+/// old answer, `Ty::Str`, made `&&str` and `&str` the same type, so a generic
+/// `&T` bound `T = &str` and passed a one-word borrow to a two-word parameter —
+/// a length read out of the neighbouring stack word. `[T]`, `dyn Trait` and a
+/// type parameter reach the same arm for the same reason. `None` is an argument
+/// with no value to point at — `()`, `!` — which a `&U` cannot be instantiated
+/// at rather than silently wrong.
+pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
     Some(match arg {
         Ty::Adt(def) => Ty::Ref { def, mutable },
         Ty::App(id) => Ty::AppRef { app: id, mutable },
         Ty::Param(index) => Ty::ParamRef { index, mutable },
-        Ty::Str => Ty::Str,
-        // `&T` / `&mut T` at `T = str`: the reference is the fat pair, and which
-        // of the two it is comes from the `&` the parameter was written with —
-        // this is what makes `fn need<T: ?Sized>(x: &T)` callable at `&str`.
+        Ty::Assoc(index) => Ty::AssocRef { assoc: index, mutable },
+        // `str`, `[T]` and `dyn Trait` are unsized: the reference to one is the
+        // fat pair that already stands for it. `str` is the one with a type of its
+        // own to distinguish it (`Ty::StrPointee`), so `&str` is the pair and which
+        // of the two it is comes from the `&` this parameter was written with.
         Ty::StrPointee => match mutable {
             true => Ty::StrMut,
             false => Ty::Str,
         },
+        // A slice and a trait object have no unsized spelling of their own in this
+        // build — `Ty::Slice` *is* `&[T]` and `Ty::Dyn` *is* `&dyn` — so `&T` at
+        // one is that same fat pair, not a thin word over it. This is the reading
+        // `impl Borrow<[u8]> for Vec<u8>` needs: its `&Borrowed` at
+        // `Borrowed = [u8]` is the slice the body's `&self[..]` already is.
+        Ty::Slice { elem, .. } => Ty::Slice { elem, mutable },
+        Ty::Dyn { def, owned: false, markers, .. } => Ty::Dyn { def, mutable, owned: false, markers },
+        // The object *type* itself — `type Target = dyn Trait;` — and the
+        // reference to it is the same fat pair a written `&dyn Trait` is.
+        Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable, owned: false, markers },
+        Ty::Unit | Ty::Never => return None,
+        // Everything here is a sized value that is *itself* a reference or an
+        // address: `&str`, `&mut str`, a raw pointer, a `Box`, another `RefTo`, or
+        // a `&T` at a type parameter. `&` of one is a thin word naming where that
+        // value lives, and the `RefTo` row's pointee is the value's own type, so a
+        // deref reads it back whole. `&(&str)` is a pointer to the two-word pair —
+        // the bug this replaces read it as the pair.
+        Ty::Str
+        | Ty::StrMut
+        | Ty::Ref { .. }
+        | Ty::PrimRef { .. }
+        | Ty::RefTo { .. }
+        | Ty::OptRef { .. }
+        | Ty::RawPtr { .. }
+        | Ty::Ptr(_)
+        | Ty::Box(_)
+        | Ty::BoxSlice { .. }
+        | Ty::Dyn { owned: true, .. }
+        | Ty::FnPtr(_)
+        | Ty::FnItem(_)
+        | Ty::Closure(_) => Ty::RefTo { pointee: store.intern_pointee(arg), mutable },
+        // A scalar, a tuple or any other value carried inline points at its own
+        // storage: a `&(A, B)` dereferences the whole tuple back, so it is a
+        // `PrimRef` as it always was. What is *not* one is an element that is
+        // itself a reference (`str`, `[u8]` — two words whose first word is the
+        // data pointer, not the value) or that owns a block (`String`, `Vec`):
+        // those are a pointer to the value, the `RefTo` row below, so a deref
+        // reads the value and not the word it happens to start with.
         other => match ElemTy::of(store, other) {
-            // A `String` is a three-word value, not a scalar the borrow can point
-            // at word by word: `&self` on an `impl ... for String` is the
-            // pointee-carrying reference below, the same row a written `&String`
-            // resolves to.
-            Some(elem) if !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
-            _ if reference_pointee(other) => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
-            _ => return None,
+            Some(elem) if !elem.owns_a_block() && !matches!(elem, ElemTy::Str | ElemTy::Bytes) => {
+                Ty::PrimRef { elem, mutable }
+            }
+            _ => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
         },
     })
 }
@@ -15555,17 +15641,34 @@ fn register_impl(
                     return;
                 };
                 let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings, owner: res.nested.get(&impl_def).copied() };
-                let Some(ty) = ty_of(
+                // `type Target = dyn StdError + Send + Sync;` binds the unsized
+                // object type itself, the same exception a free alias gets.
+                let ty = match object_type(
                     store,
                     res,
                     module,
                     &assoc.ty,
-                    &scope,
                     &format!("the type `{}` binds", assoc.name),
                     assoc.span,
                     diags,
-                ) else {
-                    return;
+                ) {
+                    Ok(Some(ty)) => ty,
+                    Ok(None) => {
+                        let Some(ty) = ty_of(
+                            store,
+                            res,
+                            module,
+                            &assoc.ty,
+                            &scope,
+                            &format!("the type `{}` binds", assoc.name),
+                            assoc.span,
+                            diags,
+                        ) else {
+                            return;
+                        };
+                        ty
+                    }
+                    Err(()) => return,
                 };
                 // A binding that borrows makes a `: 'static` promise on the
                 // declaration untrue, and rustc asks for a lifetime parameter to
@@ -15673,16 +15776,28 @@ fn register_impl(
                     let ty = if matches!(&assoc.ty, TySrc::Str) {
                         Some(Ty::Str)
                     } else {
-                        ty_of(
+                        match object_type(
                             store,
                             res,
                             module,
                             &assoc.ty,
-                            &scope,
                             "the type `Target` dereferences to",
                             assoc.span,
                             diags,
-                        )
+                        ) {
+                            Ok(Some(ty)) => Some(ty),
+                            Ok(None) => ty_of(
+                                store,
+                                res,
+                                module,
+                                &assoc.ty,
+                                &scope,
+                                "the type `Target` dereferences to",
+                                assoc.span,
+                                diags,
+                            ),
+                            Err(()) => None,
+                        }
                     };
                     let Some(ty) = ty else { return };
                     target = Some(ty);

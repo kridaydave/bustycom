@@ -1613,6 +1613,20 @@ pub enum Ty {
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
     Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// `dyn Trait` itself — the object *type*, not a pointer to one. It is what a
+    /// `Deref::Target` alias names (`type Target = dyn StdError + Send + Sync;`)
+    /// and what `&dyn`, `&mut dyn` and `Box<dyn>` point at, so a crate can write
+    /// the object once and take a reference to it, which is the shape anyhow's
+    /// `Deref` needs.
+    ///
+    /// It has no size. The value lives wherever the object's owner put it and the
+    /// vtable is the only thing that knows, so every use that needs a layout — a
+    /// struct field that is not the last, an array element, `size_of` — meets the
+    /// unsized refusal rather than a number. Nothing owns one: no place, no drop
+    /// and no MIR statement holds it. It exists so a *reference* to the object
+    /// type can be built from the type itself, which is the only way
+    /// `&Self::Target` is spellable when `Target` is an alias for an object.
+    DynPointee { def: DefId, markers: AutoTraits },
     /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
     /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
     /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
@@ -1695,6 +1709,9 @@ impl Ty {
             // `ty_text`.
             Ty::RefTo { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::RefTo { mutable: true, .. } => "&mut {struct}".to_owned(),
+            // The object type itself has no name this method can spell — the
+            // trait's name is a `Store` row, as for `Ty::Dyn`.
+            Ty::DynPointee { .. } => "{trait}".to_owned(),
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
@@ -1789,8 +1806,9 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `str` has no size at all — that is what an unsized type means, and it is
         // what the `Sized` rule at a call refuses. Nothing sizes one: it reaches
         // no layout and no codegen, only the substitution that turns `&T` at
-        // `T = str` back into a reference.
-        Ty::StrPointee => 0,
+        // `T = str` back into a reference. A trait object's type is the same
+        // shape of nothing.
+        Ty::StrPointee | Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's

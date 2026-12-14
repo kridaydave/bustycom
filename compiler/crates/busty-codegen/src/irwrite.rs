@@ -81,7 +81,11 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             out.push(']');
         }
         Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
-        Ty::StrPointee => out.push_str("void"),
+        // Neither an unsized `str` nor an unsized object type is ever a value:
+        // both are the pointee of something, and the shape of the pointer beside
+        // it is `Ty::Str` / `Ty::Dyn`. `void` is what the old dumper said for a
+        // type it never laid out, kept so a mistake here stays observable.
+        Ty::StrPointee | Ty::DynPointee { .. } => out.push_str("void"),
         Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
         Ty::String => out.push_str("{ ptr, i64, i64 }"),
         Ty::Option { elem } => {
@@ -146,7 +150,7 @@ pub(crate) fn value_ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
 /// Whether `ty` has no LLVM type at all — `llvm()` answers `void` for it.
 pub(crate) fn is_void(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
-        Ty::Unit | Ty::Never | Ty::StrPointee => true,
+        Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => true,
         Ty::Adt(def) => matches!(item.layout(def), Some(layout) if layout.is_zst()),
         Ty::Tuple(index) => item.tuples.get(index as usize).is_none(),
         _ => false,

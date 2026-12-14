@@ -33,3 +33,4 @@ compiler/corpus/refusals/refcell_replace_refused.rs	compiler/corpus/src/bin/p_re
 compiler/corpus/refusals/refcell_into_inner_refused.rs	compiler/corpus/src/bin/p_refcell_counter.rs
 compiler/corpus/refusals/guard_deref_refused.rs	compiler/corpus/src/bin/p_refcell_counter.rs
 compiler/corpus/refusals/dyn_two_bounds.rs	compiler/corpus/src/bin/p_dyn_two_bounds.rs
+compiler/corpus/refusals/option_type_parameter.rs	compiler/corpus/src/bin/p_option_of_parameter.rs
