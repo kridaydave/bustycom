@@ -1453,7 +1453,7 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
     let mut changed = false;
     let mut captures = row.captures.clone();
     for capture in captures.iter_mut() {
-        let resolved = resolve_ty(capture.ty, vars, generic);
+        let resolved = resolve_ty(store, capture.ty, vars, generic);
         if resolved != capture.ty {
             capture.ty = resolved;
             changed = true;
@@ -1474,20 +1474,53 @@ fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: 
 
 /// The type a capture has once the body's inference is settled: the same rule the
 /// finalizer applies to every type in a body, without the spans and lints.
-fn resolve_ty(ty: Ty, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> Ty {
+///
+/// It goes *into* the type as well as through it. A capture of `let n = None;` is
+/// `__ptr<Option<?0>>` — the address is the pointee row's, and the payload is a
+/// variable one level in — so resolving only the top of the type left codegen a
+/// `&{temporary}` it could not lay out.
+fn resolve_ty(store: &mut Store, ty: Ty, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> Ty {
     match ty {
         Ty::IntVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(bound, vars, generic),
+            Some(bound) => resolve_ty(store, bound, vars, generic),
             None => Ty::Int(IntTy::I32),
         },
         Ty::FloatVar(index) => match vars.get(index as usize).and_then(|cell| cell.bound) {
-            Some(bound) => resolve_ty(bound, vars, generic),
+            Some(bound) => resolve_ty(store, bound, vars, generic),
             None => Ty::Float(busty_store::FloatTy::F64),
         },
         Ty::GenVar(index) => match generic.get(index as usize).and_then(|(bound, _)| *bound) {
-            Some(bound) => resolve_ty(bound, vars, generic),
+            Some(bound) => resolve_ty(store, bound, vars, generic),
             None => ty,
         },
+        Ty::Option { elem } => Ty::Option { elem: resolve_elem_ty(store, elem, vars, generic) },
+        Ty::Vec { elem } => Ty::Vec { elem: resolve_elem_ty(store, elem, vars, generic) },
+        Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, elem, vars, generic), len },
+        Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, elem, vars, generic), mutable },
+        Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
+            Some(target) => {
+                let settled = resolve_ty(store, target, vars, generic);
+                Ty::Ptr(store.intern_pointee(settled))
+            }
+            None => ty,
+        },
+        other => other,
+    }
+}
+
+/// One element of the same walk: a variable one level inside a container.
+fn resolve_elem_ty(store: &mut Store, elem: ElemTy, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> ElemTy {
+    match elem {
+        ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => {
+            let open = elem.ty(store);
+            let settled = resolve_ty(store, open, vars, generic);
+            match ElemTy::of(store, settled) {
+                Some(settled) if !settled.is_open() => settled,
+                _ => elem,
+            }
+        }
         other => other,
     }
 }
@@ -2560,6 +2593,10 @@ struct Checker<'a> {
     /// no fallback for a type parameter, and guessing one would compile a program
     /// rustc refuses.
     generic: Vec<(Option<Ty>, Span)>,
+    /// The subset of [`Self::generic`] opened by a `None` written with nothing to
+    /// expect, so the E0282 a body that never settles one gets names `None`'s
+    /// payload rather than an undetermined call argument.
+    deferred_none: Vec<u32>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// Whether a borrow of a literal (`&0`) is admitted here. rustc gives a
@@ -3059,6 +3096,7 @@ pub fn check_body(
     let mut pending = std::mem::take(&mut checker.inner_closures);
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
+    let deferred_none = std::mem::take(&mut checker.deferred_none);
     let mut checked = CheckedBody {
         closure: None,
         generic: Vec::new(),
@@ -3094,12 +3132,12 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &generic, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, store, res, diags, lints) {
             return None;
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, store, res, diags, lints) {
         return None;
     }
     Some(checked)
@@ -3114,6 +3152,7 @@ fn finalize_closure_body(
     body: &mut CheckedBody,
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
+    deferred_none: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -3126,7 +3165,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, store, res, diags, lints) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -3150,7 +3189,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, &merged, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, deferred_none, store, res, diags, lints) {
             return false;
         }
     }
@@ -3296,6 +3335,7 @@ impl<'a> Checker<'a> {
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
             item_views: Vec::new(),
+            deferred_none: Vec::new(),
         }
     }
 
@@ -18945,6 +18985,7 @@ self.is_place(base)
             opaque_needed: false,
             temp_ref_ok: false,
             bytes_view_param: false,
+            deferred_none: Vec::new(),
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
@@ -19103,6 +19144,9 @@ self.is_place(base)
         let sub_created = std::mem::take(&mut sub.created_closures);
         let vars = sub.vars.clone();
         let generic = std::mem::take(&mut sub.generic);
+        // A `None` the closure's body opened is one the creating body finalises:
+        // one index space, and one body's E0282 text.
+        self.deferred_none.extend_from_slice(&sub.deferred_none);
         let locals = std::mem::take(&mut sub.locals);
         drop(sub);
         // What the closure's body settled about the enclosing body's variables is
@@ -19968,12 +20012,23 @@ self.is_place(base)
             return Ok(TExpr { ty: Ty::OptRef { elem, mutable }, span, kind: TExprKind::None { elem } });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
-            self.diags.error(
-                Code::TYPE_ANNOTATION_NEEDED,
-                span,
-                "type annotations needed: `None` takes its payload's type from the place it is used",
-            );
-            return Err(());
+            // Nothing expects a type: rustc's rule is that the value is a fresh
+            // variable the place it is used settles (`let mut p = None; p =
+            // Some(i)`), so the payload is an open generic variable here rather
+            // than a refusal. A body that never settles it is E0282 at finalise,
+            // which is where rustc reports it too.
+            if expected.is_some() {
+                self.diags.error(
+                    Code::TYPE_ANNOTATION_NEEDED,
+                    span,
+                    "type annotations needed: `None` takes its payload's type from the place it is used",
+                );
+                return Err(());
+            }
+            let Ty::GenVar(index) = self.fresh_generic(span) else { unreachable!() };
+            self.deferred_none.push(index);
+            let elem = ElemTy::GenVar(index);
+            return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } });
         };
         Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } })
     }
@@ -27123,6 +27178,7 @@ fn finalize_body(
     body: &mut CheckedBody,
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
+    deferred_none: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -27139,6 +27195,7 @@ fn finalize_body(
     let mut ctx = Finalize {
         vars,
         generic,
+        deferred_none,
         store,
         res,
         diags,
@@ -27210,6 +27267,9 @@ struct Finalize<'a> {
     vars: &'a [VarCell],
     /// The generic arguments each call site left open, and where it left them.
     generic: &'a [(Option<Ty>, Span)],
+    /// Which of those a `None` opened, for the E0282 text a body that never
+    /// settled one is owed.
+    deferred_none: &'a [u32],
     store: &'a mut Store,
     res: &'a mut Resolution,
     /// The generic variables already reported, so one unresolved call is one
@@ -27406,11 +27466,15 @@ impl Finalize<'_> {
                 if !self.reported.contains(&index) {
                     self.reported.push(index);
                     let span = self.generic.get(index as usize).map(|(_, span)| *span).unwrap_or(Span::DUMMY);
-                    self.diags.error(
-                        Code::TYPE_ANNOTATION_NEEDED,
-                        span,
-                        "type annotations needed: a generic argument is not determined by this call's arguments or its expected type",
-                    );
+                    // A variable a `None` opened has no call site to blame: the
+                    // payload takes its type from the place the value is used, and
+                    // nothing used it at one.
+                    let what = if self.deferred_none.contains(&index) {
+                        "type annotations needed: `None` takes its payload's type from the place it is used".to_owned()
+                    } else {
+                        "type annotations needed: a generic argument is not determined by this call's arguments or its expected type".to_owned()
+                    };
+                    self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, what);
                     self.ok = false;
                 }
                 Ty::Int(IntTy::I32)
@@ -28511,7 +28575,11 @@ impl Finalize<'_> {
                 self.expr(left, false);
                 self.expr(right, false);
             }
-            TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) | TExprKind::None { .. } => {}
+            TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) => {}
+            // A `None` written where nothing expected a type holds its payload by
+            // an open variable, and MIR builds the value's type from it: the
+            // variable settles here, or reports E0282.
+            TExprKind::None { elem } => *elem = self.resolve_elem(*elem),
             TExprKind::VecReserve { additional, .. } => self.expr(additional, false),
             TExprKind::VecSwap { i, j, .. } => {
                 self.expr(i, false);
