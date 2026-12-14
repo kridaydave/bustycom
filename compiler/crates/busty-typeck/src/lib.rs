@@ -495,6 +495,12 @@ pub enum TExprKind {
     /// pointer — a data address and a length — so nothing moves; the type is what
     /// changes.
     StrAsBytes(Box<TExpr>),
+    /// `c.encode_utf8(dst)`: the scalar's own UTF-8 bytes written at the front of
+    /// the caller's buffer, answered as a `&mut str` over exactly the bytes the
+    /// write landed on. It is the one `str`-shaped value this build *makes* from
+    /// bytes — every other one is a view or a cast of a `str` that already
+    /// exists — so the pair of words is built where the write is.
+    CharEncodeUtf8 { value: Box<TExpr>, dst: Box<TExpr> },
     /// `String::from("abc").as_bytes()`: the same view of a string the statement
     /// built, which takes a temporary place for the statement's length and is
     /// released where the statement ends. The view is read inside that window, which
@@ -2009,6 +2015,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_block(body);
         }
         TExprKind::StrAsBytes(inner) => shift_expr(inner),
+        TExprKind::CharEncodeUtf8 { value, dst } => {
+            shift_expr(value);
+            shift_expr(dst);
+        }
         TExprKind::StringNew => {}
         TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
@@ -8588,8 +8598,12 @@ self.is_place(base)
         }
         // A `&str` is the same two words a `&[u8]` slice is —
         // a pointer and a length — so a formatter writes it
-        // through the same leaves rather than a second one.
-        Ty::Str => match debug {
+        // through the same leaves rather than a second one. A `&mut str` is
+        // those two words with the mutability word set: rustc formats one as
+        // the `str` it views (`c.encode_utf8(&mut buf)` is written straight
+        // into a `{}` argument), and the write permission is the type's, not
+        // the bytes'.
+        Ty::Str | Ty::StrMut => match debug {
             true => TFmtPart::StrDebug(Box::new(arg)),
             false => TFmtPart::Str(Box::new(arg)),
         },
@@ -10325,6 +10339,11 @@ self.is_place(base)
         if let Some(rw) = self.check_iter_once(def, args, span)? {
             return Ok(rw);
         }
+        // A call is unsafe when the function's own declaration says so, and this is
+        // the path a bare name takes: the multi-segment path and the method path
+        // each asked, and this one did not, so `unsafe fn f() {}` called as `f()`
+        // compiled with no block anywhere — in a closure or not.
+        self.require_unsafe_callee(def, span)?;
         let Some(sig) = self.sig_of(def) else {
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
@@ -13300,6 +13319,15 @@ self.is_place(base)
         }
         if name == "len_utf8" && args.is_empty() && type_args.is_empty() {
             if let Some(call) = self.probe_borrowing(|c| c.char_len_utf8_call(receiver, span))? {
+                return Ok(call);
+            }
+        }
+        // `c.encode_utf8(dst)`: the scalar's bytes written into the caller's
+        // buffer and handed back as a `&mut str` over them. rustc's signature is
+        // exactly that, and the seven crates in the distance tree that call it
+        // pass a `[u8; 4]` and read the answer as a `&str` in the same statement.
+        if name == "encode_utf8" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.probe_borrowing(|c| c.char_encode_utf8_call(receiver, &args[0], span))? {
                 return Ok(call);
             }
         }
@@ -18501,6 +18529,10 @@ self.is_place(base)
         let Some(helper) = self.res.builtins.str_is_char_boundary else { return Ok(None) };
         let receiver_expr = self.check_expr(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
+            // A `&mut str` is the same text behind the same two words: the byte
+            // question (and the iterator) only reads, and the mutability word is
+            // the type's, not the bytes'.
+            Ty::StrMut => TExpr { ty: Ty::Str, ..receiver_expr },
             Ty::Str => receiver_expr,
             Ty::String => self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?,
             _ => return Ok(None),
@@ -18517,6 +18549,35 @@ self.is_place(base)
             ty: sig.ret,
             span,
             kind: TExprKind::Call { callee: helper, inst: Vec::new(), args: vec![text, at] },
+        }))
+    }
+
+    /// `c.encode_utf8(dst)`: the scalar's own UTF-8 bytes written at the front of
+    /// `dst`, answered as a `&mut str` over exactly the bytes written — rustc's
+    /// signature, `fn encode_utf8(self, dst: &mut [u8]) -> &mut str`. The write
+    /// and the pair are one lowering (`TExprKind::CharEncodeUtf8`): the width is
+    /// the scalar's own, and the length of the view is that width rather than the
+    /// buffer's.
+    fn char_encode_utf8_call(
+        &mut self,
+        receiver: &ExprTree,
+        dst: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let receiver_expr = self.check_expr(receiver, None)?;
+        if self.representative(receiver_expr.ty) != Ty::Char {
+            return Ok(None);
+        }
+        let dst_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true };
+        // The buffer is a method argument, which is where a borrow of a
+        // temporary lives for the call: `c.encode_utf8(&mut [0; 4])` is rustc's
+        // own spelling and its array takes a slot for the statement.
+        let dst = self.check_expr_temp_ok(dst, Some(dst_ty))?;
+        let dst = self.coerce(span, dst_ty, dst)?;
+        Ok(Some(TExpr {
+            ty: Ty::StrMut,
+            span,
+            kind: TExprKind::CharEncodeUtf8 { value: Box::new(receiver_expr), dst: Box::new(dst) },
         }))
     }
 
@@ -18560,6 +18621,10 @@ self.is_place(base)
         let Some(def) = def else { return Ok(None) };
         let receiver_expr = self.check_expr(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
+            // A `&mut str` is the same text behind the same two words: the byte
+            // question (and the iterator) only reads, and the mutability word is
+            // the type's, not the bytes'.
+            Ty::StrMut => TExpr { ty: Ty::Str, ..receiver_expr },
             Ty::Str => receiver_expr,
             Ty::String => self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?,
             _ => return Ok(None),
@@ -20931,7 +20996,7 @@ self.is_place(base)
                     }
                     false => self.check_expr(receiver, None)?,
                 };
-                if !matches!(self.representative(string.ty), Ty::Str) {
+                if !matches!(self.representative(string.ty), Ty::Str | Ty::StrMut) {
                     refusal(
                         self.diags,
                         span,
@@ -20942,6 +21007,12 @@ self.is_place(base)
                     );
                     return Err(());
                 }
+                // A `&mut str` walks as the `str` it views: the loop only reads
+                // the bytes, and the write permission is the type's word.
+                let string = match self.representative(string.ty) {
+                    Ty::StrMut => TExpr { ty: Ty::Str, ..string },
+                    _ => string,
+                };
                 let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
                 if name == "chars" {
                     let var = self.open_loop_binding(binding, Ty::Char, span, false);
@@ -21545,13 +21616,20 @@ self.is_place(base)
                 }
                 sig
             }
-            Ty::FnItem(def) => match self.res.sig(def).cloned() {
-                Some(sig) => sig,
-                None => {
-                    self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
-                    return Err(());
+            Ty::FnItem(def) => {
+                // A call through a function item *value* is a call to that function,
+                // and the `unsafe` it needs is the declaration's — the question the
+                // named paths ask, asked here because a function reached as a value
+                // passes through neither of them.
+                self.require_unsafe_callee(def, span)?;
+                match self.res.sig(def).cloned() {
+                    Some(sig) => sig,
+                    None => {
+                        self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
+                        return Err(());
+                    }
                 }
-            },
+            }
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
             Ty::Param(index) => match self.res.params(self.param_owner).get(index as usize).and_then(|param| param.call.clone()) {
@@ -31817,6 +31895,11 @@ impl Finalize<'_> {
             | TExprKind::StrSplit { value: inner, .. }
             | TExprKind::StrSplitBy { value: inner, .. }
             | TExprKind::Some(inner) => self.value_sourced(inner, depth + 1),
+            // The `&mut str` `encode_utf8` answers borrows the *buffer* the call
+            // was handed, so what the caller owns is what the borrow is made of:
+            // a buffer the body wrote into is a place this frame owns, and
+            // returning the view of one is the reference rustc's E0515 refuses.
+            TExprKind::CharEncodeUtf8 { dst, .. } => self.value_sourced(dst, depth + 1),
             // A view of a *value* — `String::from("ab").trim()`, or the `&String`
             // element a `StrViewOf` names — points into whichever of the two it was
             // taken from: a place this frame may hand out, or a slot the frame built
@@ -32168,6 +32251,10 @@ impl Finalize<'_> {
                 self.block(body);
             }
             TExprKind::StrAsBytes(inner) => self.expr(inner, false),
+            TExprKind::CharEncodeUtf8 { value, dst } => {
+                self.expr(value, false);
+                self.expr(dst, false);
+            }
             TExprKind::StringNew => {}
             TExprKind::StringFrom(inner) => self.expr(inner, false),
             TExprKind::StringWithCapacity(inner) => self.expr(inner, false),

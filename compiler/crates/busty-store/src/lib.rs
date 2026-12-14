@@ -632,6 +632,13 @@ pub enum Intrinsic {
     ThreadSleep,
     /// `thread::available_parallelism()`: one `sysconf(_SC_NPROCESSORS_ONLN)`.
     AvailableParallelism,
+    /// `c.encode_utf8(dst) -> &mut str`: the scalar's UTF-8 bytes written at the
+    /// front of the caller's buffer, and the pair of words over exactly those
+    /// bytes. Lowered from the checker's own arm rather than decoded from a
+    /// registered code (as `CellGet`'s and `CellSet`'s are), so `from_code`
+    /// answers `None` here and an id that moves breaks nothing. Appended last so
+    /// no existing id moves.
+    CharEncodeUtf8,
 }
 
 impl Intrinsic {
@@ -2910,6 +2917,7 @@ mod tests {
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
         assert_eq!(Intrinsic::CurrentDir.code(), 127);
+        assert_eq!(Intrinsic::CharEncodeUtf8.code(), 132);
         assert_eq!(Intrinsic::ThreadStart.code(), 128);
         assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
     }
