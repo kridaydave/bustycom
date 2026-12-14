@@ -2006,19 +2006,52 @@ const CORE_STR: &str = r#"
 /// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
 const CORE_PRELUDE_AFTER_STR: &str = r#"
 
-    /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
+    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
+    /// the float kinds.
     ///
-    /// `NonZeroU8`, `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
-    /// build of them is an ordinary value with a field, `get` reads it back, and
-    /// `new` answers `None` for zero. rustc's versions carry a niche optimisation
-    /// this build's layouts do not; `compiler/corpus/README.md` names that.
-    /// `NonZeroU8` is the one `proc-macro2`'s literal escaper reaches
-    /// (`src/rustc_literal_escaper.rs`: the byte half of an escape comes back as
-    /// `NonZeroU8::new(byte)` and is read with `get()`).
+    /// `NonZero*` is one shape written twelve times: a private field of the
+    /// integer, `new_unchecked`, `new` answering `None` for zero, `get`, and the
+    /// bit reads the crates call on a wrapper as they call them on the integer.
+    /// rustc's versions carry a niche optimisation this build's layouts do not;
+    /// `compiler/corpus/README.md` names that. `serde_core` names all twelve
+    /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
+    /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), and
+    /// `proc-macro2`'s literal escaper keeps the byte half of an escape in a
+    /// `NonZeroU8` (`src/rustc_literal_escaper.rs`), so a member declared with a
+    /// method another lacks is a wall for the crate that reads it.
+    ///
+    /// `Wrapping` and `Saturating` are rustc's tuple structs over the integer —
+    /// `Wrapping(v)`, `Saturating(v)`, and `self.0` — and their operators are
+    /// **not** the same answer as each other, which is why both are here: a crate
+    /// that writes `Saturating(250u8) + Saturating(10u8)` means `255` and one that
+    /// writes `Wrapping(250u8) + Wrapping(10u8)` means `4`. Each operator is the
+    /// integer's own method of that meaning (`saturating_add`, `wrapping_add`), so
+    /// neither wrapper can answer with the other's arithmetic and the two cannot
+    /// drift apart. The operators are written once per width rather than once over
+    /// `T: Add`, because `wrapping_add` and `saturating_add` are on the widths and a
+    /// bound cannot name them; the width is the transcription's only parameter.
+    ///
+    /// The twelve `radix_*` functions are what `<int>::from_str_radix` is rewritten
+    /// into: one digit loop over a `u128` magnitude, and one judgement per width of
+    /// what that width can hold — `csv`'s `deserialize_int` is the demander, at
+    /// `<$inttype>::from_str_radix(digits, 16)`. They are declared here rather than
+    /// lowered as an intrinsic because a parse is a loop over digits and the
+    /// front end reads Rust.
     pub mod num {
-        pub struct Wrapping<T> {
-            pub value: T,
-        }
+
+        /// `core::num::Wrapping<T>`: rustc's tuple struct over its integer. A
+        /// crate writes `Wrapping(v)` and reads the value back through `.0`
+        /// (`serde_core`'s `Serialize for Wrapping<T>` is `self.0.serialize(..)`),
+        /// and `clap_builder` writes the type as `std::num::Wrapping<T>` in an
+        /// impl header.
+        #[derive(Copy, Clone)]
+        pub struct Wrapping<T>(pub T);
+
+        /// `core::num::Saturating<T>`: rustc's tuple struct over its integer.
+        /// `serde_core` builds one from a visit (`Ok(Saturating(v))`) and reads
+        /// `self.0` back, and `clap_builder` writes the type in an impl header.
+        #[derive(Copy, Clone)]
+        pub struct Saturating<T>(pub T);
 
         /// `core::num::FpCategory`: the five kinds `f32`/`f64` values fall into,
         /// in rustc's declaration order because the tag `classify` answers is an
@@ -2033,125 +2066,20 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             Normal,
         }
 
-        /// rustc's `Saturating<T>` is a tuple struct over its integer: a crate
-        /// constructs it as `Saturating(v)` and reads the value back through `.0`,
-        /// which is the whole surface `serde_core` reaches (`impl<T: Serialize>
-        /// Serialize for Saturating<T>` reads `self.0`). The arithmetic that
-        /// saturates — `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Not`, the bitwise ops —
-        /// is **not** declared: a crate that writes `a + b` meets the ordinary
-        /// `E0277 no implementation for Saturating<u8>: Add` rather than a
-        /// wrapping add that quietly answers the wrong number.
-        pub struct Saturating<T>(pub T);
+        /// The wrapper operators — `Add`, `Sub`, `Mul`, `Div`, `Rem` and a signed
+        /// `Neg` for `Wrapping` and `Saturating`, per width — live in the
+        /// `core_num_ops` fragment (`prelude.rs`) rather than here: an impl set is
+        /// 84 rows and ~90 methods, and the always-spliced floor is paid for by
+        /// every program, `fn main() {}` included. The fragment is kept when a crate
+        /// names `Wrapping` or `Saturating`, which is the only way to reach one.
 
-        #[derive(Copy, Clone)]
-        pub struct NonZeroU8 {
-            value: u8,
-        }
-
-        impl NonZeroU8 {
-            pub fn new_unchecked(value: u8) -> NonZeroU8 {
-                NonZeroU8 { value }
-            }
-
-            pub fn new(value: u8) -> Option<NonZeroU8> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroU8 { value })
-                }
-            }
-
-            pub fn get(&self) -> u8 {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        #[derive(Copy, Clone)]
-        pub struct NonZeroU64 {
-            value: u64,
-        }
-
-        impl NonZeroU64 {
-            /// The value is promised non-zero by the caller; there is no check in
-            /// rustc's version either.
-            pub fn new_unchecked(value: u64) -> NonZeroU64 {
-                NonZeroU64 { value }
-            }
-
-            pub fn new(value: u64) -> Option<NonZeroU64> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroU64 { value })
-                }
-            }
-
-            pub fn get(&self) -> u64 {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        #[derive(Copy, Clone)]
-        pub struct NonZeroUsize {
-            value: usize,
-        }
-
-        impl NonZeroUsize {
-            pub fn new_unchecked(value: usize) -> NonZeroUsize {
-                NonZeroUsize { value }
-            }
-
-            pub fn new(value: usize) -> Option<NonZeroUsize> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroUsize { value })
-                }
-            }
-
-            pub fn get(&self) -> usize {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        /// The rest of the family, which is one shape written nine times: a
-        /// private field of the integer, `new_unchecked`, `new` answering `None`
-        /// for zero, and `get`. `serde_core` names all twelve
-        /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
-        /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), so
-        /// a member declared with a method another lacks is a wall for a crate
-        /// that reads that member's value rather than a cheap one.
-        ///
-        /// One transcription writes the nine because the members are one shape:
-        /// hand-copying the block is how `NonZeroU16` and `NonZeroI16` drift a
-        /// width or a zero check apart. The body builds `Self { value }` rather
-        /// than `$name { value }`, so no struct literal in the transcription has a
-        /// metavariable for its head — a brace after one is read by position
-        /// (`compiler/corpus/README.md`, the macro section) rather than by grammar.
+        /// The twelve members of the `NonZero*` family, one transcription: the
+        /// members are one shape, and hand-copying the block is how `NonZeroU16`
+        /// and `NonZeroI16` drift a width or a zero check apart. The body builds
+        /// `Self { value }` rather than `$name { value }`, so no struct literal in
+        /// the transcription has a metavariable for its head — a brace after one is
+        /// read by position (`compiler/corpus/README.md`, the macro section) rather
+        /// than by grammar.
         macro_rules! nonzero_integers {
             ($($name:ident($int:ty)),* $(,)?) => {
                 $(
@@ -2179,6 +2107,18 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
                             self.value
                         }
 
+                        pub fn leading_zeros(&self) -> u32 {
+                            self.value.leading_zeros()
+                        }
+
+                        pub fn trailing_zeros(&self) -> u32 {
+                            self.value.trailing_zeros()
+                        }
+
+                        pub fn count_ones(&self) -> u32 {
+                            self.value.count_ones()
+                        }
+
                         fn build(value: $int) -> $name {
                             Self { value }
                         }
@@ -2188,9 +2128,12 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         }
 
         nonzero_integers! {
+            NonZeroU8(u8),
             NonZeroU16(u16),
             NonZeroU32(u32),
+            NonZeroU64(u64),
             NonZeroU128(u128),
+            NonZeroUsize(usize),
             NonZeroI8(i8),
             NonZeroI16(i16),
             NonZeroI32(i32),
@@ -2199,6 +2142,10 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             NonZeroIsize(isize),
         }
 
+        /// The twelve `from_str_radix` bodies live in the `core_num_ops`
+        /// fragment: a crate that never writes `from_str_radix` should not pay for
+        /// a digit loop per width, and the checker looks the body up there by the
+        /// width the receiver names.
         /// `core::num::TryFromIntError`: the `Err` payload of every integer
         /// conversion that can lose a value, so `u8::try_from(300i32)` answers
         /// `Result<u8, TryFromIntError>` and a crate may name that type in an
@@ -6084,6 +6031,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // thousand items keeps RSS tracking live heap instead. Cost is a
         // trim walk per few thousand items — noise against an item's
         // check+codegen.
+        //
+        // The cadence is for the big rungs and does nothing for the small ones:
+        // at `portable:2k` (154 items) it never fires, and firing it every 256, 64
+        // or 16 items there reads +40, +40 and +88 kB against the shipped row
+        // while `portable:20k` gains 52, 180 and 208 kB (measured, BUST-434). So
+        // this call is not what holds the peak below a few thousand items — the
+        // arena is sized by the parse phase's own peak (1,931 kB on `2k`, against
+        // 432 kB live when parse ends), and `malloc_trim` cannot return free space
+        // in the interior of an arena, only its tail.
         if position % 4096 == 0 {
             crate::trim_heap();
             // A body parsed through the `syn` fallback leaves its text in
