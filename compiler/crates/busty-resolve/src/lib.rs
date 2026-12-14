@@ -17348,6 +17348,28 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             }
         }
     }
+    // A scalar satisfies the floor's formatting traits by construction — `Display`
+    // and `Debug` are the formatter leaves, not rows in `res.impls`, and `Hash` is
+    // the same for every scalar but a float — so a supertrait writing one of them
+    // holds for a primitive subject with no impl row to find. `bound_holds_args`
+    // has this shortcut; the obligation missed it, so `trait UInt: Display` with
+    // `impl UInt for u32` was `E0277 the trait bound u32: Display is not satisfied`
+    // while `println!("{}", 3u32)` compiled.
+    //
+    // The shortcut is taken *here* rather than by asking `bound_holds_in` the whole
+    // question: that call carries no `own` parameters, and an obligation over a
+    // generic impl needs them — `impl<T: Sealed> Enc for Wrap<T>` owes
+    // `Wrap<T>: Sealed`, which is answered by the bound the impl wrote.
+    if args.is_empty() && res.scalar(subject) {
+        if let Some(decl) = res.trait_of(bound) {
+            if matches!(decl.name.as_str(), "Debug" | "Display") {
+                return true;
+            }
+            if decl.name == "Hash" && !matches!(res.head(subject), Ty::Float(_)) {
+                return true;
+            }
+        }
+    }
     res.implements_args(subject, bound, args, own, &[])
 }
 
