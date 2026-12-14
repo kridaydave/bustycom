@@ -2219,24 +2219,19 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
     pub mod borrow {
         pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
+"#;
 
-    /// `core::ptr`: the non-null pointer wrapper.
-    ///
-    /// A `NonNull<T>` is one address, which this build stores as `*mut u8` and
-    /// instantiates by any type: the pointer's pointee type is not carried, so
-    /// `NonNull<u8>` and `NonNull<u64>` are the same eight bytes. `new_unchecked`
-    /// takes the `*mut u8` a cast produced, `new` answers `None` for a null address,
-    /// and `as_ptr`/`as_mut_ptr` hand the address back. `ptr::read`, `ptr::write`
-    /// and the rest of the module's functions are not declared: a raw pointer to a
-    /// type parameter is a shape this build does not lay out.
-    pub mod ptr {
+/// `core::ptr`: the non-null wrapper and the module's free functions, spliced for a
+/// crate that names `ptr` or `NonNull` (see `names_ptr`).
+///
+const CORE_PTR: &str = r#"pub mod ptr {
         pub struct NonNull<T> {
-            pointer: *mut u8,
+            pointer: *mut T,
         }
 
         // Copy and Clone by hand rather than by derive: the derive adds `T: Copy`
         // to the impl, and the pointer is the only field — a `NonNull<NotCopy>` is
-        // still two words that copy.
+        // still one word that copies.
         impl<T> Copy for NonNull<T> {}
 
         impl<T> Clone for NonNull<T> {
@@ -2245,12 +2240,33 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
             }
         }
 
+        // `NonNull::from(&x)` / `from(&mut x)`: rustc's two `From` impls, which is
+        // how anyhow builds every pointer it holds (`NonNull::from(Box::leak(p))`).
+        impl<T> From<&T> for NonNull<T> {
+            fn from(reference: &T) -> NonNull<T> {
+                NonNull { pointer: reference as *const T as *mut T }
+            }
+        }
+
+        impl<T> From<&mut T> for NonNull<T> {
+            fn from(reference: &mut T) -> NonNull<T> {
+                NonNull { pointer: reference as *mut T }
+            }
+        }
+
         impl<T> NonNull<T> {
-            pub fn new_unchecked(pointer: *mut u8) -> NonNull<T> {
+            /// The aligned address of a pointer that is never dereferenced: rustc
+            /// uses the pointee's alignment as the witness that the pointer is
+            /// non-null, and this build keeps that witness the same address.
+            pub fn dangling() -> NonNull<T> {
+                NonNull { pointer: core::mem::align_of::<T>() as *mut T }
+            }
+
+            pub fn new_unchecked(pointer: *mut T) -> NonNull<T> {
                 NonNull { pointer }
             }
 
-            pub fn new(pointer: *mut u8) -> Option<NonNull<T>> {
+            pub fn new(pointer: *mut T) -> Option<NonNull<T>> {
                 if pointer as usize == 0 {
                     None
                 } else {
@@ -2258,16 +2274,72 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
                 }
             }
 
-            pub fn as_ptr(&self) -> *mut u8 {
+            pub fn as_ptr(&self) -> *mut T {
                 self.pointer
             }
 
-            pub fn as_mut_ptr(&mut self) -> *mut u8 {
+            pub fn as_mut_ptr(&self) -> *mut T {
                 self.pointer
+            }
+
+            /// The address, as rustc's `NonZero<usize>`: the wrapper is
+            /// non-null by construction, so the answer is the value that says so
+            /// rather than a `usize` the caller would have to re-check.
+            pub fn addr(&self) -> core::num::NonZeroUsize {
+                core::num::NonZeroUsize::new_unchecked(self.pointer.addr())
+            }
+
+            /// The pointee, borrowed for as long as the wrapper is: the caller
+            /// promises the pointer outlives the borrow and points at a live `T`.
+            pub unsafe fn as_ref(&self) -> &T {
+                unsafe { &*self.pointer }
+            }
+
+            pub unsafe fn as_mut(&mut self) -> &mut T {
+                unsafe { &mut *self.pointer }
+            }
+
+            /// The same address pointing at a `U`. A pointer here is one word and
+            /// carries no pointee type, so the rename moves nothing.
+            pub fn cast<U>(self) -> NonNull<U> {
+                let address = self.pointer as usize;
+                NonNull { pointer: address as *mut U }
+            }
+
+            pub unsafe fn add(self, count: usize) -> NonNull<T> {
+                unsafe { NonNull { pointer: self.pointer.add(count) } }
+            }
+
+            pub unsafe fn sub(self, count: usize) -> NonNull<T> {
+                unsafe { NonNull { pointer: self.pointer.sub(count) } }
+            }
+
+            pub unsafe fn offset(self, count: isize) -> NonNull<T> {
+                unsafe { NonNull { pointer: self.pointer.offset(count) } }
             }
         }
-    }
 
+        /// The zero address, as a `*const T`: nothing is stored at it, and the
+        /// only thing a caller may do with it here is compare it.
+        pub fn null<T>() -> *const T {
+            0 as *const T
+        }
+
+        pub fn null_mut<T>() -> *mut T {
+            0 as *mut T
+        }
+
+        /// Two raw pointers for the same address. On a sized `T` that is the whole
+        /// of rustc's comparison, which is what a crate means when it asks whether
+        /// two of its own pointers name the same place.
+        pub fn eq<T>(a: *const T, b: *const T) -> bool {
+            a as usize == b as usize
+        }
+    }
+"#;
+
+/// The floor, from `core::usize` on.
+const CORE_PRELUDE_AFTER_PTR: &str = r#"
     /// `core::usize` and `core::isize`: the modules rustc re-exports the
     /// primitives' constants under, so `use core::usize;` names one.
     pub mod usize {}
@@ -3619,6 +3691,8 @@ pub(crate) struct Floor {
     /// `core::str` and the surface's `std::str` copy of it: one decision, because that
     /// fragment re-exports this module.
     pub text: bool,
+    /// `core::ptr`'s `NonNull` and free functions, and `std::ptr`'s re-export.
+    pub ptr: bool,
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
@@ -3650,6 +3724,7 @@ impl Floor {
             arch: true,
             casemap: true,
             hash: true,
+            ptr: true,
             builders: true,
             scalar_rows: true,
             text: true,
@@ -3701,11 +3776,12 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_CASEMAP)
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_STR)
+            + if wants.ptr { stripped(CORE_PTR) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_PTR)
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
-            + if wants.text { stripped(CORE_STR) } else { 0 }
-            + stripped(CORE_PRELUDE_AFTER_HASHES)
             + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
@@ -3751,6 +3827,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_STR);
+    if wants.ptr {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_PTR);
+    }
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_PTR);
     if wants.exact_size {
         crate::prelude::push_without_comment_lines(&mut text, CORE_EXACT_SIZE_ITER);
     }
@@ -5196,6 +5276,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
+                    ptr: crate::prelude::names_ptr(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
                     scalar_rows: crate::prelude::names_scalar_rows(texts.clone()),
                     // Decided once the surface demand is known, just below: the floor's
@@ -5303,7 +5384,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
         let spliced =
-            crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now, wants.arch);
+            crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now, wants.arch, wants.ptr);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -9095,6 +9176,7 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
             .chain(std::iter::once(CORE_FMT_BUILDERS))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
             .chain(std::iter::once(CORE_HASHERS))
+            .chain(std::iter::once(CORE_PTR))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
             .chain(crate::prelude::every_fragment());
@@ -11416,7 +11498,7 @@ mod tests {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
         let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
-        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, false)
+        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, true, true)
             .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
