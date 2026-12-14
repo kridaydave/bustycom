@@ -212,6 +212,16 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
     if Session::is_print_ast_census(&inv) {
         session.print_ast_census();
     }
+    // What the fast body parser refused, and so what `syn` read a second time:
+    // the work list for the fallback. Off unless `BUSTY_BODY_REFUSALS` is set, and
+    // printed after the diagnostics so a run that refused a body still reads as a
+    // refusal with the count under it.
+    if busty_syntax::fast::refusals::enabled() {
+        let tally = busty_syntax::fast::refusals::snapshot();
+        if tally.attempts > 0 {
+            let _ = std::io::stderr().write_all(busty_syntax::fast::refusals::report(&tally).as_bytes());
+        }
+    }
     session.emit(std::io::stderr()).unwrap_or(());
     let _ = std::io::stderr().flush();
     status

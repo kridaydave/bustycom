@@ -34,7 +34,36 @@ harness() {
     python3 scripts/test_refuse_freshness.py -v
 }
 
+# The allocator gate's tool, installed by the lane that runs it.
+#
+# `vec_string_release` and `vec_of_vec_release` read valgrind's own accounting rather
+# than a program's stdout, because a `Vec<String>` whose elements are never released
+# prints exactly the bytes rustc prints — and the tests require the tool instead of
+# skipping when it is absent, since a check that cannot be required is not a gate.
+#
+# This was a step in front of the whole gate, and it is 16 s to 37 s of a required
+# check's wall on the runs it was measured on (49264564742, 49258325265) for work the
+# compiler lane needs and no other lane does. Here it costs the lane, which finishes
+# minutes before the corpus, and nothing of the wall.
+ensure_valgrind() {
+    if command -v valgrind >/dev/null 2>&1; then
+        echo "valgrind is already on this runner: $(valgrind --version)"
+        return 0
+    fi
+    # A self-hosted box is a machine, not an image: it may have no passwordless sudo,
+    # and `sudo apt-get` then dies with "a terminal is required to read the password",
+    # which names neither the tool nor the cause. So the probe comes first and the
+    # failure says what to install.
+    if ! sudo -n true 2>/dev/null; then
+        echo "::error::valgrind is not on this runner and it has no passwordless sudo to install it. This lane needs it: vec_string_release reads valgrind's own accounting rather than a program's stdout, and a check that cannot be required is not a gate. Install valgrind on the box, or give the runner sudo, and re-run."
+        return 2
+    fi
+    sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends valgrind || return 2
+    command -v valgrind
+}
+
 compiler() {
+    ensure_valgrind &&
     (cd compiler && cargo test) &&
     ./scripts/cargo_plumbing.py --json &&
     ./experiments/syn-cost/scripts/check_render.py --mutate
