@@ -696,7 +696,7 @@ checked each time. A case-mapping type added for `char::to_uppercase` — one st
 `Display` impl and two inherent methods — moved `hello`'s own peak on the `memory`
 lane, and the table inside it was not the cause: the same code with its table cut to
 three entries, and again with the mapping deleted, measured the same figure. The
-measurements are in `reports/BUST-343.md` (BUST-343,
+measurements are in the crew drive's `reports/BUST-343.md` (BUST-343,
 `compiler/crates/busty-driver/src/pipeline.rs`).
 
 ### What a run is holding, not only what a structure is worth
