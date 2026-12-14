@@ -4593,10 +4593,11 @@ fn code_names(text: &str, word: &str) -> bool {
 /// Whether the crate names `core::iter::ExactSizeIterator`.
 ///
 /// The trait is one declaration in the floor's `core::iter`, and a crate that
-/// never writes its name parses nothing of it: the declaration alone measured
-/// about 100 kB of `hello`'s page peak, which is most of the row's margin. The
-/// wall it closes is real — `anyhow` implements it — so the trait is spliced for
-/// a crate that names it rather than dropped.
+/// never writes its name parses nothing of it: always-spliced, the pair cost
+/// `hello` +38 kB of page peak over 40 paired reps (8/40 negative), which is a
+/// large share of the row's margin. The wall it closes is real — `anyhow`
+/// implements it — so the trait is spliced for a crate that names it rather than
+/// dropped.
 pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
 }

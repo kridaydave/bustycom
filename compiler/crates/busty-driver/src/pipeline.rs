@@ -2542,8 +2542,9 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
 /// the two halves of that module are one const on either side of this one: the
 /// splice point is a place the text may be cut, never a change of what a crate
 /// that names the trait sees. `hello` names neither this trait nor the iterator
-/// type below and must not pay for their parse — measured at about 100 kB of page
-/// peak for the declaration alone, which is most of the row's margin.
+/// type below, and always-spliced the pair cost it **+38 kB** of page peak over 40
+/// paired reps (8/40 negative) plus two rows in `prelude_rows` — which is most of
+/// the margin this row has.
 const CORE_EXACT_SIZE_ITER: &str = r#"
         /// `core::iter::ExactSizeIterator`: the iterator that knows its remaining
         /// length, with `len` as the required method and `Iterator` as rustc's
@@ -3313,8 +3314,9 @@ pub(crate) struct Floor {
     pub builders: bool,
     pub proc_macro: bool,
     /// `core::iter::ExactSizeIterator`: a trait a crate names, not one every compile
-    /// should parse — the declaration alone costs about 100 kB of `hello`'s page
-    /// peak, which is most of the row's margin.
+    /// should parse. Always spliced, the pair cost `hello` +38 kB of page peak over
+    /// 40 paired reps (8/40 negative) and two floor rows in the phase stamps; the
+    /// splice takes both back.
     pub exact_size: bool,
     /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
     /// the type parses it.
