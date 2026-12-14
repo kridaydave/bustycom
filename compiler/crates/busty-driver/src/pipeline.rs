@@ -2379,7 +2379,44 @@ pub mod __busty_alloc_crate {
     /// `String` and `Box` are imported from. The three types are builtins of this
     /// compiler rather than declarations here, so a `use` of one binds the name the
     /// prelude already provides.
-    pub mod vec {}
+    pub mod vec {
+        /// `alloc::vec::IntoIter`: a vector taken by value, and the walk that
+        /// empties it from the front.
+        ///
+        /// The representation is the vector itself rather than rustc's two raw
+        /// pointers and their bounds: a program can hold one, name it in a field
+        /// and step it, and the buffer is released where the last element leaves —
+        /// which is `Vec`'s own rule. `next` takes the front element with
+        /// `Vec::remove`, so a walk over `n` elements shifts the tail `n` times;
+        /// that is a cost this build pays for having no `Drain`, and the vector a
+        /// caller hands over is the one whose buffer it already allocated.
+        pub struct IntoIter<T> {
+            inner: Vec<T>,
+        }
+
+        impl<T> IntoIter<T> {
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.inner.len()
+            }
+
+            /// The elements left, as the view a caller reads them through.
+            pub fn as_slice(&self) -> &[T] {
+                &self.inner[..]
+            }
+        }
+
+        impl<T> core::iter::Iterator for IntoIter<T> {
+            type Item = T;
+
+            fn next(&mut self) -> Option<T> {
+                if self.inner.len() == 0 {
+                    return None;
+                }
+                Some(self.inner.remove(0))
+            }
+        }
+    }
 
     pub mod string {
         /// `alloc::string::ToString`: declared so the import resolves; the

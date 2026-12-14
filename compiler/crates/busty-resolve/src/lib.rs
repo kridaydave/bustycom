@@ -825,6 +825,10 @@ pub struct Builtins {
     /// where a sequence's `.iter()` is written (`typeck`'s `slice_iter_value`)
     /// so `.iter()` names this type rather than a materialised copy.
     pub slice_iter: Option<DefId>,
+    /// `alloc::vec::IntoIter`: the owned walk of a vector, built by the checker
+    /// where `Vec::into_iter()`'s position names it (`typeck`'s
+    /// `vec_into_iter_value`).
+    pub vec_into_iter: Option<DefId>,
     /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
     /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
     /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
@@ -5570,11 +5574,11 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
             other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
         },
         // `Option<T>` in a template, where `T` is the enclosing item's own
-        // parameter: the tag-and-payload keeps the parameter in the element slot
-        // and instantiation substitutes the argument, exactly as the reference
-        // arm above does. It is what an iterator's `next` answers to a borrowed
-        // or owned item — `alloc::vec::IntoIter<T>::next -> Option<T>` — and no
-        // backend ever sees one: monomorphisation replaces it before MIR.
+        // parameter: the tag and the payload keep the parameter in the element
+        // slot and instantiation substitutes the argument, exactly as the
+        // reference arm above does. It is what an owning iterator's `next`
+        // answers — `alloc::vec::IntoIter<T>::next -> Option<T>` — and no backend
+        // sees one: monomorphisation replaces it before MIR.
         Ty::Param(index) => Some(Ty::Option { elem: ElemTy::Param(index) }),
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
@@ -10566,6 +10570,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let chars = lookup(res, &["core", "str", "Chars"]);
     let bytes = lookup(res, &["core", "str", "Bytes"]);
     let slice_iter = lookup(res, &["core", "slice", "Iter"]);
+    let vec_into_iter = lookup(res, &["alloc", "vec", "IntoIter"])
+        .or_else(|| lookup(res, &["__busty_alloc_crate", "vec", "IntoIter"]));
     let char_case = lookup(res, &["core", "fmt", "CaseMap"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
     let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
@@ -10593,6 +10599,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.chars = chars;
     res.builtins.bytes = bytes;
     res.builtins.slice_iter = slice_iter;
+    res.builtins.vec_into_iter = vec_into_iter;
     res.builtins.char_case = char_case;
     res.builtins.char_is_lower = char_is_lower;
     res.builtins.char_is_upper = char_is_upper;

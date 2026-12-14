@@ -93,14 +93,20 @@ fn main() {
     );
 }
 
-/// A generic `Option` in the return position of a trait method stops the
-/// declaration at that method, after one method has already been read.
+/// An `Option` whose payload this build cannot lay out stops the declaration at
+/// the method that writes it, after one method has already been read.
+///
+/// The payload is an array of a parameter — `Option<T>` itself is a shape this
+/// build now lays out (the tag beside a parameter's slot, substituted at the
+/// instantiation), so it no longer stops anything. The claim is the same: the
+/// member list is written up to the member that stopped it, the impl's own method
+/// is refused too because it writes the same type, and neither is an `E0407`.
 #[test]
 fn an_unread_method_stops_the_declaration_at_that_method() {
     let stderr = refuse(
         r#"
 trait Seq {
-    fn next<T>(&mut self) -> Option<T>;
+    fn next<T>(&mut self) -> Option<[T; 3]>;
     fn len(&self) -> u64;
 }
 
@@ -109,7 +115,7 @@ struct S {
 }
 
 impl Seq for S {
-    fn next<T>(&mut self) -> Option<T> {
+    fn next<T>(&mut self) -> Option<[T; 3]> {
         None
     }
     fn len(&self) -> u64 {
