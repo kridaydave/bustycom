@@ -418,7 +418,7 @@ pub enum Rvalue {
     /// lengths and then every element by the kind its type names.
     VecEq { left: Place, right: Place, stride: u64, kind: u8 },
     /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
-    StrTrim(Operand),
+    StrTrim { base: Operand, mode: u8 },
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
     /// byte-wise test, answered as a `bool`.
     StrTest { base: Operand, pat: Operand, kind: u8 },
@@ -603,7 +603,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrFind { base, pat } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } => Vec::new(),
-        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
@@ -3481,10 +3481,10 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::StrRepeat { base, count });
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::StrTrim(inner) => {
+            TExprKind::StrTrim { base: inner, mode } => {
                 let value = self.lower_expr(inner)?;
                 let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::StrTrim(value));
+                self.assign(dest, Rvalue::StrTrim { base: value, mode: *mode });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrTest { base, pat, kind } => {
@@ -6431,7 +6431,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(base));
                             read.extend(operand_local(pat));
                         }
-                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
+                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
                         Rvalue::BTreeNew { .. } => {}
                         Rvalue::BTreeInsert { map, key, value } => {

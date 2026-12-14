@@ -412,7 +412,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrFind { base, pat } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } => Vec::new(),
-                    Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+                    Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
                     Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
@@ -1299,7 +1299,7 @@ impl LlvmBackend {
         let mut uses_elem_eq = false;
         // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
         // this module's, emitted below when a turn of a loop uses it.
-        let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim(_)))));
+        let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim { .. }))));
         // A `LinkedList` module: a body that walks one (`for item in &list`) or
         // calls one of the model's leaves names the runtime's declarations.
         let mut uses_list = item.mir.blocks.iter().any(|block| {
@@ -1329,7 +1329,7 @@ impl LlvmBackend {
                     | Rvalue::StrPush { .. }
                     | Rvalue::StrReplace { .. }
                     | Rvalue::StrToString(_)
-                    | Rvalue::StrTrim(_)
+                    | Rvalue::StrTrim { .. }
                     | Rvalue::StrAsciiCase { .. }
                     | Rvalue::StrRepeat { .. }
                     | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
@@ -2396,8 +2396,13 @@ impl LlvmBackend {
                         // allocates half what four pushes need and corrupts the heap
                         // on the fifth.
                         let (_, place_ty) = place_address(item, base, &mut temps, &mut ir)?;
-                        let Ty::Vec { elem } = place_ty else {
-                            return Err(format!("a reserve on `{}`, which holds no vector", place_ty.name()));
+                        // A `String`'s buffer is the same three words a `Vec<u8>`'s
+                        // is, so its element is one byte by definition rather than
+                        // read off anything: `reserve` on a string reserves bytes.
+                        let elem = match place_ty {
+                            Ty::Vec { elem } => elem,
+                            Ty::String => busty_store::ElemTy::Int(busty_store::IntTy::U8),
+                            _ => return Err(format!("a reserve on `{}`, which holds no vector", place_ty.name())),
                         };
                         let (_, len_slot, _, _) = vec_words(item, base, &mut temps, &mut ir)?;
                         let len = temps.next();
@@ -2825,8 +2830,8 @@ impl LlvmBackend {
                     Rvalue::VecEq { left, right, stride, kind } => {
                         emit_vec_eq(item, *dest, left, right, *stride, *kind, &mut temps, &mut ir)?;
                     }
-                    Rvalue::StrTrim(base) => {
-                        emit_str_trim(item, *dest, base, &mut temps, &mut ir)?;
+                    Rvalue::StrTrim { base, mode } => {
+                        emit_str_trim(item, *dest, base, *mode, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrTest { base, pat, kind } => {
                         emit_str_test(item, *dest, base, pat, *kind, &mut temps, &mut ir)?;
@@ -4501,7 +4506,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Deref(o) | Rvalue::ClosureFnPtr(o) | Rvalue::Heap(o)
         | Rvalue::MakeDyn { value: o, .. } | Rvalue::Cast { value: o, .. } | Rvalue::SliceDataPtr(o)
         | Rvalue::StringFrom(o) | Rvalue::OptionSome(o) | Rvalue::OptionPayload(o) | Rvalue::FloatMethod { value: o, .. }
-        | Rvalue::FloatFromBits { value: o, .. } | Rvalue::StrTrim(o) | Rvalue::CowIntoOwned(o) | Rvalue::StrToString(o)
+        | Rvalue::FloatFromBits { value: o, .. } | Rvalue::StrTrim { base: o, .. } | Rvalue::CowIntoOwned(o) | Rvalue::StrToString(o)
         | Rvalue::CowView(o) => note(o, site, uses),
         Rvalue::Binary(_, a, b) | Rvalue::UnwrapOr { value: a, default: b } | Rvalue::PtrOffset { value: a, count: b }
         | Rvalue::OptionUnwrapOr { option: a, default: b } => {
@@ -8599,6 +8604,7 @@ fn emit_str_trim(
     item: &CodegenItem<'_>,
     dest: Local,
     base: &Operand,
+    mode: u8,
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
@@ -8608,7 +8614,7 @@ fn emit_str_trim(
     }
     let len_slot = temps.slot("i64");
     let buf = temps.next();
-    ir.push_str(&format!("  %{buf} = call ptr @busty_str_trim(ptr noundef {text_data}, i64 {text_len}, ptr noundef %{len_slot}, i64 0)\n"));
+    ir.push_str(&format!("  %{buf} = call ptr @busty_str_trim(ptr noundef {text_data}, i64 {text_len}, ptr noundef %{len_slot}, i64 {mode})\n"));
     let len = temps.next();
     ir.push_str(&format!("  %{len} = load i64, ptr %{len_slot}\n"));
     let whole = temps.next();

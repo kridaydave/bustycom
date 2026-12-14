@@ -1470,34 +1470,39 @@ const char *busty_str_join(
     return out;
 }
 
-/* `str::trim`: the trimmed text's data and length — a view into the input,
- * nothing copied. *out_len receives the length. The whitespace set is ASCII
- * (space, tab, newline, carriage return, vertical tab, form feed), which is
- * what rustc's `trim` strips for the ASCII inputs this build writes; full
- * Unicode whitespace needs decoding the runtime does not do. */
+/* `str::trim` / `trim_start` / `trim_end`: the trimmed text's data and length —
+ * a view into the input, nothing copied. *out_len receives the length, and
+ * `mode` says which edges to strip: 0 both, 1 leading only, 2 trailing only,
+ * which is `trim`, `trim_start` and `trim_end` respectively. The whitespace set
+ * is ASCII (space, tab, newline, carriage return, vertical tab, form feed), which
+ * is what rustc strips for the ASCII inputs this build writes; full Unicode
+ * whitespace needs decoding the runtime does not do. */
 const char *busty_str_trim(
     const char *text,
     size_t text_len,
     size_t *out_len,
-    size_t unused
+    size_t mode
 ) {
-    (void)unused;
     size_t lo = 0;
     size_t hi = text_len;
-    while (lo < hi) {
-        char c = text[lo];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
-            lo++;
-        } else {
-            break;
+    if (mode != 2) {
+        while (lo < hi) {
+            char c = text[lo];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+                lo++;
+            } else {
+                break;
+            }
         }
     }
-    while (hi > lo) {
-        char c = text[hi - 1];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
-            hi--;
-        } else {
-            break;
+    if (mode != 1) {
+        while (hi > lo) {
+            char c = text[hi - 1];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+                hi--;
+            } else {
+                break;
+            }
         }
     }
     *out_len = hi - lo;
