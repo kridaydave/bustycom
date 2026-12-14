@@ -15190,6 +15190,10 @@ self.is_place(base)
         // lowers.
         let mut through_user_deref = false;
         let mut walked_user_deref = false;
+        // A box is asked about itself before its pointee: rustc's first probe step
+        // is the receiver as written, and `impl<T> Trait for Box<T>` — serde's
+        // `Serialize for Box<T>` — answers there. The pointee is the step after it.
+        let mut walked_box = false;
         let (method, inst, base_ty) = 'lookup: loop {
             let base_ty = match receiver_ty {
                 Ty::Ref { def, .. } => Ty::Adt(def),
@@ -15198,6 +15202,7 @@ self.is_place(base)
                 // states: a borrow of a number is the number's own method set, and
                 // `impl Step for u64 { fn bump(&mut self) }` is reached through it.
                 Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::Box(_) if !walked_box => receiver_ty,
                 Ty::Box(id) => match self.store.pointee_of(id) {
                     Some(pointee) => pointee,
                     None => Ty::Unit,
@@ -15292,6 +15297,18 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The step after the box itself: its pointee, which is where
+                    // every method the box does not implement is declared
+                    // (`(**b).m()` is the call this reaches).
+                    if !walked_box {
+                        if let Ty::Box(id) = self.representative(receiver_ty) {
+                            if let Some(pointee) = self.store.pointee_of(id) {
+                                walked_box = true;
+                                receiver_ty = pointee;
+                                continue 'lookup;
+                            }
+                        }
+                    }
                     // The impl the receiver is for declares this method and one of
                     // its bounds does not hold: rustc's E0599 says the method exists
                     // "but its trait bounds were not satisfied", and naming no
@@ -19228,6 +19245,23 @@ self.is_place(base)
     /// pointee with no row, a chain past sixteen levels — answers `true`: an element
     /// whose contents are unknown is refused rather than trusted.
     fn layout_holds_a_string(&self, ty: Ty, depth: usize) -> bool {
+        self.layout_owns(ty, depth, false)
+    }
+
+    /// Whether a *copy* of this type, read out of a sequence that still holds the
+    /// value, is a second owner. That is the question every chain asks, because
+    /// this build's item is the value read out of the sequence rather than rustc's
+    /// `&T`. The walk is [`Self::layout_owns`]'s and one arm answers differently: an
+    /// `Adt` with a `Drop` of its own. A value's destructor runs once, where the
+    /// value is released; a copy is released too, so the destructor runs twice —
+    /// `Vec<Counted>::iter().map(|c| c.tag)` printed every `drop` line twice on
+    /// master `393db8d8`, and with a `String` field the second run freed a buffer
+    /// the vector still named (`free(): double free detected in tcache 2`).
+    fn copy_is_a_second_owner(&self, ty: Ty, depth: usize) -> bool {
+        self.layout_owns(ty, depth, true)
+    }
+
+    fn layout_owns(&self, ty: Ty, depth: usize, copied: bool) -> bool {
         if depth > 16 {
             return true;
         }
@@ -19238,13 +19272,17 @@ self.is_place(base)
             // owns something nobody gives back".
             Ty::Ptr(_) => true,
             Ty::Box(index) => match self.store.pointee_of(index) {
-                Some(inner) => self.layout_holds_a_string(inner, depth + 1),
+                Some(inner) => self.layout_owns(inner, depth + 1, copied),
                 None => true,
             },
             Ty::Adt(def) => {
                 // A `Drop` of its own answers for its own payload, and a shipped
                 // handle whose glue releases what it points at needs no walk: the
-                // release it already has is the correct one.
+                // release it already has is the correct one. A copy runs that
+                // release a second time, which is why it does not get this answer.
+                if copied && self.res.drop_method(Ty::Adt(def)).is_some() {
+                    return true;
+                }
                 if self.res.drop_method(Ty::Adt(def)).is_some() || self.release_runs_the_payload(def) {
                     return false;
                 }
@@ -19252,15 +19290,15 @@ self.is_place(base)
                     layout
                         .variants
                         .iter()
-                        .any(|variant| variant.fields.iter().any(|field| self.layout_holds_a_string(*field, depth + 1)))
+                        .any(|variant| variant.fields.iter().any(|field| self.layout_owns(*field, depth + 1, copied)))
                 })
             }
-            Ty::Option { elem } | Ty::Vec { elem } => self.layout_holds_a_string(elem.ty(self.store), depth + 1),
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => self.layout_holds_a_string(elem.ty(self.store), depth + 1),
+            Ty::Option { elem } | Ty::Vec { elem } => self.layout_owns(elem.ty(self.store), depth + 1, copied),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => self.layout_owns(elem.ty(self.store), depth + 1, copied),
             Ty::Tuple(index) => self
                 .store
                 .tuple_of(index)
-                .is_none_or(|elements| elements.iter().any(|element| self.layout_holds_a_string(*element, depth + 1))),
+                .is_none_or(|elements| elements.iter().any(|element| self.layout_owns(*element, depth + 1, copied))),
             _ => false,
         }
     }
