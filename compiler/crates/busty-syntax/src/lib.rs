@@ -11580,12 +11580,29 @@ fn is_inline_arg(name: &str) -> bool {
 /// still the macro in scope, so a same-named definition in another file or
 /// module must not turn the builtin's call sites into refusals.
 fn is_std_prelude_macro(name: &str) -> bool {
+    PRELUDE_MACROS.contains(&name) || FMT_MACROS.contains(&name)
+}
+
+/// Every name this build expands as a builtin macro, whether or not it is also in
+/// the prelude: the two lists above, plus the compile-time ones `expand_macro`
+/// folds before any expression exists.
+///
+/// Resolution reads this to accept a `use` that names one — `use alloc::format;`,
+/// `use core::{concat, stringify};` — because expansion answers the invocation by
+/// its one-segment name and the import binds no item. One list, read by both
+/// sides, is what keeps such an import from promising a macro this build does not
+/// expand; a name outside it stays the floor's `ships as a module` refusal.
+pub fn is_builtin_macro(name: &str) -> bool {
     PRELUDE_MACROS.contains(&name)
+        || FMT_MACROS.contains(&name)
         || matches!(
             name,
-            "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln"
+            "stringify" | "concat" | "env" | "option_env" | "include" | "include_str" | "include_bytes" | "cfg"
         )
 }
+
+const FMT_MACROS: &[&str] =
+    &["print", "println", "eprint", "eprintln", "format", "format_args", "write", "writeln"];
 
 const PRELUDE_MACROS: &[&str] = &[
     "assert",
