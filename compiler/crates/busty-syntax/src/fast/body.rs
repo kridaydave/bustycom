@@ -20,7 +20,7 @@ use super::lex::{self, Delim, Kind, Token};
 use crate::{
     ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
     ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
-    ConstArgExpr, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
+    ConstArgExpr, DynBound, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
     WhileExpr, CfgSet,
 };
 use busty_span::{FileId, Span};
@@ -1755,19 +1755,12 @@ impl<'a> Parser<'a> {
         let scrutinee = self.without_struct(|p| p.expr())?;
         self.expect_open(Delim::Brace)?;
         let mut arms = Vec::new();
-        let mut guard_text: Option<String> = None;
         while !self.at_close(Delim::Brace) && !self.at_eof() {
             let arm_start = self.pos;
             let pattern = self.pattern()?;
             let guard = if self.at_kw("if") {
                 self.bump();
-                let lo = self.tok(0).lo;
-                let parsed = self.expr()?;
-                let hi = self.cur().lo;
-                if guard_text.is_none() {
-                    guard_text = Some(self.text_between(lo, hi).trim().to_owned());
-                }
-                Some(parsed)
+                Some(self.expr()?)
             } else {
                 None
             };
@@ -1779,14 +1772,6 @@ impl<'a> Parser<'a> {
         }
         self.expect_close(Delim::Brace)?;
         let span = self.span_from(start);
-        // A guarded arm is a shape this parser does not rebuild: the `syn` front
-        // end turns the whole `match` into an `Unsupported` node, and the two
-        // trees must agree node for node. The arms are still consumed here, so
-        // the refusal covers the `match` and not the statement around it, and the
-        // message carries the guard's own text — the sentence a reader acts on.
-        if let Some(guard) = guard_text {
-            return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("a `match` arm with a guard (`if {}`)", guard)) });
-        }
         Ok(ExprTree { span, kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
     }
 
@@ -2322,7 +2307,29 @@ impl<'a> Parser<'a> {
         if self.at_kw("dyn") {
             self.bump();
             let (segments, _l, _s) = self.pattern_path()?;
-            return Ok(TySrc::Dyn(segments));
+            // `dyn Trait + Send + 'a`: the bounds beside the object trait, read
+            // exactly as the `syn` front end reads them. `?Trait` and an argument
+            // list are the two shapes neither front end carries, and a `?` beside
+            // a bound is left for the `syn` fallback to refuse in one wording.
+            let mut bounds = Vec::new();
+            while self.at_punct("+") {
+                self.bump();
+                if self.cur().kind == Kind::Lifetime {
+                    let lifetime = self.bump();
+                    let text = self.text(lifetime);
+                    bounds.push(DynBound::Lifetime(text.trim_start_matches('\'').to_owned()));
+                    continue;
+                }
+                if self.at_punct("?") {
+                    return Err(Refusal {
+                        span: self.tok_span(self.cur()),
+                        message: "a `?Trait` bound on a trait object".to_owned(),
+                    });
+                }
+                let (path, _l, _s) = self.pattern_path()?;
+                bounds.push(DynBound::Trait(path));
+            }
+            return Ok(TySrc::Dyn { path: segments, bounds });
         }
         if self.at_kw("impl") {
             // One bare bound, as `dyn` reads one: a richer `impl Trait + …`
@@ -2346,12 +2353,30 @@ impl<'a> Parser<'a> {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let (trait_path, _l, _s) = self.pattern_path()?;
+        // `Tr<u8>`: the trait applied to arguments, which select the impl row the
+        // binding is read from. Lifetimes are erased here as they are everywhere
+        // else, and a list that held only those names no argument at all.
+        let mut trait_args = Vec::new();
+        if self.at_punct("<") {
+            self.bump();
+            while !self.at_close_angle() && !self.at_eof() {
+                if self.cur().kind == Kind::Lifetime {
+                    self.bump();
+                } else {
+                    trait_args.push(self.ty()?);
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close_angle()?;
+        }
         self.expect_close_angle()?;
         if !self.eat_punct("::") {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let name = self.expect_ident()?.to_owned();
-        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, name })
+        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, trait_args, name })
     }
 
     fn path_ty(&mut self) -> Result<TySrc, Refusal> {
