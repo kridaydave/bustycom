@@ -446,6 +446,12 @@ pub struct ProjRow {
     pub self_ty: Ty,
     pub trait_def: DefId,
     pub name: StrId,
+    /// `<S as Tr<u8>>::Out` written with the trait's arguments: the application
+    /// the binding is read from, so `impl Tr<u8> for S` and `impl Tr<u16> for S`
+    /// answer two different projections rather than one ambiguous row. `None` for
+    /// the unapplied spellings (`T::Out`, `<S as Tr>::Out`) this build already
+    /// answered by uniqueness.
+    pub trait_app: Option<Ty>,
 }
 
 /// One method a `trait` declares. Its own signature is a template with `Self` as
@@ -2376,6 +2382,18 @@ impl Resolution {
     /// The synthesised row of a prelude trait, when an `impl` of the name exists —
     /// what a comparison is keyed on, because a crate's own `trait PartialEq` is a
     /// different trait with the same name.
+    /// The builtin trait row for `name`, materialising it if this crate has not
+    /// named it yet. A row is synthesised on first mention, so a caller reading a
+    /// trait by path — `<u8 as core::convert::TryFrom<i64>>::Error` in a crate that
+    /// never writes `TryFrom` anywhere else — meets a row that does not exist yet
+    /// and has no way to create one itself.
+    pub fn ensure_builtin_trait(&mut self, store: &mut Store, name: &str) -> Option<DefId> {
+        if !builtin_trait(name) {
+            return None;
+        }
+        Some(ensure_builtin_trait(store, self, name))
+    }
+
     pub fn builtin_trait_def(&self, name: &str) -> Option<DefId> {
         self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
     }
@@ -3604,15 +3622,27 @@ impl Resolution {
 
     /// Intern a projection: two writes of the same `Self::Buffer` are one row.
     pub fn projection(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Ty {
+        self.projection_applied(store, self_ty, trait_def, name, None)
+    }
+
+    /// The same row for a projection written with the trait's arguments:
+    /// `<S as Tr<u8>>::Out` and `<S as Tr<u16>>::Out` are two rows, because the
+    /// binding each stands for is read from a different impl.
+    pub fn projection_applied(
+        &mut self,
+        store: &mut Store,
+        self_ty: Ty,
+        trait_def: DefId,
+        name: &str,
+        trait_app: Option<Ty>,
+    ) -> Ty {
         let name = store.intern_str(name);
-        if let Some(position) = self
-            .projections
-            .iter()
-            .position(|row| row.self_ty == self_ty && row.trait_def == trait_def && row.name == name)
-        {
+        if let Some(position) = self.projections.iter().position(|row| {
+            row.self_ty == self_ty && row.trait_def == trait_def && row.name == name && row.trait_app == trait_app
+        }) {
             return Ty::Assoc(position as u32);
         }
-        self.projections.push(ProjRow { self_ty, trait_def, name });
+        self.projections.push(ProjRow { self_ty, trait_def, name, trait_app });
         Ty::Assoc((self.projections.len() - 1) as u32)
     }
 
@@ -3827,6 +3857,18 @@ impl Resolution {
     /// projection over the substituted self type.
     fn normalise_assoc(&mut self, store: &mut Store, row: ProjRow, self_ty: Ty) -> Option<Ty> {
         let name = store.get_str(row.name).unwrap_or_default().to_owned();
+        // A row written with the trait's arguments selects its impl by them: the
+        // written `<S as Tr<u8>>::Out` is not a question about every `Tr` impl
+        // `S` has.
+        let applied: Option<Vec<Ty>> = match row.trait_app {
+            Some(Ty::App(app)) => self.apps.get(app as usize).map(|(_, args)| args.to_vec()),
+            _ => None,
+        };
+        if let Some(args) = applied {
+            if let Some(ty) = self.assoc_binding_for(store, self_ty, row.trait_def, &args, &name) {
+                return Some(ty);
+            }
+        }
         match self.assoc_unique(store, self_ty, row.trait_def, &name) {
             Some(ty) => Some(ty),
             None => Some(self.projection(store, self_ty, row.trait_def, &name)),
@@ -12641,15 +12683,28 @@ fn ty_of(
             }
         }
         // `<T as Trait>::Item`: the trait is written, so it is not searched for.
-        TySrc::Qualified { self_ty: inner, trait_path, name } => {
+        TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
             let Some(base) = ty_of(store, res, module, inner, scope, what, span, diags) else { return None };
-            let Some(trait_def) = res.trait_path(store, module, &trait_path.join("::")) else {
-                diags.error(
-                    Code::TRAIT_NOT_FOUND,
-                    span,
-                    format!("cannot find trait `{}` in this scope", trait_path.join("::")),
-                );
-                return None;
+            let written = trait_path.join("::");
+            // A prelude trait named by path is a row this build synthesises on
+            // first mention, so `<u8 as core::convert::TryFrom<i64>>::Error` in a
+            // crate that never names `TryFrom` elsewhere meets a row that does not
+            // exist yet. Materialising it here is the same answer `T: TryFrom<U>`
+            // gets from a bound.
+            let trait_def = match res.trait_path(store, module, &written) {
+                Some(def) => def,
+                None => match trait_path.last() {
+                    Some(last)
+                        if builtin_trait(last)
+                            && (trait_path.len() == 1 || builtin_trait_module(&trait_path[..trait_path.len() - 1].join("::"))) =>
+                    {
+                        ensure_builtin_trait(store, res, last)
+                    }
+                    _ => {
+                        diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{written}` in this scope"));
+                        return None;
+                    }
+                },
             };
             let Some(declaring) = res.assoc_declaring(trait_def, name) else {
                 diags.error(
@@ -12659,6 +12714,31 @@ fn ty_of(
                 );
                 return None;
             };
+            // `<S as Tr<u8>>::Out` names one *instantiation* of the trait: the
+            // impl row's own arguments select the binding, so `impl Tr<u8> for S`
+            // and `impl Tr<u16> for S` answer different types rather than reading
+            // as an ambiguous pair. A row that answers nothing — a bound still
+            // open, or a trait whose impls have not been read yet — stays the
+            // projection the unapplied form answers.
+            let mut args = Vec::with_capacity(trait_args.len());
+            for arg in trait_args {
+                args.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+            }
+            let applied = match args.is_empty() {
+                true => None,
+                false => Some(res.app(declaring, args.clone())),
+            };
+            if !args.is_empty() {
+                if let Some(ty) = res.assoc_binding_for(store, base, declaring, &args, name) {
+                    return Some(ty);
+                }
+                // No impl row answers yet — a signature is resolved before the
+                // impls are read — so the projection carries the application and
+                // `normalise_assoc` reads it again when the rows exist.
+                if res.is_closed(base) {
+                    return Some(res.projection_applied(store, base, declaring, name, applied));
+                }
+            }
             return Some(res.assoc_of(store, base, declaring, name));
         }
         // `shapes::Point`: the module tree decides, in the type namespace only.

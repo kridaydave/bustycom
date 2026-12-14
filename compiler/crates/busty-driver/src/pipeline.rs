@@ -7795,11 +7795,15 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             compact_ty(ret);
         }
-        TySrc::Qualified { self_ty, trait_path, name } => {
+        TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
             compact_ty(self_ty);
             trait_path.shrink_to_fit();
             for segment in trait_path.iter_mut() {
                 segment.shrink_to_fit();
+            }
+            trait_args.shrink_to_fit();
+            for arg in trait_args.iter_mut() {
+                compact_ty(arg);
             }
             name.shrink_to_fit();
         }
