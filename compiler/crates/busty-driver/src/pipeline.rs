@@ -671,7 +671,15 @@ const CORE_PRELUDE_AFTER_ARCH: &str = r#"
             }
         }
 
-        /// One scalar's full case mapping, as rustc's `ToUppercase` and
+"#;
+
+/// Every scalar's full case mapping (`CaseMap`, the two tables, and the
+/// single-offset helpers they answer from): 102 uppercase and one lowercase scalar
+/// expand to a sequence, and nothing else in `core::char` reads it. Spliced only for
+/// a crate that names `to_uppercase`, `to_lowercase` or `CaseMap` — #669 put it in
+/// every crate's parse, where `hello` paid ~350 kB of page peak for a table it never
+/// touches.
+const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rustc's `ToUppercase` and
         /// `ToLowercase` iterators carry it: one, two or three scalars, in
         /// order. `char::to_uppercase` and `char::to_lowercase` answer this
         /// rather than a `char`, because 102 uppercase scalars and one
@@ -944,7 +952,10 @@ const CORE_PRELUDE_AFTER_ARCH: &str = r#"
             2,
         ];
 
-        /// The case predicates `char::is_lowercase` / `is_uppercase` /
+"#;
+
+/// The rest of the floor, after the demand-only case-mapping block.
+const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `char::is_lowercase` / `is_uppercase` /
         /// `is_alphanumeric` answer with here, over exactly the blocks
         /// `lower_scalar`/`upper_scalar` cover (ASCII, Latin-1 supplement,
         /// Greek, Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
@@ -2744,6 +2755,7 @@ pub(crate) struct Floor {
     pub alloc_rc: bool,
     pub atomic: bool,
     pub arch: bool,
+    pub casemap: bool,
     pub proc_macro: bool,
     pub alloc: crate::prelude::AllocModules,
 }
@@ -2756,6 +2768,7 @@ impl Floor {
             alloc_rc: true,
             atomic: true,
             arch: true,
+            casemap: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
@@ -2775,6 +2788,8 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
             + CORE_PRELUDE_AFTER_ARCH.len()
+            + CORE_PRELUDE_AFTER_CASEMAP.len()
+            + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
             + CORE_PRELUDE_AFTER_SYNC.len()
             + if wants.arch { CORE_ARCH.len() } else { 0 }
             + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
@@ -2790,6 +2805,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_ARCH);
     }
     text.push_str(CORE_PRELUDE_AFTER_ARCH);
+    if wants.casemap {
+        text.push_str(CORE_CASEMAP);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
     if wants.atomic {
         text.push_str(CORE_ATOMIC);
     }
@@ -4195,6 +4214,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     alloc_rc: crate::prelude::names_rc(texts.clone()),
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
+                    casemap: crate::prelude::names_casemap(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }

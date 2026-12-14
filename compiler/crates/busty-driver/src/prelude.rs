@@ -4067,6 +4067,21 @@ pub fn names_arch<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     })
 }
 
+/// Whether the crate reaches the case-mapping table: `char::to_uppercase`,
+/// `char::to_lowercase`, or the `CaseMap` value they answer.
+///
+/// Nothing else in `core::char` reads it, and `to_uppercase`/`to_lowercase` are the
+/// words a crate has to write to reach it — a `.to_uppercase()` call, a `CaseMap` in
+/// a signature, or a `char::to_lowercase` path. The 103-scalar table is 273 lines
+/// that every crate parsed before this.
+pub fn names_casemap<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("to_uppercase") || words.contains("to_lowercase") || words.contains("CaseMap")
+}
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
