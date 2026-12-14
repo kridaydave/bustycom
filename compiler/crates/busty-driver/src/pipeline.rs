@@ -4937,7 +4937,7 @@ fn metadata_image(
             let representable = res.adt(*def).is_some_and(|adt| {
                 adt.variants.iter().all(|variant| {
                     variant.fields.iter().all(|field| {
-                        ty_to_meta(field.ty, &name).is_some()
+                        ty_to_meta(field.ty, &name, store).is_some()
                             || !matches!(field.vis, busty_store::FieldVis::Public)
                     })
                 })
@@ -5028,7 +5028,7 @@ fn metadata_image(
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
             let path = item_path.join("::");
-            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name)).collect::<Option<Vec<_>>>() else {
+            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name, store)).collect::<Option<Vec<_>>>() else {
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
@@ -5039,7 +5039,7 @@ fn metadata_image(
                 ));
                 continue;
             };
-            let Some(ret) = ty_to_meta(sig.ret, &published_name) else {
+            let Some(ret) = ty_to_meta(sig.ret, &published_name, store) else {
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
@@ -5090,7 +5090,7 @@ fn metadata_image(
                 });
                 continue;
             }
-            let spell = |ty: Ty| ty_to_meta(ty, &published_name);
+            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
             let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
             let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
                 index.opaque.push(busty_meta::MetaOpaque {
@@ -5161,7 +5161,7 @@ fn metadata_image(
         }
     }
     for (path, item) in &const_candidates {
-        let Some(ty) = ty_to_meta(item.ty, &published_name) else {
+        let Some(ty) = ty_to_meta(item.ty, &published_name, store) else {
             index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Unspellable });
             diags.push(busty_diag::Diagnostic::warning(
                 None,
@@ -5447,9 +5447,9 @@ fn publish_reexports(
                             let params = sig
                                 .params
                                 .iter()
-                                .map(|ty| ty_to_meta(*ty, &published_name))
+                                .map(|ty| ty_to_meta(*ty, &published_name, store))
                                 .collect::<Option<Vec<_>>>();
-                            let ret = ty_to_meta(sig.ret, &published_name);
+                            let ret = ty_to_meta(sig.ret, &published_name, store);
                             match (params, ret) {
                                 (Some(params), Some(ret)) => {
                                     new_fns.push(busty_meta::MetaFn {
@@ -5469,7 +5469,7 @@ fn publish_reexports(
                     },
                     busty_store::def_kind::CONST => match res.value_item(*def).cloned() {
                         Some(item) if !item.is_static => {
-                            let ty = ty_to_meta(item.ty, &published_name);
+                            let ty = ty_to_meta(item.ty, &published_name, store);
                             let value = busty_resolve::const_scalar_value(store, res, item.module, &item.value);
                             match (ty, value) {
                                 (Some(ty), busty_resolve::ScalarFold::Int(value)) => {
@@ -5552,7 +5552,7 @@ fn publish_methods(
                 index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::Generic });
                 continue;
             }
-            let spell = |ty: Ty| ty_to_meta(ty, &published_name);
+            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
             let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
             let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
                 index.opaque.push(busty_meta::MetaOpaque {
@@ -5614,7 +5614,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
             // field is a different question and still withholds the type: a
             // dependent could have written that name, and answering it with a
             // shape that has no name would be an answer to something else.
-            let ty = match ty_to_meta(field.ty, adt_name) {
+            let ty = match ty_to_meta(field.ty, adt_name, store) {
                 Some(ty) => ty,
                 None if !public => busty_meta::MetaTy::Opaque {
                     size: busty_store::size_of(field.ty, &res.layouts, &store.tuples),
@@ -5637,7 +5637,11 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
 /// One type as this compiler's metadata image spells it. `None` is a type the
 /// image has no spelling for — a closure, a generic, a function pointer — which
 /// is a function kept out of the public surface rather than written down wrong.
-fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<busty_meta::MetaTy> {
+fn ty_to_meta(
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+    store: &Store,
+) -> Option<busty_meta::MetaTy> {
     use busty_meta::MetaTy;
     let elem = |ty: ElemTy| -> Option<MetaTy> {
         match ty {
@@ -5681,6 +5685,13 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
         Ty::Array { elem: element, len } => Some(MetaTy::Array { elem: Box::new(elem(element)?), len }),
         Ty::Vec { elem: element } => Some(MetaTy::Vec { elem: Box::new(elem(element)?) }),
         Ty::Option { elem: element } => Some(MetaTy::Option { elem: Box::new(elem(element)?) }),
+        // `*mut T` / `*const T`: carried because a pointer's representation is its
+        // own and the pointee never crosses. `ryu::raw::format64(f, result: *mut u8)`
+        // is the signature this exists for — without it a dependent can construct a
+        // `Buffer` and never format anything into it.
+        Ty::RawPtr { elem: element, mutable } => {
+            Some(MetaTy::Ptr { mutable, pointee: Box::new(elem(element)?) })
+        }
         _ => None,
     }
 }

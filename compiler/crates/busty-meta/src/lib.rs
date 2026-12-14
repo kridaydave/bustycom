@@ -106,6 +106,16 @@ pub enum MetaTy {
     Opaque { size: u64, align: u64 },
     /// `&T` / `&mut T` where `T` is one of that crate's ADTs.
     Ref { path: String, mutable: bool },
+    /// `*mut T` / `*const T`: a raw pointer by its pointee and mood.
+    ///
+    /// The first pointer this image carries, and the reason it is safe to carry is
+    /// that a pointer's *representation* is its own: the pointee never crosses, so
+    /// nothing about it is validated on the way out and nothing needs to be. The
+    /// obligation is the caller's, exactly as it is inside one crate — an `unsafe`
+    /// block — and this image is not the right place to be more conservative than
+    /// the language. `ryu::raw::format64(f: f64, result: *mut u8) -> u32` is what
+    /// it exists for: a non-generic formatter a dependent can actually call.
+    Ptr { mutable: bool, pointee: Box<MetaTy> },
 }
 
 impl MetaTy {
@@ -128,6 +138,8 @@ impl MetaTy {
             MetaTy::Opaque { size, align } => format!("opaque:{size}/{align}"),
             MetaTy::Ref { path, mutable: false } => format!("&{path}"),
             MetaTy::Ref { path, mutable: true } => format!("&mut {path}"),
+            MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
+            MetaTy::Ptr { mutable: true, pointee } => format!("*mut {}", pointee.encode()),
         }
     }
 
@@ -148,6 +160,12 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
         | "f32" | "f64" => Some(MetaTy::Primitive(text.to_owned())),
         _ => {
+            if let Some(rest) = text.strip_prefix("*mut ") {
+                return Some(MetaTy::Ptr { mutable: true, pointee: Box::new(decode_ty(rest)?) });
+            }
+            if let Some(rest) = text.strip_prefix("*const ") {
+                return Some(MetaTy::Ptr { mutable: false, pointee: Box::new(decode_ty(rest)?) });
+            }
             if let Some(rest) = text.strip_prefix("&mut ") {
                 return Some(MetaTy::Ref { path: rest.to_owned(), mutable: true });
             }
@@ -1038,6 +1056,26 @@ mod tests {
         assert_eq!(decoded.methods_of("Point").count(), 4);
         assert_eq!(decoded.methods_of("Triangle").count(), 0);
         assert!(decoded.fns.is_empty(), "a method is not a module-level function record");
+    }
+
+    /// A raw pointer survives as its pointee and its mood: the token a dependent
+    /// rebuilds the exact type from, not an opaque word.
+    #[test]
+    fn a_raw_pointer_carries_its_pointee_and_mood() {
+        let mutable = MetaTy::Ptr { mutable: true, pointee: Box::new(MetaTy::Primitive("u8".to_owned())) };
+        let constant = MetaTy::Ptr { mutable: false, pointee: Box::new(mutable.clone()) };
+        assert_eq!(mutable.encode(), "*mut u8");
+        assert_eq!(constant.encode(), "*const *mut u8");
+        assert_eq!(MetaTy::decode("*mut u8"), Some(mutable));
+        assert_eq!(MetaTy::decode("*const *mut u8"), Some(constant));
+        // A pointer to a carried type spells that type's path, so the reader can
+        // rebuild the same pointer rather than a pointer to nothing.
+        let to_adt = MetaTy::Ptr { mutable: true, pointee: Box::new(MetaTy::Array {
+            elem: Box::new(MetaTy::Adt("Point".to_owned())),
+            len: 4,
+        }) };
+        assert_eq!(to_adt.encode(), "*mut [Point;4]");
+        assert_eq!(MetaTy::decode("*mut [Point;4]"), Some(to_adt));
     }
 
     /// A private field whose type has no spelling crosses as its layout, and the

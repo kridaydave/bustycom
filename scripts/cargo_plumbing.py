@@ -167,7 +167,14 @@ def scenario_dependency(work):
         # field a crate hands out, and a placeholder that costs a byte lays the
         # struct out one byte (or one alignment step) too wide — silently, since
         # the image is still honest. rustc: 4 bytes at align 4.
-        "pub struct Tagged {\n    pub a: u32,\n    tag: [MaybeUninit<u8>; 0],\n}\n",
+        "pub struct Tagged {\n    pub a: u32,\n    tag: [MaybeUninit<u8>; 0],\n}\n\n"
+        # A **raw pointer** in a public signature, which is the first the image
+        # carries. `ryu::raw::format64(f: f64, result: *mut u8) -> usize` is the
+        # shape: a formatter a dependent can actually call, non-generic, writing
+        # into the caller's own buffer. A pointer's representation is its own and
+        # the pointee never crosses, so nothing is validated on the way out.
+        "pub fn stamp(out: *mut u8, value: u8) -> u32 {\n"
+        "    unsafe { *out = value; }\n    1\n}\n",
     )
     write(
         os.path.join(work, "app", "Cargo.toml"),
@@ -196,6 +203,9 @@ def scenario_dependency(work):
         "    println!(\"{}\", size_of::<dep::Slot>());\n"
         "    println!(\"{}\", slot.stamp(7, 42));\n"
         "    println!(\"{} {}\", size_of::<dep::Tagged>(), align_of::<dep::Tagged>());\n"
+        "    let mut buf = [0u8; 4];\n"
+        "    let n = dep::stamp(buf.as_mut_ptr(), 7);\n"
+        "    println!(\"{} {}\", n, buf[0]);\n"
         "}\n",
     )
     return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
@@ -552,7 +562,7 @@ def refuses(stdout, stderr, marker):
     return marker in stdout or marker in stderr
 SCENARIOS = [
     # name, builder, portable (comparable under rustc), expected marker in stdout
-    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n3\n10 20\n8\n2\n2 6\n2 6\n16\n24\n42\n4 4\n"),
+    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n3\n10 20\n8\n2\n2 6\n2 6\n16\n24\n42\n4 4\n1 7\n"),
     # Cargo hands a *library* target its dependency's `.rmeta`, not the `.rlib`;
     # only a graph this deep shows whether the link line follows that shape.
     ("transitive", scenario_transitive, True, "12\n"),
