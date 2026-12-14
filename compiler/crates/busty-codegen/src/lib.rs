@@ -1476,8 +1476,11 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
-                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                if matches!(rvalue, Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memmove") {
+                    needed_libc.push("llvm.memmove");
                 }
                 if matches!(rvalue, Rvalue::VecFromSlice(_)) {
                     needs_allocator = true;
@@ -3013,8 +3016,13 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{from} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 1\n"));
                         let bytes = temps.next();
                         ir.push_str(&format!("  %{bytes} = mul i64 %{rest}, {size}\n"));
+                        // The ranges overlap whenever the vector keeps more than one
+                        // element, and `memcpy` on overlapping ranges is undefined
+                        // behaviour: `memmove`, which is what `Rvalue::Remove`'s shift
+                        // already calls, is the one that says the tail moves down in
+                        // place.
                         ir.push_str(&format!(
-                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{data}, ptr %{from}, i64 %{bytes}, i1 false)\n"
+                            "  call void @llvm.memmove.p0.p0.i64(ptr %{data}, ptr %{from}, i64 %{bytes}, i1 false)\n"
                         ));
                         ir.push_str(&format!("  store i64 %{rest}, ptr {len_slot}\n"));
                         let tagged = temps.next();
