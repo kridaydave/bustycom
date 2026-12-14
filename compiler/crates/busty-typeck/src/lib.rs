@@ -174,7 +174,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 16] = [
     "insert",
     "remove",
     "retain",
@@ -182,20 +182,50 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 17] = [
     "truncate",
     "drain",
     "split_off",
-    "first",
-    "get",
     "get_mut",
-    "as_slice",
     "as_mut_slice",
     "sort_by",
     "reverse",
-    "contains",
     "dedup",
     // The buffer-to-box handover: `Vec`'s three words are already the block, the
     // length and the capacity, so this is a reallocation to the length and a
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
     // from a borrowed slice.
     "into_boxed_slice",
+    // `contains` is `[T]`'s, and its answer is an element comparison this build
+    // makes per element type rather than a byte scan: the next unit, beside
+    // `sort`/`sort_by`/`swap` on a slice.
+    "contains",
+    // The names that are `[T]`'s own and are answered on the slice path:
+    // `first`, `as_slice` and `to_vec` are registered there and reach a `Vec`
+    // through the same call.
+    "first",
+    "as_slice",
+];
+
+/// The `[T]` methods rustc has and this build does not: a call is `BUSTY002`,
+/// "not built yet", which a build system reads as a gap rather than `E0599`,
+/// which would say no such method exists on a type that has it. `first`, `last`,
+/// `get`, `as_slice` and `to_vec` are registered; these are the rest of the
+/// slice surface a distance-tree crate reaches for.
+const UNIMPLEMENTED_SLICE_METHODS: [&str; 17] = [
+    "split_at",
+    "windows",
+    "chunks",
+    "chunks_mut",
+    "windows_mut",
+    "sort",
+    "sort_by",
+    "sort_unstable",
+    "swap",
+    "copy_from_slice",
+    "binary_search",
+    "contains",
+    "iter",
+    "iter_mut",
+    "starts_with",
+    "ends_with",
+    "reverse",
 ];
 
 /// What a body's check produced, and what MIR construction consumes. It is
@@ -808,6 +838,11 @@ pub enum TExprKind {
     /// always the borrowed slice: a `Vec`'s buffer and an array by value are the
     /// next unit.
     BoxSliceFrom(Box<TExpr>),
+    /// `slice.to_vec()`: one heap block holding a copy of the borrowed slice's
+    /// elements, as the three words a `Vec<T>` is — that block, its length, and
+    /// the same number as its capacity. The source is a slice value, place or
+    /// not, so a view this build just made (`s.as_bytes()`) is one too.
+    VecFromSlice(Box<TExpr>),
     /// `*b` where the pointee is not `Copy`: the value is moved out of the
     /// allocation and a new binding owns it, so the box is released without
     /// running the pointee's glue a second time.
@@ -1561,7 +1596,8 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::Unary(_, inner)
         | TExprKind::CoerceFnPtr(inner)
         | TExprKind::BoxNew(inner)
-        | TExprKind::BoxSliceFrom(inner) => shift_expr(inner),
+        | TExprKind::BoxSliceFrom(inner)
+        | TExprKind::VecFromSlice(inner) => shift_expr(inner),
         TExprKind::BoxTake { place } => shift_place(place),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::CallValue { callee, args } => {
@@ -12902,6 +12938,16 @@ self.is_place(base)
                             kind: TExprKind::VecSwap { base: place, i: Box::new(i), j: Box::new(j) },
                         });
                     }
+                    // `first`, `last`, `as_slice` and `to_vec` are `[T]`'s own
+                    // methods, which a `Vec` reaches by deref: the three words it
+                    // holds are the pair these read plus a capacity they do not.
+                    "first" | "last" | "as_slice" | "to_vec" => {
+                        if !args.is_empty() {
+                            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+                            return Err(());
+                        }
+                        return self.whole_sequence_call(name, place, elem, receiver_expr.ty, span);
+                    }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
                         return Err(());
@@ -13152,26 +13198,57 @@ self.is_place(base)
                     return Ok(TExpr { ty, span, kind });
                 }
             }
-            // A byte slice's own tests: the same byte-wise kernel the
-            // string's `starts_with` uses, over the same two words.
-            Ty::Slice { elem, .. } if elem == ElemTy::Int(IntTy::U8) => {
-                if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
-                    let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
-                    let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
-                    let pat = self.check_expr(&args[0], Some(pat_ty))?;
-                    let pat = self.coerce(span, pat_ty, pat)?;
-                    return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
-                }
-                if let ("strip_prefix" | "strip_suffix", 1) = (name, args.len()) {
-                    let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
-                    let pat = self.check_expr(&args[0], Some(pat_ty))?;
-                    let pat = self.coerce(span, pat_ty, pat)?;
-                    return self.strip_slice(receiver_expr, pat, name == "strip_suffix", span);
-                }
-                if let ("split_at", 1) = (name, args.len()) {
-                    let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
-                    let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
-                    return self.split_at_slice(receiver_expr, index, span);
+            // A slice's own methods, and an array's through the same coercion
+            // rustc makes: both receivers are a data word and a length, and
+            // `first`, `last`, `as_slice` and `to_vec` read that pair whichever
+            // element type it holds.
+            Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
+                if matches!(name, "first" | "last" | "as_slice" | "to_vec") {
+                    if !args.is_empty() || !type_args.is_empty() {
+                        self.diags.error(
+                            Code::WRONG_ARG_COUNT,
+                            span,
+                            format!("this method takes 0 arguments but {} were supplied", args.len()),
+                        );
+                        return Err(());
+                    }
+                    if let Some(call) = self.slice_sequence_call(name, receiver_expr.clone(), span)? {
+                        return Ok(call);
+                    }
+                    // The one name that answers nothing here is `as_slice` on a
+                    // slice: rustc's `[T]::as_slice` is unstable, so the lookup
+                    // below refusing it is what rustc does too.
+                } else if elem == ElemTy::Int(IntTy::U8) {
+                    // A byte slice's own tests: the same byte-wise kernel the
+                    // string's `starts_with` uses, over the same two words.
+                    if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
+                        let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
+                        let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                        let pat = self.check_expr(&args[0], Some(pat_ty))?;
+                        let pat = self.coerce(span, pat_ty, pat)?;
+                        return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(receiver_expr), pat: Box::new(pat), kind } });
+                    }
+                    if let ("strip_prefix" | "strip_suffix", 1) = (name, args.len()) {
+                        let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false };
+                        let pat = self.check_expr(&args[0], Some(pat_ty))?;
+                        let pat = self.coerce(span, pat_ty, pat)?;
+                        return self.strip_slice(receiver_expr, pat, name == "strip_suffix", span);
+                    }
+                    if let ("split_at", 1) = (name, args.len()) {
+                        let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                        return self.split_at_slice(receiver_expr, index, span);
+                    }
+                    if UNIMPLEMENTED_SLICE_METHODS.contains(&name) && type_args.is_empty() {
+                        refusal(self.diags, span, &format!("a slice method this build does not implement (`{name}`)"));
+                        return Err(());
+                    }
+                } else if UNIMPLEMENTED_SLICE_METHODS.contains(&name) && type_args.is_empty() {
+                    // A slice method rustc has and this build does not is a gap,
+                    // not a method that does not exist: `swap`, `sort_by`,
+                    // `copy_from_slice`, `windows` and their kin.
+                    refusal(self.diags, span, &format!("a slice method this build does not implement (`{name}`)"));
+                    return Err(());
                 }
             }
             // A string's own methods: the two a build script reads a version out
@@ -16668,6 +16745,227 @@ self.is_place(base)
         // `is_empty` is `len() == 0` on every sequence this build has.
         let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
         Some(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) })
+    }
+
+    /// `first`, `last`, `as_slice` and `to_vec` on a **slice or an array**.
+    ///
+    /// These are inherent methods on `[T]` in rustc, and on `[T; N]` by the same
+    /// impl reached through the array's coercion — one mechanism here because an
+    /// array and a slice are both a data word and a length. `first`/`last` answer
+    /// the `Option<&T>` shape the index form `get` already answers (a checked
+    /// element address with its tag), `as_slice` is the view an array makes of
+    /// itself, and `to_vec` is the one copy: the block and the length, with the
+    /// capacity equal to it.
+    ///
+    /// Bounds a subslice receiver already carries compose: a `v[1..3].first()` is
+    /// the base with the absolute index, exactly as `strip_prefix` composes them.
+    fn slice_sequence_call(&mut self, name: &str, receiver_expr: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
+        let sequence = self.representative(receiver_expr.ty);
+        if !matches!(name, "first" | "last" | "as_slice" | "to_vec") {
+            return Ok(None);
+        }
+        // `as_slice` is a `Vec`'s and an array's: `[T]::as_slice` is unstable
+        // library surface in rustc, so a slice receiver asks for nothing here.
+        if name == "as_slice" && !matches!(sequence, Ty::Array { .. } | Ty::Vec { .. }) {
+            return Ok(None);
+        }
+        let Some(elem) = self.slice_elem(sequence) else { return Ok(None) };
+        if name == "to_vec" {
+            // The copy takes the pair as a value, so a receiver with no place of
+            // its own is one too: `s.as_bytes().to_vec()` copies the bytes the
+            // view names, and nothing outlives the borrow.
+            let view = match sequence {
+                Ty::Slice { .. } => receiver_expr,
+                _ => {
+                    let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&receiver_expr) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `to_vec` of an array or a `Vec` that is not a place (bind it to a `let` first)",
+                        );
+                        return Err(());
+                    };
+                    self.sequence_view(place, sequence, elem, start, end, inclusive, span)
+                }
+            };
+            return self.copied_sequence(elem, view, span).map(Some);
+        }
+        let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&receiver_expr) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `{name}` of a sequence that is not a place (bind it to a `let` first, because the answer borrows the sequence)"),
+            );
+            return Err(());
+        };
+        if name == "as_slice" {
+            return Ok(Some(self.sequence_view(place, sequence, elem, start, end, inclusive, span)));
+        }
+        self.element_option_call(name, place, elem, sequence, start, end, inclusive, span).map(Some)
+    }
+
+    /// The same four answers from a sequence's own place, for a receiver whose
+    /// place the caller has already settled — a `Vec` read through a closure's
+    /// environment among them.
+    fn whole_sequence_call(&mut self, name: &str, place: TPlace, elem: ElemTy, sequence: Ty, span: Span) -> Result<TExpr, ()> {
+        if name == "to_vec" {
+            let view = self.sequence_view(place, sequence, elem, None, None, false, span);
+            return self.copied_sequence(elem, view, span);
+        }
+        if name == "as_slice" {
+            return Ok(self.sequence_view(place, sequence, elem, None, None, false, span));
+        }
+        self.element_option_call(name, place, elem, sequence, None, None, false, span)
+    }
+
+    /// `&seq[start..end]`, the one view every one of these methods starts from.
+    /// An array's view is made from the array itself — its length is its type's —
+    /// and a slice's or a `Vec`'s is the bounds of the pair it already is.
+    fn sequence_view(
+        &mut self,
+        place: TPlace,
+        sequence: Ty,
+        elem: ElemTy,
+        start: Option<Box<TExpr>>,
+        end: Option<Box<TExpr>>,
+        inclusive: bool,
+        span: Span,
+    ) -> TExpr {
+        let ty = Ty::Slice { elem, mutable: false };
+        match self.representative(sequence) {
+            Ty::Array { len, .. } => TExpr { ty, span, kind: TExprKind::MakeSlice { place, mutable: false, elem, len } },
+            _ => TExpr { ty, span, kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem } },
+        }
+    }
+
+    /// `first`/`last`: `Some(&seq[i])` where `i` is the first or the last index,
+    /// read as the checked element address `get` already answers — an index at or
+    /// past the end is the tag alone, so an empty sequence answers `None` without
+    /// a branch of its own. The `last` index of an empty sequence is `len - 1`,
+    /// which wraps to `usize::MAX` and misses the bound exactly as rustc's
+    /// `checked_sub` does.
+    #[allow(clippy::too_many_arguments)]
+    fn element_option_call(
+        &mut self,
+        name: &str,
+        place: TPlace,
+        elem: ElemTy,
+        sequence: Ty,
+        start: Option<Box<TExpr>>,
+        end: Option<Box<TExpr>>,
+        inclusive: bool,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let held = self.representative(elem.ty(self.store));
+        let referenceable = match held {
+            Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
+            Ty::App(_) => true,
+            other => match ElemTy::of(self.store, other) {
+                Some(elem) => !elem.is_open() && !elem.owns_a_block(),
+                None => false,
+            },
+        };
+        if !referenceable {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "`{name}` on a sequence of `{}` (the answer is a reference, and this build builds a reference to a number, a `bool`, a `char`, `&str`, a tuple, a struct or an enum)",
+                    self.shown(held)
+                ),
+            );
+            return Err(());
+        }
+        let one = || TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) };
+        let bounded = start.is_some() || end.is_some();
+        let from = || match &start {
+            Some(start) => *start.clone(),
+            None => TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) },
+        };
+        let to = || match &end {
+            Some(end) => *end.clone(),
+            None => {
+                let whole = TExpr { ty: sequence, span, kind: TExprKind::Read { place: place.clone() } };
+                TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(whole)) }
+            }
+        };
+        let index = match name {
+            "first" => Box::new(from()),
+            _ => match (&end, inclusive) {
+                // `1..=3`'s last index is 3 itself: the bound is the element.
+                (Some(end), true) => end.clone(),
+                (_, _) => Box::new(TExpr {
+                    ty: usize_ty,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Sub, Box::new(to()), Box::new(one())),
+                }),
+            },
+        };
+        let answer = TExpr {
+            ty: Ty::OptRef { elem, mutable: false },
+            span,
+            kind: TExprKind::SliceGet { base: place.clone(), index, elem, checked: true },
+        };
+        if !bounded {
+            return Ok(answer);
+        }
+        // A subslice receiver carries its own bounds, and an index inside the
+        // base is not inside the subslice: `s[0..0].first()` is `None`, while
+        // the checked read above only knows the base's length. The emptiness
+        // test is over the subslice's own length, which is what rustc's
+        // `Option` from a bounds check is over.
+        let sub_len = match inclusive {
+            true => TExpr {
+                ty: usize_ty,
+                span,
+                kind: TExprKind::Binary(BinOp::Sub, Box::new(TExpr {
+                    ty: usize_ty,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Add, Box::new(to()), Box::new(one())),
+                }), Box::new(from())),
+            },
+            false => TExpr { ty: usize_ty, span, kind: TExprKind::Binary(BinOp::Sub, Box::new(to()), Box::new(from())) },
+        };
+        let zero = TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) };
+        let cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(sub_len), Box::new(zero)) };
+        let option_ty = Ty::OptRef { elem, mutable: false };
+        let then = TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem } })),
+            ty: option_ty,
+            diverges: false,
+        };
+        let otherwise = TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(answer)),
+            ty: option_ty,
+            diverges: false,
+        };
+        Ok(TExpr {
+            ty: option_ty,
+            span,
+            kind: TExprKind::If { cond: Box::new(cond), then, otherwise: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Block(otherwise) })) },
+        })
+    }
+
+    /// `to_vec`'s copy: `n` elements of the borrowed block into a block of their
+    /// own. An element that owns a block is refused by name — rustc clones it, and
+    /// a byte-for-byte copy would be two owners of one buffer.
+    fn copied_sequence(&mut self, elem: ElemTy, view: TExpr, span: Span) -> Result<TExpr, ()> {
+        let held = self.representative(elem.ty(self.store));
+        if elem.owns_a_block() || elem.is_open() || self.owns_a_read_value(held) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "`to_vec` on a sequence of `{}` (a copy of an element that owns storage would be two owners of it, and this build clones no owning element)",
+                    self.shown(held)
+                ),
+            );
+            return Err(());
+        }
+        Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecFromSlice(Box::new(view)) })
     }
 
     /// `seq.join(sep)` over text elements, as `[T]::join` is in rustc: the
@@ -28111,7 +28409,7 @@ impl Finalize<'_> {
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
-            TExprKind::BoxNew(inner) | TExprKind::BoxSliceFrom(inner) => self.expr(inner, false),
+            TExprKind::BoxNew(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
             TExprKind::BoxTake { .. } => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {

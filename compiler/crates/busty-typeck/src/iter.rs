@@ -289,6 +289,12 @@ impl<'a> Checker<'a> {
                 None => return Ok(None),
             },
             _ if is_adapter(name) || is_consumer(name) => match self.representative(receiver.ty) {
+                // `last` is not a `Vec`'s iterator consumer here: `v.last()` in
+                // rustc is `[T]::last` reached by deref, and its answer is an
+                // `Option<&T>` over the element where it sits. The iterator's
+                // `last` is a copy of the element, which is `v.iter().last()`'s
+                // answer and stays that path's — a chain carried to a vector.
+                Ty::Vec { .. } if name == "last" => return Ok(None),
                 Ty::Vec { elem } => {
                     let source = self.vec_source(&mut prelude, &receiver, elem, false, span)?;
                     let bound = match &receiver.kind {
