@@ -4171,6 +4171,94 @@ pub fn names_hasher<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
             .any(|name| words.contains(name))
 }
 
+/// Whether the crate reaches `core::fmt`'s `Debug` builders and `Formatter::pad`.
+///
+/// The builders are reached from a body, not from a name a program spells: a
+/// `#[derive(Debug)]` expands to `f.debug_struct("S").field("a", &self.a).finish()`
+/// — text this compiler writes into a body the crate never wrote — so a demand keyed
+/// on `debug_struct` alone would leave every deriving crate without the sink its
+/// generated body calls, and only a corpus case that derives would say so. The key
+/// is therefore the trait such a body implements (`Debug`), the attribute that makes
+/// the compiler write one (`derive`), and the names a hand-written body writes: the
+/// methods (`pad`, `debug_struct`, `debug_tuple`, `debug_list`) and the builder
+/// types those methods answer (`DebugStruct`, `DebugTuple`, `DebugList`), which a
+/// body names when it holds one in a `let`.
+///
+/// The match is eager in the direction [`demanded_by`] is eager: a crate that names
+/// `Debug` keeps the whole block whether or not its bodies use a builder, which
+/// costs bytes and never a resolution.
+///
+/// The words are read out of the crate's **code** rather than its prose, #683's
+/// rule: a comment that explains a divergence by naming `Debug`, and a corpus
+/// case's doc header, are not references — reading them as one kept the builder
+/// text in every compile that mentioned the trait in a sentence.
+pub fn names_debug<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] =
+        &["Debug", "derive", "pad", "debug_struct", "debug_tuple", "debug_list", "DebugStruct", "DebugTuple", "DebugList"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
+/// Whether one text's *code* names `word` as a whole identifier, skipping comments
+/// and the inside of a literal — neither is something a compile resolves. A `'` that
+/// opens a lifetime is not a character literal, so the code after it is still read; a
+/// block comment runs to its closing `*/` and a `//` comment to the end of its line.
+fn code_names(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            match text[index..].find('\n') {
+                Some(at) => {
+                    index += at;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            match text[index + 2..].find("*/") {
+                Some(at) => {
+                    index += 2 + at + 2;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        let lifetime = byte == b'\''
+            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+            && bytes.get(index + 2) != Some(&b'\'');
+        if byte == b'"' || (byte == b'\'' && !lifetime) {
+            let quote = byte;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == quote || (quote == b'"' && bytes[index] == b'\n') {
+                    break;
+                }
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            if &text[start..index] == word {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
@@ -5170,6 +5258,42 @@ mod tests {
         // A crate is every file it pulled in, not only its root.
         assert!(names_rc(["fn main() {}", "fn g() -> Weak<u8> { todo!() }"].into_iter()));
         assert!(!names_rc(Vec::new().into_iter()));
+    }
+
+    /// The demand key for `core::fmt`'s `Debug` builders and `pad` is the trait and
+    /// the attribute, never the method names: a derive's body is written by the
+    /// compiler, so a crate that writes `#[derive(Debug)]` names none of
+    /// `debug_struct`, `field` or `finish`, and a key that asked for those lost the
+    /// sink its own generated body calls. A proc-macro derive is why the attribute
+    /// alone is a key: the body it expands to comes from another crate and is in no
+    /// text this scan reads.
+    #[test]
+    fn the_debug_builders_are_demanded_by_the_trait_and_the_attribute_not_the_method_names() {
+        use crate::prelude::names_debug;
+        assert!(names_debug(std::iter::once("#[derive(Debug)]\nstruct S { a: u8 }\n")));
+        assert!(names_debug(std::iter::once("use core::fmt::Debug;\n")));
+        assert!(names_debug(std::iter::once("impl core::fmt::Debug for S { }\n")));
+        // A proc-macro derive: the body it expands to is not in this text.
+        assert!(names_debug(std::iter::once("#[derive(hello_derive::Greeting)]\nstruct S;\n")));
+        // A hand-written body names the methods, and `Display`'s leaf is `pad`.
+        assert!(names_debug(std::iter::once(
+            "fn fmt(&self, f: &mut Formatter) -> Result {\n    f.debug_struct(\"S\").finish()\n}\n"
+        )));
+        assert!(names_debug(std::iter::once(
+            "impl Display for Word {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        f.pad(\"abc\")\n    }\n}\n"
+        )));
+        // A body that holds a builder in a `let` names the type, and nothing else.
+        assert!(names_debug(std::iter::once("let mut b: DebugList = f.debug_list();\n")));
+        // A `fn main()` reaches none of them, and neither does prose: a comment that
+        // names the trait and a literal that spells a derive are not references
+        // (#683's rule).
+        assert!(!names_debug(std::iter::once("fn main() { println!(\"hello, rustc\"); }\n")));
+        assert!(!names_debug(std::iter::once("// the `Debug` builders and `pad`\nfn main() {}\n")));
+        assert!(!names_debug(std::iter::once("fn main() { let s = \"derive(Debug)\"; }\n")));
+        assert!(!names_debug(std::iter::once("fn main() { let padding = 1; let derived = 2; }\n")));
+        // A `'` that opens a lifetime is not a character literal, so the code after
+        // it is still read: over-keeping costs bytes, under-keeping refuses a program.
+        assert!(names_debug(std::iter::once("fn f<'a>(x: &'a str) -> core::fmt::Debug { }\n")));
     }
 
     /// A path written in prose is not a reference. The floor explains its

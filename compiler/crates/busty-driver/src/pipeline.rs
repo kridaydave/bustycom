@@ -1174,7 +1174,28 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
                 self.append(&buf[0..len]);
                 Result::Ok(())
             }
+        }
+"#;
 
+/// `core::fmt`'s `Debug` builders and `Formatter::pad`, spliced only for a crate
+/// that reaches them.
+///
+/// `Formatter::pad` is the leaf a `Display`/`Debug` body calls to write a value's
+/// text, and `debug_struct`/`debug_tuple`/`debug_list` are the builders a `Debug`
+/// body fills. None of the four is reached by a name the *program* spells when the
+/// body is a derive's: `#[derive(Debug)]` expands to
+/// `f.debug_struct(..).field(..).finish(..)` written by the compiler, so the demand
+/// key is the crate's own mention of the trait or of the attribute that makes a
+/// body — see [`crate::prelude::names_debug`] — and never a builder's method name
+/// alone.
+///
+/// Cut where the arch and `CaseMap` fragments are cut, with one wrinkle: the block
+/// starts inside `impl Formatter`, so the head closes that impl after `write_char`
+/// and this opens it again. Without the pair the assembled floor in the dropped
+/// state is an unclosed impl, and every crate that drops the block refuses with
+/// `cannot parse token stream` at `<core>`.
+const CORE_FMT_BUILDERS: &str = r#"
+        impl Formatter {
             /// rustc's `Formatter::pad`: a value's own text, laid out at the
             /// placeholder's width. This build does not carry a placeholder's
             /// spec down to a sink (see `width`, `align`, `fill` and `alternate`
@@ -1327,6 +1348,14 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
             }
         }
 
+"#;
+
+/// The rest of what the `Debug` builders were cut out of: the scalar `Debug`
+/// impls, the `fmt` surface that follows them, and the `Hasher` trait this text
+/// used to end on. Spliced whether or not the builders were, so a crate that names
+/// `Debug` sees the floor it always saw and one that names neither loses only the
+/// builders.
+const CORE_PRELUDE_AFTER_FMT: &str = r#"
         /// `impl Debug for` the scalars and the two text types, which are what a
         /// builder's `field` takes most often.
         ///
@@ -3073,6 +3102,9 @@ pub(crate) struct Floor {
     pub casemap: bool,
     /// The concrete hashers `core::hash` carries.
     pub hash: bool,
+    /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
+    /// reaches without the crate naming the method it calls.
+    pub builders: bool,
     pub proc_macro: bool,
     pub alloc: crate::prelude::AllocModules,
 }
@@ -3087,6 +3119,7 @@ impl Floor {
             arch: true,
             casemap: true,
             hash: true,
+            builders: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
@@ -3107,6 +3140,8 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         CORE_PRELUDE.len()
             + CORE_PRELUDE_AFTER_ARCH.len()
             + CORE_PRELUDE_AFTER_CASEMAP.len()
+            + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
+            + CORE_PRELUDE_AFTER_FMT.len()
             + CORE_PRELUDE_AFTER_HASHES.len()
             + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
             + if wants.hash { CORE_HASHERS.len() } else { 0 }
@@ -3129,6 +3164,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_CASEMAP);
     }
     text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    if wants.builders {
+        text.push_str(CORE_FMT_BUILDERS);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_FMT);
     if wants.hash {
         text.push_str(CORE_HASHERS);
     }
@@ -4540,6 +4579,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
+                    builders: crate::prelude::names_debug(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
@@ -8276,6 +8316,8 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
     WORDS.get_or_init(|| {
         let mut words = std::collections::HashSet::new();
         let surface = std::iter::once(CORE_PRELUDE)
+            .chain(std::iter::once(CORE_FMT_BUILDERS))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
             .chain(std::iter::once(CORE_HASHERS))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
@@ -9394,6 +9436,41 @@ mod tests {
         assert!(!crate::prelude::names_hasher(std::iter::once("fn main() { println!(\"hi\"); }\n")));
     }
 
+    /// The `core::fmt` `Debug` builders and `pad` are spliced only for a crate that
+    /// reaches them, and the cut is the builders and nothing else: the floor either
+    /// side of it is the floor it always was, in the order it has.
+    #[test]
+    fn the_debug_builders_and_pad_are_spliced_only_when_a_crate_reaches_them() {
+        let with = core_prelude(Floor { builders: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        for builder in [
+            "pub fn pad(",
+            "pub fn debug_struct(",
+            "pub fn debug_tuple(",
+            "pub fn debug_list(",
+            "pub struct DebugStruct<",
+            "pub struct DebugTuple<",
+            "pub struct DebugList<",
+        ] {
+            assert!(with.contains(builder), "the demanded floor lacks `{builder}`");
+            assert!(!without.contains(builder), "the elided floor still carries `{builder}`");
+        }
+
+        // The rest of `pub mod fmt` is not the builders' to lose: `Formatter` itself,
+        // the impls a `T: Debug` parameter needs, and the `Hasher` trait the text
+        // after them ends on.
+        for kept in ["pub struct Formatter {", "macro_rules! debug_int {", "impl Display for str {", "pub trait Hasher {"] {
+            assert!(without.contains(kept), "the elided floor lost `{kept}`");
+        }
+
+        // The order the floor has, on both sides of the cut: the builder methods are
+        // `impl Formatter`'s tail and `debug_int!` follows them.
+        let at = |text: &str, needle: &str| text.find(needle).unwrap_or_else(|| panic!("`{needle}` is missing"));
+        assert!(at(&with, "pub fn write_char(") < at(&with, "pub fn pad("));
+        assert!(at(&with, "pub fn pad(") < at(&with, "macro_rules! debug_int {"));
+        assert!(at(&without, "pub fn write_char(") < at(&without, "macro_rules! debug_int {"));
+    }
+
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
     /// decision is one word scan: `extern crate proc_macro;` is the only item that
     /// binds the crate, so a crate that names the word is the crate that needs the
@@ -9468,7 +9545,11 @@ mod tests {
     #[test]
     fn the_word_scan_reads_the_whole_floor_including_the_tail() {
         let mut in_head = std::collections::HashSet::new();
-        for text in std::iter::once(CORE_PRELUDE).chain(crate::prelude::every_fragment()) {
+        for text in std::iter::once(CORE_PRELUDE)
+            .chain(std::iter::once(CORE_FMT_BUILDERS))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
+            .chain(crate::prelude::every_fragment())
+        {
             crate::prelude::collect_words(text, &mut in_head);
         }
         let mut in_tail = std::collections::HashSet::new();
