@@ -3,6 +3,7 @@
 //! spawns, zero libLLVM linking. Memory is O(largest single item): one
 //! module text + one object buffer, both dropped per item.
 pub mod ar;
+pub mod direct;
 pub mod elf64;
 pub mod lower;
 pub mod x64;
@@ -190,8 +191,24 @@ fn emit_global_init(g: &Global, layouts: &Layouts, relas_ro: &mut Vec<Reloc>, re
     }
 }
 
+/// Whether the direct builder is consulted: `BUSTY_DIRECT=off` keeps every item
+/// on the text path, which is the arm a measurement compares against.
+fn direct_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("BUSTY_DIRECT").as_deref() != Ok("off"))
+}
+
 impl Backend for NativeBackend {
     fn codegen_item(&mut self, item: CodegenItem<'_>) -> Result<Object, String> {
+        // A body this builder carries is assembled from its MIR: no IR text is
+        // written for it and none is read back. Everything else takes the text
+        // path below, whole.
+        if direct_enabled() {
+            if let Some(module) = direct::module_for_item(&item) {
+                let bytes = build_object_from_module(module)?;
+                return Ok(Object { name: format!("{}.o", item.symbol), bytes });
+            }
+        }
         // Reuse LlvmBackend's tested module_text through the one shell
         // this backend built at construction, into its one reused buffer.
         self.shell.module_text_for_native_into(&item, &mut self.buf)?;
