@@ -353,7 +353,16 @@ impl<'a> Checker<'a> {
                         TExprKind::Read { place } => Some(place.clone()),
                         _ => None,
                     };
-                    let item = self.item_of(&source, span)?;
+                    // `next` takes the element *out* of the place the binding
+                    // holds, so its item is the sequence's own element — not the
+                    // `&T` `item_of` hands a chain over a borrowed sequence, which
+                    // is the address of a slot the next call shifts a neighbour
+                    // over. A receiver with no place has nothing to take from: it
+                    // is read where it sits, and `item_of` decides.
+                    let item = match (&bound, name) {
+                        (Some(_), "next") => elem,
+                        _ => self.item_of(&source, span)?,
+                    };
                     Chain { source, item, steps: Vec::new(), prelude, bound }
                 }
                 _ => return Ok(None),
