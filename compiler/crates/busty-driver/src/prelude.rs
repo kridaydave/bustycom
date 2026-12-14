@@ -5570,40 +5570,7 @@ fn names_module(body: &str, module: &str) -> bool {
 /// Whether one line's code names `module`, skipping comments and the inside of a
 /// literal: neither is something a compile resolves.
 fn line_names_module(line: &str, module: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    let mut quote = 0u8;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quote != 0 {
-            if byte == b'\\' {
-                index += 1;
-            } else if byte == quote {
-                quote = 0;
-            }
-            index += 1;
-            continue;
-        }
-        let lifetime = byte == b'\''
-            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
-            && bytes.get(index + 2) != Some(&b'\'');
-        if byte == b'"' || (byte == b'\'' && !lifetime) {
-            quote = byte;
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            return false;
-        }
-        if line[index..].starts_with(module) {
-            let after = index + module.len();
-            if line[..index].ends_with("::") && line[after..].starts_with("::") {
-                return true;
-            }
-        }
-        index += 1;
-    }
-    false
+    walk_code(line, |word, between, after| word == module && between && after)
 }
 
 /// Which of the `alloc` crate's re-exported modules this crate names something from.
@@ -6475,21 +6442,85 @@ pub const PROC_MACRO_CRATE: &str = r#"
 
 "#;
 
-/// Every identifier in one file's text, borrowed from it.
+/// Every identifier one file's **code** writes, borrowed from it.
+///
+/// A comment and the inside of a literal are not code, and a compile resolves
+/// nothing in either: a doc comment that says "``// `std::process::exit` is this
+/// build's `__busty_exit` ``" names no path, and `let s = "process io fs";` names no
+/// module. Counting them was two bugs in one — 1,190 of the corpus's 1,441 cases
+/// carried a demand set their program did not have, because a case's `//` header is
+/// prose about the item the case depends on, and every real crate's doc comments
+/// pull in the surface they mention. The scan is still deliberately eager about
+/// *identifiers* (`names_module`'s note): a program with a local called `exit` keeps
+/// a module it did not need, which costs memory and never costs a resolution.
 pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a str>) {
-    let bytes = text.as_bytes();
+    for line in text.lines() {
+        walk_code(line, |word, _, _| {
+            out.insert(word);
+            false
+        });
+    }
+}
+
+/// Walk one line's code, handing each identifier and whether it is written between
+/// `::` on either side to `visit`; `visit` answers whether to stop.
+///
+/// One scanner for both questions the demand rule asks of a line — "which
+/// identifiers does it write" and "does it name `::module::`" — so a construct that
+/// stops being code (a comment, a literal, and in a bigger walk a block comment)
+/// stops being either, and cannot be one and not the other.
+fn walk_code<'a>(line: &'a str, mut visit: impl FnMut(&'a str, bool, bool) -> bool) -> bool {
+    let bytes = line.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' {
+        let byte = bytes[index];
+        if byte == b'"' || (byte == b'\'' && !starts_a_lifetime(bytes, index)) {
+            index = skip_literal(bytes, index);
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            return false;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
             let start = index;
             while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
                 index += 1;
             }
-            out.insert(&text[start..index]);
+            let before = line[..start].ends_with("::");
+            let after = line[index..].starts_with("::");
+            if visit(&line[start..index], before, after) {
+                return true;
+            }
             continue;
         }
         index += 1;
     }
+    false
+}
+
+/// Whether the quote at `at` opens a lifetime (`&'a str`) rather than a char
+/// literal, which the two bytes after it decide: a `'` followed by an identifier
+/// that is not closed by a second `'` is a lifetime.
+fn starts_a_lifetime(bytes: &[u8], at: usize) -> bool {
+    let named = bytes.get(at + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_');
+    named && bytes.get(at + 2) != Some(&b'\'')
+}
+
+/// The index just past the literal that opens at `at`, escapes included.
+fn skip_literal(bytes: &[u8], at: usize) -> usize {
+    let quote = bytes[at];
+    let mut index = at + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            return index + 1;
+        }
+        index += 1;
+    }
+    index
 }
 
 /// Every word the crate's own files write, or `None` when one of their texts can
@@ -7190,6 +7221,33 @@ mod tests {
     /// references kept `process` (and the `ffi` import `process` itself writes)
     /// spliced into every crate: 551 lines of surface that a three-line `fn main()`
     /// parsed and laid out on every compile because a comment talked about them.
+    #[test]
+    fn a_comment_or_a_literal_names_no_module_and_keeps_no_fragment() {
+        // The two-line repro (BUST-352): one program, and the same program with a
+        // comment that names five modules. The comment is prose about the code, and a
+        // case's `//` header is the same prose — which is how a header kept the
+        // fragment its program needed and a corpus case read green by hand and red
+        // through the rig. A literal is prose for the same reason: nothing in either
+        // is something a compile resolves.
+        let mut words = std::collections::HashSet::new();
+        collect_words(
+            "// process io fs, and `std::path::Path` in a sentence\nfn main() { println!(\"x\"); }\n",
+            &mut words,
+        );
+        assert!(demanded_by(&words, "").is_empty(), "{words:?}");
+
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { let s = \"process io fs\"; println!(\"{}\", s); }\n", &mut words);
+        assert!(!words.contains("process"), "{words:?}");
+        assert!(demanded_by(&words, "").is_empty(), "{words:?}");
+
+        // The same word written as code is the reference the rule is about, and the
+        // scan stays eager about it: a local named `process` keeps `process`.
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { let process = 1; println!(\"{}\", process); }\n", &mut words);
+        assert!(demanded_by(&words, "").contains(&"process"), "{words:?}");
+    }
+
     #[test]
     fn a_path_in_a_comment_keeps_no_module() {
         assert!(!names_module("// `std::process::exit` is a sentence\n", "process"));
