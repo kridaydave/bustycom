@@ -1778,6 +1778,45 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
                 });
             }
+            // `Cursor { rest, #[cfg(span_locations)] off: … }`: a field initializer an
+            // attribute gates, which decides whether the field is written at all.
+            // The predicate is read from the source and judged by the same
+            // `cfg_expr`/`CfgSet` the `syn` front end's arm uses, so the two trees
+            // cannot disagree about one build; a predicate this build cannot read
+            // keeps the field, and the judgement refuses it by name downstream
+            // rather than dropping a name quietly.
+            let mut gated_out = false;
+            while self.at_punct("#") {
+                self.bump();
+                let open = self.expect_open(Delim::Bracket)?;
+                let mut close = open;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let token = self.bump();
+                    match token.kind {
+                        Kind::Open(_) => depth += 1,
+                        Kind::Close(_) => {
+                            depth -= 1;
+                            close = token;
+                        }
+                        Kind::Eof => return Err(self.unexpected("`]`")),
+                        _ => {}
+                    }
+                }
+                let inner = self.slice_between(open.hi, close.lo);
+                let argument = inner
+                    .strip_prefix("cfg")
+                    .map(str::trim_start)
+                    .and_then(|rest| rest.strip_prefix('('))
+                    .and_then(|rest| rest.strip_suffix(')'));
+                if let Some(argument) = argument {
+                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
+                        if !self.cfg.holds(&predicate) {
+                            gated_out = true;
+                        }
+                    }
+                }
+            }
             let field_start = self.pos;
             let (field, name_span) = if self.cur().kind == Kind::Int {
                 let t = self.bump();
@@ -1788,13 +1827,17 @@ impl<'a> Parser<'a> {
             };
             if self.eat_punct(":") {
                 let value = self.expr()?;
-                fields.push((field, value, self.span_from(field_start)));
+                if !gated_out {
+                    fields.push((field, value, self.span_from(field_start)));
+                }
             } else {
                 let value = ExprTree {
                     span: name_span,
                     kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], span: name_span })),
                 };
-                fields.push((field, value, self.span_from(field_start)));
+                if !gated_out {
+                    fields.push((field, value, self.span_from(field_start)));
+                }
             }
             if !self.eat_punct(",") {
                 break;

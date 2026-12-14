@@ -1995,13 +1995,34 @@ pub mod std {
             Current(i64),
         }
 
+        /// Where a byte string stopped being text, and how much of it the
+        /// offending sequence claimed: rustc's `valid_up_to` is the offset of the
+        /// first byte that starts nothing, and `error_len` is `None` when the
+        /// input ended inside a sequence that was well-formed so far and
+        /// `Some(n)` when the sequence's `n`th byte is the first that cannot
+        /// belong to it.
+        ///
+        /// The two numbers travel as the one word the validator answers —
+        /// `((valid_up_to + 1) << 3) | error_len`, `busty-codegen`'s
+        /// `utf8_prefix` — so the error the checker builds and both accessors read
+        /// the same slot: `valid_up_to` unpacks it in the backend, `error_len`
+        /// here, and a zero `error_len` is the `None`.
         pub struct Utf8Error {
-            valid_up_to: usize,
+            packed: usize,
         }
 
         impl Utf8Error {
             pub fn valid_up_to(&self) -> usize {
                 loop {}
+            }
+
+            pub fn error_len(&self) -> Option<usize> {
+                let claimed = self.packed & 7;
+                if claimed == 0 {
+                    None
+                } else {
+                    Some(claimed)
+                }
             }
         }
 
