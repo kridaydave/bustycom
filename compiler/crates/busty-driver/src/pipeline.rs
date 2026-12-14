@@ -10824,10 +10824,12 @@ mod tests {
     /// (`HashMap` written, so `collections` came with the surface), declared and left
     /// out (the same module in a crate that never names it), never declared at all
     /// (`std::nosuchmod`, whose answer is the ordinary `E0433`), and a shipped name
-    /// no fragment declares (`std::thread`, which the floor answers as the surface
-    /// this build owes so a crate is told the truth about a typo). `std::net` was
-    /// this row's example until the surface landed; the example moved so the rule it
-    /// pins stays a refusal.
+    /// no fragment declares — which the floor answers as the surface this build owes,
+    /// so a crate is told the truth about a typo. That row's example is **derived**,
+    /// not written down: it was `std::net` until the net surface landed and
+    /// `std::thread` until #764 gave it one, and a hardcoded name is stale the moment
+    /// the next fragment lands. The candidate is the first shipped module the prelude
+    /// has no text for.
     #[test]
     fn a_module_the_splice_left_out_does_not_resolve() {
         let inv = inv_for(&write_crate("fn main() {}\n"), "--emit=metadata");
@@ -10848,8 +10850,14 @@ mod tests {
         assert_eq!(missing.message, "could not find `nosuchmod` in `std`");
         // A shipped name no fragment declares is still walkable: naming it is how a
         // crate asks what this build has, and the answer is the surface it owes.
-        let owed = path(&s.store, &res, &["std", "thread"]).expect("`thread` is a surface this build owes");
-        assert_eq!(res.module_name(owed), "std::thread");
+        let declared: Vec<&str> = crate::prelude::omitted(&[]).into_iter().map(|(module, _)| module).collect();
+        let owed_name = ["task", "prelude", "alloc", "ascii", "char", "hint", "marker", "ptr"]
+            .into_iter()
+            .find(|name| !declared.contains(name))
+            .expect("every candidate shipped module has a fragment, so this row has no example");
+        let owed = path(&s.store, &res, &["std", owed_name])
+            .unwrap_or_else(|miss| panic!("`std::{owed_name}` is a surface this build owes: {}", miss.message));
+        assert_eq!(res.module_name(owed), format!("std::{owed_name}"));
 
         // The same module in a crate that names it: one module, spliced, and the
         // question above answers with it.
