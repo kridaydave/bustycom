@@ -732,7 +732,21 @@ because they are runtime behaviour this layer deliberately does not implement:
   `Ok(())`, but its type is the one a `fmt` body returns, and `write!(f, …)?`
   propagates it through that body. A `&mut String` is not a writer here: this
   build has no reference to a `String`, so `writeln!(&mut s, …)` is the named
-  refusal the borrow already was rather than rustc's `String: fmt::Write`. The
+  refusal the borrow already was rather than rustc's `String: fmt::Write`.
+  `Formatter::debug_struct`, `debug_tuple` and `debug_list` ship with
+  `DebugStruct`, `DebugTuple` and `DebugList` (`field`, `entry`, `entries`,
+  `finish`) and `Formatter::pad`, so a `Debug` body that fills a builder prints
+  rustc's bytes — `conformance/corpus/fmt/debug_struct_methods.rs` and its two
+  siblings pin the four shapes. Two divergences sit under them. A builder takes
+  its value as `&dyn Debug` in rustc; this build has no `&T`-to-`&dyn Trait`
+  coercion, so `field` is generic over `T: Debug` and the floor carries the
+  `Debug` impls a field value needs (`i8`..`i64`, `isize`, `u8`..`u64`, `usize`,
+  `bool`, `f32`, `f64`, `String`); `char` and `&str` are not among them, and a
+  `&str`-valued field is refused by name rather than printed with the wrong
+  quotes (`conformance/corpus/fmt/debug_struct_str_field_refused.rs`). A
+  reference *to* a `&str` — which is what `field("sym", &self.sym)` spells — is
+  refused everywhere (`BUSTY002`): a `&str` is the two-word pair itself here, and
+  the borrow used to be read as one word over its first element. The
   `fmt::Result` this
   build declares is its own nominal enum, `Ok(()) | Err(Error)`, not the generic
   `core::result::Result`: a `std::io::Result` is a differently-declared type with

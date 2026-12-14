@@ -1052,6 +1052,229 @@ pub mod core {
                 self.append(&buf[0..len]);
                 Result::Ok(())
             }
+
+            /// rustc's `Formatter::pad`: a value's own text, laid out at the
+            /// placeholder's width. This build does not carry a placeholder's
+            /// spec down to a sink (see `width`, `align`, `fill` and `alternate`
+            /// above), so there is no width to lay text out at, and a width on a
+            /// value whose own `fmt` runs is refused by the checker rather than
+            /// printed unpadded. What is left of `pad` is the leaf `Display` and
+            /// `Debug` bodies reach when they write a value's text through it.
+            pub fn pad(&mut self, s: &str) -> Result {
+                self.write_str(s)
+            }
+
+            /// rustc's `Formatter::debug_struct`: the builder a `Debug` body
+            /// fills with named fields. The builder holds the sink and writes
+            /// through it as fields arrive, so `Name { a: 1, b: 2 }` is emitted
+            /// in rustc's order — the name once, on the first field.
+            pub fn debug_struct(&mut self, name: &str) -> DebugStruct<'_> {
+                DebugStruct { f: self, name, has_fields: false }
+            }
+
+            /// rustc's `Formatter::debug_tuple`: `Name(a, b)`, and the bare name
+            /// when no field is written.
+            pub fn debug_tuple(&mut self, name: &str) -> DebugTuple<'_> {
+                DebugTuple { f: self, name, fields: 0 }
+            }
+
+            /// rustc's `Formatter::debug_list`: `[a, b]`, and `[]` when empty.
+            pub fn debug_list(&mut self) -> DebugList<'_> {
+                DebugList { f: self, has_fields: false }
+            }
+        }
+
+        /// `core::fmt::DebugStruct`: what `Formatter::debug_struct` answers.
+        ///
+        /// rustc's builder is `{ fmt, result, has_fields, empty_non_exhaustive }`
+        /// and takes its values as `&dyn Debug`. This build cannot make a trait
+        /// object out of a `&T` (there is no coercion from a reference to a
+        /// concrete type), so `field` is generic over `T: Debug` instead: every
+        /// call site in the ecosystem writes `field("name", &value)`, which
+        /// settles `T` the same way. The divergence is the erased object, not the
+        /// bytes printed, and it names one wall — a value whose own type is a
+        /// reference cannot be a generic argument here (see the report).
+        pub struct DebugStruct<'a> {
+            f: &'a mut Formatter,
+            name: &'a str,
+            has_fields: bool,
+        }
+
+        impl<'a> DebugStruct<'a> {
+            /// One `name: value` pair. The first writes the struct's name and
+            /// the opening brace; every later one writes the separator.
+            pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
+                if !self.has_fields {
+                    self.has_fields = true;
+                    self.f.write_str(self.name);
+                    self.f.write_str(" { ");
+                } else {
+                    self.f.write_str(", ");
+                }
+                self.f.write_str(name);
+                self.f.write_str(": ");
+                value.fmt(self.f);
+                self
+            }
+
+            /// Close the struct: a ` }` after the last field, and the bare name
+            /// for a struct with no fields, which is rustc's shape for a unit
+            /// struct's derived `Debug`.
+            pub fn finish(&mut self) -> Result {
+                if self.has_fields {
+                    self.f.write_str(" }");
+                } else {
+                    self.f.write_str(self.name);
+                }
+                Result::Ok(())
+            }
+        }
+
+        /// `core::fmt::DebugTuple`: what `Formatter::debug_tuple` answers.
+        pub struct DebugTuple<'a> {
+            f: &'a mut Formatter,
+            name: &'a str,
+            fields: usize,
+        }
+
+        impl<'a> DebugTuple<'a> {
+            pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
+                if self.fields == 0 {
+                    self.f.write_str(self.name);
+                    self.f.write_str("(");
+                } else {
+                    self.f.write_str(", ");
+                }
+                self.fields = self.fields + 1;
+                value.fmt(self.f);
+                self
+            }
+
+            pub fn finish(&mut self) -> Result {
+                if self.fields == 0 {
+                    self.f.write_str(self.name);
+                } else {
+                    self.f.write_str(")");
+                }
+                Result::Ok(())
+            }
+        }
+
+        /// `core::fmt::DebugList`: what `Formatter::debug_list` answers.
+        pub struct DebugList<'a> {
+            f: &'a mut Formatter,
+            has_fields: bool,
+        }
+
+        impl<'a> DebugList<'a> {
+            pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
+                if !self.has_fields {
+                    self.has_fields = true;
+                    self.f.write_str("[");
+                } else {
+                    self.f.write_str(", ");
+                }
+                value.fmt(self.f);
+                self
+            }
+
+            /// rustc's `DebugList::entries`: one entry per item of an iterator.
+            /// It is written as a `loop`/`match` here rather than a `for`,
+            /// because a `for` over an `Iterator` bound is refused by this build
+            /// ("use of moved value"), the same way `Iterator::fold` had to be.
+            pub fn entries<I: IntoIterator<Item = T>, T: Debug>(&mut self, iterable: I) -> &mut DebugList<'a> {
+                let mut it = iterable.into_iter();
+                loop {
+                    match it.next() {
+                        Some(value) => {
+                            self.entry(&value);
+                        }
+                        None => break,
+                    }
+                }
+                self
+            }
+
+            pub fn finish(&mut self) -> Result {
+                if self.has_fields {
+                    self.f.write_str("]");
+                } else {
+                    self.f.write_str("[]");
+                }
+                Result::Ok(())
+            }
+        }
+
+        /// `impl Debug for` the scalars and the two text types, which are what a
+        /// builder's `field` takes most often.
+        ///
+        /// rustc reaches these through a leaf the placeholder itself selects
+        /// (`{:?}` of an integer never calls a `Debug` impl), so they exist here
+        /// for the one path that needs them: a value handed to a generic
+        /// `T: Debug` parameter. Each body is the leaf that prints it, so the
+        /// bytes a builder writes are the bytes `{:?}` writes.
+        ///
+        /// A `char` and a `&str` are **not** among them: `{:?}` of either is a
+        /// leaf that writes its own quotes and escapes (rustc's
+        /// `Debug for char`/`str`), and an impl here would have to choose
+        /// between the quoted form the leaf already prints and the bare one
+        /// `Display` writes. `Debug for String` is `Debug for str`'s text without
+        /// a borrow, so it is spelled through the same leaf.
+        macro_rules! debug_int {
+            ($($ty:ident),*) => {
+                $(
+                    impl Debug for $ty {
+                        fn fmt(&self, f: &mut Formatter) -> Result {
+                            f.write_int(*self as i64);
+                            Result::Ok(())
+                        }
+                    }
+                )*
+            };
+        }
+
+        macro_rules! debug_uint {
+            ($($ty:ident),*) => {
+                $(
+                    impl Debug for $ty {
+                        fn fmt(&self, f: &mut Formatter) -> Result {
+                            f.write_uint(*self as u64);
+                            Result::Ok(())
+                        }
+                    }
+                )*
+            };
+        }
+
+        debug_int!(i8, i16, i32, i64, isize);
+        debug_uint!(u8, u16, u32, u64, usize);
+
+        impl Debug for bool {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_bool(*self);
+                Result::Ok(())
+            }
+        }
+
+        impl Debug for f32 {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_float_debug(*self as f64);
+                Result::Ok(())
+            }
+        }
+
+        impl Debug for f64 {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_float_debug(*self);
+                Result::Ok(())
+            }
+        }
+
+        impl Debug for String {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str_debug(self.as_bytes());
+                Result::Ok(())
+            }
         }
     }
 

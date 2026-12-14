@@ -6942,6 +6942,22 @@ self.is_place(base)
             TySrc::Ref { mutable, of } if matches!(**of, TySrc::Str) => {
                 Some(Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), mutable: *mutable })
             }
+            // `&&str`: a reference *to* the two-word text value. A `&str` is the
+            // pair itself in this build (the arm above), so a second `&` would
+            // name a reference to a value the reference rules never had to size;
+            // it read through the thin pointer the pair was collapsed onto, and
+            // a generic `&T` settled at `&str` filled the length from a stack
+            // word — `DebugStruct::field("sym", &self.sym)` printed garbage or
+            // faulted, silently. Refused by name instead: no crate in the
+            // reference tree spells one.
+            TySrc::Ref { of, .. } if matches!(&**of, TySrc::Ref { of: inner, .. } if matches!(**inner, TySrc::Str)) => {
+                refusal(
+                    self.diags,
+                    span,
+                    "a reference to `&str` (a reference here is to a struct, an enum, or a number)",
+                );
+                None
+            }
             // `&Self` inside a declaration's body is legal however `Self` is sized:
             // the reference is what a trait object hands out. The pointee is
             // resolved one depth in, so the bare-`Self` rule above does not fire
@@ -26841,6 +26857,25 @@ self.function_item_of(segments)
                                     _ => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
                                 }),
                             },
+                            // `&&str` / `&&[u8]`: a reference to the two-word text
+                            // value. `ElemTy::of` reads a slice's *element*, so this
+                            // shape used to borrow one word (the pair's address) and
+                            // call it a `&u8`, which a generic `&T` then took for a
+                            // `&str` — `DebugStruct::field("sym", &self.sym)` read the
+                            // length out of a stack word and printed garbage or
+                            // faulted, silently. No crate in the reference tree
+                            // spells one, so it is refused by name rather than sized.
+                            Ty::Slice { .. } | Ty::Str | Ty::StrMut => {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!(
+                                        "a reference to `{}` (a reference here is to a struct, an enum, or a number)",
+                                        self.shown(referent)
+                                    ),
+                                );
+                                return Err(());
+                            }
                             other => match ElemTy::of(self.store, other) {
                                 // `&y` where nothing has settled `y`'s width: rustc's
                                 // fallback names it (`&2` is `&i32`), and a borrow has
@@ -27011,6 +27046,27 @@ self.function_item_of(segments)
                         let borrowed = Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable };
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
+                    }
+                    // `&s` on a `&str` / `&[u8]`: a reference to the two-word text
+                    // value. A `&str` *is* the pair in this build, so a second `&`
+                    // would name a reference to a value no reference rule sizes;
+                    // `ElemTy::of` read the slice's *element*, so the borrow used
+                    // to be one word — the pair's address — called a `&u8`. A
+                    // generic `&T` then took it for the `&str` it displays as and
+                    // filled the length from a stack word, so
+                    // `DebugStruct::field("sym", &self.sym)` printed garbage or
+                    // faulted with nothing said at compile time. No crate in the
+                    // reference tree spells one, so it is refused by name.
+                    Ty::Str | Ty::StrMut | Ty::StrPointee | Ty::Slice { .. } => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a reference to `{}` (a reference here is to a struct, an enum, or a number)",
+                                self.shown(referent)
+                            ),
+                        );
+                        return Err(());
                     }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
