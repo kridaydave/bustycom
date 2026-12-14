@@ -174,7 +174,11 @@ impl Asm {
     pub fn cvttsd2si(&mut self,d:u32,s:u32){self.sse_op(0xF2,0x2C,true,s,d);}
     pub fn cvttss2si(&mut self,d:u32,s:u32){self.sse_op(0xF3,0x2C,true,s,d);}
     pub fn ucomisd(&mut self,d:u32,s:u32){self.sse_op(0x66,0x2E,false,d,s);}
-    pub fn ucomiss(&mut self,d:u32,s:u32){self.sse_op(0x66,0x2F,false,d,s);}
+    // `ucomiss` is the single-precision `0F 2E` with **no** `0x66` prefix, the way
+    // `xorps` carries none: with the prefix it is `ucomisd`, which compares the low
+    // eight bytes of each register as a `double` and answered every `f32`
+    // comparison from the bit patterns — `f32::NAN == f32::NAN` was true.
+    pub fn ucomiss(&mut self,d:u32,s:u32){ let rex_r=((d>>3)&1)==1; let rex_b=((s>>3)&1)==1; if rex_r||rex_b { let mut v=0x40u8; if rex_r{v|=4;} if rex_b{v|=1;} self.b(v); } self.b(0x0F); self.b(0x2E); self.modrm_reg(d,s);}
     pub fn xorps(&mut self,d:u32,s:u32){self.b(0x0F); if ((d>>3)&1)==1||((s>>3)&1)==1 {let mut v=0x40u8; if ((d>>3)&1)==1{v|=4;} if ((s>>3)&1)==1{v|=1;} self.b(v);} self.b(0x57); self.modrm_reg(d,s);}
     fn sse_mem(&mut self,prefix:u8,op:u8,w:bool,reg:u32,m:Mem){
         self.b(prefix);

@@ -1253,15 +1253,17 @@ enum TextKind {
 
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
 /// reinterpretation, `abs` the magnitude, `classify` the kind the value falls
-/// into; the arithmetic a float method would name (`fract`, `sqrt`, …) is
-/// refused by name where it is written. An inherent method wins over a trait's,
-/// so this table is read first and a name it does not carry falls through to the
-/// impls in scope — that is how ryu's `Float::is_nonfinite` is reached.
+/// into and `is_nan` the one comparison no ordered test answers; the arithmetic a
+/// float method would name (`fract`, `sqrt`, …) is refused by name where it is
+/// written. An inherent method wins over a trait's, so this table is read first
+/// and a name it does not carry falls through to the impls in scope — that is how
+/// ryu's `Float::is_nonfinite` is reached.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FloatMethod {
     ToBits,
     Abs,
     Classify,
+    IsNan,
 }
 
 impl FloatMethod {
@@ -1270,6 +1272,7 @@ impl FloatMethod {
             "to_bits" => FloatMethod::ToBits,
             "abs" => FloatMethod::Abs,
             "classify" => FloatMethod::Classify,
+            "is_nan" => FloatMethod::IsNan,
             _ => return None,
         })
     }
@@ -14559,8 +14562,17 @@ self.is_place(base)
                             };
                             Ty::Adt(prelude.fp_category)
                         }
+                        FloatMethod::IsNan => Ty::Bool,
                     };
-                    return Ok(TExpr { ty, span, kind: TExprKind::FloatMethod { op, value: Box::new(receiver_expr) } });
+                    // A borrow of a float is the float's own method set, the same
+                    // rule the integer arm above states: `r.is_nan()` on `r: &f64`
+                    // reads the value it points at, or the emitter would be handed a
+                    // reference where it wants the number.
+                    let value = match self.representative(receiver_expr.ty) {
+                        Ty::PrimRef { elem, .. } => TExpr { ty: elem.ty(self.store), span: receiver_expr.span, kind: TExprKind::Deref(Box::new(receiver_expr)) },
+                        _ => receiver_expr,
+                    };
+                    return Ok(TExpr { ty, span, kind: TExprKind::FloatMethod { op, value: Box::new(value) } });
                 }
             }
             // A trait object: the method is a slot in its vtable, and nothing here
