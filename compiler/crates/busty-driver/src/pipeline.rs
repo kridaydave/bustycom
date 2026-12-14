@@ -7545,6 +7545,10 @@ fn ty_to_meta(
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
             ElemTy::Vec(_) => None,
+            // A trait object names the method table a dependent cannot read and a
+            // private field of one is carried by its size and alignment like every
+            // other opaque field.
+            ElemTy::Dyn { .. } => None,
         }
     };
     match ty {
@@ -8661,10 +8665,22 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             name.shrink_to_fit();
         }
-        TySrc::Dyn(path) => {
+        TySrc::Dyn { path, bounds } => {
             path.shrink_to_fit();
             for segment in path.iter_mut() {
                 segment.shrink_to_fit();
+            }
+            bounds.shrink_to_fit();
+            for bound in bounds.iter_mut() {
+                match bound {
+                    busty_syntax::DynBound::Lifetime(name) => name.shrink_to_fit(),
+                    busty_syntax::DynBound::Trait(segments) => {
+                        segments.shrink_to_fit();
+                        for segment in segments.iter_mut() {
+                            segment.shrink_to_fit();
+                        }
+                    }
+                }
             }
         }
         TySrc::Tuple(elements) => {
