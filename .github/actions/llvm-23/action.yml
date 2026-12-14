@@ -1,0 +1,245 @@
+name: llvm-23
+description: >-
+  LLVM 23 development headers, from the pinned apt.llvm.org key, with the package lists and
+  the .debs cached.
+
+  The key is a hash of the pin — the suite and the package list — and nothing else, so the
+  cache survives a change to this file and is thrown away when the pin moves. `actions/cache`
+  scopes a cache to the branch that saved it, so a cache this action saves on a pull request
+  is invisible to every other pull request; `llvm-cache` in `busty.yml` runs the same action
+  on master so the entries every branch reads come from the default branch.
+
+runs:
+  using: composite
+  steps:
+    - name: Note whether this runner already carries LLVM 23
+      id: llvm
+      shell: bash
+      run: |
+        # The image ships LLVM 18 today, so this installs every run. It is asked
+        # rather than assumed because the one day the image carries 23, this lane
+        # should install nothing and touch no network at all.
+        have="$(llvm-config --version 2>/dev/null || true)"
+        echo "before this job: llvm-config --version = ${have:-none}"
+        case "$have" in
+          23.*) echo "present=yes" >> "$GITHUB_OUTPUT" ;;
+          *) echo "present=no" >> "$GITHUB_OUTPUT" ;;
+        esac
+
+    - name: Key the LLVM 23 package cache to the pin
+      id: apt-key
+      # The cache key is the pin itself — the suite, and the packages this lane
+      # installs — not a hash of this file: a change to any other step has no reason
+      # to throw away 250 MB of packages that are still the right ones, and a change
+      # to the suite or the package list must.
+      if: steps.llvm.outputs.present != 'yes'
+      shell: bash
+      run: |
+        pin="suite=llvm-toolchain-noble-23; packages=llvm-23-dev,libpolly-23-dev,libzstd-dev,zlib1g-dev,valgrind"
+        echo "key=llvm-23-apt-${{ runner.os }}-$(printf '%s' "$pin" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        echo "cache key for: $pin"
+
+    - name: Restore the LLVM 23 packages and their lists
+      id: apt-cache
+      # The lists and the `.debs` together, because the point is a run that does not
+      # need the mirror at all: with both restored, `apt-get update` is skipped and
+      # `apt-get install` resolves and unpacks from the runner's own disk. A mirror
+      # that answers 403 then costs this lane its install and this lane keeps a
+      # verdict — `packages.microsoft.com` and `apt.llvm.org` have each done that to
+      # a pull request in this repository.
+      if: steps.llvm.outputs.present != 'yes'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/apt-lists
+          ${{ runner.temp }}/apt-archives
+        key: ${{ steps.apt-key.outputs.key }}
+    - name: Install LLVM 23 development headers
+      if: steps.llvm.outputs.present != 'yes'
+      # `llvm-sys 231` builds only against LLVM 23 and the hosted image ships
+      # LLVM 18, so this installs the release from LLVM's own apt repository.
+      # `llvm-toolchain-noble-23` is the 23.x release branch for `noble` and
+      # nothing else, and the packages carry a fixed major version, so the suite
+      # is what pins the compiler.
+      #
+      # The key is pinned too: it is fetched, its fingerprint checked against
+      # LLVM's packaging key, and only then named in a `signed-by` sources line,
+      # so this key can vouch for this suite and no other.
+      #
+      # The fetch is retried, and the retry does not weaken the check. Three
+      # things came back that were not the key — a CDN error page served with a
+      # 200, a 403 from a mirror, and a connection that never completed — and the
+      # old one-shot pipeline turned the first of those into a fingerprint
+      # mismatch, which reads exactly like a rotated key. So the body is written
+      # to a file, dearmored only if it is a PGP block, and its fingerprint
+      # compared against the pinned one on every attempt: an unverifiable attempt
+      # is retried, an attempt that verifies is done, and three failures exit 1
+      # with the body's first bytes printed. Nothing accepts an unverified key,
+      # and nothing skips the install.
+      #
+      # "Verified" is exactly one public key, whose fingerprint is the pinned one.
+      # A first-`fpr` read would accept a body carrying the pinned key next to a
+      # second valid key and then name a keyring holding both in the `signed-by`
+      # line — verified *one* is not verified *only*. So the listing must carry a
+      # single `pub:`, and any other count is a retry and then a failure.
+      #
+      # The file is stored dearmored under a `.gpg` name on purpose. A keyring
+      # named `.asc` goes down apt's `apt-key` path, which dearmors the file
+      # again, imports nothing, and then reads every package in the suite as
+      # unsigned — measured here, not guessed.
+      #
+      # `libpolly-23-dev`, `libzstd-dev` and `zlib1g-dev` are what `llvm-sys`
+      # links: without them the build fails at `-lPolly`, then `-lzstd`.
+      shell: bash
+      run: |
+        set -euo pipefail
+        key=/usr/share/keyrings/apt.llvm.org.gpg
+        url=https://apt.llvm.org/llvm-snapshot.gpg.key
+        expected=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+        attempts=3
+        raw=$(mktemp)
+        err=$(mktemp)
+        trap 'rm -f "$raw" "$err"' EXIT
+        got=""
+        for attempt in $(seq 1 "$attempts"); do
+          : > "$raw"
+          if ! curl -fsSL --retry 2 --retry-delay 2 --max-time 60 "$url" -o "$raw" 2>"$err"; then
+            echo "attempt $attempt/$attempts: the fetch failed: $(tail -1 "$err")"
+            sleep $((attempt * 2))
+            continue
+          fi
+          if ! sudo gpg --dearmor --yes --output "$key" "$raw" 2>/dev/null; then
+            echo "attempt $attempt/$attempts: what came back is not a PGP key"
+            sleep $((attempt * 2))
+            continue
+          fi
+          listing=$(gpg --show-keys --with-colons "$key" 2>/dev/null || true)
+          pubs=$(printf '%s\n' "$listing" | grep -c '^pub:' || true)
+          if [ "$pubs" != "1" ]; then
+            echo "attempt $attempt/$attempts: the body carries $pubs public keys, and a keyring named in a signed-by line must carry exactly the one key it was pinned to"
+            sleep $((attempt * 2))
+            continue
+          fi
+          got=$(printf '%s\n' "$listing" | awk -F: '/^fpr:/{print $10; exit}')
+          echo "attempt $attempt/$attempts: apt.llvm.org key fingerprint: ${got:-<none>}"
+          if [ "$got" = "$expected" ]; then
+            break
+          fi
+          sleep $((attempt * 2))
+        done
+        if [ "$got" != "$expected" ]; then
+          echo "::error::the key at $url is ${got:-<none>} after $attempts attempts, not LLVM's packaging key $expected"
+          if [ -s "$raw" ]; then
+            echo "the first bytes of the last response were:"
+            head -c 400 "$raw" | cat -v | sed -n '1,4p'
+          else
+            echo "the last fetch produced no response body at all"
+          fi
+          # Nothing verified the body, so nothing may keep it: the keyring a
+          # `signed-by` line would name is removed, and the failure exits before
+          # such a line is written.
+          sudo rm -f "$key"
+          exit 1
+        fi
+        echo "deb [signed-by=$key] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+          | sudo tee /etc/apt/sources.list.d/llvm-23.list
+        # `apt-get update` with no scope reads every source the image carries, and an
+        # unrelated third-party repository is enough to take this whole lane down:
+        # `packages.microsoft.com/ubuntu/24.04/prod` answered 403 and killed
+        # `in-process (helper)` on #473 before a line of this repository was read. So
+        # the update reads the LLVM list and the distribution's own lists — the
+        # packages `llvm-23-dev` depends on live there — and nothing else the image
+        # carries.
+        #
+        # A directory of copies, not one concatenated file: this image's distro lists
+        # are deb822 (`ubuntu.sources`) and LLVM's is one-line, and apt reads the
+        # format off the file it is parsing. Concatenating them makes apt refuse the
+        # list outright — `E: Type 'Types:' is not known on line 1` — which the retry
+        # loop below then reported as three attempts in which the mirror never
+        # answered. That was this step's own first head, so each file keeps its name
+        # and its format.
+        scope="$RUNNER_TEMP/apt-scope"
+        rm -rf "$scope"
+        mkdir -p "$scope"
+        for f in /etc/apt/sources.list.d/llvm-23.list /etc/apt/sources.list \
+                 /etc/apt/sources.list.d/*ubuntu*; do
+          if [ -f "$f" ]; then cp "$f" "$scope/$(basename "$f")"; fi
+        done
+        empty="$RUNNER_TEMP/apt-scope-empty.list"
+        : > "$empty"
+        echo "apt scope: $(cd "$scope" && ls | tr '\n' ' ')— llvm-23 plus this distribution's, and nothing else the image carries"
+        # The lists and the archives live under `$RUNNER_TEMP` rather than in
+        # `/var/lib/apt` and `/var/cache/apt`: those are root's, `actions/cache`
+        # cannot restore into them, and a run that has both does not have to ask the
+        # mirror anything.
+        lists="$RUNNER_TEMP/apt-lists"
+        archives="$RUNNER_TEMP/apt-archives"
+        mkdir -p "$lists/partial" "$archives/partial"
+        scoped() {
+          sudo apt-get "$@" -o Dir::Etc::sourcelist="$empty" -o Dir::Etc::sourceparts="$scope" \
+            -o Dir::State::lists="$lists" -o Dir::Cache::archives="$archives" \
+            -o APT::Keep-Downloaded-Packages=true -o Acquire::Retries=3
+        }
+        # Three attempts each, because the mirror is a third party: the failover is
+        # about the network, and the message when it is exhausted says so by name so
+        # nobody reads a mirror outage as a defect in the change being gated.
+        attempts=3
+        updated=no
+        update_once() {
+          [ "$updated" = "yes" ] && return 0
+          attempt=1
+          while [ "$attempt" -le "$attempts" ]; do
+            echo "attempt $attempt/$attempts: apt-get update, scoped"
+            if scoped update -q; then
+              updated=yes
+              return 0
+            fi
+            attempt=$((attempt + 1))
+            sleep $((attempt * 5))
+          done
+          return 1
+        }
+        if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls "$lists"/*_Packages >/dev/null 2>&1; then
+          echo "the lists and this suite's .debs came from the cache: the mirror is not on this step's path"
+        elif ! update_once; then
+          echo "::error::apt-get update over the scoped lists (llvm-23 plus this distribution's) failed after $attempts attempts; the errors above say what answered. If they name apt.llvm.org, this is the MIRROR, not your change: nothing in the repository can make a third party answer, and a re-run is the fix."
+          exit 1
+        fi
+        attempt=1
+        while [ "$attempt" -le "$attempts" ]; do
+          echo "attempt $attempt/$attempts: apt-get install llvm-23-dev"
+          if scoped install -y --no-install-recommends \
+              llvm-23-dev libpolly-23-dev libzstd-dev zlib1g-dev valgrind; then
+            break
+          fi
+          # A cached list can be older than the mirror that serves it, and a package
+          # that moved is a retry of the update rather than an outage: ask once, then
+          # count the attempts.
+          update_once || true
+          attempt=$((attempt + 1))
+          sleep $((attempt * 5))
+        done
+        if [ "$attempt" -gt "$attempts" ]; then
+          echo "::error::llvm-23-dev could not be installed from https://apt.llvm.org/noble/ after $attempts attempts. This is the MIRROR, not your change; the update log above says what it answered."
+          exit 1
+        fi
+        # `llvm-sys 231` looks for `llvm-config` on `PATH`, and the package
+        # installs `llvm-config-23`, so the 23 binary is what the name resolves to.
+        sudo ln -sfn /usr/lib/llvm-23/bin/llvm-config /usr/local/bin/llvm-config
+        dpkg-query -W -f='${Package} ${Version}\n' llvm-23-dev libpolly-23-dev valgrind
+        command -v llvm-config
+        llvm-config --version
+
+    - name: Require LLVM 23 development headers
+      shell: bash
+      run: |
+        if ! command -v llvm-config >/dev/null 2>&1; then
+          echo "::error::no llvm-config: the in-process assembler needs LLVM 23 development headers to build llvm-sys 231"
+          exit 1
+        fi
+        v="$(llvm-config --version)"
+        echo "llvm-config --version = $v"
+        case "$v" in
+          23.*) ;;
+          *) echo "::error::llvm-config is $v, but llvm-sys 231 builds only against LLVM 23"; exit 1 ;;
+        esac

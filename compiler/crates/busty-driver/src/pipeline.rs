@@ -1877,6 +1877,17 @@ pub mod core {
         pub trait RefUnwindSafe {}
     }
 
+    // `core::convert::Infallible`: the error type of an operation that cannot
+    // fail. A crate names it as a trait's argument to pick a success-only impl
+    // (`impl<T> Context<T, Infallible> for Option<T>`, anyhow's `context` on an
+    // `Option`) and as the `E` of a `Result<T, E>` that is never `Err`. rustc
+    // declares it as an empty enum — a value of it cannot exist — so nothing
+    // constructs one and the layout is the zero-sized uninhabited one every
+    // empty enum already has.
+    pub mod convert {
+        pub enum Infallible {}
+    }
+
     // The names a crate reaches through `core` that this build declares elsewhere.
     //
     // rustc's `core` is where `Result` is *declared* and `std` is the re-export;
