@@ -16603,6 +16603,18 @@ self.is_place(base)
         let Some((word, _)) = self.smart_pointer_word(self.representative(value.ty)) else {
             return Ok(value);
         };
+        // A capture's frame slot is a name for a field of the closure's
+        // environment, and nothing fills it: the word is read out of the place the
+        // body actually holds. Addressing the slot instead read whatever the
+        // frame held, which is how `move || v.len()` over an `Rc<Vec<_>>` printed
+        // a length no vector had.
+        let value = match value.kind {
+            TExprKind::Local(local) => match self.capture_of(local) {
+                Some(access) => TExpr { ty: value.ty, span: value.span, kind: TExprKind::Read { place: self.capture_place(access) } },
+                None => value,
+            },
+            _ => value,
+        };
         let ty = value.ty;
         let Some((def, args)) = self.decompose(self.representative(ty)) else { return Ok(value) };
         let Some(adt) = self.adt(def) else { return Ok(value) };
