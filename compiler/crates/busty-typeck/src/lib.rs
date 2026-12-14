@@ -815,6 +815,11 @@ pub enum TExprKind {
     /// `a == b` / `a != b` on two `Option`s of the same payload type: the tags
     /// agree and, when they are set, so do the payloads.
     OptionEq { left: Box<TExpr>, right: Box<TExpr>, negated: bool },
+    /// `a < b` on two `Option`s of one payload type — rustc's `PartialOrd`, which
+    /// is the tag first (`None` is below every `Some`) and then the payloads' own
+    /// order. Its own shape for the same reason equality is: an unset tag has no
+    /// payload to compare.
+    OptionOrd { left: Box<TExpr>, right: Box<TExpr>, op: BinOp },
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
@@ -1983,7 +1988,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::TryOption { operand: value }
         | TExprKind::Ok { value }
         | TExprKind::OptionUnwrap { value } => shift_expr(value),
-        TExprKind::OptionEq { left, right, .. } => {
+        TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
             shift_expr(left);
             shift_expr(right);
         }
@@ -9159,6 +9164,30 @@ self.is_place(base)
                 return Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))));
             }
         }
+        // Two `Option`s of one payload type compare by tag and then by payload:
+        // rustc's `PartialEq` and `PartialOrd` for `Option<T>`, equality and all
+        // four orders. The pair is settled here rather than as an arm of the match
+        // below because it is a question about *two* element types: `None` written
+        // on either side is an open element until the other side names it, and a
+        // guard cannot unify what it reads.
+        if op.is_comparison() {
+            if let (Ty::Option { elem: left_elem }, Ty::Option { elem: right_elem }) = (left_ty, right_ty) {
+                if let Some(elem) = self.unify_elem(left_elem, right_elem).filter(|elem| comparable_elem(*elem)) {
+                    let option = Ty::Option { elem };
+                    let left = TExpr { ty: option, span: left.span, kind: left.kind.clone() };
+                    let right = TExpr { ty: option, span: right.span, kind: right.kind.clone() };
+                    let kind = match op {
+                        BinOp::Eq | BinOp::Ne => TExprKind::OptionEq {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            negated: op == BinOp::Ne,
+                        },
+                        _ => TExprKind::OptionOrd { left: Box::new(left), right: Box::new(right), op },
+                    };
+                    return Ok((Ty::Bool, kind));
+                }
+            }
+        }
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
         // types without an annotation on the literal.
@@ -9219,14 +9248,6 @@ self.is_place(base)
                 );
                 self.diags.error(Code::TYPE_MISMATCH, span, message);
                 return Err(());
-            }
-            // Two `Option`s of the same payload type compare by tag and then by
-            // payload: rustc's `PartialEq` for `Option<T>` derives exactly that,
-            // and the corpus pins it against rustc's own answer.
-            (BinOp::Eq | BinOp::Ne, Ty::Option { elem }, Ty::Option { elem: other })
-                if elem == other && comparable_elem(elem) =>
-            {
-                Ty::Option { elem }
             }
             _ => match self.unify(left.ty, right.ty) {
                 // `bool` is `PartialOrd` and `PartialEq`, so `true < false` and
@@ -9310,13 +9331,6 @@ self.is_place(base)
             true => Ty::Bool,
             false => unified,
         };
-        // An `Option` comparison is not one instruction: two tags and, when both
-        // are set, two payloads. It is its own shape for that reason, the way `?`
-        // and a `for` loop are.
-        if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(left_ty, Ty::Option { .. }) {
-            let negated = op == BinOp::Ne;
-            return Ok((ty, TExprKind::OptionEq { left: Box::new(left), right: Box::new(right), negated }));
-        }
         Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))))
     }
 
@@ -31033,7 +31047,7 @@ impl Finalize<'_> {
             TExprKind::TryOption { operand: value }
             | TExprKind::Ok { value }
             | TExprKind::OptionUnwrap { value } => self.expr(value, false),
-            TExprKind::OptionEq { left, right, .. } => {
+            TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
                 self.expr(left, false);
                 self.expr(right, false);
             }
