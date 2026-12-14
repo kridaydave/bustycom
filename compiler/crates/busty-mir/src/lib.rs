@@ -1726,13 +1726,21 @@ impl Builder<'_> {
             // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
             Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
-            // A `&[u8]` payload prints as the list rustc prints, through the same
-            // loop a slice's own Debug uses.
-            Ty::Slice { elem: busty_store::ElemTy::Int(busty_store::IntTy::U8), .. } => {
-                let temp = self.temp(ty);
-                self.assign(temp, Rvalue::Use(operand));
-                let place = Place { local: temp, projections: Vec::new() };
-                self.write_slice_debug(formatter, place, busty_store::ElemTy::Int(busty_store::IntTy::U8))?;
+            // A payload whose own Debug is a *sequence* — a vector, a slice, an
+            // array — prints as the list rustc prints, through the same loop a
+            // sequence's own Debug uses. `{:?}` of `Some(vec![1, 2, 3])` had no arm
+            // here at all and was `BUSTY001`: the payload printer knew `&[u8]` and
+            // nothing else that iterates.
+            //
+            // The value is read, not owned. A copy of a vector's three words shares
+            // the buffer with whoever holds it, so this local is never registered
+            // for release — the binding's own drop is the one that frees it.
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
+                let place = Place { local: held, projections: Vec::new() };
+                self.write_slice_debug(formatter, place, elem)?;
             }
             Ty::String => {
                 // `operand` is a value: put it in a temp and view it.
