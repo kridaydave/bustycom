@@ -1545,6 +1545,14 @@ pub enum Ty {
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
     Dyn { def: DefId, mutable: bool, owned: bool },
+    /// `dyn Trait` itself, without a borrow. It is unsized — no layout, no place,
+    /// no field — so it is never a value; it exists because an `impl` block may be
+    /// *for* one (`impl Display for dyn Expected`), the only position rustc lets
+    /// the bare object be named besides `Self`. It is the head of the three
+    /// [`Ty::Dyn`] spellings, as [`Ty::StrPointee`] is the head of [`Ty::Str`], so
+    /// an impl registered here answers a `&dyn Trait` subject and its methods'
+    /// `&self` is that two-word value.
+    DynPointee { def: DefId },
     /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
     /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
     /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
@@ -1630,6 +1638,7 @@ impl Ty {
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
+            Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
         }
     }
@@ -1723,6 +1732,10 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // no layout and no codegen, only the substitution that turns `&T` at
         // `T = str` back into a reference.
         Ty::StrPointee => 0,
+        // `dyn Trait` is unsized for the same reason: the value's width is the
+        // vtable's, and an impl's self type reaches no layout — only the receiver
+        // registration that turns its `&self` into the two-word object.
+        Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's

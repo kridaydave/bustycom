@@ -815,12 +815,13 @@ const CORE_PRELUDE_AFTER_ARCH: &str = r#"
 
 "#;
 
-/// Every scalar's full case mapping (`CaseMap`, the two tables, and the
-/// single-offset helpers they answer from): 102 uppercase and one lowercase scalar
-/// expand to a sequence, and nothing else in `core::char` reads it. Spliced only for
-/// a crate that names `to_uppercase`, `to_lowercase` or `CaseMap` — #669 put it in
-/// every crate's parse, where `hello` paid ~350 kB of page peak for a table it never
-/// touches.
+/// Every scalar's full case mapping (`CaseMap` and the four tables it searches —
+/// a pair table and a sequence table per direction, 3,037 scalars in 25.5 kB of
+/// text): nothing else in `core::char` reads it. Spliced only for a crate that
+/// names `to_uppercase`, `to_lowercase` or `CaseMap` — #669 put it in every
+/// crate's parse, where `hello` paid ~350 kB of page peak for a table it never
+/// touches, and #722 took it out; the size of the table is then a cost only the
+/// crates that map text pay.
 const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rustc's `ToUppercase` and
         /// `ToLowercase` iterators carry it: one, two or three scalars, in
         /// order. `char::to_uppercase` and `char::to_lowercase` answer this
@@ -836,6 +837,14 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
         /// writes every scalar of the expansion, `next` walks them and `count`
         /// says how many are left, so `println!("{}", 'ß'.to_uppercase())`
         /// prints `SS` and `'ß'.to_uppercase().count()` is 2.
+        ///
+        /// Both directions answer out of a pair table and a row table of their
+        /// own — every scalar rustc maps to something other than itself, one
+        /// scalar in a pair and a sequence in a row — so a scalar in no table
+        /// is one rustc maps to itself. The single-scalar part used to be four
+        /// hand-written offset blocks, and every other scripts' letters (Latin
+        /// Extended-A and -B, Armenian, Georgian, Cherokee, the fullwidth forms
+        /// and 2,600 more) came back unchanged where rustc maps them.
         pub struct CaseMap {
             c0: char,
             c1: char,
@@ -862,57 +871,15 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
                 (self.n - self.pos) as usize
             }
 
-            /// `char::to_uppercase`: a scalar the table below records maps to
-            /// the expansion it records (the whole of rustc's `SpecialCasing`
-            /// entries with more than one scalar — ß, the ligatures, the Greek
-            /// iota-subscript and dialytika shapes, `İ`'s companion rules);
-            /// every other scalar takes `upper_scalar`, the single-offset
-            /// blocks, and comes back unchanged outside them.
+            /// `char::to_uppercase`: the expansion the upper tables record for
+            /// this scalar, or the scalar itself.
             pub fn upper(c: char) -> CaseMap {
-                let n = c as u32;
-                let mut i = 0usize;
-                while i < UPPER_KEY.len() {
-                    let key = UPPER_KEY[i];
-                    if key == n {
-                        return CaseMap {
-                            c0: scalar(UPPER_0[i]),
-                            c1: scalar(UPPER_1[i]),
-                            c2: scalar(UPPER_2[i]),
-                            n: UPPER_N[i],
-                            pos: 0,
-                        };
-                    }
-                    if key > n {
-                        break;
-                    }
-                    i += 1;
-                }
-                CaseMap { c0: upper_scalar(c), c1: c, c2: c, n: 1, pos: 0 }
+                case_map(UPPER_PAIRS, UPPER_ROWS, c)
             }
 
-            /// `char::to_lowercase`, the same shape: one scalar in rustc's
-            /// table maps to more than one (`İ` to `i` and U+0307), and the
-            /// rest take `lower_scalar`.
+            /// `char::to_lowercase`, the same table rule.
             pub fn lower(c: char) -> CaseMap {
-                let n = c as u32;
-                let mut i = 0usize;
-                while i < LOWER_KEY.len() {
-                    let key = LOWER_KEY[i];
-                    if key == n {
-                        return CaseMap {
-                            c0: scalar(LOWER_0[i]),
-                            c1: scalar(LOWER_1[i]),
-                            c2: scalar(LOWER_2[i]),
-                            n: LOWER_N[i],
-                            pos: 0,
-                        };
-                    }
-                    if key > n {
-                        break;
-                    }
-                    i += 1;
-                }
-                CaseMap { c0: lower_scalar(c), c1: c, c2: c, n: 1, pos: 0 }
+                case_map(LOWER_PAIRS, LOWER_ROWS, c)
             }
         }
 
@@ -939,171 +906,432 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
             }
         }
 
-        /// The one-scalar part of the case mappings below: the contiguous
-        /// blocks where a scalar's mapping is one offset — ASCII, Latin-1
-        /// supplement, Greek and Cyrillic — plus the few singled-out scalars
-        /// whose pair is one scalar (`ı` to `I`, `ſ` to `S`). A letter outside
-        /// those blocks that has a case (Armenian, Georgian, Cherokee,
-        /// fullwidth Latin) comes back unchanged here where rustc maps it:
-        /// that is a named divergence, and it is why `is_lowercase_char`
-        /// answers over the same blocks.
-        fn lower_scalar(c: char) -> char {
+        /// The mapping a direction's two tables record for `c`: the pair table
+        /// when the expansion is one scalar, the row table when it is a sequence,
+        /// and `c` alone when neither has it — which is rustc's answer for the
+        /// same scan.
+        ///
+        /// The pair table is searched first because it holds the 2,934 scalars a
+        /// program meets in ordinary text; a row is one of the 103 whose expansion
+        /// is a sequence, and a scalar in neither is unmapped.
+        fn case_map(pairs: &str, rows: &str, c: char) -> CaseMap {
             let n = c as u32;
-            if n >= 65 && n <= 90 {
-                return char::from_u32(n + 32).unwrap();
+            if let Some(i) = case_index(pairs, 8, n) {
+                return CaseMap {
+                    c0: scalar(case_slot(pairs.as_bytes(), i * 8 + 4)),
+                    c1: c,
+                    c2: c,
+                    n: 1,
+                    pos: 0,
+                };
             }
-            if n >= 0xC0 && n <= 0xDE && n != 0xD7 {
-                return char::from_u32(n + 32).unwrap();
+            if let Some(i) = case_index(rows, 17, n) {
+                let at = i * 17;
+                let bytes = rows.as_bytes();
+                return CaseMap {
+                    c0: scalar(case_slot(bytes, at + 4)),
+                    c1: scalar(case_slot(bytes, at + 8)),
+                    c2: scalar(case_slot(bytes, at + 12)),
+                    n: case_digit(bytes[at + 16]) as u8,
+                    pos: 0,
+                };
             }
-            if n >= 0x391 && n <= 0x3A1 {
-                return char::from_u32(n + 32).unwrap();
-            }
-            if n >= 0x3A3 && n <= 0x3A9 {
-                return char::from_u32(n + 32).unwrap();
-            }
-            if n >= 0x410 && n <= 0x42F {
-                return char::from_u32(n + 32).unwrap();
-            }
-            if n >= 0x400 && n <= 0x40F {
-                return char::from_u32(n + 80).unwrap();
-            }
-            c
+            CaseMap { c0: c, c1: c, c2: c, n: 1, pos: 0 }
         }
 
-        fn upper_scalar(c: char) -> char {
-            let n = c as u32;
-            if n >= 97 && n <= 122 {
-                return char::from_u32(n - 32).unwrap();
+        /// Where `n`'s key sits in one sorted table of `width`-character rows, or
+        /// `None`. Binary search: a program that case maps a string searches once
+        /// per scalar, and the wider table is 1,478 rows.
+        fn case_index(table: &str, width: usize, n: u32) -> Option<usize> {
+            let bytes = table.as_bytes();
+            let mut lo = 0usize;
+            let mut hi = bytes.len() / width;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let key = case_slot(bytes, mid * width);
+                if key == n {
+                    return Some(mid);
+                }
+                if key < n {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
-            if n >= 0xE0 && n <= 0xFE && n != 0xF7 {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n >= 0x3B1 && n <= 0x3C1 {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n >= 0x3C3 && n <= 0x3CB {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n == 0x3C2 {
-                return 'Σ';
-            }
-            if n >= 0x430 && n <= 0x44F {
-                return char::from_u32(n - 32).unwrap();
-            }
-            if n >= 0x450 && n <= 0x45F {
-                return char::from_u32(n - 80).unwrap();
-            }
-            if n == 0x131 {
-                return 'I';
-            }
-            if n == 0x17F {
-                return 'S';
-            }
-            c
+            None
         }
 
-        // Every scalar whose upper- or lower-case mapping in rustc 1.99's
-        // `SpecialCasing` holds more than one scalar, as the sorted key and the
-        // three slots the expansion fills (`N` is how many are live). A scan
-        // walks the keys in order and stops at the first that is not smaller,
-        // so a scalar outside the table pays the whole 102 comparisons only
-        // when it is above the last key; ASCII and Latin-1, the scalars a
-        // program maps most, pay two.
+        /// One six-bit digit of the alphabet the tables are written in.
+        fn case_digit(b: u8) -> u32 {
+            if b >= 65 && b <= 90 {
+                return (b - 65) as u32;
+            }
+            if b >= 97 && b <= 122 {
+                return (b - 71) as u32;
+            }
+            if b >= 48 && b <= 57 {
+                return (b + 4) as u32;
+            }
+            if b == 43 {
+                return 62;
+            }
+            63
+        }
+
+        /// A scalar out of four digits of a packed table row: 21 bits, six to a
+        /// digit, high digit first.
+        fn case_slot(bytes: &[u8], at: usize) -> u32 {
+            (case_digit(bytes[at]) << 18)
+                | (case_digit(bytes[at + 1]) << 12)
+                | (case_digit(bytes[at + 2]) << 6)
+                | case_digit(bytes[at + 3])
+        }
+
+        // The mapping, as data: every scalar rustc 1.99 maps to something other
+        // than itself. A *pair* is a one-scalar mapping, eight characters — the key
+        // and its target, 21 bits each in four base-64 characters — and a *row* is
+        // a sequence, seventeen: key, three slots, and how many are live. One entry
+        // per scalar rather than one rule per block, because a block is an
+        // arithmetic guess: Latin Extended-B has 44 holes in its offsets, Cherokee's
+        // letters map into a second block (U+13A0 to U+AB70) rather than by an
+        // offset, and `ẞ`'s lowercase is neither.
         //
-        // The data is 1.7 KB of `.rodata` in every binary that carries the
-        // floor, and it replaces no allocation: nothing here is heap, and the
-        // scan is one resident page at most.
-
-        static UPPER_KEY: [u32; 102] = [
-            0xDF, 0x149, 0x1F0, 0x390, 0x3B0, 0x587, 0x1E96, 0x1E97, 0x1E98, 0x1E99, 0x1E9A, 0x1F50,
-            0x1F52, 0x1F54, 0x1F56, 0x1F80, 0x1F81, 0x1F82, 0x1F83, 0x1F84, 0x1F85, 0x1F86, 0x1F87, 0x1F88,
-            0x1F89, 0x1F8A, 0x1F8B, 0x1F8C, 0x1F8D, 0x1F8E, 0x1F8F, 0x1F90, 0x1F91, 0x1F92, 0x1F93, 0x1F94,
-            0x1F95, 0x1F96, 0x1F97, 0x1F98, 0x1F99, 0x1F9A, 0x1F9B, 0x1F9C, 0x1F9D, 0x1F9E, 0x1F9F, 0x1FA0,
-            0x1FA1, 0x1FA2, 0x1FA3, 0x1FA4, 0x1FA5, 0x1FA6, 0x1FA7, 0x1FA8, 0x1FA9, 0x1FAA, 0x1FAB, 0x1FAC,
-            0x1FAD, 0x1FAE, 0x1FAF, 0x1FB2, 0x1FB3, 0x1FB4, 0x1FB6, 0x1FB7, 0x1FBC, 0x1FC2, 0x1FC3, 0x1FC4,
-            0x1FC6, 0x1FC7, 0x1FCC, 0x1FD2, 0x1FD3, 0x1FD6, 0x1FD7, 0x1FE2, 0x1FE3, 0x1FE4, 0x1FE6, 0x1FE7,
-            0x1FF2, 0x1FF3, 0x1FF4, 0x1FF6, 0x1FF7, 0x1FFC, 0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04, 0xFB05,
-            0xFB06, 0xFB13, 0xFB14, 0xFB15, 0xFB16, 0xFB17,
-        ];
-
-        static UPPER_0: [u32; 102] = [
-            0x53, 0x2BC, 0x4A, 0x399, 0x3A5, 0x535, 0x48, 0x54, 0x57, 0x59, 0x41, 0x3A5,
-            0x3A5, 0x3A5, 0x3A5, 0x1F08, 0x1F09, 0x1F0A, 0x1F0B, 0x1F0C, 0x1F0D, 0x1F0E, 0x1F0F, 0x1F08,
-            0x1F09, 0x1F0A, 0x1F0B, 0x1F0C, 0x1F0D, 0x1F0E, 0x1F0F, 0x1F28, 0x1F29, 0x1F2A, 0x1F2B, 0x1F2C,
-            0x1F2D, 0x1F2E, 0x1F2F, 0x1F28, 0x1F29, 0x1F2A, 0x1F2B, 0x1F2C, 0x1F2D, 0x1F2E, 0x1F2F, 0x1F68,
-            0x1F69, 0x1F6A, 0x1F6B, 0x1F6C, 0x1F6D, 0x1F6E, 0x1F6F, 0x1F68, 0x1F69, 0x1F6A, 0x1F6B, 0x1F6C,
-            0x1F6D, 0x1F6E, 0x1F6F, 0x1FBA, 0x391, 0x386, 0x391, 0x391, 0x391, 0x1FCA, 0x397, 0x389,
-            0x397, 0x397, 0x397, 0x399, 0x399, 0x399, 0x399, 0x3A5, 0x3A5, 0x3A1, 0x3A5, 0x3A5,
-            0x1FFA, 0x3A9, 0x38F, 0x3A9, 0x3A9, 0x3A9, 0x46, 0x46, 0x46, 0x46, 0x46, 0x53,
-            0x53, 0x544, 0x544, 0x544, 0x54E, 0x544,
-        ];
-
-        static UPPER_1: [u32; 102] = [
-            0x53, 0x4E, 0x30C, 0x308, 0x308, 0x552, 0x331, 0x308, 0x30A, 0x30A, 0x2BE, 0x313,
-            0x313, 0x313, 0x313, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
-            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x342, 0x342, 0x399, 0x399, 0x399, 0x399,
-            0x342, 0x342, 0x399, 0x308, 0x308, 0x342, 0x308, 0x308, 0x308, 0x313, 0x342, 0x308,
-            0x399, 0x399, 0x399, 0x342, 0x342, 0x399, 0x46, 0x49, 0x4C, 0x46, 0x46, 0x54,
-            0x54, 0x546, 0x535, 0x53B, 0x546, 0x53D,
-        ];
-
-        static UPPER_2: [u32; 102] = [
-            0, 0, 0, 0x301, 0x301, 0, 0, 0, 0, 0, 0, 0,
-            0x300, 0x301, 0x342, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0x399, 0, 0, 0, 0,
-            0, 0x399, 0, 0x300, 0x301, 0, 0x342, 0x300, 0x301, 0, 0, 0x342,
-            0, 0, 0, 0, 0x399, 0, 0, 0, 0, 0x49, 0x4C, 0,
-            0, 0, 0, 0, 0, 0,
-        ];
-
-        static UPPER_N: [u8; 102] = [
-            2, 2, 2, 3, 3, 2, 2, 2, 2, 2, 2, 2,
-            3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2,
-            2, 3, 2, 3, 3, 2, 3, 3, 3, 2, 2, 3,
-            2, 2, 2, 2, 3, 2, 2, 2, 2, 3, 3, 2,
-            2, 2, 2, 2, 2, 2,
-        ];
-
-        static LOWER_KEY: [u32; 1] = [
-            0x130,
-        ];
-
-        static LOWER_0: [u32; 1] = [
-            0x69,
-        ];
-
-        static LOWER_1: [u32; 1] = [
-            0x307,
-        ];
-
-        static LOWER_2: [u32; 1] = [
-            0,
-        ];
-
-        static LOWER_N: [u8; 1] = [
-            2,
-        ];
+        // Pairs and rows are separate tables because the text is what a compile
+        // pays for: the floor is parsed and checked on every compile, so 52 kB of
+        // table in one shape measured +450 kB of pages on the `hello` row, and this
+        // 25 kB in two shapes measures inside the instrument's floor. `.rodata` in a
+        // program that calls either method is the same either way (~25 kB), and
+        // nothing at all in one that does not, the tables being dead code with the
+        // method.
+        //
+        // Generated by `scripts/case_sweep.py --emit-table`, which reads them out of
+        // rustc's own iterators; `scripts/case_sweep.py` is also the differential
+        // that compares this floor against rustc over every scalar, so an entry that
+        // drifts from the generator is a difference it prints. Neither the tables
+        // nor the search may be edited by hand.
+        static UPPER_PAIRS: &str = "\
+            AABhAABBAABiAABCAABjAABDAABkAABEAABlAABFAABmAABGAABnAABHAABoAABIAABpAABJAABqAABKAABr\
+            AABLAABsAABMAABtAABNAABuAABOAABvAABPAABwAABQAABxAABRAAByAABSAABzAABTAAB0AABUAAB1AABV\
+            AAB2AABWAAB3AABXAAB4AABYAAB5AABZAAB6AABaAAC1AAOcAADgAADAAADhAADBAADiAADCAADjAADDAADk\
+            AADEAADlAADFAADmAADGAADnAADHAADoAADIAADpAADJAADqAADKAADrAADLAADsAADMAADtAADNAADuAADO\
+            AADvAADPAADwAADQAADxAADRAADyAADSAADzAADTAAD0AADUAAD1AADVAAD2AADWAAD4AADYAAD5AADZAAD6\
+            AADaAAD7AADbAAD8AADcAAD9AADdAAD+AADeAAD.AAF4AAEBAAEAAAEDAAECAAEFAAEEAAEHAAEGAAEJAAEI\
+            AAELAAEKAAENAAEMAAEPAAEOAAERAAEQAAETAAESAAEVAAEUAAEXAAEWAAEZAAEYAAEbAAEaAAEdAAEcAAEf\
+            AAEeAAEhAAEgAAEjAAEiAAElAAEkAAEnAAEmAAEpAAEoAAErAAEqAAEtAAEsAAEvAAEuAAExAABJAAEzAAEy\
+            AAE1AAE0AAE3AAE2AAE6AAE5AAE8AAE7AAE+AAE9AAFAAAE.AAFCAAFBAAFEAAFDAAFGAAFFAAFIAAFHAAFL\
+            AAFKAAFNAAFMAAFPAAFOAAFRAAFQAAFTAAFSAAFVAAFUAAFXAAFWAAFZAAFYAAFbAAFaAAFdAAFcAAFfAAFe\
+            AAFhAAFgAAFjAAFiAAFlAAFkAAFnAAFmAAFpAAFoAAFrAAFqAAFtAAFsAAFvAAFuAAFxAAFwAAFzAAFyAAF1\
+            AAF0AAF3AAF2AAF6AAF5AAF8AAF7AAF+AAF9AAF.AABTAAGAAAJDAAGDAAGCAAGFAAGEAAGIAAGHAAGMAAGL\
+            AAGSAAGRAAGVAAH2AAGZAAGYAAGaAAI9AAGbAKfcAAGeAAIgAAGhAAGgAAGjAAGiAAGlAAGkAAGoAAGnAAGt\
+            AAGsAAGwAAGvAAG0AAGzAAG2AAG1AAG5AAG4AAG9AAG8AAG.AAH3AAHFAAHEAAHGAAHEAAHIAAHHAAHJAAHH\
+            AAHLAAHKAAHMAAHKAAHOAAHNAAHQAAHPAAHSAAHRAAHUAAHTAAHWAAHVAAHYAAHXAAHaAAHZAAHcAAHbAAHd\
+            AAGOAAHfAAHeAAHhAAHgAAHjAAHiAAHlAAHkAAHnAAHmAAHpAAHoAAHrAAHqAAHtAAHsAAHvAAHuAAHyAAHx\
+            AAHzAAHxAAH1AAH0AAH5AAH4AAH7AAH6AAH9AAH8AAH.AAH+AAIBAAIAAAIDAAICAAIFAAIEAAIHAAIGAAIJ\
+            AAIIAAILAAIKAAINAAIMAAIPAAIOAAIRAAIQAAITAAISAAIVAAIUAAIXAAIWAAIZAAIYAAIbAAIaAAIdAAIc\
+            AAIfAAIeAAIjAAIiAAIlAAIkAAInAAImAAIpAAIoAAIrAAIqAAItAAIsAAIvAAIuAAIxAAIwAAIzAAIyAAI8\
+            AAI7AAI.ACx+AAJAACx.AAJCAAJBAAJHAAJGAAJJAAJIAAJLAAJKAAJNAAJMAAJPAAJOAAJQACxvAAJRACxt\
+            AAJSACxwAAJTAAGBAAJUAAGGAAJWAAGJAAJXAAGKAAJZAAGPAAJbAAGQAAJcAKerAAJgAAGTAAJhAKesAAJj\
+            AAGUAAJkAKfLAAJlAKeNAAJmAKeqAAJoAAGXAAJpAAGWAAJqAKeuAAJrACxiAAJsAKetAAJvAAGcAAJxACxu\
+            AAJyAAGdAAJ1AAGfAAJ9ACxkAAKAAAGmAAKCAKfFAAKDAAGpAAKHAKexAAKIAAGuAAKJAAJEAAKKAAGxAAKL\
+            AAGyAAKMAAJFAAKSAAG3AAKdAKeyAAKeAKewAANFAAOZAANxAANwAANzAANyAAN3AAN2AAN7AAP9AAN8AAP+\
+            AAN9AAP.AAOsAAOGAAOtAAOIAAOuAAOJAAOvAAOKAAOxAAORAAOyAAOSAAOzAAOTAAO0AAOUAAO1AAOVAAO2\
+            AAOWAAO3AAOXAAO4AAOYAAO5AAOZAAO6AAOaAAO7AAObAAO8AAOcAAO9AAOdAAO+AAOeAAO.AAOfAAPAAAOg\
+            AAPBAAOhAAPCAAOjAAPDAAOjAAPEAAOkAAPFAAOlAAPGAAOmAAPHAAOnAAPIAAOoAAPJAAOpAAPKAAOqAAPL\
+            AAOrAAPMAAOMAAPNAAOOAAPOAAOPAAPQAAOSAAPRAAOYAAPVAAOmAAPWAAOgAAPXAAPPAAPZAAPYAAPbAAPa\
+            AAPdAAPcAAPfAAPeAAPhAAPgAAPjAAPiAAPlAAPkAAPnAAPmAAPpAAPoAAPrAAPqAAPtAAPsAAPvAAPuAAPw\
+            AAOaAAPxAAOhAAPyAAP5AAPzAAN.AAP1AAOVAAP4AAP3AAP7AAP6AAQwAAQQAAQxAAQRAAQyAAQSAAQzAAQT\
+            AAQ0AAQUAAQ1AAQVAAQ2AAQWAAQ3AAQXAAQ4AAQYAAQ5AAQZAAQ6AAQaAAQ7AAQbAAQ8AAQcAAQ9AAQdAAQ+\
+            AAQeAAQ.AAQfAARAAAQgAARBAAQhAARCAAQiAARDAAQjAAREAAQkAARFAAQlAARGAAQmAARHAAQnAARIAAQo\
+            AARJAAQpAARKAAQqAARLAAQrAARMAAQsAARNAAQtAAROAAQuAARPAAQvAARQAAQAAARRAAQBAARSAAQCAART\
+            AAQDAARUAAQEAARVAAQFAARWAAQGAARXAAQHAARYAAQIAARZAAQJAARaAAQKAARbAAQLAARcAAQMAARdAAQN\
+            AAReAAQOAARfAAQPAARhAARgAARjAARiAARlAARkAARnAARmAARpAARoAARrAARqAARtAARsAARvAARuAARx\
+            AARwAARzAARyAAR1AAR0AAR3AAR2AAR5AAR4AAR7AAR6AAR9AAR8AAR.AAR+AASBAASAAASLAASKAASNAASM\
+            AASPAASOAASRAASQAASTAASSAASVAASUAASXAASWAASZAASYAASbAASaAASdAAScAASfAASeAAShAASgAASj\
+            AASiAASlAASkAASnAASmAASpAASoAASrAASqAAStAASsAASvAASuAASxAASwAASzAASyAAS1AAS0AAS3AAS2\
+            AAS5AAS4AAS7AAS6AAS9AAS8AAS.AAS+AATCAATBAATEAATDAATGAATFAATIAATHAATKAATJAATMAATLAATO\
+            AATNAATPAATAAATRAATQAATTAATSAATVAATUAATXAATWAATZAATYAATbAATaAATdAATcAATfAATeAAThAATg\
+            AATjAATiAATlAATkAATnAATmAATpAAToAATrAATqAATtAATsAATvAATuAATxAATwAATzAATyAAT1AAT0AAT3\
+            AAT2AAT5AAT4AAT7AAT6AAT9AAT8AAT.AAT+AAUBAAUAAAUDAAUCAAUFAAUEAAUHAAUGAAUJAAUIAAULAAUK\
+            AAUNAAUMAAUPAAUOAAURAAUQAAUTAAUSAAUVAAUUAAUXAAUWAAUZAAUYAAUbAAUaAAUdAAUcAAUfAAUeAAUh\
+            AAUgAAUjAAUiAAUlAAUkAAUnAAUmAAUpAAUoAAUrAAUqAAUtAAUsAAUvAAUuAAVhAAUxAAViAAUyAAVjAAUz\
+            AAVkAAU0AAVlAAU1AAVmAAU2AAVnAAU3AAVoAAU4AAVpAAU5AAVqAAU6AAVrAAU7AAVsAAU8AAVtAAU9AAVu\
+            AAU+AAVvAAU.AAVwAAVAAAVxAAVBAAVyAAVCAAVzAAVDAAV0AAVEAAV1AAVFAAV2AAVGAAV3AAVHAAV4AAVI\
+            AAV5AAVJAAV6AAVKAAV7AAVLAAV8AAVMAAV9AAVNAAV+AAVOAAV.AAVPAAWAAAVQAAWBAAVRAAWCAAVSAAWD\
+            AAVTAAWEAAVUAAWFAAVVAAWGAAVWABDQAByQABDRAByRABDSABySABDTAByTABDUAByUABDVAByVABDWAByW\
+            ABDXAByXABDYAByYABDZAByZABDaAByaABDbABybABDcABycABDdABydABDeAByeABDfAByfABDgABygABDh\
+            AByhABDiAByiABDjAByjABDkABykABDlABylABDmABymABDnABynABDoAByoABDpABypABDqAByqABDrAByr\
+            ABDsABysABDtABytABDuAByuABDvAByvABDwABywABDxAByxABDyAByyABDzAByzABD0ABy0ABD1ABy1ABD2\
+            ABy2ABD3ABy3ABD4ABy4ABD5ABy5ABD6ABy6ABD9ABy9ABD+ABy+ABD.ABy.ABP4ABPwABP5ABPxABP6ABPy\
+            ABP7ABPzABP8ABP0ABP9ABP1AByAAAQSAByBAAQUAByCAAQeAByDAAQhAByEAAQiAByFAAQiAByGAAQqAByH\
+            AARiAByIAKZKAByKAByJAB15AKd9AB19ACxjAB2OAKfGAB4BAB4AAB4DAB4CAB4FAB4EAB4HAB4GAB4JAB4I\
+            AB4LAB4KAB4NAB4MAB4PAB4OAB4RAB4QAB4TAB4SAB4VAB4UAB4XAB4WAB4ZAB4YAB4bAB4aAB4dAB4cAB4f\
+            AB4eAB4hAB4gAB4jAB4iAB4lAB4kAB4nAB4mAB4pAB4oAB4rAB4qAB4tAB4sAB4vAB4uAB4xAB4wAB4zAB4y\
+            AB41AB40AB43AB42AB45AB44AB47AB46AB49AB48AB4.AB4+AB5BAB5AAB5DAB5CAB5FAB5EAB5HAB5GAB5J\
+            AB5IAB5LAB5KAB5NAB5MAB5PAB5OAB5RAB5QAB5TAB5SAB5VAB5UAB5XAB5WAB5ZAB5YAB5bAB5aAB5dAB5c\
+            AB5fAB5eAB5hAB5gAB5jAB5iAB5lAB5kAB5nAB5mAB5pAB5oAB5rAB5qAB5tAB5sAB5vAB5uAB5xAB5wAB5z\
+            AB5yAB51AB50AB53AB52AB55AB54AB57AB56AB59AB58AB5.AB5+AB6BAB6AAB6DAB6CAB6FAB6EAB6HAB6G\
+            AB6JAB6IAB6LAB6KAB6NAB6MAB6PAB6OAB6RAB6QAB6TAB6SAB6VAB6UAB6bAB5gAB6hAB6gAB6jAB6iAB6l\
+            AB6kAB6nAB6mAB6pAB6oAB6rAB6qAB6tAB6sAB6vAB6uAB6xAB6wAB6zAB6yAB61AB60AB63AB62AB65AB64\
+            AB67AB66AB69AB68AB6.AB6+AB7BAB7AAB7DAB7CAB7FAB7EAB7HAB7GAB7JAB7IAB7LAB7KAB7NAB7MAB7P\
+            AB7OAB7RAB7QAB7TAB7SAB7VAB7UAB7XAB7WAB7ZAB7YAB7bAB7aAB7dAB7cAB7fAB7eAB7hAB7gAB7jAB7i\
+            AB7lAB7kAB7nAB7mAB7pAB7oAB7rAB7qAB7tAB7sAB7vAB7uAB7xAB7wAB7zAB7yAB71AB70AB73AB72AB75\
+            AB74AB77AB76AB79AB78AB7.AB7+AB8AAB8IAB8BAB8JAB8CAB8KAB8DAB8LAB8EAB8MAB8FAB8NAB8GAB8O\
+            AB8HAB8PAB8QAB8YAB8RAB8ZAB8SAB8aAB8TAB8bAB8UAB8cAB8VAB8dAB8gAB8oAB8hAB8pAB8iAB8qAB8j\
+            AB8rAB8kAB8sAB8lAB8tAB8mAB8uAB8nAB8vAB8wAB84AB8xAB85AB8yAB86AB8zAB87AB80AB88AB81AB89\
+            AB82AB8+AB83AB8.AB9AAB9IAB9BAB9JAB9CAB9KAB9DAB9LAB9EAB9MAB9FAB9NAB9RAB9ZAB9TAB9bAB9V\
+            AB9dAB9XAB9fAB9gAB9oAB9hAB9pAB9iAB9qAB9jAB9rAB9kAB9sAB9lAB9tAB9mAB9uAB9nAB9vAB9wAB+6\
+            AB9xAB+7AB9yAB.IAB9zAB.JAB90AB.KAB91AB.LAB92AB.aAB93AB.bAB94AB.4AB95AB.5AB96AB.qAB97\
+            AB.rAB98AB.6AB99AB.7AB+wAB+4AB+xAB+5AB++AAOZAB.QAB.YAB.RAB.ZAB.gAB.oAB.hAB.pAB.lAB.s\
+            ACFOACEyACFwACFgACFxACFhACFyACFiACFzACFjACF0ACFkACF1ACFlACF2ACFmACF3ACFnACF4ACFoACF5\
+            ACFpACF6ACFqACF7ACFrACF8ACFsACF9ACFtACF+ACFuACF.ACFvACGEACGDACTQACS2ACTRACS3ACTSACS4\
+            ACTTACS5ACTUACS6ACTVACS7ACTWACS8ACTXACS9ACTYACS+ACTZACS.ACTaACTAACTbACTBACTcACTCACTd\
+            ACTDACTeACTEACTfACTFACTgACTGACThACTHACTiACTIACTjACTJACTkACTKACTlACTLACTmACTMACTnACTN\
+            ACToACTOACTpACTPACwwACwAACwxACwBACwyACwCACwzACwDACw0ACwEACw1ACwFACw2ACwGACw3ACwHACw4\
+            ACwIACw5ACwJACw6ACwKACw7ACwLACw8ACwMACw9ACwNACw+ACwOACw.ACwPACxAACwQACxBACwRACxCACwS\
+            ACxDACwTACxEACwUACxFACwVACxGACwWACxHACwXACxIACwYACxJACwZACxKACwaACxLACwbACxMACwcACxN\
+            ACwdACxOACweACxPACwfACxQACwgACxRACwhACxSACwiACxTACwjACxUACwkACxVACwlACxWACwmACxXACwn\
+            ACxYACwoACxZACwpACxaACwqACxbACwrACxcACwsACxdACwtACxeACwuACxfACwvACxhACxgACxlAAI6ACxm\
+            AAI+ACxoACxnACxqACxpACxsACxrACxzACxyACx2ACx1ACyBACyAACyDACyCACyFACyEACyHACyGACyJACyI\
+            ACyLACyKACyNACyMACyPACyOACyRACyQACyTACySACyVACyUACyXACyWACyZACyYACybACyaACydACycACyf\
+            ACyeACyhACygACyjACyiACylACykACynACymACypACyoACyrACyqACytACysACyvACyuACyxACywACyzACyy\
+            ACy1ACy0ACy3ACy2ACy5ACy4ACy7ACy6ACy9ACy8ACy.ACy+ACzBACzAACzDACzCACzFACzEACzHACzGACzJ\
+            ACzIACzLACzKACzNACzMACzPACzOACzRACzQACzTACzSACzVACzUACzXACzWACzZACzYACzbACzaACzdACzc\
+            ACzfACzeACzhACzgACzjACziACzsACzrACzuACztACzzACzyAC0AABCgAC0BABChAC0CABCiAC0DABCjAC0E\
+            ABCkAC0FABClAC0GABCmAC0HABCnAC0IABCoAC0JABCpAC0KABCqAC0LABCrAC0MABCsAC0NABCtAC0OABCu\
+            AC0PABCvAC0QABCwAC0RABCxAC0SABCyAC0TABCzAC0UABC0AC0VABC1AC0WABC2AC0XABC3AC0YABC4AC0Z\
+            ABC5AC0aABC6AC0bABC7AC0cABC8AC0dABC9AC0eABC+AC0fABC.AC0gABDAAC0hABDBAC0iABDCAC0jABDD\
+            AC0kABDEAC0lABDFAC0nABDHAC0tABDNAKZBAKZAAKZDAKZCAKZFAKZEAKZHAKZGAKZJAKZIAKZLAKZKAKZN\
+            AKZMAKZPAKZOAKZRAKZQAKZTAKZSAKZVAKZUAKZXAKZWAKZZAKZYAKZbAKZaAKZdAKZcAKZfAKZeAKZhAKZg\
+            AKZjAKZiAKZlAKZkAKZnAKZmAKZpAKZoAKZrAKZqAKZtAKZsAKaBAKaAAKaDAKaCAKaFAKaEAKaHAKaGAKaJ\
+            AKaIAKaLAKaKAKaNAKaMAKaPAKaOAKaRAKaQAKaTAKaSAKaVAKaUAKaXAKaWAKaZAKaYAKabAKaaAKcjAKci\
+            AKclAKckAKcnAKcmAKcpAKcoAKcrAKcqAKctAKcsAKcvAKcuAKczAKcyAKc1AKc0AKc3AKc2AKc5AKc4AKc7\
+            AKc6AKc9AKc8AKc.AKc+AKdBAKdAAKdDAKdCAKdFAKdEAKdHAKdGAKdJAKdIAKdLAKdKAKdNAKdMAKdPAKdO\
+            AKdRAKdQAKdTAKdSAKdVAKdUAKdXAKdWAKdZAKdYAKdbAKdaAKddAKdcAKdfAKdeAKdhAKdgAKdjAKdiAKdl\
+            AKdkAKdnAKdmAKdpAKdoAKdrAKdqAKdtAKdsAKdvAKduAKd6AKd5AKd8AKd7AKd.AKd+AKeBAKeAAKeDAKeC\
+            AKeFAKeEAKeHAKeGAKeMAKeLAKeRAKeQAKeTAKeSAKeUAKfEAKeXAKeWAKeZAKeYAKebAKeaAKedAKecAKef\
+            AKeeAKehAKegAKejAKeiAKelAKekAKenAKemAKepAKeoAKe1AKe0AKe3AKe2AKe5AKe4AKe7AKe6AKe9AKe8\
+            AKe.AKe+AKfBAKfAAKfDAKfCAKfIAKfHAKfKAKfJAKfNAKfMAKfPAKfOAKfRAKfQAKfTAKfSAKfVAKfUAKfX\
+            AKfWAKfZAKfYAKfbAKfaAKf2AKf1AKtTAKezAKtwABOgAKtxABOhAKtyABOiAKtzABOjAKt0ABOkAKt1ABOl\
+            AKt2ABOmAKt3ABOnAKt4ABOoAKt5ABOpAKt6ABOqAKt7ABOrAKt8ABOsAKt9ABOtAKt+ABOuAKt.ABOvAKuA\
+            ABOwAKuBABOxAKuCABOyAKuDABOzAKuEABO0AKuFABO1AKuGABO2AKuHABO3AKuIABO4AKuJABO5AKuKABO6\
+            AKuLABO7AKuMABO8AKuNABO9AKuOABO+AKuPABO.AKuQABPAAKuRABPBAKuSABPCAKuTABPDAKuUABPEAKuV\
+            ABPFAKuWABPGAKuXABPHAKuYABPIAKuZABPJAKuaABPKAKubABPLAKucABPMAKudABPNAKueABPOAKufABPP\
+            AKugABPQAKuhABPRAKuiABPSAKujABPTAKukABPUAKulABPVAKumABPWAKunABPXAKuoABPYAKupABPZAKuq\
+            ABPaAKurABPbAKusABPcAKutABPdAKuuABPeAKuvABPfAKuwABPgAKuxABPhAKuyABPiAKuzABPjAKu0ABPk\
+            AKu1ABPlAKu2ABPmAKu3ABPnAKu4ABPoAKu5ABPpAKu6ABPqAKu7ABPrAKu8ABPsAKu9ABPtAKu+ABPuAKu.\
+            ABPvAP9BAP8hAP9CAP8iAP9DAP8jAP9EAP8kAP9FAP8lAP9GAP8mAP9HAP8nAP9IAP8oAP9JAP8pAP9KAP8q\
+            AP9LAP8rAP9MAP8sAP9NAP8tAP9OAP8uAP9PAP8vAP9QAP8wAP9RAP8xAP9SAP8yAP9TAP8zAP9UAP80AP9V\
+            AP81AP9WAP82AP9XAP83AP9YAP84AP9ZAP85AP9aAP86AQQoAQQAAQQpAQQBAQQqAQQCAQQrAQQDAQQsAQQE\
+            AQQtAQQFAQQuAQQGAQQvAQQHAQQwAQQIAQQxAQQJAQQyAQQKAQQzAQQLAQQ0AQQMAQQ1AQQNAQQ2AQQOAQQ3\
+            AQQPAQQ4AQQQAQQ5AQQRAQQ6AQQSAQQ7AQQTAQQ8AQQUAQQ9AQQVAQQ+AQQWAQQ.AQQXAQRAAQQYAQRBAQQZ\
+            AQRCAQQaAQRDAQQbAQREAQQcAQRFAQQdAQRGAQQeAQRHAQQfAQRIAQQgAQRJAQQhAQRKAQQiAQRLAQQjAQRM\
+            AQQkAQRNAQQlAQROAQQmAQRPAQQnAQTYAQSwAQTZAQSxAQTaAQSyAQTbAQSzAQTcAQS0AQTdAQS1AQTeAQS2\
+            AQTfAQS3AQTgAQS4AQThAQS5AQTiAQS6AQTjAQS7AQTkAQS8AQTlAQS9AQTmAQS+AQTnAQS.AQToAQTAAQTp\
+            AQTBAQTqAQTCAQTrAQTDAQTsAQTEAQTtAQTFAQTuAQTGAQTvAQTHAQTwAQTIAQTxAQTJAQTyAQTKAQTzAQTL\
+            AQT0AQTMAQT1AQTNAQT2AQTOAQT3AQTPAQT4AQTQAQT5AQTRAQT6AQTSAQT7AQTTAQWXAQVwAQWYAQVxAQWZ\
+            AQVyAQWaAQVzAQWbAQV0AQWcAQV1AQWdAQV2AQWeAQV3AQWfAQV4AQWgAQV5AQWhAQV6AQWjAQV8AQWkAQV9\
+            AQWlAQV+AQWmAQV.AQWnAQWAAQWoAQWBAQWpAQWCAQWqAQWDAQWrAQWEAQWsAQWFAQWtAQWGAQWuAQWHAQWv\
+            AQWIAQWwAQWJAQWxAQWKAQWzAQWMAQW0AQWNAQW1AQWOAQW2AQWPAQW3AQWQAQW4AQWRAQW5AQWSAQW7AQWU\
+            AQW8AQWVAQzAAQyAAQzBAQyBAQzCAQyCAQzDAQyDAQzEAQyEAQzFAQyFAQzGAQyGAQzHAQyHAQzIAQyIAQzJ\
+            AQyJAQzKAQyKAQzLAQyLAQzMAQyMAQzNAQyNAQzOAQyOAQzPAQyPAQzQAQyQAQzRAQyRAQzSAQySAQzTAQyT\
+            AQzUAQyUAQzVAQyVAQzWAQyWAQzXAQyXAQzYAQyYAQzZAQyZAQzaAQyaAQzbAQybAQzcAQycAQzdAQydAQze\
+            AQyeAQzfAQyfAQzgAQygAQzhAQyhAQziAQyiAQzjAQyjAQzkAQykAQzlAQylAQzmAQymAQznAQynAQzoAQyo\
+            AQzpAQypAQzqAQyqAQzrAQyrAQzsAQysAQztAQytAQzuAQyuAQzvAQyvAQzwAQywAQzxAQyxAQzyAQyyAQ1w\
+            AQ1QAQ1xAQ1RAQ1yAQ1SAQ1zAQ1TAQ10AQ1UAQ11AQ1VAQ12AQ1WAQ13AQ1XAQ14AQ1YAQ15AQ1ZAQ16AQ1a\
+            AQ17AQ1bAQ18AQ1cAQ19AQ1dAQ1+AQ1eAQ1.AQ1fAQ2AAQ1gAQ2BAQ1hAQ2CAQ1iAQ2DAQ1jAQ2EAQ1kAQ2F\
+            AQ1lARjAARigARjBARihARjCARiiARjDARijARjEARikARjFARilARjGARimARjHARinARjIARioARjJARip\
+            ARjKARiqARjLARirARjMARisARjNARitARjOARiuARjPARivARjQARiwARjRARixARjSARiyARjTARizARjU\
+            ARi0ARjVARi1ARjWARi2ARjXARi3ARjYARi4ARjZARi5ARjaARi6ARjbARi7ARjcARi8ARjdARi9ARjeARi+\
+            ARjfARi.AW5gAW5AAW5hAW5BAW5iAW5CAW5jAW5DAW5kAW5EAW5lAW5FAW5mAW5GAW5nAW5HAW5oAW5IAW5p\
+            AW5JAW5qAW5KAW5rAW5LAW5sAW5MAW5tAW5NAW5uAW5OAW5vAW5PAW5wAW5QAW5xAW5RAW5yAW5SAW5zAW5T\
+            AW50AW5UAW51AW5VAW52AW5WAW53AW5XAW54AW5YAW55AW5ZAW56AW5aAW57AW5bAW58AW5cAW59AW5dAW5+\
+            AW5eAW5.AW5fAW67AW6gAW68AW6hAW69AW6iAW6+AW6jAW6.AW6kAW7AAW6lAW7BAW6mAW7CAW6nAW7DAW6o\
+            AW7EAW6pAW7FAW6qAW7GAW6rAW7HAW6sAW7IAW6tAW7JAW6uAW7KAW6vAW7LAW6wAW7MAW6xAW7NAW6yAW7O\
+            AW6zAW7PAW60AW7QAW61AW7RAW62AW7SAW63AW7TAW64AekiAekAAekjAekBAekkAekCAeklAekDAekmAekE\
+            AeknAekFAekoAekGAekpAekHAekqAekIAekrAekJAeksAekKAektAekLAekuAekMAekvAekNAekwAekOAekx\
+            AekPAekyAekQAekzAekRAek0AekSAek1AekTAek2AekUAek3AekVAek4AekWAek5AekXAek6AekYAek7AekZ\
+            Aek8AekaAek9AekbAek+AekcAek.AekdAelAAekeAelBAekfAelCAekgAelDAekh";
+        static UPPER_ROWS: &str = "\
+            AADfAABTAABTAAAACAAFJAAK8AABOAAAACAAHwAABKAAMMAAAACAAOQAAOZAAMIAAMBDAAOwAAOlAAMIAAMB\
+            DAAWHAAU1AAVSAAAACAB6WAABIAAMxAAAACAB6XAABUAAMIAAAACAB6YAABXAAMKAAAACAB6ZAABZAAMKAAA\
+            ACAB6aAABBAAK+AAAACAB9QAAOlAAMTAAAACAB9SAAOlAAMTAAMADAB9UAAOlAAMTAAMBDAB9WAAOlAAMTAA\
+            NCDAB+AAB8IAAOZAAAACAB+BAB8JAAOZAAAACAB+CAB8KAAOZAAAACAB+DAB8LAAOZAAAACAB+EAB8MAAOZA\
+            AAACAB+FAB8NAAOZAAAACAB+GAB8OAAOZAAAACAB+HAB8PAAOZAAAACAB+IAB8IAAOZAAAACAB+JAB8JAAOZ\
+            AAAACAB+KAB8KAAOZAAAACAB+LAB8LAAOZAAAACAB+MAB8MAAOZAAAACAB+NAB8NAAOZAAAACAB+OAB8OAAO\
+            ZAAAACAB+PAB8PAAOZAAAACAB+QAB8oAAOZAAAACAB+RAB8pAAOZAAAACAB+SAB8qAAOZAAAACAB+TAB8rAA\
+            OZAAAACAB+UAB8sAAOZAAAACAB+VAB8tAAOZAAAACAB+WAB8uAAOZAAAACAB+XAB8vAAOZAAAACAB+YAB8oA\
+            AOZAAAACAB+ZAB8pAAOZAAAACAB+aAB8qAAOZAAAACAB+bAB8rAAOZAAAACAB+cAB8sAAOZAAAACAB+dAB8t\
+            AAOZAAAACAB+eAB8uAAOZAAAACAB+fAB8vAAOZAAAACAB+gAB9oAAOZAAAACAB+hAB9pAAOZAAAACAB+iAB9\
+            qAAOZAAAACAB+jAB9rAAOZAAAACAB+kAB9sAAOZAAAACAB+lAB9tAAOZAAAACAB+mAB9uAAOZAAAACAB+nAB\
+            9vAAOZAAAACAB+oAB9oAAOZAAAACAB+pAB9pAAOZAAAACAB+qAB9qAAOZAAAACAB+rAB9rAAOZAAAACAB+sA\
+            B9sAAOZAAAACAB+tAB9tAAOZAAAACAB+uAB9uAAOZAAAACAB+vAB9vAAOZAAAACAB+yAB+6AAOZAAAACAB+z\
+            AAORAAOZAAAACAB+0AAOGAAOZAAAACAB+2AAORAANCAAAACAB+3AAORAANCAAOZDAB+8AAORAAOZAAAACAB.\
+            CAB.KAAOZAAAACAB.DAAOXAAOZAAAACAB.EAAOJAAOZAAAACAB.GAAOXAANCAAAACAB.HAAOXAANCAAOZDAB\
+            .MAAOXAAOZAAAACAB.SAAOZAAMIAAMADAB.TAAOZAAMIAAMBDAB.WAAOZAANCAAAACAB.XAAOZAAMIAANCDA\
+            B.iAAOlAAMIAAMADAB.jAAOlAAMIAAMBDAB.kAAOhAAMTAAAACAB.mAAOlAANCAAAACAB.nAAOlAAMIAANCD\
+            AB.yAB.6AAOZAAAACAB.zAAOpAAOZAAAACAB.0AAOPAAOZAAAACAB.2AAOpAANCAAAACAB.3AAOpAANCAAOZ\
+            DAB.8AAOpAAOZAAAACAPsAAABGAABGAAAACAPsBAABGAABJAAAACAPsCAABGAABMAAAACAPsDAABGAABGAAB\
+            JDAPsEAABGAABGAABMDAPsFAABTAABUAAAACAPsGAABTAABUAAAACAPsTAAVEAAVGAAAACAPsUAAVEAAU1AA\
+            AACAPsVAAVEAAU7AAAACAPsWAAVOAAVGAAAACAPsXAAVEAAU9AAAAC";
+        static LOWER_PAIRS: &str = "\
+            AABBAABhAABCAABiAABDAABjAABEAABkAABFAABlAABGAABmAABHAABnAABIAABoAABJAABpAABKAABqAABL\
+            AABrAABMAABsAABNAABtAABOAABuAABPAABvAABQAABwAABRAABxAABSAAByAABTAABzAABUAAB0AABVAAB1\
+            AABWAAB2AABXAAB3AABYAAB4AABZAAB5AABaAAB6AADAAADgAADBAADhAADCAADiAADDAADjAADEAADkAADF\
+            AADlAADGAADmAADHAADnAADIAADoAADJAADpAADKAADqAADLAADrAADMAADsAADNAADtAADOAADuAADPAADv\
+            AADQAADwAADRAADxAADSAADyAADTAADzAADUAAD0AADVAAD1AADWAAD2AADYAAD4AADZAAD5AADaAAD6AADb\
+            AAD7AADcAAD8AADdAAD9AADeAAD+AAEAAAEBAAECAAEDAAEEAAEFAAEGAAEHAAEIAAEJAAEKAAELAAEMAAEN\
+            AAEOAAEPAAEQAAERAAESAAETAAEUAAEVAAEWAAEXAAEYAAEZAAEaAAEbAAEcAAEdAAEeAAEfAAEgAAEhAAEi\
+            AAEjAAEkAAElAAEmAAEnAAEoAAEpAAEqAAErAAEsAAEtAAEuAAEvAAEyAAEzAAE0AAE1AAE2AAE3AAE5AAE6\
+            AAE7AAE8AAE9AAE+AAE.AAFAAAFBAAFCAAFDAAFEAAFFAAFGAAFHAAFIAAFKAAFLAAFMAAFNAAFOAAFPAAFQ\
+            AAFRAAFSAAFTAAFUAAFVAAFWAAFXAAFYAAFZAAFaAAFbAAFcAAFdAAFeAAFfAAFgAAFhAAFiAAFjAAFkAAFl\
+            AAFmAAFnAAFoAAFpAAFqAAFrAAFsAAFtAAFuAAFvAAFwAAFxAAFyAAFzAAF0AAF1AAF2AAF3AAF4AAD.AAF5\
+            AAF6AAF7AAF8AAF9AAF+AAGBAAJTAAGCAAGDAAGEAAGFAAGGAAJUAAGHAAGIAAGJAAJWAAGKAAJXAAGLAAGM\
+            AAGOAAHdAAGPAAJZAAGQAAJbAAGRAAGSAAGTAAJgAAGUAAJjAAGWAAJpAAGXAAJoAAGYAAGZAAGcAAJvAAGd\
+            AAJyAAGfAAJ1AAGgAAGhAAGiAAGjAAGkAAGlAAGmAAKAAAGnAAGoAAGpAAKDAAGsAAGtAAGuAAKIAAGvAAGw\
+            AAGxAAKKAAGyAAKLAAGzAAG0AAG1AAG2AAG3AAKSAAG4AAG5AAG8AAG9AAHEAAHGAAHFAAHGAAHHAAHJAAHI\
+            AAHJAAHKAAHMAAHLAAHMAAHNAAHOAAHPAAHQAAHRAAHSAAHTAAHUAAHVAAHWAAHXAAHYAAHZAAHaAAHbAAHc\
+            AAHeAAHfAAHgAAHhAAHiAAHjAAHkAAHlAAHmAAHnAAHoAAHpAAHqAAHrAAHsAAHtAAHuAAHvAAHxAAHzAAHy\
+            AAHzAAH0AAH1AAH2AAGVAAH3AAG.AAH4AAH5AAH6AAH7AAH8AAH9AAH+AAH.AAIAAAIBAAICAAIDAAIEAAIF\
+            AAIGAAIHAAIIAAIJAAIKAAILAAIMAAINAAIOAAIPAAIQAAIRAAISAAITAAIUAAIVAAIWAAIXAAIYAAIZAAIa\
+            AAIbAAIcAAIdAAIeAAIfAAIgAAGeAAIiAAIjAAIkAAIlAAImAAInAAIoAAIpAAIqAAIrAAIsAAItAAIuAAIv\
+            AAIwAAIxAAIyAAIzAAI6ACxlAAI7AAI8AAI9AAGaAAI+ACxmAAJBAAJCAAJDAAGAAAJEAAKJAAJFAAKMAAJG\
+            AAJHAAJIAAJJAAJKAAJLAAJMAAJNAAJOAAJPAANwAANxAANyAANzAAN2AAN3AAN.AAPzAAOGAAOsAAOIAAOt\
+            AAOJAAOuAAOKAAOvAAOMAAPMAAOOAAPNAAOPAAPOAAORAAOxAAOSAAOyAAOTAAOzAAOUAAO0AAOVAAO1AAOW\
+            AAO2AAOXAAO3AAOYAAO4AAOZAAO5AAOaAAO6AAObAAO7AAOcAAO8AAOdAAO9AAOeAAO+AAOfAAO.AAOgAAPA\
+            AAOhAAPBAAOjAAPDAAOkAAPEAAOlAAPFAAOmAAPGAAOnAAPHAAOoAAPIAAOpAAPJAAOqAAPKAAOrAAPLAAPP\
+            AAPXAAPYAAPZAAPaAAPbAAPcAAPdAAPeAAPfAAPgAAPhAAPiAAPjAAPkAAPlAAPmAAPnAAPoAAPpAAPqAAPr\
+            AAPsAAPtAAPuAAPvAAP0AAO4AAP3AAP4AAP5AAPyAAP6AAP7AAP9AAN7AAP+AAN8AAP.AAN9AAQAAARQAAQB\
+            AARRAAQCAARSAAQDAARTAAQEAARUAAQFAARVAAQGAARWAAQHAARXAAQIAARYAAQJAARZAAQKAARaAAQLAARb\
+            AAQMAARcAAQNAARdAAQOAAReAAQPAARfAAQQAAQwAAQRAAQxAAQSAAQyAAQTAAQzAAQUAAQ0AAQVAAQ1AAQW\
+            AAQ2AAQXAAQ3AAQYAAQ4AAQZAAQ5AAQaAAQ6AAQbAAQ7AAQcAAQ8AAQdAAQ9AAQeAAQ+AAQfAAQ.AAQgAARA\
+            AAQhAARBAAQiAARCAAQjAARDAAQkAAREAAQlAARFAAQmAARGAAQnAARHAAQoAARIAAQpAARJAAQqAARKAAQr\
+            AARLAAQsAARMAAQtAARNAAQuAAROAAQvAARPAARgAARhAARiAARjAARkAARlAARmAARnAARoAARpAARqAARr\
+            AARsAARtAARuAARvAARwAARxAARyAARzAAR0AAR1AAR2AAR3AAR4AAR5AAR6AAR7AAR8AAR9AAR+AAR.AASA\
+            AASBAASKAASLAASMAASNAASOAASPAASQAASRAASSAASTAASUAASVAASWAASXAASYAASZAASaAASbAAScAASd\
+            AASeAASfAASgAAShAASiAASjAASkAASlAASmAASnAASoAASpAASqAASrAASsAAStAASuAASvAASwAASxAASy\
+            AASzAAS0AAS1AAS2AAS3AAS4AAS5AAS6AAS7AAS8AAS9AAS+AAS.AATAAATPAATBAATCAATDAATEAATFAATG\
+            AATHAATIAATJAATKAATLAATMAATNAATOAATQAATRAATSAATTAATUAATVAATWAATXAATYAATZAATaAATbAATc\
+            AATdAATeAATfAATgAAThAATiAATjAATkAATlAATmAATnAAToAATpAATqAATrAATsAATtAATuAATvAATwAATx\
+            AATyAATzAAT0AAT1AAT2AAT3AAT4AAT5AAT6AAT7AAT8AAT9AAT+AAT.AAUAAAUBAAUCAAUDAAUEAAUFAAUG\
+            AAUHAAUIAAUJAAUKAAULAAUMAAUNAAUOAAUPAAUQAAURAAUSAAUTAAUUAAUVAAUWAAUXAAUYAAUZAAUaAAUb\
+            AAUcAAUdAAUeAAUfAAUgAAUhAAUiAAUjAAUkAAUlAAUmAAUnAAUoAAUpAAUqAAUrAAUsAAUtAAUuAAUvAAUx\
+            AAVhAAUyAAViAAUzAAVjAAU0AAVkAAU1AAVlAAU2AAVmAAU3AAVnAAU4AAVoAAU5AAVpAAU6AAVqAAU7AAVr\
+            AAU8AAVsAAU9AAVtAAU+AAVuAAU.AAVvAAVAAAVwAAVBAAVxAAVCAAVyAAVDAAVzAAVEAAV0AAVFAAV1AAVG\
+            AAV2AAVHAAV3AAVIAAV4AAVJAAV5AAVKAAV6AAVLAAV7AAVMAAV8AAVNAAV9AAVOAAV+AAVPAAV.AAVQAAWA\
+            AAVRAAWBAAVSAAWCAAVTAAWDAAVUAAWEAAVVAAWFAAVWAAWGABCgAC0AABChAC0BABCiAC0CABCjAC0DABCk\
+            AC0EABClAC0FABCmAC0GABCnAC0HABCoAC0IABCpAC0JABCqAC0KABCrAC0LABCsAC0MABCtAC0NABCuAC0O\
+            ABCvAC0PABCwAC0QABCxAC0RABCyAC0SABCzAC0TABC0AC0UABC1AC0VABC2AC0WABC3AC0XABC4AC0YABC5\
+            AC0ZABC6AC0aABC7AC0bABC8AC0cABC9AC0dABC+AC0eABC.AC0fABDAAC0gABDBAC0hABDCAC0iABDDAC0j\
+            ABDEAC0kABDFAC0lABDHAC0nABDNAC0tABOgAKtwABOhAKtxABOiAKtyABOjAKtzABOkAKt0ABOlAKt1ABOm\
+            AKt2ABOnAKt3ABOoAKt4ABOpAKt5ABOqAKt6ABOrAKt7ABOsAKt8ABOtAKt9ABOuAKt+ABOvAKt.ABOwAKuA\
+            ABOxAKuBABOyAKuCABOzAKuDABO0AKuEABO1AKuFABO2AKuGABO3AKuHABO4AKuIABO5AKuJABO6AKuKABO7\
+            AKuLABO8AKuMABO9AKuNABO+AKuOABO.AKuPABPAAKuQABPBAKuRABPCAKuSABPDAKuTABPEAKuUABPFAKuV\
+            ABPGAKuWABPHAKuXABPIAKuYABPJAKuZABPKAKuaABPLAKubABPMAKucABPNAKudABPOAKueABPPAKufABPQ\
+            AKugABPRAKuhABPSAKuiABPTAKujABPUAKukABPVAKulABPWAKumABPXAKunABPYAKuoABPZAKupABPaAKuq\
+            ABPbAKurABPcAKusABPdAKutABPeAKuuABPfAKuvABPgAKuwABPhAKuxABPiAKuyABPjAKuzABPkAKu0ABPl\
+            AKu1ABPmAKu2ABPnAKu3ABPoAKu4ABPpAKu5ABPqAKu6ABPrAKu7ABPsAKu8ABPtAKu9ABPuAKu+ABPvAKu.\
+            ABPwABP4ABPxABP5ABPyABP6ABPzABP7ABP0ABP8ABP1ABP9AByJAByKAByQABDQAByRABDRABySABDSAByT\
+            ABDTAByUABDUAByVABDVAByWABDWAByXABDXAByYABDYAByZABDZAByaABDaABybABDbABycABDcABydABDd\
+            AByeABDeAByfABDfABygABDgAByhABDhAByiABDiAByjABDjABykABDkABylABDlABymABDmABynABDnAByo\
+            ABDoABypABDpAByqABDqAByrABDrABysABDsABytABDtAByuABDuAByvABDvABywABDwAByxABDxAByyABDy\
+            AByzABDzABy0ABD0ABy1ABD1ABy2ABD2ABy3ABD3ABy4ABD4ABy5ABD5ABy6ABD6ABy9ABD9ABy+ABD+ABy.\
+            ABD.AB4AAB4BAB4CAB4DAB4EAB4FAB4GAB4HAB4IAB4JAB4KAB4LAB4MAB4NAB4OAB4PAB4QAB4RAB4SAB4T\
+            AB4UAB4VAB4WAB4XAB4YAB4ZAB4aAB4bAB4cAB4dAB4eAB4fAB4gAB4hAB4iAB4jAB4kAB4lAB4mAB4nAB4o\
+            AB4pAB4qAB4rAB4sAB4tAB4uAB4vAB4wAB4xAB4yAB4zAB40AB41AB42AB43AB44AB45AB46AB47AB48AB49\
+            AB4+AB4.AB5AAB5BAB5CAB5DAB5EAB5FAB5GAB5HAB5IAB5JAB5KAB5LAB5MAB5NAB5OAB5PAB5QAB5RAB5S\
+            AB5TAB5UAB5VAB5WAB5XAB5YAB5ZAB5aAB5bAB5cAB5dAB5eAB5fAB5gAB5hAB5iAB5jAB5kAB5lAB5mAB5n\
+            AB5oAB5pAB5qAB5rAB5sAB5tAB5uAB5vAB5wAB5xAB5yAB5zAB50AB51AB52AB53AB54AB55AB56AB57AB58\
+            AB59AB5+AB5.AB6AAB6BAB6CAB6DAB6EAB6FAB6GAB6HAB6IAB6JAB6KAB6LAB6MAB6NAB6OAB6PAB6QAB6R\
+            AB6SAB6TAB6UAB6VAB6eAADfAB6gAB6hAB6iAB6jAB6kAB6lAB6mAB6nAB6oAB6pAB6qAB6rAB6sAB6tAB6u\
+            AB6vAB6wAB6xAB6yAB6zAB60AB61AB62AB63AB64AB65AB66AB67AB68AB69AB6+AB6.AB7AAB7BAB7CAB7D\
+            AB7EAB7FAB7GAB7HAB7IAB7JAB7KAB7LAB7MAB7NAB7OAB7PAB7QAB7RAB7SAB7TAB7UAB7VAB7WAB7XAB7Y\
+            AB7ZAB7aAB7bAB7cAB7dAB7eAB7fAB7gAB7hAB7iAB7jAB7kAB7lAB7mAB7nAB7oAB7pAB7qAB7rAB7sAB7t\
+            AB7uAB7vAB7wAB7xAB7yAB7zAB70AB71AB72AB73AB74AB75AB76AB77AB78AB79AB7+AB7.AB8IAB8AAB8J\
+            AB8BAB8KAB8CAB8LAB8DAB8MAB8EAB8NAB8FAB8OAB8GAB8PAB8HAB8YAB8QAB8ZAB8RAB8aAB8SAB8bAB8T\
+            AB8cAB8UAB8dAB8VAB8oAB8gAB8pAB8hAB8qAB8iAB8rAB8jAB8sAB8kAB8tAB8lAB8uAB8mAB8vAB8nAB84\
+            AB8wAB85AB8xAB86AB8yAB87AB8zAB88AB80AB89AB81AB8+AB82AB8.AB83AB9IAB9AAB9JAB9BAB9KAB9C\
+            AB9LAB9DAB9MAB9EAB9NAB9FAB9ZAB9RAB9bAB9TAB9dAB9VAB9fAB9XAB9oAB9gAB9pAB9hAB9qAB9iAB9r\
+            AB9jAB9sAB9kAB9tAB9lAB9uAB9mAB9vAB9nAB+IAB+AAB+JAB+BAB+KAB+CAB+LAB+DAB+MAB+EAB+NAB+F\
+            AB+OAB+GAB+PAB+HAB+YAB+QAB+ZAB+RAB+aAB+SAB+bAB+TAB+cAB+UAB+dAB+VAB+eAB+WAB+fAB+XAB+o\
+            AB+gAB+pAB+hAB+qAB+iAB+rAB+jAB+sAB+kAB+tAB+lAB+uAB+mAB+vAB+nAB+4AB+wAB+5AB+xAB+6AB9w\
+            AB+7AB9xAB+8AB+zAB.IAB9yAB.JAB9zAB.KAB90AB.LAB91AB.MAB.DAB.YAB.QAB.ZAB.RAB.aAB92AB.b\
+            AB93AB.oAB.gAB.pAB.hAB.qAB96AB.rAB97AB.sAB.lAB.4AB94AB.5AB95AB.6AB98AB.7AB99AB.8AB.z\
+            ACEmAAPJACEqAABrACErAADlACEyACFOACFgACFwACFhACFxACFiACFyACFjACFzACFkACF0ACFlACF1ACFm\
+            ACF2ACFnACF3ACFoACF4ACFpACF5ACFqACF6ACFrACF7ACFsACF8ACFtACF9ACFuACF+ACFvACF.ACGDACGE\
+            ACS2ACTQACS3ACTRACS4ACTSACS5ACTTACS6ACTUACS7ACTVACS8ACTWACS9ACTXACS+ACTYACS.ACTZACTA\
+            ACTaACTBACTbACTCACTcACTDACTdACTEACTeACTFACTfACTGACTgACTHACThACTIACTiACTJACTjACTKACTk\
+            ACTLACTlACTMACTmACTNACTnACTOACToACTPACTpACwAACwwACwBACwxACwCACwyACwDACwzACwEACw0ACwF\
+            ACw1ACwGACw2ACwHACw3ACwIACw4ACwJACw5ACwKACw6ACwLACw7ACwMACw8ACwNACw9ACwOACw+ACwPACw.\
+            ACwQACxAACwRACxBACwSACxCACwTACxDACwUACxEACwVACxFACwWACxGACwXACxHACwYACxIACwZACxJACwa\
+            ACxKACwbACxLACwcACxMACwdACxNACweACxOACwfACxPACwgACxQACwhACxRACwiACxSACwjACxTACwkACxU\
+            ACwlACxVACwmACxWACwnACxXACwoACxYACwpACxZACwqACxaACwrACxbACwsACxcACwtACxdACwuACxeACwv\
+            ACxfACxgACxhACxiAAJrACxjAB19ACxkAAJ9ACxnACxoACxpACxqACxrACxsACxtAAJRACxuAAJxACxvAAJQ\
+            ACxwAAJSACxyACxzACx1ACx2ACx+AAI.ACx.AAJAACyAACyBACyCACyDACyEACyFACyGACyHACyIACyJACyK\
+            ACyLACyMACyNACyOACyPACyQACyRACySACyTACyUACyVACyWACyXACyYACyZACyaACybACycACydACyeACyf\
+            ACygACyhACyiACyjACykACylACymACynACyoACypACyqACyrACysACytACyuACyvACywACyxACyyACyzACy0\
+            ACy1ACy2ACy3ACy4ACy5ACy6ACy7ACy8ACy9ACy+ACy.ACzAACzBACzCACzDACzEACzFACzGACzHACzIACzJ\
+            ACzKACzLACzMACzNACzOACzPACzQACzRACzSACzTACzUACzVACzWACzXACzYACzZACzaACzbACzcACzdACze\
+            ACzfACzgACzhACziACzjACzrACzsACztACzuACzyACzzAKZAAKZBAKZCAKZDAKZEAKZFAKZGAKZHAKZIAKZJ\
+            AKZKAKZLAKZMAKZNAKZOAKZPAKZQAKZRAKZSAKZTAKZUAKZVAKZWAKZXAKZYAKZZAKZaAKZbAKZcAKZdAKZe\
+            AKZfAKZgAKZhAKZiAKZjAKZkAKZlAKZmAKZnAKZoAKZpAKZqAKZrAKZsAKZtAKaAAKaBAKaCAKaDAKaEAKaF\
+            AKaGAKaHAKaIAKaJAKaKAKaLAKaMAKaNAKaOAKaPAKaQAKaRAKaSAKaTAKaUAKaVAKaWAKaXAKaYAKaZAKaa\
+            AKabAKciAKcjAKckAKclAKcmAKcnAKcoAKcpAKcqAKcrAKcsAKctAKcuAKcvAKcyAKczAKc0AKc1AKc2AKc3\
+            AKc4AKc5AKc6AKc7AKc8AKc9AKc+AKc.AKdAAKdBAKdCAKdDAKdEAKdFAKdGAKdHAKdIAKdJAKdKAKdLAKdM\
+            AKdNAKdOAKdPAKdQAKdRAKdSAKdTAKdUAKdVAKdWAKdXAKdYAKdZAKdaAKdbAKdcAKddAKdeAKdfAKdgAKdh\
+            AKdiAKdjAKdkAKdlAKdmAKdnAKdoAKdpAKdqAKdrAKdsAKdtAKduAKdvAKd5AKd6AKd7AKd8AKd9AB15AKd+\
+            AKd.AKeAAKeBAKeCAKeDAKeEAKeFAKeGAKeHAKeLAKeMAKeNAAJlAKeQAKeRAKeSAKeTAKeWAKeXAKeYAKeZ\
+            AKeaAKebAKecAKedAKeeAKefAKegAKehAKeiAKejAKekAKelAKemAKenAKeoAKepAKeqAAJmAKerAAJcAKes\
+            AAJhAKetAAJsAKeuAAJqAKewAAKeAKexAAKHAKeyAAKdAKezAKtTAKe0AKe1AKe2AKe3AKe4AKe5AKe6AKe7\
+            AKe8AKe9AKe+AKe.AKfAAKfBAKfCAKfDAKfEAKeUAKfFAAKCAKfGAB2OAKfHAKfIAKfJAKfKAKfLAAJkAKfM\
+            AKfNAKfOAKfPAKfQAKfRAKfSAKfTAKfUAKfVAKfWAKfXAKfYAKfZAKfaAKfbAKfcAAGbAKf1AKf2AP8hAP9B\
+            AP8iAP9CAP8jAP9DAP8kAP9EAP8lAP9FAP8mAP9GAP8nAP9HAP8oAP9IAP8pAP9JAP8qAP9KAP8rAP9LAP8s\
+            AP9MAP8tAP9NAP8uAP9OAP8vAP9PAP8wAP9QAP8xAP9RAP8yAP9SAP8zAP9TAP80AP9UAP81AP9VAP82AP9W\
+            AP83AP9XAP84AP9YAP85AP9ZAP86AP9aAQQAAQQoAQQBAQQpAQQCAQQqAQQDAQQrAQQEAQQsAQQFAQQtAQQG\
+            AQQuAQQHAQQvAQQIAQQwAQQJAQQxAQQKAQQyAQQLAQQzAQQMAQQ0AQQNAQQ1AQQOAQQ2AQQPAQQ3AQQQAQQ4\
+            AQQRAQQ5AQQSAQQ6AQQTAQQ7AQQUAQQ8AQQVAQQ9AQQWAQQ+AQQXAQQ.AQQYAQRAAQQZAQRBAQQaAQRCAQQb\
+            AQRDAQQcAQREAQQdAQRFAQQeAQRGAQQfAQRHAQQgAQRIAQQhAQRJAQQiAQRKAQQjAQRLAQQkAQRMAQQlAQRN\
+            AQQmAQROAQQnAQRPAQSwAQTYAQSxAQTZAQSyAQTaAQSzAQTbAQS0AQTcAQS1AQTdAQS2AQTeAQS3AQTfAQS4\
+            AQTgAQS5AQThAQS6AQTiAQS7AQTjAQS8AQTkAQS9AQTlAQS+AQTmAQS.AQTnAQTAAQToAQTBAQTpAQTCAQTq\
+            AQTDAQTrAQTEAQTsAQTFAQTtAQTGAQTuAQTHAQTvAQTIAQTwAQTJAQTxAQTKAQTyAQTLAQTzAQTMAQT0AQTN\
+            AQT1AQTOAQT2AQTPAQT3AQTQAQT4AQTRAQT5AQTSAQT6AQTTAQT7AQVwAQWXAQVxAQWYAQVyAQWZAQVzAQWa\
+            AQV0AQWbAQV1AQWcAQV2AQWdAQV3AQWeAQV4AQWfAQV5AQWgAQV6AQWhAQV8AQWjAQV9AQWkAQV+AQWlAQV.\
+            AQWmAQWAAQWnAQWBAQWoAQWCAQWpAQWDAQWqAQWEAQWrAQWFAQWsAQWGAQWtAQWHAQWuAQWIAQWvAQWJAQWw\
+            AQWKAQWxAQWMAQWzAQWNAQW0AQWOAQW1AQWPAQW2AQWQAQW3AQWRAQW4AQWSAQW5AQWUAQW7AQWVAQW8AQyA\
+            AQzAAQyBAQzBAQyCAQzCAQyDAQzDAQyEAQzEAQyFAQzFAQyGAQzGAQyHAQzHAQyIAQzIAQyJAQzJAQyKAQzK\
+            AQyLAQzLAQyMAQzMAQyNAQzNAQyOAQzOAQyPAQzPAQyQAQzQAQyRAQzRAQySAQzSAQyTAQzTAQyUAQzUAQyV\
+            AQzVAQyWAQzWAQyXAQzXAQyYAQzYAQyZAQzZAQyaAQzaAQybAQzbAQycAQzcAQydAQzdAQyeAQzeAQyfAQzf\
+            AQygAQzgAQyhAQzhAQyiAQziAQyjAQzjAQykAQzkAQylAQzlAQymAQzmAQynAQznAQyoAQzoAQypAQzpAQyq\
+            AQzqAQyrAQzrAQysAQzsAQytAQztAQyuAQzuAQyvAQzvAQywAQzwAQyxAQzxAQyyAQzyAQ1QAQ1wAQ1RAQ1x\
+            AQ1SAQ1yAQ1TAQ1zAQ1UAQ10AQ1VAQ11AQ1WAQ12AQ1XAQ13AQ1YAQ14AQ1ZAQ15AQ1aAQ16AQ1bAQ17AQ1c\
+            AQ18AQ1dAQ19AQ1eAQ1+AQ1fAQ1.AQ1gAQ2AAQ1hAQ2BAQ1iAQ2CAQ1jAQ2DAQ1kAQ2EAQ1lAQ2FARigARjA\
+            ARihARjBARiiARjCARijARjDARikARjEARilARjFARimARjGARinARjHARioARjIARipARjJARiqARjKARir\
+            ARjLARisARjMARitARjNARiuARjOARivARjPARiwARjQARixARjRARiyARjSARizARjTARi0ARjUARi1ARjV\
+            ARi2ARjWARi3ARjXARi4ARjYARi5ARjZARi6ARjaARi7ARjbARi8ARjcARi9ARjdARi+ARjeARi.ARjfAW5A\
+            AW5gAW5BAW5hAW5CAW5iAW5DAW5jAW5EAW5kAW5FAW5lAW5GAW5mAW5HAW5nAW5IAW5oAW5JAW5pAW5KAW5q\
+            AW5LAW5rAW5MAW5sAW5NAW5tAW5OAW5uAW5PAW5vAW5QAW5wAW5RAW5xAW5SAW5yAW5TAW5zAW5UAW50AW5V\
+            AW51AW5WAW52AW5XAW53AW5YAW54AW5ZAW55AW5aAW56AW5bAW57AW5cAW58AW5dAW59AW5eAW5+AW5fAW5.\
+            AW6gAW67AW6hAW68AW6iAW69AW6jAW6+AW6kAW6.AW6lAW7AAW6mAW7BAW6nAW7CAW6oAW7DAW6pAW7EAW6q\
+            AW7FAW6rAW7GAW6sAW7HAW6tAW7IAW6uAW7JAW6vAW7KAW6wAW7LAW6xAW7MAW6yAW7NAW6zAW7OAW60AW7P\
+            AW61AW7QAW62AW7RAW63AW7SAW64AW7TAekAAekiAekBAekjAekCAekkAekDAeklAekEAekmAekFAeknAekG\
+            AekoAekHAekpAekIAekqAekJAekrAekKAeksAekLAektAekMAekuAekNAekvAekOAekwAekPAekxAekQAeky\
+            AekRAekzAekSAek0AekTAek1AekUAek2AekVAek3AekWAek4AekXAek5AekYAek6AekZAek7AekaAek8Aekb\
+            Aek9AekcAek+AekdAek.AekeAelAAekfAelBAekgAelCAekhAelD";
+        static LOWER_ROWS: &str = "\
+            AAEwAABpAAMHAAAAC";
 
 "#;
 
 /// The rest of the floor, after the demand-only case-mapping block.
-const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
-        /// `is_alphanumeric` answer with here, over exactly the blocks
-        /// `lower_scalar`/`upper_scalar` cover (ASCII, Latin-1 supplement,
-        /// Greek, Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
-        /// letter outside those blocks — CJK, Arabic, Hebrew — reads as
-        /// non-alphanumeric here where rustc counts it, which is the same
-        /// named divergence as the single-offset blocks above.
+const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `char::is_lowercase` / `is_uppercase` /
+        /// `is_alphanumeric` answer with here, over four blocks (ASCII, the
+        /// Latin-1 supplement, Greek, Cyrillic) plus `ı`/`ſ`, and ASCII digits
+        /// for alphanumeric. That list is narrower than `CaseMap`, which answers
+        /// what rustc answers for every scalar: a letter outside these blocks —
+        /// Armenian's, Georgian's, Cherokee's, a CJK ideograph, an Arabic letter
+        /// — reads as non-alphanumeric here where rustc counts it. Closing the
+        /// predicate wants rustc's property table, which is a second table
+        /// answering a second question; the mapping and the predicate are
+        /// separate units, and this one is the mapping.
         pub fn is_lowercase_char(c: char) -> bool {
             let n = c as u32;
             (n >= 97 && n <= 122)
@@ -3294,6 +3522,26 @@ impl Floor {
 /// program wrote them — so each re-export and the module it reaches have to be
 /// decided together, by the same word scan that decides the fragment. A crate that
 /// never names `Rc`, `Weak` or an atomic pays for none of them.
+/// Each part of the floor with its text and whether `wants` splices it, in the order
+/// [`core_prelude`] writes them: the report a floor landing reads its own cost from.
+fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
+    vec![
+        ("core", CORE_PRELUDE, true),
+        ("arch", CORE_ARCH, wants.arch),
+        ("casemap", CORE_CASEMAP, wants.casemap),
+        ("builders", CORE_FMT_BUILDERS, wants.builders),
+        ("str", CORE_STR, wants.text),
+        ("hashers", CORE_HASHERS, wants.hash),
+        ("atomic", CORE_ATOMIC, wants.atomic),
+        ("alloc_rc", ALLOC_CRATE_RC, wants.alloc_rc),
+        ("alloc_sync", ALLOC_CRATE_SYNC, wants.alloc.sync),
+        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, wants.alloc.collections),
+        ("alloc_ffi", ALLOC_CRATE_FFI, wants.alloc.ffi),
+        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+        ("tail", CORE_PRELUDE_TAIL, true),
+    ]
+}
+
 pub(crate) fn core_prelude(wants: Floor) -> String {
     let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
@@ -4171,6 +4419,17 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// What the splice would cost this crate, taken out of the compile.
+    ///
+    /// `BUSTY_ABLATE_PRELUDE=1` splices neither synthesised source, so a crate
+    /// compiled twice in one interleaved session — once with this set and once
+    /// without — prices the prelude's own per-compile wall and pages as a paired
+    /// delta instead of an attribution model. A crate that names what the prelude
+    /// holds then refuses where it named it, which is the measurement's bound rather
+    /// than a defect: `hello` refuses at its formatting macro. Nothing in a build
+    /// sets it; it is the instrument `scripts/` reads, beside `BUSTY_PHASE_STAMPS`
+    /// and `BUSTY_STOP_AFTER`.
+    pub ablate_prelude: bool,
     /// The files the crate is made of — its root and every file a `mod name;`
     /// named — in the order they were read. A synthesised source is not one of
     /// them: this is the text `names_the_prelude` reads to decide whether the
@@ -4391,6 +4650,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -4723,7 +4983,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
-    if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
+    if !s.ablate_prelude && (inv.test || (!parsed.items.is_empty() && names_the_prelude(s))) {
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
@@ -4776,7 +5036,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
+            let t_floor = std::time::Instant::now();
             let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
+            if std::env::var_os("BUSTY_PRELUDE_REPORT").is_some() {
+                eprintln!(
+                    "busty-prelude: floor {} bytes {} lines parse {:?}",
+                    floor.len(),
+                    floor.lines().count(),
+                    t_floor.elapsed()
+                );
+                // Per fragment, because the floor is the sum of its parts and a landing
+                // adds to one of them: a reader pricing a change needs the part that
+                // grew, not the total it was already paying.
+                for (name, body, spliced) in floor_parts(wants) {
+                    if spliced {
+                        eprintln!("busty-prelude: part {name} {} lines", body.lines().count());
+                    }
+                }
+            }
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -6021,16 +6298,26 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// type this image cannot spell is left out rather than written wrong, and its
 /// name is recorded as withheld with the shape that stopped it, so a dependent
 /// that reaches for it is told why instead of "cannot find".
-/// The defs a signature of this walk mentions that the **compiler ships**: the
-/// floor's own types, which the image spells by their canonical path rather than
-/// withholding the row. A signature here names a type or a reference to one, and a
-/// container of a shipped type is left to the ordinary spelling — it is the two
-/// shapes `Debug` needs (`&mut Formatter<'_>`, and `Result<(), Error>` by value)
-/// that this answers.
-fn shipped_defs_in(ty: Ty) -> Vec<busty_store::DefId> {
-    match ty {
-        Ty::Adt(def) | Ty::Ref { def, .. } => vec![def],
-        _ => Vec::new(),
+/// The path a program writes for a def the **compiler ships**: `core::any::TypeId`,
+/// `core::fmt::Formatter`.
+///
+/// A shipped type is the floor's, not this crate's, so the image publishes no
+/// record for it — but a signature may still name one, and the spelling a
+/// dependent can resolve is the path, not a def id. The dependent reads it through
+/// its own floor, so the two crates' `TypeId` is one type by construction rather
+/// than by agreement about a hash. That is the same rule `Debug::fmt`'s
+/// `&mut Formatter<'_>` already took (#688); this answers it for every signature
+/// walk, not the trait one alone.
+fn shipped_path(res: &busty_resolve::Resolution, store: &Store, def: DefId) -> Option<String> {
+    let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
+    // The path has to be one a *reader* can resolve from its own crate root, which
+    // means it has to name a module: a shipped item is declared inside one, and a
+    // def this build never placed in a module (`module_of` answers the crate root)
+    // has no path a reader could write. Answering `None` here leaves it withheld,
+    // which is what the image did for every shipped type before this unit.
+    match res.module_name(res.module_of(def)).as_str() {
+        "the crate root" => None,
+        path => Some(format!("{path}::{name}")),
     }
 }
 
@@ -6125,10 +6412,49 @@ fn metadata_image(
             .unwrap_or(1);
         layout.align > natural
     };
+    // The floor's own types, by the path a program writes them with. A signature or
+    // a public field may name one — this crate's `TypeId` is the floor's — and the
+    // dependent resolves the path through its own floor, so the row costs no new
+    // record kind. Read here, before any row is spelled: naming a def borrows the
+    // resolver and the store one way, spelling a row borrows them another.
+    // Answered on demand, per def, and never for a table of the whole floor: a crate
+    // that publishes nothing — `hello` — names no shipped type and so allocates no
+    // string here at all, which is what keeps this spelling off a graded row.
+    //
+    // A shipped instance — `MaybeUninit<u8>` — is not spelled by its template's
+    // path: the path carries no type arguments, so writing one down would say
+    // `MaybeUninit` of nothing. The image withholds it, exactly as it did before a
+    // shipped path could be written at all, and a private field of one is carried
+    // by its layout instead.
+    // Only a crate that publishes something can have a signature or a public field
+    // that names one of them, and the table costs a string per shipped struct — for
+    // a crate that publishes nothing (`hello`) it is pure weight on a graded row.
+    // So the scan below is skipped whole when no module entry is public, which is
+    // the same set of crates the walk below writes nothing for.
+    let publishes = !candidates.is_empty()
+        || modules.iter().any(|module| {
+            module.values.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+                || module.types.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+        });
+    let shipped_paths: Vec<(DefId, String)> = if !publishes {
+        Vec::new()
+    } else {
+        res.adts
+            .iter()
+            // A shipped instance — `MaybeUninit<u8>` — is not spelled by its
+            // template's path: the path carries no type arguments, so writing one
+            // down would say `MaybeUninit` of nothing. The image withholds it,
+            // exactly as it did before a shipped path could be written at all, and a
+            // private field of one is carried by its layout instead.
+            .filter(|(def, _)| shipped_def(store, preludes, *def) && res.instance(*def).is_none())
+            .filter_map(|(def, _)| shipped_path(res, store, *def).map(|path| (*def, path)))
+            .collect()
+    };
+    let shipped_name = |def: DefId| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
     let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
         let snapshot = kept.clone();
-        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()).or_else(|| shipped_name(def));
         let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
         for (def, _) in &kept {
             // A **private** field is representable however its type is spelled: what
@@ -6197,16 +6523,21 @@ fn metadata_image(
             ));
         }
     }
+    // Only a represented ADT, or a type the compiler ships, may appear in a
+    // published signature: a `pub fn` returning a type the image does not carry is
+    // left out, and a dependent sees "cannot find".
+    let published_name = |def: DefId| adt_name(def).or_else(|| shipped_name(def));
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name, &*store) {
+        if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
+            // The type's own symbol, which nothing links but a second crate cannot
+            // derive: `TypeId::of::<T>()` folds a type's identity from it in both
+            // crates, so a `TypeId` made here and one made where the type is
+            // declared answer one number.
+            structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
         }
     }
-    // Only a represented ADT may appear in a published signature: a `pub fn`
-    // returning a type the image does not carry is left out, and a dependent
-    // sees "cannot find".
-    let published_name = |def: DefId| adt_name(def);
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it
@@ -6600,34 +6931,8 @@ fn metadata_image(
         .collect();
     // A signature inside a trait impl may name a type the **compiler ships** —
     // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
-    // one that matters, and `Formatter` and `Result` are the floor's, not this
-    // crate's. The image spells such a type by the path a program writes
-    // (`core::fmt::Formatter`), which the dependent resolves through its own floor,
-    // so the row is one more `MetaTy::Adt` and no new record kind. Only this walk
-    // uses the fallback: a `fn` record's signatures keep to the surface this crate
-    // owns.
-    //
-    // Read before the rows are spelled: naming a shipped def borrows the resolver
-    // and the store one way, and spelling a row's signature borrows them another.
-    let mut shipped_paths: Vec<(busty_store::DefId, String)> = Vec::new();
-    for (impl_def, trait_def, self_ty, _, _) in &spelled_traits {
-        for method in res.methods.with_head(*self_ty) {
-            if method.impl_def != *impl_def || method.trait_def != Some(*trait_def) || method.provided.is_some() {
-                continue;
-            }
-            for ty in method.sig.params.iter().chain([&method.sig.ret]) {
-                for def in shipped_defs_in(*ty) {
-                    if !shipped_paths.iter().any(|(id, _)| *id == def) {
-                        let Some(path) = res.item_path_of(store, def) else { continue };
-                        shipped_paths.push((def, path));
-                    }
-                }
-            }
-        }
-    }
-    let name_of = |def: busty_store::DefId| {
-        published_name(def).or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
-    };
+    // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
+    // from `shipped_paths`, which every signature walk shares now.
     for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
@@ -6661,7 +6966,7 @@ fn metadata_image(
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &name_of, store)) {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -6669,7 +6974,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &name_of, store));
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 trait_path: trait_path.clone(),
@@ -7002,6 +7307,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     let adt = res.adt(def)?;
     let mut structure = busty_meta::MetaStruct {
         path: path.to_owned(),
+        symbol: String::new(),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
@@ -8184,11 +8490,15 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             compact_ty(ret);
         }
-        TySrc::Qualified { self_ty, trait_path, name } => {
+        TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
             compact_ty(self_ty);
             trait_path.shrink_to_fit();
             for segment in trait_path.iter_mut() {
                 segment.shrink_to_fit();
+            }
+            trait_args.shrink_to_fit();
+            for arg in trait_args.iter_mut() {
+                compact_ty(arg);
             }
             name.shrink_to_fit();
         }
@@ -11578,5 +11888,28 @@ mod tests {
         assert!(cache.get(2).is_some(), "the body just parsed was dropped");
         assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
         assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
+    }
+    /// The prelude's own per-compile cost is measurable as a paired delta, and the
+    /// ablation is the instrument that takes it: with it on, a crate that names
+    /// nothing the prelude holds still splices neither synthesised source and carries
+    /// no prelude rows, while a crate that names the formatting floor refuses where
+    /// it named it. Both halves are what a measurement needs — the bound, and the
+    /// refusal that says a `println!` cannot be priced this way.
+    #[test]
+    fn the_ablation_splices_nothing_and_a_crate_that_names_the_prelude_refuses() {
+        let plain = write_crate("fn main() { let mut x = 1u64; x = x.wrapping_add(2u64); if x == 0u64 { x = 1u64; } }\n");
+        let inv = inv_for(&plain, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{}", first_error(&s).message);
+        assert!(s.prelude_file.is_none() && s.core_file.is_none(), "an ablated run spliced a synthesised source");
+        assert!(s.store.prelude.is_none(), "an ablated run recorded a prelude table");
+
+        let hello = write_crate("fn main() { println!(\"hello, rustc\"); }\n");
+        let inv = inv_for(&hello, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "a `println!` compiled with no formatting floor");
+        assert!(first_error(&s).message.contains("core::fmt"), "got: {}", first_error(&s).message);
     }
 }

@@ -1807,6 +1807,12 @@ impl Builder<'_> {
         let reference_ty = match ty {
             Ty::Adt(def) => Ty::Ref { def, mutable: false },
             Ty::Char => Ty::PrimRef { elem: busty_store::ElemTy::Char, mutable: false },
+            // A borrowed trait object is handed over as it stands: `Display::fmt`
+            // written for `dyn Expected` takes `&dyn Expected`, which is the value
+            // this operand already is — the same two words. A `&mut dyn T` is the
+            // same two words, and a shared borrow of it is a reborrow of the same
+            // address and table.
+            Ty::Dyn { owned: false, .. } => return Ok(operand),
             _ => return Err(()),
         };
         let local = match operand {
@@ -2372,6 +2378,25 @@ impl Builder<'_> {
                 let temp = self.temp(Ty::PrimRef { elem, mutable: false });
                 self.assign(temp, Rvalue::ElementRef { base: place, index });
                 Ok((Place { local: temp, projections: vec![Projection::Deref] }, None))
+            }
+            // A field or a dereference of a value is still a place when the value
+            // is materialised into a temporary: `cell.borrow_mut().files.len()`
+            // borrows the guard's field through it rather than copying the field
+            // out, which for a field that owns a buffer would be a second owner of
+            // it. The temporary is handed back so the statement releases the guard
+            // at its end, exactly where rustc drops it.
+            TExprKind::ReadField { base, deref, index } => {
+                let (mut place, owned) = self.receiver_place(base)?;
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                Ok((place, owned))
+            }
+            TExprKind::DerefRead { base } => {
+                let (mut place, owned) = self.receiver_place(base)?;
+                place.projections.push(Projection::Deref);
+                Ok((place, owned))
             }
             _ => {
                 let value = self.lower_expr(expr)?;
@@ -3321,16 +3346,14 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             // `*value`: the base's value goes into a temporary and the read walks
-            // through it — the pointer word first when the value is a standard
-            // library smart pointer, which is one word holding an address.
-            TExprKind::DerefRead { base, via_field } => {
+            // through the address it holds. A standard smart pointer's word is
+            // read out before this by the checker, which is the one place that
+            // knows where it sits.
+            TExprKind::DerefRead { base } => {
                 let value = self.lower_expr(base)?;
                 let temp = self.temp(base.ty);
                 self.assign(temp, Rvalue::Use(value));
                 let mut projections = Vec::new();
-                if *via_field {
-                    projections.push(Projection::Field(0));
-                }
                 projections.push(Projection::Deref);
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
