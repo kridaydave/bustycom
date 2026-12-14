@@ -5333,14 +5333,26 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// The first associated-type binding this instantiation really breaks.
+    ///
+    /// A binding whose answer is still an open variable is the bound's to settle:
+    /// `walk(0..4)` at `I: IntoIterator<Item = i64>` asks what `Range<{integer}>`
+    /// yields, and rustc makes that literal `i64` rather than refusing the call.
+    /// Every answer this build can still change is unified here; a concrete
+    /// disagreement stays broken and is reported as the mismatch it is.
+    fn first_broken_assoc(&mut self, params: &[busty_resolve::GenericParam], args: &[Ty]) -> Option<(Ty, DefId, String, Ty, Option<Ty>)> {
+        let broken = self.res.broken_assoc_bounds(self.store, params, args);
+        let mut broken = broken.into_iter();
+        broken.find(|(_, _, _, want, found)| !found.is_some_and(|found| self.unify(*want, found).is_some()))
+    }
+
     /// The associated-type bindings an instantiation breaks, reported: `I:
     /// IntoIterator<Item = Comparator>` asks what the instantiation's associated
     /// type *is*, not only that it implements the trait, and a bound nothing here can
     /// answer is said outright rather than called a mismatch.
     fn report_assoc_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
         let params = self.res.params(template).to_vec();
-        let broken = self.res.broken_assoc_bounds(self.store, &params, args);
-        let Some((arg, trait_def, name, want, found)) = broken.into_iter().next() else { return true };
+        let Some((arg, trait_def, name, want, found)) = self.first_broken_assoc(&params, args) else { return true };
         self.res.reported_assoc = Some((arg, trait_def, name.clone()));
         let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
         self.diags.error(code, span, message);
@@ -12300,8 +12312,8 @@ self.is_place(base)
         let settled: Vec<Ty> = inst[start..].iter().map(|ty| self.settled(*ty)).collect();
         // The method's own bindings are checked over its own parameters, which is
         // where a `where I: IntoIterator<Item = …>` on the method lands.
-        let own_broken = self.res.broken_assoc_bounds(self.store, &method.own_params(), &settled);
-        if let Some((arg, trait_def, name, want, found)) = own_broken.into_iter().next() {
+        let own_broken = self.first_broken_assoc(&method.own_params(), &settled);
+        if let Some((arg, trait_def, name, want, found)) = own_broken {
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
             let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
             self.diags.error(code, span, message);
@@ -15184,15 +15196,27 @@ self.is_place(base)
         // is the receiver as written, and `impl<T> Trait for Box<T>` — serde's
         // `Serialize for Box<T>` — answers there. The pointee is the step after it.
         let mut walked_box = false;
+        // The receiver *as written* is the first step, the same order a box gets:
+        // `impl IntoIterator for &Bag` declares a method set of `&Bag`, and rustc's
+        // probe list starts at the receiver's own type. Reading the pointee first
+        // hid every impl a crate wrote for a reference, so `(&bag).into_iter()`
+        // was E0599 for an impl that registered.
+        let mut walked_reference = false;
+        // What this lookup asks about. It starts as the receiver written and moves
+        // to the pointee one step in; the receiver itself stays what the call's
+        // own borrow machinery reads below.
+        let mut probe_ty = receiver_ty;
         let (method, inst, base_ty) = 'lookup: loop {
-            let base_ty = match receiver_ty {
+            let base_ty = match probe_ty {
+                // The reference itself: the head its own impls are filed under.
+                Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } if !walked_reference => probe_ty,
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 Ty::AppRef { app, .. } => Ty::App(app),
                 // `&u64` is looked up as `u64`, the same rule the first `base_ty`
                 // states: a borrow of a number is the number's own method set, and
                 // `impl Step for u64 { fn bump(&mut self) }` is reached through it.
                 Ty::PrimRef { elem, .. } => elem.ty(self.store),
-                Ty::Box(_) if !walked_box => receiver_ty,
+                Ty::Box(_) if !walked_box => probe_ty,
                 Ty::Box(id) => match self.store.pointee_of(id) {
                     Some(pointee) => pointee,
                     None => Ty::Unit,
@@ -15287,6 +15311,22 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The step after the reference as written: its pointee, which
+                    // is where a method the reference itself does not implement is
+                    // declared. Every other receiver starts on its own type.
+                    if !walked_reference {
+                        let pointee = match probe_ty {
+                            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+                            _ => None,
+                        };
+                        if let Some(pointee) = pointee {
+                            walked_reference = true;
+                            probe_ty = pointee;
+                            continue 'lookup;
+                        }
+                    }
                     // The step after the box itself: its pointee, which is where
                     // every method the box does not implement is declared
                     // (`(**b).m()` is the call this reaches).
@@ -15295,6 +15335,7 @@ self.is_place(base)
                             if let Some(pointee) = self.store.pointee_of(id) {
                                 walked_box = true;
                                 receiver_ty = pointee;
+                                probe_ty = pointee;
                                 continue 'lookup;
                             }
                         }
@@ -15544,6 +15585,14 @@ self.is_place(base)
             // and `s.bump()` is the method's own `&mut self` receiver, not a second
             // borrow of the binding.
             Ty::Ref { mutable, .. } | Ty::AppRef { mutable, .. } | Ty::PrimRef { mutable, .. } => match kind {
+                // The impl's own self type is the reference the receiver already
+                // is (`impl<'a> IntoIterator for &'a Bag { fn into_iter(self) }`):
+                // the method takes the reference by value, and the call hands it
+                // over as it stands. Copying the referent out would compile a
+                // different call than the one the impl wrote.
+                busty_syntax::ReceiverKind::Value if matches!(base_ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. }) => {
+                    (receiver_expr, None)
+                }
                 busty_syntax::ReceiverKind::Value => {
                     // A `Copy` referent is *copied* out of the reference, and a copy
                     // is a load this build emits; only a referent that is not `Copy`
@@ -19534,10 +19583,11 @@ self.is_place(base)
         value: &TExpr,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let Ty::App(app) = self.representative(value.ty) else { return Ok(None) };
-        let Some((def, args)) = self.res.apps.get(app as usize).map(|(def, args)| (*def, args.to_vec())) else {
-            return Ok(None);
-        };
+        // A range written where it is needed is an open application, and one that
+        // arrived through a generic parameter is the instantiation row the same
+        // arguments named: both read as (template, arguments) here, so a
+        // `walk(0..4)` at `I: IntoIterator` walks the range it was handed.
+        let Some((def, args)) = self.res.decompose(self.representative(value.ty)) else { return Ok(None) };
         let floor_range = self.res.adt_name(def) == Some("Range") && self.res.is_floor(self.res.module_of(def));
         if !floor_range || args.len() != 1 {
             return Ok(None);
