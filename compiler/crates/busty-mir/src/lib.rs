@@ -307,6 +307,9 @@ pub enum Rvalue {
     StringNew,
     /// `String::from(s)`: a buffer holding the `&str`'s bytes.
     StringFrom(Operand),
+    /// `String::with_capacity(n)`: a buffer with room for `n` bytes, no length,
+    /// and its capacity exactly `n` — the third word `capacity()` reads.
+    StringWithCapacity(Operand),
     /// `s.push_str(t)`: the `&str`'s bytes appended at the length, growing first
     /// when the buffer is full.
     StrPush { base: Place, value: Operand },
@@ -538,6 +541,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::OptionPayload(value) => vec![value],
         Rvalue::OptionSome(operand) => vec![operand],
         Rvalue::StringFrom(operand) => vec![operand],
+        Rvalue::StringWithCapacity(operand) => vec![operand],
         Rvalue::StrPush { value, .. } | Rvalue::CharPush { value, .. } => vec![value],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
@@ -2399,6 +2403,12 @@ impl Builder<'_> {
                 let value = self.lower_expr(source)?;
                 let temp = self.temp(Ty::String);
                 self.assign(temp, Rvalue::StringFrom(value));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::StringWithCapacity(source) => {
+                let value = self.lower_expr(source)?;
+                let temp = self.temp(Ty::String);
+                self.assign(temp, Rvalue::StringWithCapacity(value));
                 Ok(Operand::Copy(temp))
             }
             // `OsStr::from_encoded_bytes_unchecked(bytes)`: the bytes as a
@@ -6057,6 +6067,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::MakeStr(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
+                        Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),
                         Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => {
                             read.extend(operand_local(operand));
                             if let Rvalue::StrPush { base, .. } | Rvalue::CharPush { base, .. } = rvalue {

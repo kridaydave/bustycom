@@ -456,6 +456,9 @@ pub enum TExprKind {
     StringNew,
     /// `String::from(s)`: a buffer holding a copy of the `&str`'s bytes.
     StringFrom(Box<TExpr>),
+    /// `String::with_capacity(n)`: a buffer with room for `n` bytes, nothing live
+    /// in it, and its capacity exactly `n`.
+    StringWithCapacity(Box<TExpr>),
     /// `OsStr::from_encoded_bytes_unchecked(bytes)`: the bytes as an `OsStr`
     /// this build can hand back — an owned copy in leaked storage, since a
     /// bare `&OsStr` return is the shape registration refuses and a borrow
@@ -1772,7 +1775,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::StrAsBytes(inner) => shift_expr(inner),
         TExprKind::StringNew => {}
-        TExprKind::StringFrom(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
+        TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
             shift_place(base);
             shift_expr(value);
@@ -9215,6 +9218,22 @@ self.is_place(base)
                 }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span);
             }
+            // `String` is a built-in type this build models without a def, so a path
+            // over it has no type to resolve through: `String::item(…)` used to be
+            // walked as modules, and the miss was reported against the type itself —
+            // "could not find `String` in the crate root", which blames a name that
+            // plainly exists. Its constructors are answered before any path is read;
+            // every other item is a miss on the type, which is rustc's E0599.
+            if qualifier.len() == 1
+                && qualifier[0] == "String"
+                && !matches!(item.as_str(), "new" | "from" | "with_capacity")
+                && self.res.lookup_type(self.store, self.module, "String").is_none()
+            {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                return self.check_assoc_on(Ty::String, "String", item, callee_span, args, hint, span);
+            }
             // `T::method(…)` where `T` is a generic parameter: the parameter stands
             // for one concrete type at this instantiation, and the call resolves
             // through it like any other type's.
@@ -9720,7 +9739,7 @@ self.is_place(base)
             [qualifier, item] => match qualifier.as_str() {
                 "String" => {
                     let declared_type = self.res.lookup_type(self.store, self.module, "String").is_some();
-                    !declared_type && matches!(item.as_str(), "new" | "from")
+                    !declared_type && matches!(item.as_str(), "new" | "from" | "with_capacity")
                 }
                 "Vec" => matches!(item.as_str(), "new" | "with_capacity"),
                 "BTreeMap" => item == "new",
@@ -12037,14 +12056,15 @@ self.is_place(base)
         Ok(TExpr { ty: self.res.app(def, inst.clone()), span, kind: TExprKind::Struct { def, inst, variant: None, fields } })
     }
 
-    /// `String::new()` and `String::from(&str)`.
+    /// `String::new()` and `String::from(&str)`, and `String::with_capacity(n)`.
     ///
     /// `String` is a type of the language here rather than a declared struct, so
     /// its constructors are read at the call. `from` is the `&str` conversion
     /// rustc's `From<&str> for String` performs, and a `&String` reaches it by
-    /// reading as the view. Every other source is `E0277` — the trait bound rustc
-    /// names — including a `String`, which rustc's identity `impl<T> From<T> for T`
-    /// accepts and this build does not.
+    /// reading as the view. `with_capacity` is the same three-word header a
+    /// `Vec<u8>` has, sized in bytes. Every other source is `E0277` — the trait
+    /// bound rustc names — including a `String`, which rustc's identity
+    /// `impl<T> From<T> for T` accepts and this build does not.
     fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         match (name, args.len()) {
             // `String` is the constructor's type, and the position's expectation is
@@ -12055,6 +12075,12 @@ self.is_place(base)
             ("new", 0) => {
                 let ty = self.expect(span, Ty::String, expected)?;
                 Ok(TExpr { ty, span, kind: TExprKind::StringNew })
+            }
+            ("with_capacity", 1) => {
+                let capacity = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                let capacity = self.coerce(span, Ty::Int(IntTy::Usize), capacity)?;
+                let ty = self.expect(span, Ty::String, expected)?;
+                Ok(TExpr { ty, span, kind: TExprKind::StringWithCapacity(Box::new(capacity)) })
             }
             ("from", 1) => {
                 let source = self.check_expr(&args[0], None)?;
@@ -12095,7 +12121,7 @@ self.is_place(base)
                 );
                 Err(())
             }
-            _ => unreachable!("only `new` and `from` reach here"),
+            _ => unreachable!("only `new`, `from` and `with_capacity` reach here"),
         }
     }
 
@@ -13515,6 +13541,17 @@ self.is_place(base)
                             span,
                             kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
                         });
+                    }
+                    // The bytes buffer's third word, read exactly as a `Vec<u8>`'s is:
+                    // the header is the same three words, so `String::with_capacity`
+                    // and `capacity` are the vector's pair on the string's buffer.
+                    ("capacity", 0) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(self.diags, span, "`capacity` on a `String` that is not a place");
+                            return Err(());
+                        };
+                        let value = TExpr { ty: Ty::String, span: receiver_expr.span, kind: TExprKind::Read { place } };
+                        return Ok(TExpr { ty: usize_ty, span, kind: TExprKind::Capacity(Box::new(value)) });
                     }
                     ("split", 1) => {
                         let Some(place) = view_of(&receiver_expr) else {
@@ -24455,13 +24492,14 @@ self.is_place(base)
             {
                 return self.check_result_variant(&callee[0], args, expected, span);
             }
-            // `String::new()` and `String::from(s)` are the two ways a program
-            // makes one: `String` is a built-in type here, so nothing declares
-            // them. A crate that declares its own `String` shadows both.
+            // `String::new()` / `String::from(s)` / `String::with_capacity(n)` are
+            // the ways a program makes one: `String` is a built-in type here, so
+            // nothing declares them. A crate that declares its own `String` shadows
+            // all three.
             if let [qualifier, item] = callee.as_slice() {
                 if qualifier == "String"
                     && self.res.lookup_type(self.store, self.module, "String").is_none()
-                    && matches!(item.as_str(), "new" | "from")
+                    && matches!(item.as_str(), "new" | "from" | "with_capacity")
                 {
                     return self.check_string_ctor(item, args, expected, span);
                 }
@@ -28535,6 +28573,7 @@ impl Finalize<'_> {
             TExprKind::StrAsBytes(inner) => self.expr(inner, false),
             TExprKind::StringNew => {}
             TExprKind::StringFrom(inner) => self.expr(inner, false),
+            TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
             TExprKind::OsStrFromBytes { bytes, .. } => self.expr(bytes, false),
             TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
                 self.expr(value, false)

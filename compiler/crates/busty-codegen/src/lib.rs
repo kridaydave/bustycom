@@ -415,6 +415,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
+                    Rvalue::StringWithCapacity(cap) => vec![cap],
                     Rvalue::OptionTag { value, .. } => vec![value],
                     Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::Deref(operand) => vec![operand],
@@ -1636,6 +1637,7 @@ impl LlvmBackend {
                     rvalue,
                     Rvalue::VecNew { .. }
                         | Rvalue::VecWithCapacity { .. }
+                        | Rvalue::StringWithCapacity(_)
                         | Rvalue::Capacity(_)
                         | Rvalue::Pop(_)
                         | Rvalue::PopFront(_)
@@ -1855,6 +1857,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2161,6 +2164,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2809,6 +2813,22 @@ impl LlvmBackend {
                     }
                     Rvalue::StringFrom(source) => {
                         emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
+                    }
+                    // The buffer a `Vec<u8>` of this capacity would own, with no
+                    // bytes in it: `with_capacity` promises the room and nothing
+                    // live, which is the promise `String::with_capacity` makes.
+                    Rvalue::StringWithCapacity(cap) => {
+                        let (cap_value, _) = value_of(item, cap, &mut temps, &mut ir)?;
+                        let (_, len_slot, cap_slot, ptr_slot) =
+                            vec_words(item, &Place { local: *dest, projections: Vec::new() }, &mut temps, &mut ir)?;
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = add i64 {cap_value}, 1\n"));
+                        let pointer = temps.next();
+                        ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef %{bytes})\n"));
+                        checked_allocation(&format!("%{pointer}"), &mut temps, &mut ir);
+                        ir.push_str(&format!("  store ptr %{pointer}, ptr {ptr_slot}\n"));
+                        ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+                        ir.push_str(&format!("  store i64 {cap_value}, ptr {cap_slot}\n"));
                     }
                     Rvalue::BTreeLen(map) => {
                         let block = Operand::Copy(map.local);
