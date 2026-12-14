@@ -293,6 +293,35 @@ pub mod core {
                 b: f64,
             }
 
+            // rustc's `Debug` for a vector writes the type's own name and then
+            // its 64-bit lanes, low first: `__m128i(1, 2)`. The same text here,
+            // because `Vector`'s supertrait is `core::fmt::Debug` and a crate that
+            // bounds a kernel on it (`memchr`'s `trait Vector: Copy + Debug`) is
+            // refused at the bound without an impl to satisfy it.
+            impl core::fmt::Debug for __m128i {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m128i({}, {})", self.lo, self.hi)
+                }
+            }
+
+            impl core::fmt::Debug for __m256i {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m256i({}, {}, {}, {})", self.a, self.b, self.c, self.d)
+                }
+            }
+
+            impl core::fmt::Debug for __m128 {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m128({:?}, {:?}, {:?}, {:?})", self.a, self.b, self.c, self.d)
+                }
+            }
+
+            impl core::fmt::Debug for __m128d {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m128d({:?}, {:?})", self.a, self.b)
+                }
+            }
+
             /// One 64-bit half of a value: `which` is 0 for the low half, which
             /// holds lanes 0.. of every narrower width.
             fn half(v: __m128i, which: i32) -> u64 {
