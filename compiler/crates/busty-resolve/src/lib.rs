@@ -5706,6 +5706,12 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
         Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
         Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // `Option<&mut T>` where `T` is still a signature's parameter: a reference
+        // is one word whatever it points at, so the payload is an address over the
+        // parameter — the element row `Option<&__ptr<T>>` already carries, and
+        // instantiation substitutes it. `Rc::get_mut` returns exactly this shape
+        // from a template, so a signature is where it is written.
+        Ty::ParamRef { index, mutable } => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
         // `Option<__ptr<T>>`: the payload is an address, which is the one-word
         // shape `Ty::OptRef` is. The pointee's own type is what the reference
         // names, so a template keeps its parameter there and instantiation
