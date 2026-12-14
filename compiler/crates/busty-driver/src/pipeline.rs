@@ -9041,21 +9041,11 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
             .chain(crate::prelude::every_fragment());
+        // One scanner for this question too: `collect_words` is the answer the
+        // demand rule reads, and a second walk here drifted from it the moment the
+        // first learned to skip comments and literals.
         for source in surface {
-            let bytes = source.as_bytes();
-            let mut index = 0;
-            while index < bytes.len() {
-                let byte = bytes[index];
-                if byte.is_ascii_alphanumeric() || byte == b'_' {
-                    let start = index;
-                    while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
-                        index += 1;
-                    }
-                    words.insert(&source[start..index]);
-                    continue;
-                }
-                index += 1;
-            }
+            crate::prelude::collect_words(source, &mut words);
         }
         words
     })
@@ -10275,10 +10265,18 @@ mod tests {
         let mut in_tail = std::collections::HashSet::new();
         crate::prelude::collect_words(CORE_PRELUDE_TAIL, &mut in_tail);
         let only_tail: Vec<&&str> = in_tail.difference(&in_head).collect();
-        assert!(only_tail.len() >= 10, "the tail declares only {} words the head and fragments do not", only_tail.len());
+        // The count is a guard against a vacuous test, not a fact about the tail: it
+        // read 10 while the scan counted words inside comments, and 9 once it stopped,
+        // because the tenth was a word the tail's prose carried.
+        assert!(only_tail.len() >= 6, "the tail declares only {} words the head and fragments do not", only_tail.len());
         let words = prelude_words();
         for word in &only_tail {
             assert!(words.contains(*word), "`{word}` is declared after the `rc` module and the scan does not read it");
+        }
+        // Named as well as counted, so the test cannot pass by the tail having
+        // nothing the head lacks: these two are its own code.
+        for word in ["__busty_raw_alloc_error", "handle_alloc_error"] {
+            assert!(in_tail.contains(word) && words.contains(word), "`{word}` is the tail's own and the scan does not read it");
         }
     }
 
