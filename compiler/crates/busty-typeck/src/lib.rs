@@ -153,7 +153,7 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 17] = [
     "or_else",
     "or",
     "filter_map",
@@ -163,7 +163,6 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "insert",
     "get_or_insert",
     "get_or_insert_with",
-    "as_ref",
     "as_mut",
     "iter",
     "iter_mut",
@@ -690,6 +689,9 @@ pub enum TExprKind {
     VecOnce { value: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
+    /// `o.as_ref()`: the same tag beside the payload's own address — the
+    /// `Option<&T>` shape, borrowed where the payload lives rather than moved.
+    OptionAsRef { place: TPlace },
     /// `s.split(c)`: the iterator whose `next` answers the segments between
     /// occurrences of `c`. The separator is one ASCII byte, and anything else —
     /// a wider `char`, or one computed at run time — is refused where the method
@@ -1779,6 +1781,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(j);
         }
         TExprKind::OptionTag { value, .. } => shift_expr(value),
+        TExprKind::OptionAsRef { place } => shift_place(place),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
             shift_expr(sep);
@@ -2003,6 +2006,34 @@ pub fn is_place_read(expr: &TExpr) -> bool {
     // `*b` on a box is a read of the box's pointee, not a value: a wildcard over
     // it leaves the box alone, exactly as it leaves a local alone.
     matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::BoxTake { .. })
+}
+
+/// The storage an expression's value lives in, when it lives in one. This is the
+/// checker's half of MIR's `place_of_expr`: a bound local, a read, and the field
+/// and deref walks that lead to one — so a borrow taken of the answer names the
+/// bytes that already hold it rather than a copy of them.
+fn option_ref_place(expr: &TExpr) -> Option<TPlace> {
+    match &expr.kind {
+        TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+        TExprKind::Read { place } => Some(place.clone()),
+        TExprKind::ReadField { base, deref, index } => {
+            let mut place = option_ref_place(base)?;
+            if *deref {
+                place.projections.push(TProjection::Deref);
+            }
+            place.projections.push(TProjection::Field(*index));
+            Some(place)
+        }
+        TExprKind::Deref(inner) => {
+            if let TExprKind::Borrow { place, .. } = &inner.kind {
+                return Some(place.clone());
+            }
+            let mut place = option_ref_place(inner)?;
+            place.projections.push(TProjection::Deref);
+            Some(place)
+        }
+        _ => None,
+    }
 }
 
 /// Point every local in `pattern` at the local `map` gives it: an or-pattern's
@@ -13501,6 +13532,27 @@ self.is_place(base)
                         kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
                     });
                 }
+                // `o.as_ref()`: the tag beside the payload's own address — the
+                // `Option<&T>` shape a `get` already answers, borrowed where the
+                // payload lives rather than moved out of it. The address is the
+                // storage's, so the option must be a place: a temporary's borrow
+                // would outlive it, which is rustc's `E0716` and is refused by
+                // name here rather than given a place that dies with the call.
+                if let ("as_ref", 0) = (name, args.len()) {
+                    let Some(place) = option_ref_place(&receiver_expr) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            "`as_ref` on an `Option` that is not a place (the borrow would outlive the option)",
+                        );
+                        return Err(());
+                    };
+                    return Ok(TExpr {
+                        ty: Ty::OptRef { elem, mutable: false },
+                        span,
+                        kind: TExprKind::OptionAsRef { place },
+                    });
+                }
                 if let ("unwrap", 0) = (name, args.len()) {
                     return Ok(TExpr {
                         ty: elem.ty(self.store),
@@ -15976,7 +16028,19 @@ self.is_place(base)
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
         let Some(want) = expected.map(|ty| self.representative(ty)) else { return Ok(None) };
-        let receiver_expr = self.check_expr(receiver, None)?;
+        // The receiver read here is speculative: this pool runs before the
+        // option's own `as_ref` arm, and a field that owns a buffer read through
+        // `&self` (`self.about.as_ref()`) is a read this checker would call a
+        // move out of a borrow. A candidate that does not convert has invented
+        // no fault, so the diagnostics it raised go back with the answer.
+        let mark = self.diags.checkpoint();
+        let receiver_expr = match self.check_expr(receiver, None) {
+            Ok(expr) => expr,
+            Err(()) => {
+                self.diags.rewind(mark);
+                return Ok(None);
+            }
+        };
         let recv_ty = self.representative(receiver_expr.ty);
         if recv_ty == want {
             return Ok(Some(receiver_expr));
@@ -16002,11 +16066,16 @@ self.is_place(base)
             Ty::PrimRef { elem, .. } => elem.ty(self.store),
             other => other,
         };
-        let Some(asref_def) = self.res.builtin_trait_def("AsRef") else { return Ok(None) };
+        let Some(asref_def) = self.res.builtin_trait_def("AsRef") else {
+            self.diags.rewind(mark);
+            return Ok(None);
+        };
         if !self.res.implements_args(base_ty, asref_def, &[target], &[], &[]) {
+            self.diags.rewind(mark);
             return Ok(None);
         }
         let Some((method, inst)) = self.conversion_method(base_ty, asref_def, &[target], "as_ref", span) else {
+            self.diags.rewind(mark);
             return Ok(None);
         };
         let sig = self.shape_of_sig(&method.sig, &inst);
@@ -28382,6 +28451,7 @@ impl Finalize<'_> {
             TExprKind::VecPush { value, .. } => self.expr(value, false),
             TExprKind::Capacity(value) | TExprKind::VecPop(value) => self.expr(value, false),
             TExprKind::OptionTag { value, .. } => self.expr(value, false),
+            TExprKind::OptionAsRef { .. } => {}
             TExprKind::StrSplit { value, sep } => {
                 self.expr(value, false);
                 self.expr(sep, false);
