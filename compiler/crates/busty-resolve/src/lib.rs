@@ -3649,6 +3649,24 @@ impl Resolution {
         self.assoc_bindings_at(store, self_ty, trait_def, name, None)
     }
 
+    /// The `Output` a primitive's own operator impl binds: rustc writes
+    /// `impl Add for u32 { type Output = u32; … }` for every number, and this build
+    /// has no row for any of them, so the projection over a primitive subject
+    /// selects the subject itself. `None` for every other trait, name and subject.
+    ///
+    /// Both readers of a projection ask this one question, and the answer is
+    /// rustc's library rather than a row: neither `assoc_bindings_at`, which
+    /// collects every binding at an instantiation, nor `assoc_binding_for`, which
+    /// answers at named arguments, can find it in the crate's impls.
+    fn primitive_operator_output(&self, self_ty: Ty, trait_def: DefId, name: &str) -> Option<Ty> {
+        if name != "Output" {
+            return None;
+        }
+        let decl = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name))?;
+        let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name);
+        primitive_operator(stem, self_ty).then_some(self_ty)
+    }
+
     /// [`Resolution::assoc_bindings`] for a binding asked about one instantiation
     /// of the trait: `args` selects the impl rows keyed with those arguments.
     pub fn assoc_bindings_at(
@@ -3679,13 +3697,8 @@ impl Resolution {
         if let Some(trait_def) = trait_def {
             // A primitive answers its own type for every operator trait's
             // `Output`: `u32: BitOr<Output = u32>` is the impl rustc ships.
-            if name == "Output" {
-                if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
-                    let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
-                    if primitive_operator(&stem, self_ty) {
-                        return vec![self_ty];
-                    }
-                }
+            if let Some(output) = self.primitive_operator_output(self_ty, trait_def, name) {
+                return vec![output];
             }
             // The materialised iterator a chain builds is the vector it
             // collected into, so `Iterator` on that vector carries the same
@@ -3774,6 +3787,14 @@ impl Resolution {
     /// whose binding names its own parameter — every blanket and wrapper impl, which
     /// is the shape operator traits are written for.
     pub fn assoc_binding_for(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
+        // The primitive operator impls bind their own type and no row spells them,
+        // so the answer is the same one `assoc_bindings_at` reads. Walking only
+        // the crate's impls here refused `<u32 as Add>::Output` — as `nothing binds
+        // Output for this instantiation` — as soon as any user `impl Add` existed
+        // anywhere in the crate, which is a program rustc accepts.
+        if let Some(output) = self.primitive_operator_output(self_ty, trait_def, name) {
+            return Some(output);
+        }
         // The row that answers is the one whose subject *and* arguments match, so
         // a row that matches the trait but not the instantiation is passed over
         // rather than ending the search.
