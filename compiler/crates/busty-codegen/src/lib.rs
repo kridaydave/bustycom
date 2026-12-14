@@ -1240,7 +1240,7 @@ impl LlvmBackend {
             // own type. `[N x i8]` is that type, and it is what makes the layout
             // the type declaration says out loud the layout the checker computed.
             if layout.union {
-                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples);
+                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples, item.pointees);
                 ir.push_str("%adt");
                 irwrite::dec(&mut ir, def as u64);
                 ir.push_str(" = type [");
@@ -2648,6 +2648,29 @@ impl LlvmBackend {
                     // address is what the box holds.
                     Rvalue::Heap(operand) => {
                         let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        // A zero-sized pointee has no block to allocate: the box
+                        // holds the pointee's alignment as its address, which is
+                        // aligned and non-null like rustc's, and the release skips
+                        // the `free` that would have no allocation behind it. The
+                        // value itself occupies no bytes, so nothing is stored.
+                        // The *pointee* is what decides this, not the operand's
+                        // own type: a zero-sized struct reaches this arm as `()`
+                        // (it has no LLVM value at all), so asking the value would
+                        // see `Box<()>` — refused elsewhere — instead of `Box<Z>`.
+                        let pointee = match dest_ty {
+                            Ty::Box(row) => item.pointees.get(row as usize).copied(),
+                            _ => None,
+                        };
+                        if let Some(align) = pointee.and_then(|pointee| zero_sized_align(item, pointee)) {
+                            // `inttoptr` is an instruction here, not a constant
+                            // expression: a store of a constant `inttoptr` is a
+                            // module LLVM refuses, which is exactly the sort of
+                            // thing the native encoder is lenient about.
+                            let address = temps.next();
+                            ir.push_str(&format!("  %{address} = inttoptr i64 {align} to ptr\n"));
+                            ir.push_str(&format!("  store ptr %{address}, ptr %l{}\n", dest.0));
+                            continue;
+                        }
                         let size = match item.llvm(ty).as_str() {
                             "void" => return Err("a box of a value with no storage".to_owned()),
                             other => format!("ptrtoint (ptr getelementptr ({other}, ptr null, i32 1) to i64)"),
@@ -4893,13 +4916,13 @@ fn member_llvm(item: &CodegenItem<'_>, ty: Ty) -> String {
 /// `busty_store`, so a program's `core::mem::size_of` and this backend cannot
 /// disagree about one type.
 fn align_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::align_of(ty, item.layouts, item.tuples)
+    busty_store::align_of(ty, item.layouts, item.tuples, item.pointees)
 }
 
 /// How many bytes a type's storage takes: [`busty_store::size_of`], for the same
 /// reason.
 fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::size_of(ty, item.layouts, item.tuples)
+    busty_store::size_of(ty, item.layouts, item.tuples, item.pointees)
 }
 
 /// How far into an `Arc`'s allocation the strong count sits: past the value, at
@@ -6356,7 +6379,9 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 /// same table by slice.
 fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
     match elem {
-        ElemTy::Vec(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A container element is the row the module's pointee table holds: a
+        // `Vec<T>`'s, or a nested option's `Option<T>`.
+        ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -6366,11 +6391,26 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
 fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
     match ty {
         Ty::Vec { .. } => item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Vec(index as u32)),
+        Ty::Option { .. } => {
+            item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
+        }
         other => ElemTy::inline_of(other),
     }
 }
 
-pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+/// The alignment of a pointee with no bytes, or `None` when the pointee has storage.
+///
+/// A `Box<Z>` is the one owning pointer whose block does not exist: the value has no
+/// bytes, so the box holds an aligned, non-null address and nothing is allocated or
+/// freed. `alloc`'s own `Dangling` is this shape.
+fn zero_sized_align(item: &CodegenItem<'_>, ty: Ty) -> Option<u64> {
+    match ty {
+        Ty::Adt(def) => item.layout(def).filter(|layout| layout.is_zst()).map(|layout| layout.align.max(1)),
+        _ => None,
+    }
+}
+
+fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
         // A boxed slice owns its block whatever its elements are: the release is a
@@ -6563,6 +6603,12 @@ pub(crate) fn emit_drop(
             let Some(pointee) = item.pointees.get(id as usize).copied() else {
                 return Err(format!("a box of pointee {id}, which is not declared"));
             };
+            // A zero-sized pointee was never allocated, so its release is the `free`
+            // of nothing at all: the address the box holds is the alignment word,
+            // not a block, and freeing it is the one way this goes wrong loudly.
+            if zero_sized_align(item, pointee).is_some() {
+                return Ok(());
+            }
             let loaded = temps.next();
             irwrite::load_ty(ir, &loaded, "ptr", &pointer);
             if needs_glue(item, pointee) {
@@ -9604,7 +9650,7 @@ fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
 /// one said an enum's tag was counted once and `size_of` counted it twice, so a
 /// program that printed `size_of::<E>()` read a number the backend never used.
 fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
-    (busty_store::size_of(ty, item.layouts, item.tuples), busty_store::align_of(ty, item.layouts, item.tuples))
+    (busty_store::size_of(ty, item.layouts, item.tuples, item.pointees), busty_store::align_of(ty, item.layouts, item.tuples, item.pointees))
 }
 
 fn align_up(value: u64, align: u64) -> u64 {

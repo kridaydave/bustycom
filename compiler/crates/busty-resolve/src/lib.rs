@@ -4506,6 +4506,47 @@ impl Resolution {
         self.bound_answer(arg, bound, bound_args, subst) == BoundAnswer::Holds
     }
 
+    /// [`Resolution::bound_holds_in`] with the tuple table in reach, the same way
+    /// [`Resolution::is_copy_with`] reaches it for `Copy`.
+    ///
+    /// A tuple's or a container's comparison traits are its members' own: rustc's
+    /// builtin impls are elementwise, so `(A, B): Ord` holds exactly when `A: Ord`
+    /// and `B: Ord`, and `Option<A>`, `Vec<A>`, `[A; N]` and `[A]` answer the same
+    /// way (§`Vec<T>: Ord` is what `BTreeMap<Vec<T>, _>` needs). The recursion
+    /// answers a nested tuple and a container of a container by the same walk. No
+    /// other trait is elementwise, so everything else is the plain question.
+    ///
+    /// The elements of a `Ty::Tuple` live only in the store's interned table, which
+    /// is why the ground [`Resolution::bound_holds_in`] cannot see them: a caller
+    /// that holds the store asks this one.
+    pub fn bound_holds_in_with(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        let matched = ty_matched(self, arg);
+        let elementwise = self
+            .trait_of(bound)
+            .filter(|decl| decl.builtin)
+            .is_some_and(|decl| matches!(decl.name.as_str(), "PartialEq" | "PartialOrd" | "Eq" | "Ord"));
+        // A tuple and a container both answer their comparison traits from their
+        // members: rustc's builtin impls are elementwise for a tuple, a `Vec`, an
+        // array, a slice and an `Option`, so one recursion over the members answers
+        // every one of them and a container of a container answers by the same walk.
+        // The member list is the only thing the ground predicate cannot see, which
+        // is what this variant exists for.
+        if elementwise {
+            let members: Option<Vec<Ty>> = match matched {
+                Ty::Tuple(index) => store.tuple_of(index).map(|elements| elements.to_vec()),
+                Ty::Option { elem } | Ty::Vec { elem } => Some(vec![elem.ty(store)]),
+                Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Some(vec![elem.ty(store)]),
+                _ => None,
+            };
+            if let Some(members) = members {
+                return members
+                    .iter()
+                    .all(|member| self.bound_holds_in_with(store, *member, bound, bound_args, subst));
+            }
+        }
+        self.bound_holds_in(arg, bound, bound_args, subst)
+    }
+
     /// The same question, with a third answer: a bound that re-asks itself runs
     /// out of depth rather than being refuted, which is rustc's E0275 and not its
     /// E0277. A caller with diagnostics in hand names the difference; every other
@@ -5104,6 +5145,27 @@ impl Resolution {
                 // the source did not make.
                 let rank_broken = param.higher_ranked.contains(&bound) && !self.higher_ranked_holds(*arg, bound);
                 if rank_broken || !self.bound_holds_in(*arg, bound, bound_args, args) {
+                    broken.push((*arg, bound, bound_args.to_vec()));
+                }
+            }
+        }
+        broken
+    }
+
+    /// [`Resolution::broken_bounds`] with the tuple table in reach, for the same
+    /// reason [`Resolution::bound_holds_in_with`] takes it: a tuple's comparison
+    /// traits are its members' own, and a caller holding the store asks the
+    /// question this way so `fn pick<T: Ord>(a: T, b: T)` may be instantiated at a
+    /// tuple.
+    pub fn broken_bounds_with(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
+        let mut broken = Vec::new();
+        for (param, arg) in self.params(template).iter().zip(args.iter()) {
+            if !self.is_closed(*arg) {
+                continue;
+            }
+            for (bound, bound_args) in self.param_bounds(param) {
+                let rank_broken = param.higher_ranked.contains(&bound) && !self.higher_ranked_holds(*arg, bound);
+                if rank_broken || !self.bound_holds_in_with(store, *arg, bound, bound_args, args) {
                     broken.push((*arg, bound, bound_args.to_vec()));
                 }
             }
@@ -6097,6 +6159,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
             .tuples
             .get(id as usize)
             .is_some_and(|parts| parts.iter().any(|part| mentions_projection(store, *part))),
+        // A nested option's row holds the option itself, whose own recursion
+        // walks its payload.
+        ElemTy::Option(id) => store.pointees.get(id as usize).is_some_and(|inner| mentions_projection(store, *inner)),
         _ => false,
     };
     match ty {
@@ -6134,6 +6199,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
         ElemTy::Vec(_) => false,
+        // A nested option is comparable exactly when what it holds is: the row
+        // names the inner option, whose payload is compared by the same walk.
+        ElemTy::Option(id) => store
+            .pointees
+            .get(id as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
         // A trait object names an object trait and nothing the two sides could
         // compare: every object of `dyn Tr` is that shape, so it compares as
         // itself.
@@ -10265,7 +10336,7 @@ pub fn register(
     // the defs a settlement touched.
     settle_projections(store, &mut res, diags);
 
-    compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
+    compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples, &store.pointees);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
     // dereference with no immutable one beside it is rustc's E0277. It is checked
@@ -13104,7 +13175,7 @@ fn len_intrinsic(
             let mut state: HashMap<DefId, Visit> = HashMap::new();
             let mut scratch = Diags::new();
             if let Ty::Adt(def) = ty {
-                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples);
+                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples, &store.pointees);
             }
             for (def, layout) in done {
                 if res.layouts.get(def).is_none() {
@@ -13126,8 +13197,8 @@ fn len_intrinsic(
         )));
     }
     let folded = match name {
-        "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples),
-        _ => busty_store::size_of(ty, &res.layouts, &store.tuples),
+        "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples, &store.pointees),
+        _ => busty_store::size_of(ty, &res.layouts, &store.tuples, &store.pointees),
     };
     Ok(LenVal::Int(folded as i128))
 }
@@ -13616,10 +13687,9 @@ fn ty_of(
                     refusal(diags, span, "a `Box` of `()`");
                     return None;
                 }
-                Ty::Adt(def) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                    refusal(diags, span, "a `Box` of a zero-sized type");
-                    return None;
-                }
+                // A zero-sized struct is not `()`: its box is an aligned address
+                // with nothing behind it, which the codegen emits without an
+                // allocation (see `Rvalue::Heap`'s zero-sized arm).
                 other => other,
             };
             Some(store.intern_box(pointee))
@@ -14687,11 +14757,17 @@ fn settle_projections(store: &mut Store, res: &mut Resolution, diags: &mut Diags
 
 /// Compute every ADT's layout, and refuse a type that contains itself with no
 /// indirection (`E0072`) — the case a layout walk would otherwise never finish.
-fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags, tuples: &[Box<[Ty]>]) {
+fn compute_layouts(
+    adts: &[(DefId, AdtDef)],
+    layouts: &mut Table<AdtLayout>,
+    diags: &mut Diags,
+    tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
+) {
     let mut done: Vec<(DefId, AdtLayout)> = Vec::with_capacity(adts.len());
     let mut state: HashMap<DefId, Visit> = HashMap::new();
     for (def, _) in adts.iter() {
-        if layout_of(*def, adts, &mut done, &mut state, diags, tuples).is_none() {
+        if layout_of(*def, adts, &mut done, &mut state, diags, tuples, pointees).is_none() {
             return;
         }
     }
@@ -14722,6 +14798,7 @@ fn layout_of(
     state: &mut HashMap<DefId, Visit>,
     diags: &mut Diags,
     tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
 ) -> Option<()> {
     match state.get(&def) {
         Some(Visit::Done) => return Some(()),
@@ -14750,14 +14827,14 @@ fn layout_of(
                     return None;
                 }
                 if adts.iter().any(|(id, _)| *id == inner) {
-                    layout_of(inner, adts, layouts, state, diags, tuples)?;
+                    layout_of(inner, adts, layouts, state, diags, tuples, pointees)?;
                 }
             }
         }
     }
     state.insert(def, Visit::Done);
     let layout = match adt.transparent {
-        true => transparent_layout(adt, layouts, tuples, diags)?,
+        true => transparent_layout(adt, layouts, tuples, pointees, diags)?,
         false => layout_from_adt(adt),
     };
     layouts.push((def, layout));
@@ -14863,6 +14940,7 @@ fn transparent_layout(
     adt: &AdtDef,
     layouts: &[(DefId, AdtLayout)],
     tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
     diags: &mut Diags,
 ) -> Option<AdtLayout> {
     let variant = adt.variants.first();
@@ -14889,7 +14967,7 @@ fn transparent_layout(
     let sized: Vec<&busty_store::FieldDef> = fields
         .iter()
         .filter(|field| {
-            busty_store::size_of(field.ty, layouts, tuples) != 0 || busty_store::align_of(field.ty, layouts, tuples) > 1
+            busty_store::size_of(field.ty, layouts, tuples, pointees) != 0 || busty_store::align_of(field.ty, layouts, tuples, pointees) > 1
         })
         .collect();
     // rustc's own sentence, and rustc's own count: a fieldless transparent struct
@@ -14917,7 +14995,7 @@ fn transparent_layout(
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
-        align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples)).unwrap_or(0),
+        align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples, pointees)).unwrap_or(0),
         no_size: false,
     })
 }
