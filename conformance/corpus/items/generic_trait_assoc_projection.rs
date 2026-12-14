@@ -15,9 +15,12 @@
 // projection still resolves per-impl at the call site (`5` from `Len`, `4` from
 // `Doubler` on a shorter input) rather than collapsing to one answer.
 //
-// A type-argument projection (`<Self as Carrier<u8>>::Item`) is a different shape
-// and stays refused: dropping a *type* argument would resolve the projection
-// against the wrong instantiation, so only lifetime arguments are erased here.
+// A type-argument projection (`<Self as Carrier<u8>>::Item`) is a different shape:
+// dropping a *type* argument would resolve the projection against the wrong
+// instantiation, so only lifetime arguments are erased here. The applied spelling
+// is carried whole and selects the impl its arguments name — see
+// `crate/qualified_assoc_application.rs`, which reads it through two impls of one
+// trait for one type.
 // ---
 trait Reader<'de> {
     type Out;
