@@ -6660,7 +6660,7 @@ fn metadata_image(
         let natural = layout
             .members()
             .iter()
-            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples))
+            .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples, &store.pointees))
             .max()
             .unwrap_or(1);
         layout.align > natural
@@ -7587,8 +7587,8 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
             let ty = match ty_to_meta(field.ty, adt_name, store) {
                 Some(ty) => ty,
                 None if !public => busty_meta::MetaTy::Opaque {
-                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples),
-                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples),
+                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
+                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
                 },
                 None => return None,
             };
@@ -7640,6 +7640,10 @@ fn ty_to_meta(
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
             ElemTy::Vec(_) => None,
+            // A nested option's row *is* a type this writer can spell, and a
+            // `Option<Option<T>>` in a signature is one a dependent has to
+            // recognise, so it is written down rather than dropped.
+            ElemTy::Option(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
             // A trait object names the method table a dependent cannot read and a
             // private field of one is carried by its size and alignment like every
             // other opaque field.
