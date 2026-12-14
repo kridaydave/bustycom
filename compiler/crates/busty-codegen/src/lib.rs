@@ -54,6 +54,7 @@ use busty_syntax::{BinOp, UnOp};
 
 mod btree;
 mod hashmap;
+mod irwrite;
 mod list;
 mod os;
 mod vecdeque;
@@ -2295,18 +2296,28 @@ impl LlvmBackend {
         ir.push_str(&format!("define {} @{}({}) {{\n", ret_ty, item.symbol, params.join(", ")));
         ir.push_str("entry:\n");
         for index in 0..item.mir.locals.len() {
-            let ty = item.llvm(item.mir.locals[index]);
-            if ty == "void" {
+            let ty = item.mir.locals[index];
+            if irwrite::is_void(item, ty) {
                 continue;
             }
-            ir.push_str(&format!("  %l{index} = alloca {ty}\n"));
+            ir.push_str("  %l");
+            irwrite::dec(&mut ir, index as u64);
+            ir.push_str(" = alloca ");
+            irwrite::ty(&mut ir, item, ty);
+            ir.push('\n');
         }
         for index in 0..item.mir.params {
-            let ty = item.llvm(item.mir.locals[index as usize]);
-            if ty == "void" {
+            let ty = item.mir.locals[index as usize];
+            if irwrite::is_void(item, ty) {
                 continue;
             }
-            ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
+            ir.push_str("  store ");
+            irwrite::ty(&mut ir, item, ty);
+            ir.push_str(" %p");
+            irwrite::dec(&mut ir, index as u64);
+            ir.push_str(", ptr %l");
+            irwrite::dec(&mut ir, index as u64);
+            ir.push('\n');
         }
         // After the allocas and the parameter spills: the capture is the
         // entry block's own work, and llc keeps the incoming values in
@@ -2331,8 +2342,10 @@ impl LlvmBackend {
         }
         for index in &flags {
             if let Some(ty) = item.mir.locals.get(*index as usize) {
-                if item.llvm(*ty) == "i1" {
-                    ir.push_str(&format!("  store i1 false, ptr %l{index}\n"));
+                if matches!(*ty, Ty::Bool) {
+                    ir.push_str("  store i1 false, ptr %l");
+                    irwrite::dec(&mut ir, *index as u64);
+                    ir.push_str("\n");
                 }
             }
         }
@@ -2343,7 +2356,11 @@ impl LlvmBackend {
         for index in item.mir.params as usize..item.mir.locals.len() {
             let ty = item.mir.locals[index];
             if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
-                ir.push_str(&format!("  store {} zeroinitializer, ptr %l{index}\n", item.llvm(ty)));
+                ir.push_str("  store ");
+                irwrite::ty(&mut ir, item, ty);
+                ir.push_str(" zeroinitializer, ptr %l");
+                irwrite::dec(&mut ir, index as u64);
+                ir.push_str("\n");
             }
         }
         // The record a panic finds this frame by, pushed before the first block
@@ -2407,7 +2424,9 @@ impl LlvmBackend {
         // program that nests `catch_unwind` is refused in typeck instead.
         let mut catch_open: Option<(String, String, String)> = None;
         for (index, block) in item.mir.blocks.iter().enumerate() {
-            ir.push_str(&format!("b{index}:\n"));
+            ir.push('b');
+            irwrite::dec(&mut ir, index as u64);
+            ir.push_str(":\n");
             for statement in &block.statements {
                 let (dest, rvalue) = match statement {
                     Statement::Assign(dest, rvalue) => (dest, rvalue),
@@ -2419,8 +2438,14 @@ impl LlvmBackend {
                         // store and drops that, so the release survives a `Drop::drop`
                         // that panics mid-write. Releasing the slot again here would
                         // run the old value's glue a second time.
-                        if item.llvm(ty) != "void" {
-                            ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
+                        if !irwrite::is_void(item, ty) {
+                            ir.push_str("  store ");
+                            irwrite::ty(&mut ir, item, ty);
+                            ir.push(' ');
+                            ir.push_str(&written);
+                            ir.push_str(", ptr ");
+                            ir.push_str(&pointer);
+                            ir.push('\n');
                         }
                         continue;
                     }
@@ -2435,7 +2460,11 @@ impl LlvmBackend {
                             continue;
                         }
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
-                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
+                        ir.push_str("  store ");
+                        irwrite::ty(&mut ir, item, ty);
+                        ir.push_str(" zeroinitializer, ptr ");
+                        ir.push_str(&pointer);
+                        ir.push('\n');
                         continue;
                     }
                     // The value's glue, read from the place's address: a box frees
@@ -2478,8 +2507,14 @@ impl LlvmBackend {
                             emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir, &mut glues)?;
                         }
                         let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        if item.llvm(ty) != "void" {
-                            ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
+                        if !irwrite::is_void(item, ty) {
+                            ir.push_str("  store ");
+                            irwrite::ty(&mut ir, item, ty);
+                            ir.push(' ');
+                            ir.push_str(&written);
+                            ir.push_str(", ptr ");
+                            ir.push_str(&pointer);
+                            ir.push('\n');
                         }
                         continue;
                     }
@@ -2571,7 +2606,11 @@ impl LlvmBackend {
                         let moved = temps.next();
                         ir.push_str(&format!("  %{moved} = load {}, ptr {pointer}\n", item.llvm(ty)));
                         ir.push_str(&format!("  store {} %{moved}, ptr %l{}\n", item.llvm(ty), to.0));
-                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
+                        ir.push_str("  store ");
+                        irwrite::ty(&mut ir, item, ty);
+                        ir.push_str(" zeroinitializer, ptr ");
+                        ir.push_str(&pointer);
+                        ir.push('\n');
                         continue;
                     }
                 };
@@ -2582,10 +2621,16 @@ impl LlvmBackend {
                 match rvalue {
                     Rvalue::Read(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
-                        if item.llvm(ty) != "void" {
+                        if !irwrite::is_void(item, ty) {
                             let temp = temps.next();
-                            ir.push_str(&format!("  %{temp} = load {}, ptr {pointer}\n", item.llvm(ty)));
-                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(ty), dest.0));
+                            ir.push_str("  %");
+                            ir.push_str(&temp);
+                            ir.push_str(" = load ");
+                            irwrite::ty(&mut ir, item, ty);
+                            ir.push_str(", ptr ");
+                            ir.push_str(&pointer);
+                            ir.push('\n');
+                            irwrite::spill(&mut ir, item, ty, &irwrite::ssa(&temp), dest.0);
                         }
                     }
                     Rvalue::Borrow(place) => {
@@ -2633,7 +2678,7 @@ impl LlvmBackend {
                                 ir.push_str(&format!(
                                     "  %{temp} = insertvalue {adt_ty} undef, i32 {variant_index}, 0\n"
                                 ));
-                                format!("%{temp}")
+                                irwrite::ssa(&temp)
                             } else {
                                 "undef".to_owned()
                             };
@@ -2661,7 +2706,7 @@ impl LlvmBackend {
                                 ir.push_str(&format!(
                                     "  %{temp} = insertvalue {adt_ty} {current}, {member} {value}, {slot}\n"
                                 ));
-                                current = format!("%{temp}");
+                                current = irwrite::ssa(&temp);
                             }
                             ir.push_str(&format!("  store {adt_ty} {current}, ptr %l{}\n", dest.0));
                         }
@@ -3323,9 +3368,7 @@ impl LlvmBackend {
                     Rvalue::Cast { value, to } => {
                         let (text, from) = value_of(item, value, &mut temps, &mut ir)?;
                         let converted = cast_value(&mut temps, &mut ir, item, &text, from, *to)?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {converted}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &converted, dest.0);
                     }
                     Rvalue::ElementGet { base, index, checked } => {
                         let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
@@ -3404,9 +3447,7 @@ impl LlvmBackend {
                     Rvalue::IntMethod { op, value, arg, arg2 } => {
                         let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
                         let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, dest_ty, arg.as_ref(), arg2.as_ref())?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {rendered}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &rendered, dest.0);
                     }
                     Rvalue::PtrOffset { value, count } => {
                         let (base, _) = value_of(item, value, &mut temps, &mut ir)?;
@@ -3429,7 +3470,7 @@ impl LlvmBackend {
                                     _ => "zext",
                                 };
                                 ir.push_str(&format!("  %{temp} = {op} {from} {n} to i64\n"));
-                                format!("%{temp}")
+                                irwrite::ssa(&temp)
                             }
                         };
                         let advanced = temps.next();
@@ -3479,9 +3520,7 @@ impl LlvmBackend {
                     }
                     Rvalue::Use(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {value}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &value, dest.0);
                     }
                     // `Option` is `{ i1, T }`: the tag, then the payload.
                     Rvalue::OptionSome(value) => {
@@ -3563,9 +3602,7 @@ impl LlvmBackend {
                     }
                     Rvalue::Binary(op, left, right) => {
                         let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {text}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill(&mut ir, item, dest_ty, &text, dest.0);
                     }
                     Rvalue::Unary(op, operand) => {
                         let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
@@ -3596,9 +3633,7 @@ impl LlvmBackend {
                                 return Err("a dereference was lowered as an arithmetic instruction".to_owned())
                             }
                         }
-                        if item.llvm(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                        }
+                        irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                     }
                     Rvalue::Call { callee, args } => {
                         let mut rendered = Vec::with_capacity(args.len());
@@ -3765,9 +3800,7 @@ impl LlvmBackend {
                                 } else {
                                     let temp = temps.next();
                                     ir.push_str(&format!("  %{temp} = call {ret} %{method}({})\n", all.join(", ")));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                                    }
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Ptr(operand) => {
@@ -3793,9 +3826,7 @@ impl LlvmBackend {
                                     ir.push_str(&format!("  call void {pointer}({})\n", rendered.join(", ")));
                                 } else {
                                     ir.push_str(&format!("  %{temp} = call {ret} {pointer}({})\n", rendered.join(", ")));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                                    }
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Closure(operand) => {
@@ -3828,9 +3859,7 @@ impl LlvmBackend {
                                     ir.push_str(&format!("  call void %{code}({})\n", all.join(", ")));
                                 } else {
                                     ir.push_str(&format!("  %{temp} = call {ret} %{code}({})\n", all.join(", ")));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
-                                    }
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Func(def) => {
@@ -3851,7 +3880,7 @@ impl LlvmBackend {
                                         continue;
                                     }
                                     let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
-                                    rendered.push(format!("{} {value}", item.llvm(param_ty)));
+                                    rendered.push(typed_operand(item, param_ty, &value));
                                 }
                                 let callee_symbol = symbol_of_with(&self.prefix, item.externs, *def);
                                 let ret = item.llvm(sig.ret);
@@ -3860,23 +3889,23 @@ impl LlvmBackend {
                                 // shape that made every call to a `()`-returning
                                 // function fail to assemble.
                                 if ret == "void" {
-                                    ir.push_str(&format!(
-                                        "  call void @{callee_symbol}({})\n",
-                                        rendered.join(", ")
-                                    ));
+                                    ir.push_str("  call void @");
+                                    ir.push_str(&callee_symbol);
+                                    ir.push('(');
+                                    irwrite::joined(&mut ir, &rendered);
+                                    ir.push_str(")\n");
                                 } else {
                                     let temp = temps.next();
-                                    ir.push_str(&format!(
-                                        "  %{temp} = call {ret} @{callee_symbol}({})\n",
-                                        rendered.join(", ")
-                                    ));
-                                    if item.llvm(dest_ty) != "void" {
-                                        ir.push_str(&format!(
-                                            "  store {} %{temp}, ptr %l{}\n",
-                                            item.llvm(dest_ty),
-                                            dest.0
-                                        ));
-                                    }
+                                    ir.push_str("  %");
+                                    ir.push_str(&temp);
+                                    ir.push_str(" = call ");
+                                    ir.push_str(&ret);
+                                    ir.push_str(" @");
+                                    ir.push_str(&callee_symbol);
+                                    ir.push('(');
+                                    irwrite::joined(&mut ir, &rendered);
+                                    ir.push_str(")\n");
+                                    irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
                             }
                             Callee::Intrinsic(id) => {
@@ -4109,24 +4138,40 @@ impl LlvmBackend {
                         (false, None) => ir.push_str("  unreachable\n"),
                         (false, Some(operand)) => {
                             let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
-                            match item.llvm(ty).as_str() {
-                                // A zero-sized value returned from a function that
-                                // returns one: there is nothing to hand back, and
-                                // `ret void` is what the ABI carries. A returned
-                                // value the function does *not* have is a path that
-                                // never returns — `fn f() -> i32 { loop {} }` — and
-                                // `ret void 0` is not an instruction.
-                                "void" if ret_ty == "void" => ir.push_str("  ret void\n"),
-                                "void" => ir.push_str("  unreachable\n"),
-                                ret => ir.push_str(&format!("  ret {ret} {value}\n")),
+                            // A zero-sized value returned from a function that
+                            // returns one: there is nothing to hand back, and
+                            // `ret void` is what the ABI carries. A returned
+                            // value the function does *not* have is a path that
+                            // never returns — `fn f() -> i32 { loop {} }` — and
+                            // `ret void 0` is not an instruction.
+                            match irwrite::is_void(item, ty) {
+                                true if ret_ty == "void" => ir.push_str("  ret void\n"),
+                                true => ir.push_str("  unreachable\n"),
+                                false => {
+                                    ir.push_str("  ret ");
+                                    irwrite::ty(&mut ir, item, ty);
+                                    ir.push(' ');
+                                    ir.push_str(&value);
+                                    ir.push('\n');
+                                }
                             }
                         }
                     }
                 },
-                Some(Terminator::Goto(target)) => ir.push_str(&format!("  br label %b{target}\n")),
+                Some(Terminator::Goto(target)) => {
+                    ir.push_str("  br label %b");
+                    irwrite::dec(&mut ir, target as u64);
+                    ir.push('\n');
+                }
                 Some(Terminator::Switch { cond, then_bb, else_bb }) => {
                     let (value, _) = value_of(item, &cond, &mut temps, &mut ir)?;
-                    ir.push_str(&format!("  br i1 {value}, label %b{then_bb}, label %b{else_bb}\n"));
+                    ir.push_str("  br i1 ");
+                    ir.push_str(&value);
+                    ir.push_str(", label %b");
+                    irwrite::dec(&mut ir, then_bb as u64);
+                    ir.push_str(", label %b");
+                    irwrite::dec(&mut ir, else_bb as u64);
+                    ir.push('\n');
                 }
                 Some(Terminator::Unreachable) | None => ir.push_str("  unreachable\n"),
             }
@@ -4697,14 +4742,19 @@ impl Default for TempCounter {
 
 impl TempCounter {
     fn next(&mut self) -> String {
-        let name = format!("{}{}", self.stem, self.next);
+        let mut name = String::with_capacity(8);
+        name.push_str(self.stem);
+        irwrite::dec(&mut name, self.next as u64);
         self.next += 1;
         name
     }
 
     /// A block label: `d{n}`, apart from the MIR blocks' own `b{n}`.
     fn label(&mut self) -> String {
-        let name = format!("d{}{}", self.stem, self.next);
+        let mut name = String::with_capacity(9);
+        name.push('d');
+        name.push_str(self.stem);
+        irwrite::dec(&mut name, self.next as u64);
         self.next += 1;
         name
     }
@@ -8567,7 +8617,7 @@ fn place_address(
         let align = ty_shape(item, ty).1.max(1);
         let temp = temps.next();
         ir.push_str(&format!("  %{temp} = inttoptr i64 {align} to ptr\n"));
-        return Ok((format!("%{temp}"), ty));
+        return Ok((irwrite::ssa(&temp), ty));
     }
     let mut pointer = format!("%l{}", place.local.0);
     for projection in &place.projections {
@@ -8589,7 +8639,7 @@ fn place_address(
                     };
                     let temp = temps.next();
                     ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                    pointer = format!("%{temp}");
+                    pointer = irwrite::ssa(&temp);
                     ty = pointee;
                     continue;
                 }
@@ -8601,7 +8651,7 @@ fn place_address(
                     };
                     let temp = temps.next();
                     ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                    pointer = format!("%{temp}");
+                    pointer = irwrite::ssa(&temp);
                     ty = target;
                     continue;
                 }
@@ -8614,7 +8664,7 @@ fn place_address(
                 };
                 let temp = temps.next();
                 ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                pointer = format!("%{temp}");
+                pointer = irwrite::ssa(&temp);
                 ty = pointee;
             }
             Projection::Field(index) => {
@@ -8626,18 +8676,23 @@ fn place_address(
                 if let Ty::PrimRef { elem, .. } = ty {
                     let temp = temps.next();
                     ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
-                    pointer = format!("%{temp}");
+                    pointer = irwrite::ssa(&temp);
                     ty = elem_ty(item, elem);
                 }
                 // A tuple's field is its position in the tuple's own LLVM struct.
                 if let Ty::Tuple(row) = ty {
                     let elements = item.tuples.get(row as usize).cloned().unwrap_or_default();
                     let temp = temps.next();
-                    ir.push_str(&format!(
-                        "  %{temp} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {index}\n",
-                        item.llvm(ty)
-                    ));
-                    pointer = format!("%{temp}");
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = getelementptr inbounds ");
+                    irwrite::ty(ir, item, ty);
+                    ir.push_str(", ptr ");
+                    ir.push_str(&pointer);
+                    ir.push_str(", i32 0, i32 ");
+                    irwrite::dec(ir, *index as u64);
+                    ir.push('\n');
+                    pointer = irwrite::ssa(&temp);
                     ty = elements.get(*index as usize).copied().unwrap_or(Ty::Unit);
                     continue;
                 }
@@ -8647,18 +8702,33 @@ fn place_address(
                 let Some(layout) = item.layout(def).cloned() else {
                     return Err(format!("no layout for def {def}"));
                 };
-                let adt_ty = item.llvm(ty);
                 let temp = temps.next();
-                ir.push_str(&format!(
-                    "  %{temp} = getelementptr inbounds {adt_ty}, ptr {pointer}, i32 0, i32 {index}\n"
-                ));
-                pointer = format!("%{temp}");
+                ir.push_str("  %");
+                ir.push_str(&temp);
+                ir.push_str(" = getelementptr inbounds ");
+                irwrite::ty(ir, item, ty);
+                ir.push_str(", ptr ");
+                ir.push_str(&pointer);
+                ir.push_str(", i32 0, i32 ");
+                irwrite::dec(ir, *index as u64);
+                ir.push('\n');
+                pointer = irwrite::ssa(&temp);
                 // The tag is an `i32`; every other slot has its payload's type.
                 ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
             }
         }
     }
     Ok((pointer, ty))
+}
+
+/// One call argument: its type text beside its value, without the `format!`
+/// that built the pair.
+fn typed_operand(item: &CodegenItem<'_>, ty: Ty, value: &str) -> String {
+    let mut out = String::with_capacity(24);
+    irwrite::ty(&mut out, item, ty);
+    out.push(' ');
+    out.push_str(value);
+    out
 }
 
 /// An operand's type without emitting anything: a local's own type, or the
@@ -8711,8 +8781,14 @@ pub(crate) fn value_of(
                 return Ok(("0".to_owned(), Ty::Unit));
             }
             let temp = temps.next();
-            ir.push_str(&format!("  %{temp} = load {}, ptr %l{index}\n", item.llvm(ty)));
-            Ok((format!("%{temp}"), ty))
+            ir.push_str("  %");
+            ir.push_str(&temp);
+            ir.push_str(" = load ");
+            irwrite::ty(ir, item, ty);
+            ir.push_str(", ptr %l");
+            irwrite::dec(ir, *index as u64);
+            ir.push('\n');
+            Ok((irwrite::ssa(&temp), ty))
         }
     }
 }
@@ -8823,7 +8899,7 @@ fn cast_value(
             ))
         }
     }
-    Ok(format!("%{temp}"))
+    Ok(irwrite::ssa(&temp))
 }
 
 /// One two-operand instruction of the integer-method lowering, as its SSA name.
@@ -9306,7 +9382,7 @@ fn int_method(
             };
             let arg = typed_arg.ok_or_else(|| "a binary integer method with no argument".to_owned())?;
             ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, {arg}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::WrappingShl | IntMethod::WrappingShr => {
             let arg = typed_arg.ok_or_else(|| "a shift with no count".to_owned())?;
@@ -9322,7 +9398,7 @@ fn int_method(
                 (_, false) => "lshr",
             };
             ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, %{masked}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedShl | IntMethod::CheckedShr | IntMethod::OverflowingShl | IntMethod::OverflowingShr => {
             let arg = typed_arg.ok_or_else(|| "a shift with no count".to_owned())?;
@@ -9373,7 +9449,7 @@ fn int_method(
             ir.push_str(&format!("  %{left} = shl {llvm_ty} {value}, {out_count}\n"));
             ir.push_str(&format!("  %{right} = lshr {llvm_ty} {value}, {in_count}\n"));
             ir.push_str(&format!("  %{temp} = or {llvm_ty} %{left}, %{right}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::Abs | IntMethod::UnsignedAbs => {
             // `x < 0 ? -x : x` at the receiver's own width. For `unsigned_abs`
@@ -9391,7 +9467,7 @@ fn int_method(
         }
         IntMethod::WrappingNeg => {
             ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::Abs => {
             // The magnitude: `0 - v` when negative, `v` otherwise. For the
@@ -9402,7 +9478,7 @@ fn int_method(
             let flipped = temps.next();
             ir.push_str(&format!("  %{flipped} = sub {llvm_ty} 0, {value}\n"));
             ir.push_str(&format!("  %{temp} = select i1 %{neg}, {llvm_ty} %{flipped}, {llvm_ty} {value}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
             let arg = typed_arg.ok_or_else(|| "a checked binary method with no argument".to_owned())?;
@@ -9480,7 +9556,7 @@ fn int_method(
                         ir.push_str(&format!("  %{picked} = select i1 %{positive}, {llvm_ty} {lo}, {llvm_ty} {hi}\n"));
                         let temp = temps.next();
                         ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} %{picked}, {llvm_ty} %{result}\n"));
-                        return Ok(format!("%{temp}"));
+                        return Ok(irwrite::ssa(&temp));
                     }
                 }
                 let picked = temps.next();
@@ -9494,7 +9570,7 @@ fn int_method(
             };
             let temp = temps.next();
             ir.push_str(&format!("  %{temp} = select i1 %{overflowed}, {llvm_ty} {clamped}, {llvm_ty} %{result}\n"));
-            Ok(format!("%{temp}"))
+            Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedDiv => {
             let arg = typed_arg.ok_or_else(|| "a checked division with no divisor".to_owned())?;
@@ -9999,7 +10075,7 @@ fn widen64(ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> S
             let temp = temps.next();
             let op = if int.signed() { "sext" } else { "zext" };
             ir.push_str(&format!("  %{temp} = {op} i{} {value} to i64\n", int.bits()));
-            return format!("%{temp}");
+            return irwrite::ssa(&temp);
         }
     }
     value
@@ -10152,8 +10228,18 @@ fn binary_op(
                             (op, format!("i{}", int.bits()))
                         }
                     };
-                    ir.push_str(&format!("  %{temp} = {op} {from} {rhs} to {ty}\n"));
-                    format!("%{temp}")
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = ");
+                    ir.push_str(op);
+                    ir.push(' ');
+                    ir.push_str(&from);
+                    ir.push(' ');
+                    ir.push_str(&rhs);
+                    ir.push_str(" to ");
+                    ir.push_str(&ty);
+                    ir.push('\n');
+                    irwrite::ssa(&temp)
                 }
                 Ty::Int(_) => rhs,
                 other => return Err(format!("a shift by a `{}`", other.name())),
@@ -10163,7 +10249,15 @@ fn binary_op(
             // count wraps too and `1u8 << 8` is `1`. A constant one is refused at
             // the checkout, exactly where rustc's `arithmetic_overflow` fires.
             let masked = temps.next();
-            ir.push_str(&format!("  %{masked} = and {ty} {count}, {}\n", lhs_bits - 1));
+            ir.push_str("  %");
+            ir.push_str(&masked);
+            ir.push_str(" = and ");
+            ir.push_str(&ty);
+            ir.push(' ');
+            ir.push_str(&count);
+            ir.push_str(", ");
+            irwrite::dec(ir, (lhs_bits - 1) as u64);
+            ir.push('\n');
             let count = format!("%{masked}");
             let step = match (op, signed) {
                 (BinOp::Shr, true) => "ashr",
@@ -10171,8 +10265,18 @@ fn binary_op(
                 _ => "shl",
             };
             let temp = temps.next();
-            ir.push_str(&format!("  %{temp} = {step} {ty} {lhs}, {count}\n"));
-            return Ok(format!("%{temp}"));
+            ir.push_str("  %");
+            ir.push_str(&temp);
+            ir.push_str(" = ");
+            ir.push_str(step);
+            ir.push(' ');
+            ir.push_str(&ty);
+            ir.push(' ');
+            ir.push_str(&lhs);
+            ir.push_str(", ");
+            ir.push_str(&count);
+            ir.push('\n');
+            return Ok(irwrite::ssa(&temp));
         }
         comparison => {
             let predicate = match (comparison, float, signed) {
@@ -10205,13 +10309,35 @@ fn binary_op(
                 true => "fcmp",
                 false => "icmp",
             };
-            ir.push_str(&format!("  %{temp} = {compare} {predicate} {ty} {lhs}, {rhs}\n"));
-            return Ok(format!("%{temp}"));
+            ir.push_str("  %");
+            ir.push_str(&temp);
+            ir.push_str(" = ");
+            ir.push_str(compare);
+            ir.push(' ');
+            ir.push_str(predicate);
+            ir.push(' ');
+            ir.push_str(&ty);
+            ir.push(' ');
+            ir.push_str(&lhs);
+            ir.push_str(", ");
+            ir.push_str(&rhs);
+            ir.push('\n');
+            return Ok(irwrite::ssa(&temp));
         }
     };
     let temp = temps.next();
-    ir.push_str(&format!("  %{temp} = {instruction} {ty} {lhs}, {rhs}\n"));
-    Ok(format!("%{temp}"))
+    ir.push_str("  %");
+    ir.push_str(&temp);
+    ir.push_str(" = ");
+    ir.push_str(instruction);
+    ir.push(' ');
+    ir.push_str(&ty);
+    ir.push(' ');
+    ir.push_str(&lhs);
+    ir.push_str(", ");
+    ir.push_str(&rhs);
+    ir.push('\n');
+    Ok(irwrite::ssa(&temp))
 }
 
 /// Assemble one module **inside this process** by linking LLVM.
