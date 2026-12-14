@@ -74,6 +74,7 @@ pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Resul
         expr_depth: 0,
         block_depth: 0,
         no_struct: false,
+        stmt_pos: false,
         base: lexed.base,
         cfg: cfg.clone(),
     };
@@ -90,6 +91,16 @@ struct Parser<'a> {
     /// Set while parsing a construct whose `{` begins its body rather than a
     /// struct literal — an `if`/`while`/`for`/`match` head.
     no_struct: bool,
+    /// Set while the expression being parsed stands where a statement does. A
+    /// leading block-like expression there (`if`, `match`, `while`, `loop`,
+    /// `for`, `unsafe { … }`, `const { … }`, a bare block) ends at its closing
+    /// brace, as `syn`'s `parse_with_earlier_boundary_rule` and rustc's statement
+    /// grammar say: `if a > 3 { } (a, v)` is an `if` statement and then a tail
+    /// tuple, not a call whose callee is the `if`. A `.` or `?` trailer still
+    /// continues it there (`unsafe { … }.wrapping_shr(…)` is one expression). The
+    /// first `postfix` chain reads and clears the flag, so only the leading
+    /// expression of the statement is restricted.
+    stmt_pos: bool,
     /// The absolute file offset of `src[0]`; token offsets are absolute.
     base: u32,
     /// The crate's cfg set, for the nested items delegated to the `syn` item
@@ -290,6 +301,7 @@ impl<'a> Parser<'a> {
             }
             // An expression statement, or the block's tail.
             let start = self.pos;
+            self.stmt_pos = true;
             let expr = self.expr()?;
             let is_macro = matches!(expr.kind, ExprKind::Macro(_));
             // `m! { … }` is a statement on its own; `m!(…)` is not.
@@ -316,6 +328,23 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(BodyTree { stmts, tail: None })
+    }
+
+    /// Whether the current token opens one of rustc's block-like expressions,
+    /// which a statement ends at — the same set [`ends_statement_bare`] names by
+    /// kind, read here from the opening token so that a parenthesized one
+    /// (`(if c { 1 } else { 2 })(x)`) is not mistaken for it.
+    fn at_block_like(&self) -> bool {
+        let t = self.cur();
+        match t.kind {
+            Kind::Open(Delim::Brace) => true,
+            Kind::Ident => match self.text(t) {
+                "if" | "match" | "while" | "loop" | "for" | "unsafe" => true,
+                "const" => matches!(self.tok(1).kind, Kind::Open(Delim::Brace)),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     fn starts_item_stmt(&self) -> bool {
@@ -908,7 +937,16 @@ impl<'a> Parser<'a> {
         // was parenthesized (`(a).b` starts at the `(`). `start_lo` is that token's
         // byte, threaded into each suffix's span.
         let start_lo = self.tokens[self.pos].lo;
+        // A leading block-like expression at statement position ends at its own
+        // closing brace — only a `.` or `?` trailer continues it there, so
+        // `unsafe { … }.wrapping_shr(…)` is one expression while
+        // `if a > 3 { } (a, v)` is an `if` statement and a tail tuple. This is the
+        // rule `syn` reads as `parse_with_earlier_boundary_rule`, and rustc's.
+        let stmt_block_like = std::mem::take(&mut self.stmt_pos) && self.at_block_like();
         let mut e = self.primary()?;
+        if stmt_block_like && !(self.at_punct(".") || self.at_punct("?")) {
+            return Ok(e);
+        }
         loop {
             if self.at_punct("?") {
                 let q = self.bump();
@@ -2654,6 +2692,7 @@ fn parse_expr_list(inner_src: &str, file: FileId, base: u32) -> Result<Vec<ExprT
         expr_depth: 0,
         block_depth: 0,
         no_struct: false,
+        stmt_pos: false,
         base: lexed.base,
         cfg: CfgSet::host(),
     };
@@ -2712,7 +2751,7 @@ fn ends_statement_bare(kind: &ExprKind) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_body, Refusal};
+    use super::{parse_body, ExprKind, Refusal};
     use busty_span::FileId;
 
     fn refusal(src: &str) -> Option<Refusal> {
@@ -2749,6 +2788,49 @@ mod tests {
             "{ 2 * 3 == 6 }",
         ] {
             assert!(refusal(body).is_none(), "{body} must parse");
+        }
+    }
+
+    /// A statement's leading block-like expression ends at its closing brace, so
+    /// the parenthesised expression after it is the block's tail — the shape ryu's
+    /// `compute_pow5` and itoa's `div_rem_1e16` return a tuple through, which read
+    /// as a call on the `if` and refused the whole body.
+    #[test]
+    fn a_block_like_statement_ends_at_its_brace() {
+        for body in [
+            "{ let a = v; if a > 3 { } (a, v) }",
+            "{ if v < 10 { return (0, v); } (v / 10, v % 10) }",
+            "{ match v { _ => 1 } (1, 2) }",
+            "{ loop { break; } (1, 2) }",
+            "{ while c { } (1, 2) }",
+            "{ for i in 0..3 { } (1, 2) }",
+            "{ unsafe { } (1, 2) }",
+            "{ { } (1, 2) }",
+        ] {
+            let body_tree = parse_body(body, FileId(0), 0).unwrap_or_else(|e| panic!("{body} must parse: {}", e.message));
+            let tail = body_tree.tail.as_ref().unwrap_or_else(|| panic!("{body} must have a tail"));
+            assert!(matches!(&tail.kind, ExprKind::Tuple(_)), "{body}: the tail must be the tuple, not a call on the block-like");
+        }
+    }
+
+    /// The rule reads the *opening token* and looks one past the expression: a
+    /// parenthesised value keeps its trailer, and a `.` or `?` after a block-like
+    /// continues it (`unsafe { … }.method()` is one expression, which is how
+    /// unicode-ident's `is_xid_start` returns its answer).
+    #[test]
+    fn a_parenthesised_primary_keeps_its_trailer() {
+        for body in [
+            "{ let a = 1; (a, a).0 }",
+            "{ let f = h; (f)(1) }",
+            "{ unsafe { v }.wrapping_add(1) & 1 != 0 }",
+            "{ if c { 1 } else { 2 }.to_string() }",
+        ] {
+            let body_tree = parse_body(body, FileId(0), 0).unwrap_or_else(|e| panic!("{body} must parse: {}", e.message));
+            let tail = body_tree.tail.as_ref().unwrap_or_else(|| panic!("{body} must have a tail"));
+            assert!(
+                !matches!(&tail.kind, ExprKind::If(_) | ExprKind::Unsafe(_)),
+                "{body}: the trailer must attach: {tail:?}"
+            );
         }
     }
 }
