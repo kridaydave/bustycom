@@ -12,7 +12,7 @@ fn main() {
     let values: &[i64] = &[10, 20, 30, 40, 50];
     let mut steps = 0i64;
     for run in values.windows(2) {
-        steps += run[1] - run[0];
+        steps = steps + run[1] - run[0];
     }
     println!("{}", steps);
     let mut widths = 0i64;

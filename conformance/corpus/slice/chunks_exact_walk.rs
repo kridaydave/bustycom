@@ -15,7 +15,7 @@ fn main() {
     println!("{}", sizes);
     let mut sums = 0;
     for piece in values.chunks_exact(2) {
-        sums += piece[0] + piece[1];
+        sums = sums + piece[0] + piece[1];
     }
     println!("{}", sums);
     let mut short = 0;
