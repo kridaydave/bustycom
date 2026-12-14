@@ -51,6 +51,13 @@ builtin_kinds! {
     /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
     /// block, and no storage of its own to give back.
     MutexGuard,
+    /// The shared borrow of a `RefCell` (`Ref`): the count it raised and the place
+    /// it reads. Nothing of its own to free; its release takes one off the cell's
+    /// count, and the backend emits that rather than a `Drop` body — a value's glue
+    /// names a drop symbol it cannot reach from a call site.
+    RefGuard,
+    /// The mutable borrow of a `RefCell` (`RefMut`): its release clears the count.
+    RefMutGuard,
     /// `std::sync::OnceLock`: one block holding the value, null until `set`.
     OnceLock,
     PoisonError,
@@ -122,6 +129,11 @@ impl BuiltinKind {
             | BuiltinKind::Option
             | BuiltinKind::MapEntry
             | BuiltinKind::ManuallyDrop => false,
+            // A guard's fields are a reference and a pointer — nothing a layout walk
+            // sees — but the end of its binding has work to do: it gives the cell's
+            // borrow count back. `owns_storage` is also this build's "a layout walk
+            // would call it inert" question, which is exactly the guard's shape.
+            BuiltinKind::RefGuard | BuiltinKind::RefMutGuard => true,
         }
     }
 }

@@ -1251,7 +1251,7 @@ pub mod std {
                     __busty_panic()
                 }
                 self.borrow.set(count + 1);
-                Ref { count: SharedCount { borrow: &self.borrow }, p: __busty_refcell_ptr(self) }
+                Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
             }
 
             pub fn try_borrow(&self) -> Result<Ref<T>, BorrowError> {
@@ -1260,7 +1260,7 @@ pub mod std {
                     return Err(BorrowError { _why: 0 });
                 }
                 self.borrow.set(count + 1);
-                Ok(Ref { count: SharedCount { borrow: &self.borrow }, p: __busty_refcell_ptr(self) })
+                Ok(Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
             }
 
             pub fn borrow_mut(&self) -> RefMut<T> {
@@ -1269,7 +1269,7 @@ pub mod std {
                     __busty_panic()
                 }
                 self.borrow.set(-1);
-                RefMut { count: ExclusiveCount { borrow: &self.borrow }, p: __busty_refcell_ptr(self) }
+                RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
             }
 
             pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
@@ -1278,7 +1278,7 @@ pub mod std {
                     return Err(BorrowMutError { _why: 0 });
                 }
                 self.borrow.set(-1);
-                Ok(RefMut { count: ExclusiveCount { borrow: &self.borrow }, p: __busty_refcell_ptr(self) })
+                Ok(RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
             }
 
             pub fn replace(&self, value: T) -> T {
@@ -1299,36 +1299,14 @@ pub mod std {
             }
         }
 
-        /// The count a shared borrow raised, given back when the guard's binding
-        /// ends. A separate type rather than `Drop for Ref` because glue is one body
-        /// per type: this one has only a lifetime parameter, which is erased, while
-        /// `Ref<T>` is instantiated per target.
-        struct SharedCount<'a> {
-            borrow: &'a Cell<isize>,
-        }
-
-        impl<'a> Drop for SharedCount<'a> {
-            fn drop(&mut self) {
-                let count = self.borrow.get();
-                self.borrow.set(count - 1);
-            }
-        }
-
-        /// The mutable borrow's token: clearing the count is the whole of its drop.
-        struct ExclusiveCount<'a> {
-            borrow: &'a Cell<isize>,
-        }
-
-        impl<'a> Drop for ExclusiveCount<'a> {
-            fn drop(&mut self) {
-                self.borrow.set(0);
-            }
-        }
-
         /// The shared borrow of a `RefCell`, as long as its binding lives: the
-        /// count it raised and the place it reads.
+        /// count it raised and the place it reads. Giving the count back is the
+        /// backend's, not a `Drop` body's: a floor body is emitted when a call
+        /// reaches it, and a value's glue names a drop symbol — `Ref`'s release is
+        /// `BuiltinRelease::SharedBorrow` in `busty-codegen`, one decrement of the
+        /// cell's `Cell<isize>`, which is why this type carries the reference.
         pub struct Ref<'a, T> {
-            count: SharedCount<'a>,
+            borrow: &'a Cell<isize>,
             p: __ptr<T>,
         }
 
@@ -1336,9 +1314,9 @@ pub mod std {
             /// A second shared borrow of the same cell, which is `Clone`'s promise:
             /// the count rises with the guard, so it falls twice when both end.
             pub fn clone(&self) -> Ref<'a, T> {
-                let count = self.count.borrow.get();
-                self.count.borrow.set(count + 1);
-                Ref { count: SharedCount { borrow: self.count.borrow }, p: self.p }
+                let count = self.borrow.get();
+                self.borrow.set(count + 1);
+                Ref { borrow: self.borrow, p: self.p }
             }
         }
 
@@ -1351,9 +1329,9 @@ pub mod std {
         }
 
         /// The mutable borrow of a `RefCell`: the count it holds and the place it
-        /// writes.
+        /// writes. Its release clears the count (`BuiltinRelease::ExclusiveBorrow`).
         pub struct RefMut<'a, T> {
-            count: ExclusiveCount<'a>,
+            borrow: &'a Cell<isize>,
             p: __ptr<T>,
         }
 
@@ -4791,9 +4769,11 @@ pub fn classify(
         Some((get, set)) if get != 0 && set != 0 => (get, set),
         _ => (0, 0),
     };
-    // `RefCell` needs no row of its own: every method of the type is built, the
+    // `RefCell` needs no not-built row: every method of the type is built, the
     // counter is a `Cell<isize>` field the splice reads and writes, and the guards
-    // are ordinary structs with a `Deref` the checker walks.
+    // are ordinary structs with a `Deref` the checker walks. The guards are recorded
+    // as builtin rows where the prelude's other builtins are (`busty-resolve`), so
+    // the backend can release their count in the guard's glue.
     let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str, &'static str)> = Vec::new();
     if manually_drop != 0 {
         if let Some(def) = res.method(manually_drop, "into_inner").map(|method| method.def) {

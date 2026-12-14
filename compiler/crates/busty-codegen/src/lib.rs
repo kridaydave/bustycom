@@ -7045,6 +7045,11 @@ enum BuiltinRelease {
     /// The same block, allocated on the first write rather than at construction, so
     /// a value that was never written holds null and there is nothing to release.
     CellIfSet,
+    /// A `RefCell` guard: its first field is a reference to the cell's borrow count,
+    /// and giving the count back is the whole release. A `Ref` takes one off.
+    SharedBorrow,
+    /// A `Ref`'s exclusive counterpart: its release clears the count to zero.
+    ExclusiveBorrow,
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
@@ -7067,6 +7072,8 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
         BuiltinKind::Mutex => BuiltinRelease::Cell,
+        BuiltinKind::RefGuard => BuiltinRelease::SharedBorrow,
+        BuiltinKind::RefMutGuard => BuiltinRelease::ExclusiveBorrow,
         // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
         // allocates nothing, so the release must ask before it frees.
         BuiltinKind::OnceLock => BuiltinRelease::CellIfSet,
@@ -7125,6 +7132,26 @@ fn emit_adt_glue(
             let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
             let _ = key_ty;
             ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+        }
+        // A `RefCell` guard gives its borrow back: the first word is a reference to
+        // the cell's count, and the end of the guard's binding takes one off it
+        // (`Ref`) or clears it (`RefMut`). The count is a `Cell<isize>` — an
+        // eight-byte field at the cell's address — so the store is `i64` at the
+        // reference the guard holds, with no type knowledge the guard lacks.
+        BuiltinRelease::SharedBorrow | BuiltinRelease::ExclusiveBorrow => {
+            let field = temps.next();
+            let cell = temps.next();
+            let count = temps.next();
+            ir.push_str(&format!("  %{field} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  %{cell} = load ptr, ptr %{field}\n"));
+            if builtin == Some(busty_store::BuiltinKind::RefGuard) {
+                let next = temps.next();
+                ir.push_str(&format!("  %{count} = load i64, ptr %{cell}\n"));
+                ir.push_str(&format!("  %{next} = sub i64 %{count}, 1\n"));
+                ir.push_str(&format!("  store i64 %{next}, ptr %{cell}\n"));
+            } else {
+                ir.push_str(&format!("  store i64 0, ptr %{cell}\n"));
+            }
         }
         // A list's glue frees its nodes, and only its nodes: the three words are the
         // program's own value, and `clear` empties them.
