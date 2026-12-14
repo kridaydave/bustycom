@@ -1429,14 +1429,19 @@ pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: T
         Some((def, _)) => Ty::Adt(def),
         None => ty,
     };
-    uncovered_value(res, &covered, ty).is_none()
+    uncovered_value(res, &covered, ty, &[]).is_none()
 }
 
 /// The first value of `ty` these covers leave unmatched, if any: `None` when they
 /// cover every value, and the name the diagnostic prints when they do not. `match`
 /// and a `let` both ask this, so an or-pattern an arm may match is one a `let` may
 /// bind.
-fn uncovered_value(res: &busty_resolve::Resolution, covered: &[Cover], ty: Ty) -> Option<String> {
+fn uncovered_value(
+    res: &busty_resolve::Resolution,
+    covered: &[Cover],
+    ty: Ty,
+    dead: &[bool],
+) -> Option<String> {
     if covered.iter().any(|cover| matches!(cover, Cover::All)) {
         return None;
     }
@@ -1448,6 +1453,12 @@ fn uncovered_value(res: &busty_resolve::Resolution, covered: &[Cover], ty: Ty) -
                 return Some("_".to_owned());
             }
             for (index, variant) in adt.variants.iter().enumerate() {
+                // A variant no value can have needs no arm: `match r { Ok(v) =>
+                // v }` over a `Result<T, Infallible>` is exhaustive in rustc,
+                // and `Err` is the arm the empty enum makes unreachable.
+                if dead.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
                 let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
                 if !hit {
                     return Some(format!("{}::{}", adt.name, variant.name));
@@ -9614,6 +9625,26 @@ self.is_place(base)
                                 },
                             });
                         }
+                        // `u8::try_from(x)`: the associated-function spelling of
+                        // rustc's `impl TryFrom<i32> for u8`. The value is the
+                        // range check the method spelling makes, answered as
+                        // `Result<u8, TryFromIntError>`; an argument that is not
+                        // an integer falls through to the ordinary lookup, which
+                        // reports the name rustc cannot satisfy either.
+                        if item == "try_from" {
+                            if args.len() != 1 {
+                                self.diags.error(
+                                    Code::WRONG_ARG_COUNT,
+                                    callee_span,
+                                    format!("this function takes 1 argument but {} were supplied", args.len()),
+                                );
+                                return Err(());
+                            }
+                            if let Some(converted) = self.int_try_from(int, &args[0], span)? {
+                                let ty = self.expect(span, converted.ty, hint)?;
+                                return Ok(TExpr { ty, ..converted });
+                            }
+                        }
                     }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span, &[]);
                 }
@@ -11534,6 +11565,15 @@ self.is_place(base)
                 return self.check_variant_ctor(def, inst, variant, args, hint, span);
             }
         }
+        // `String::try_from("x")`: the blanket `TryFrom` over `From`, read at the
+        // associated-function spelling. A target no `From` impl reaches falls
+        // through to the ordinary lookup.
+        if item == "try_from" && args.len() == 1 {
+            if let Some(call) = self.probe_without_moving(|c| c.try_from_infallible(self_ty, &args[0], span))? {
+                let ty = self.expect(span, call.ty, hint)?;
+                return Ok(TExpr { ty, ..call });
+            }
+        }
         // `Unsigned::fmt(self, buf)`: the qualifier names a trait, not a type.
         // rustc reads the first argument as the receiver and dispatches the
         // trait's method on its type — the shape the `Sealed::write` impls are
@@ -12793,10 +12833,33 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `x.try_into()` where a `From` impl carries the value, in the
+        // `unwrap`/`expect` chain: rustc's blanket `impl<T, U> TryFrom<U> for T
+        // where U: Into<T>` cannot fail, so the chain shortens to the conversion.
+        // `let s: String = "x".try_into().unwrap()` is the shape.
+        if matches!(name, "unwrap" | "expect") && args.len() <= 1 {
+            if let Some(call) =
+                self.probe_without_moving(|c| c.try_into_unwrap_infallible(receiver, span, expected))?
+            {
+                return Ok(call);
+            }
+        }
         // An integer `try_into` after the slice one above: the target width is
-        // the `Result` payload the position wants.
+        // the `Result` payload the position wants. Probed like its siblings, or
+        // the receiver a non-integer leaves behind would read as moved for the
+        // blanket below.
         if name == "try_into" && args.is_empty() {
-            if let Some(call) = self.int_try_into(receiver, span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.int_try_into(receiver, span, expected))? {
+                return Ok(call);
+            }
+        }
+        // `x.try_into()` where a `From` impl carries the value, and the
+        // `try_into().unwrap()` chain over it: rustc's blanket
+        // `impl<T, U> TryFrom<U> for T where U: Into<T>` answers `Ok` and its only
+        // error is `Infallible`, which is what makes `String::try_from("x")` and
+        // `let s: String = "x".try_into().unwrap()` possible.
+        if name == "try_into" && args.is_empty() {
+            if let Some(call) = self.probe_without_moving(|c| c.try_into_infallible(receiver, span, expected))? {
                 return Ok(call);
             }
         }
@@ -17072,6 +17135,38 @@ self.is_place(base)
                 return Ok(Some(TExpr { ty: target, span, kind: TExprKind::Cast { value: Box::new(value), to: target } }));
             }
         }
+        // `[a, b].into()` into a tuple, which rustc answers with
+        // `impl<T> From<[T; N]> for (T, …, T)`: the same elements in the same
+        // order, read out of the array. Only an element that copies is read this
+        // way — an owning element would be a move out of an array, which the index
+        // path refuses by name — and the shapes are checked to be one type
+        // repeated, because rustc's impl has one parameter and not N.
+        if let (Ty::Array { elem, len }, Ty::Tuple(shape)) = (recv_ty, target) {
+            let elem_ty = elem.ty(self.store);
+            let elements: Vec<Ty> = self.store.tuple_of(shape).map(<[Ty]>::to_vec).unwrap_or_default();
+            let same_shape = elements.len() as u64 == len
+                && elements
+                    .iter()
+                    .all(|element| self.representative(*element) == self.representative(elem_ty));
+            if same_shape && !self.owns_a_read_value(elem_ty) {
+                let fields: Vec<TExpr> = (0..len)
+                    .map(|index| TExpr {
+                        ty: elem_ty,
+                        span,
+                        kind: TExprKind::IndexTemporary {
+                            base: Box::new(receiver_expr.clone()),
+                            index: Box::new(TExpr {
+                                ty: Ty::Int(IntTy::Usize),
+                                span,
+                                kind: TExprKind::Int(index as i128),
+                            }),
+                            deref: false,
+                        },
+                    })
+                    .collect();
+                return Ok(Some(TExpr { ty: target, span, kind: TExprKind::Tuple(fields) }));
+            }
+        }
         let Some(from_def) = self.res.builtin_trait_def("From") else { return Ok(None) };
         if !self.res.implements_args(target, from_def, &[recv_ty], &[], &[]) {
             return Ok(None);
@@ -17087,6 +17182,84 @@ self.is_place(base)
             return Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: vec![arg] } }));
         }
         Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } }))
+    }
+
+    /// `core::convert::Infallible`, the floor's empty enum: the `Err` of a
+    /// conversion that cannot fail. `None` only when the floor lacks the name.
+    fn infallible_ty(&self, span: Span) -> Option<Ty> {
+        let path = ["core".to_owned(), "convert".to_owned(), "Infallible".to_owned()];
+        self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, span).ok().map(Ty::Adt)
+    }
+
+    /// `Ok::<T, Infallible>(value)`, the shape every infallible conversion
+    /// answers: a `Result` whose `Err` payload is the empty enum, built from the
+    /// payload's own two constructors.
+    fn ok_infallible(&mut self, value: TExpr, target: Ty, infallible: Ty, span: Span) -> Option<TExpr> {
+        let prelude = self.store.prelude?;
+        let inst = vec![target, infallible];
+        let result_ty = self.res.app(prelude.result, inst.clone());
+        Some(TExpr {
+            ty: result_ty,
+            span,
+            kind: TExprKind::Struct { def: prelude.result, inst, variant: Some(prelude.ok), fields: vec![value] },
+        })
+    }
+
+    /// `T::try_from(v)` where the conversion cannot fail — rustc's blanket
+    /// `impl<T, U> TryFrom<U> for T where U: Into<T>`, whose `Error` is
+    /// `Infallible`. `String::try_from("x")` is the shape anyhow's macro and
+    /// serde's derived code write; a target no `From` impl reaches is not this
+    /// call, and the ordinary lookup reports the name.
+    fn try_from_infallible(&mut self, target: Ty, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(infallible) = self.infallible_ty(span) else { return Ok(None) };
+        let target = self.representative(target);
+        let probe = self.probe_without_moving(|c| c.into_call(arg, span, Some(target)))?;
+        let Some(converted) = probe else { return Ok(None) };
+        Ok(self.ok_infallible(converted, target, infallible, span))
+    }
+
+    /// `x.try_into()` answered by the blanket over `From`: the target is the
+    /// `Result` payload and the value is `Ok(x.into())`. A target this build
+    /// cannot convert to is left to the ordinary method lookup, which reports
+    /// rustc's `E0599`.
+    fn try_into_infallible(
+        &mut self,
+        receiver: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(infallible) = self.infallible_ty(span) else { return Ok(None) };
+        let Some((template, args)) = expected.and_then(|ty| self.decompose(ty)) else { return Ok(None) };
+        let Some(prelude) = self.store.prelude else { return Ok(None) };
+        if template != prelude.result || args.len() != 2 {
+            return Ok(None);
+        }
+        if self.representative(args[1]) != infallible {
+            return Ok(None);
+        }
+        let target = self.representative(args[0]);
+        let converted = self.probe_without_moving(|c| c.into_call(receiver, span, Some(target)))?;
+        let Some(converted) = converted else { return Ok(None) };
+        Ok(self.ok_infallible(converted, target, infallible, span))
+    }
+
+    /// `x.try_into().unwrap()` / `.expect(msg)` where the blanket over `From`
+    /// carries the value: the conversion cannot fail, so the chain is the
+    /// conversion and the message is never printed. The dispatch reaches this
+    /// with the `try_into()` call as the receiver and the type the position wants
+    /// as `expected`, because the `unwrap` itself has no type of its own.
+    fn try_into_unwrap_infallible(
+        &mut self,
+        receiver: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let ExprKind::MethodCall(inner) = &receiver.kind else { return Ok(None) };
+        if inner.name != "try_into" || !inner.args.is_empty() {
+            return Ok(None);
+        }
+        let Some(target) = expected.map(|ty| self.representative(ty)) else { return Ok(None) };
+        self.probe_without_moving(|c| c.into_call(&inner.receiver, span, Some(target)))
     }
 
     /// `x.as_ref()`: the view the position wants is the expected type, and the
@@ -17503,7 +17676,21 @@ self.is_place(base)
             span,
             kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::I128) },
         };
-        let lit = |value: i128| TExpr { ty: Ty::Int(IntTy::I128), span, kind: TExprKind::Int(value) };
+        // A bound is spelled the way the front end spells a negative literal —
+        // a `-` over its magnitude — because a bare negative `i128` value is a
+        // bit pattern the literal range check reads as out of range. The one
+        // magnitude with no positive counterpart is `i128::MIN`, whose
+        // `wrapping_neg` is itself and which the negation accepts.
+        let lit = |value: i128| {
+            let ty = Ty::Int(IntTy::I128);
+            match value < 0 {
+                true => {
+                    let magnitude = TExpr { ty, span, kind: TExprKind::Int(value.wrapping_neg()) };
+                    TExpr { ty, span, kind: TExprKind::Unary(UnOp::Neg, Box::new(magnitude)) }
+                }
+                false => TExpr { ty, span, kind: TExprKind::Int(value) },
+            }
+        };
         let mut lo = target_ty.min();
         if source_ty == IntTy::U128 {
             lo = lo.max(0);
@@ -17541,10 +17728,11 @@ self.is_place(base)
         Ok(Some((value, ty)))
     }
 
-    /// The `Err` payload `try_into` answers is `()` where rustc's is
-    /// `TryFromIntError`: the only readers of the `Err` this shape builds are
-    /// `unwrap` and `expect`, which panic on the tag and name the error in
-    /// their message, exactly as the slice sibling above does.
+    /// An integer conversion as a `Result`: the payload is the widened or
+    /// narrowed value, and the `Err` is rustc's — `TryFromIntError` when the
+    /// conversion can lose a value, `Infallible` when it cannot (the identity and
+    /// every pair `primitive_from` widens), which is `impl TryFrom<u32> for u64
+    /// { type Error = Infallible }` and the blanket over `Into`.
     fn int_try_into_result(
         &mut self,
         source: TExpr,
@@ -17555,7 +17743,23 @@ self.is_place(base)
         let Some(prelude) = self.store.prelude else { return Err(()) };
         let (result_def, ok, err) = (prelude.result, prelude.ok, prelude.err);
         let target = Ty::Int(target_ty);
-        let inst = vec![target, Ty::Unit];
+        // A conversion that cannot lose a value is rustc's `Infallible` impl of
+        // `TryFrom` (`impl TryFrom<u32> for u64 { type Error = Infallible }`), not
+        // a range check with an error type: the widening table and the identity
+        // are the pairs with no bound to test.
+        let wider = source_ty == target_ty || primitive_from(source_ty, target_ty);
+        let err_ty = match wider {
+            true => self.infallible_ty(span),
+            false => None,
+        };
+        let (err_ty, err_value) = match err_ty {
+            Some(infallible) => (infallible, None),
+            None => {
+                let (err_ty, err_value) = self.try_from_int_error(span);
+                (err_ty, Some(err_value))
+            }
+        };
+        let inst = vec![target, err_ty];
         let result_ty = self.res.app(result_def, inst.clone());
         let fits = self.int_fits(source.clone(), source_ty, target_ty, span);
         let converted = TExpr {
@@ -17568,14 +17772,14 @@ self.is_place(base)
             span,
             kind: TExprKind::Struct { def: result_def, inst: inst.clone(), variant: Some(ok), fields: vec![converted] },
         };
-        let err_value = TExpr {
-            ty: result_ty,
-            span,
-            kind: TExprKind::Struct {
-                def: result_def,
-                inst,
-                variant: Some(err),
-                fields: vec![TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit }],
+        // A conversion with no bound to test answers the `Ok` alone: the `Err`
+        // arm would be unreachable and the type carries `Infallible` anyway.
+        let err_value = match err_value {
+            None => return Ok(ok_value),
+            Some(err_value) => TExpr {
+                ty: result_ty,
+                span,
+                kind: TExprKind::Struct { def: result_def, inst, variant: Some(err), fields: vec![err_value] },
             },
         };
         Ok(TExpr {
@@ -17587,6 +17791,38 @@ self.is_place(base)
                 otherwise: Some(Box::new(err_value)),
             },
         })
+    }
+
+    /// The `Err` payload of an integer conversion: rustc's
+    /// `core::num::TryFromIntError`, a struct of private zero-sized field this
+    /// build's floor declares, and a value of it. A floor without the name (a
+    /// splice that dropped `core::num`) answers `()` — the payload this build
+    /// used before the type existed — so the conversion still has a type.
+    fn try_from_int_error(&self, span: Span) -> (Ty, TExpr) {
+        let path = ["core".to_owned(), "num".to_owned(), "TryFromIntError".to_owned()];
+        let found = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, span);
+        match found {
+            Ok(def) => {
+                let ty = Ty::Adt(def);
+                let byte = TExpr { ty: Ty::Int(IntTy::U8), span, kind: TExprKind::Int(0) };
+                let value = TExpr {
+                    ty,
+                    span,
+                    kind: TExprKind::Struct { def, inst: Vec::new(), variant: None, fields: vec![byte] },
+                };
+                (ty, value)
+            }
+            Err(_) => (Ty::Unit, TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit }),
+        }
+    }
+
+    /// `u8::try_from(x)`: the associated-function spelling of the conversion
+    /// rustc writes as `impl TryFrom<i32> for u8`, and the same range check the
+    /// method spelling `x.try_into()` makes. `None` when the argument is not an
+    /// integer at all, so the ordinary associated-item lookup reports the name.
+    fn int_try_from(&mut self, target_ty: IntTy, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some((source, source_ty)) = self.int_receiver(arg, span)? else { return Ok(None) };
+        Ok(Some(self.int_try_into_result(source, source_ty, target_ty, span)?))
     }
 
     /// `int.try_into()`: a widening or same-width conversion always fits, a
@@ -23145,7 +23381,7 @@ self.is_place(base)
                                 // irrefutability is the one that decides it.
                                 let mut nested = Vec::new();
                                 note_cover(&mut nested, &inner);
-                                let covers_all = uncovered_value(self.res, &nested, payload).is_none();
+                                let covers_all = uncovered_value(self.res, &nested, payload, &[]).is_none();
                                 return Ok(TPat::OptionNested {
                                     payload: payload_local,
                                     inner: Box::new(inner),
@@ -23904,7 +24140,95 @@ self.is_place(base)
         None
     }
 
+    /// Which of a shape's variants no value can have, in declaration order; empty
+    /// for a shape that is not an enum.
+    fn dead_variants(&mut self, ty: Ty) -> Vec<bool> {
+        let Some((def, args)) = self.decompose(ty) else { return Vec::new() };
+        let Some(adt) = self.adt(def) else { return Vec::new() };
+        if adt.kind != AdtKind::Enum {
+            return Vec::new();
+        }
+        // A payload that cannot be uninhabited is not worth substituting: an enum
+        // of scalars, strings and references answers "nothing is dead" from one
+        // scan, and `match` asks this of every enum scrutinee in the program.
+        let asks = |ty: Ty| {
+            matches!(
+                ty,
+                Ty::Adt(_) | Ty::Param(_) | Ty::Tuple(_) | Ty::Array { .. } | Ty::App(_) | Ty::Assoc(_)
+            )
+        };
+        if !adt.variants.iter().any(|variant| variant.fields.iter().any(|field| asks(field.ty))) {
+            return Vec::new();
+        }
+        let variants: Vec<Vec<Ty>> =
+            adt.variants.iter().map(|variant| variant.fields.iter().map(|field| field.ty).collect()).collect();
+        let mut dead = Vec::with_capacity(variants.len());
+        for fields in variants {
+            let mut visited = vec![def];
+            dead.push(fields.into_iter().any(|field| {
+                let field = self.res.subst_shape(&mut *self.store, field, &args);
+                self.uninhabited(field, &mut visited)
+            }));
+        }
+        dead
+    }
+
+    /// Whether a type has no values at all: an enum with no variants, an enum
+    /// every variant of which carries an uninhabited payload, a struct with such
+    /// a field, a tuple with such an element, an array of one with any elements.
+    ///
+    /// The question recurses through every container rather than listing the ones
+    /// a program has needed, because the shapes nest — `Result<T, Infallible>` is
+    /// inhabited while its `Err` is not — and a second predicate answering the
+    /// same question is how two callers drift apart. `visited` is the chain of
+    /// declarations already being asked about: `enum List { Nil, Cons(..) }` asks
+    /// about itself through a payload, and a cycle whose other variants are
+    /// inhabited is inhabited, which is the answer `false` at the revisit.
+    fn uninhabited(&self, ty: Ty, visited: &mut Vec<DefId>) -> bool {
+        match ty {
+            Ty::Adt(def) => {
+                if visited.contains(&def) {
+                    return false;
+                }
+                let Some(adt) = self.res.adt(def) else { return false };
+                visited.push(def);
+                let answer = match adt.kind {
+                    // Every variant must be unconstructible for the enum to have
+                    // no values; an empty enum trivially is.
+                    AdtKind::Enum => adt
+                        .variants
+                        .iter()
+                        .all(|variant| variant.fields.iter().any(|field| self.uninhabited(field.ty, visited))),
+                    // A struct is built from its fields, so one field with no
+                    // value is enough.
+                    _ => adt
+                        .variants
+                        .first()
+                        .is_some_and(|variant| variant.fields.iter().any(|field| self.uninhabited(field.ty, visited))),
+                };
+                visited.pop();
+                answer
+            }
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elems| elems.iter().any(|elem| self.uninhabited(*elem, visited))),
+            Ty::Array { elem, len } => len > 0 && self.uninhabited(elem.ty(self.store), visited),
+            // Every other shape has a value: a scalar, a reference (a null-able
+            // address is still a value this build never reads a tag from), an
+            // `Option` (`None` is one), and a parameter, whose instantiation this
+            // body cannot see — answering `true` there would refuse a `match`
+            // rustc accepts.
+            _ => false,
+        }
+    }
+
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+        // The variants a value cannot have, read off the shape *with* its
+        // arguments — `Result<T, Infallible>`'s `Err` is dead and the declaration's
+        // own `E` is a parameter that could be anything. Reading them needs the
+        // substitution, which is why this is here and not inside the walk.
+        let dead = self.dead_variants(scrutinee_ty);
         // An instantiation that is still an application names the declaration its
         // variants come from, the same way the clone does.
         let scrutinee_ty = match self.decompose(scrutinee_ty) {
@@ -23913,7 +24237,7 @@ self.is_place(base)
         };
         // One question, asked by `match` here and by a `let` through
         // `covers_every_value`: what does this set of covers leave out?
-        match uncovered_value(self.res, covered, scrutinee_ty) {
+        match uncovered_value(self.res, covered, scrutinee_ty, &dead) {
             None => Ok(()),
             Some(missing) => {
                 self.diags.error(
