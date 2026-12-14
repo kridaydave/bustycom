@@ -2614,14 +2614,18 @@ impl Builder<'_> {
             TExprKind::StrViewOf { value, field } => {
                 let lowered = self.lower_expr(value)?;
                 // The value is an address when the view is of an element read
-                // through one (`v[0] == "x"`): its words are the pointee's.
-                let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. });
+                // through one (`v[0] == "x"`, `v[0].to_str()`): its words are the
+                // pointee's. A borrow of a text type is an address too — the
+                // pointer the element slot holds — so a field of it is read one
+                // dereference in, not at the pointer's own first word.
+                let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::Ref { .. });
                 let local = self.materialise(lowered, value.ty);
                 let mut place = Place { local, projections: Vec::new() };
+                if address {
+                    place.projections.push(Projection::Deref);
+                }
                 if let Some(field) = field {
                     place.projections.push(Projection::Field(*field));
-                } else if address {
-                    place.projections.push(Projection::Deref);
                 }
                 let view = self.temp(Ty::Str);
                 self.assign(view, Rvalue::StringView(place));
