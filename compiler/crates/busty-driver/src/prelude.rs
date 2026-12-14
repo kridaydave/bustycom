@@ -2520,18 +2520,6 @@ pub mod std {
             }
         }
 
-        /// rustc's blanket over a mutably borrowed writer: `&mut W` writes through
-        /// to `W`, which is how a generic function hands its own reference on.
-        impl<W: Write> Write for &mut W {
-            fn write(&mut self, buf: &[u8]) -> Result<usize> {
-                (**self).write(buf)
-            }
-
-            fn flush(&mut self) -> Result<()> {
-                (**self).flush()
-            }
-        }
-
         /// rustc's writer into a `Vec<u8>`: every write appends, and it cannot
         /// fail, so a program that captures output into a buffer has the bytes.
         impl Write for Vec<u8> {
