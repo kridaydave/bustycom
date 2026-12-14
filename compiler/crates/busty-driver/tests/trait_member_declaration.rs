@@ -96,16 +96,20 @@ fn main() {
 }
 
 /// A generic `Option` in the return position of a trait method stops the
-/// declaration at that method, after one method has already been read. The
-/// payload is a reference to the method's parameter rather than the parameter
-/// itself: `Option<T>` became a shape this build lays out, and `Option<&T>` is
-/// the payload beside it that still has no element row.
+/// declaration at that method, after one method has already been read.
+///
+/// The payload is `Box<T>`, and it has moved twice for the same reason: this test
+/// needs a shape the build does *not* lay out, or the declaration is read whole and
+/// there is no `E0407` question to answer. `Option<T>` was the first (`Option<T>`
+/// became a shape `#746` lays out), then `Option<&T>` (`Option<&mut T>` and its
+/// shared twin became one in the get-mut landing), and `Box<T>` is what the option
+/// still refuses by name.
 #[test]
 fn an_unread_method_stops_the_declaration_at_that_method() {
     let stderr = refuse(
         r#"
 trait Seq {
-    fn next<T>(&mut self) -> Option<&T>;
+    fn next<T>(&mut self) -> Option<Box<T>>;
     fn len(&self) -> u64;
 }
 
@@ -114,7 +118,7 @@ struct S {
 }
 
 impl Seq for S {
-    fn next<T>(&mut self) -> Option<&T> {
+    fn next<T>(&mut self) -> Option<Box<T>> {
         None
     }
     fn len(&self) -> u64 {
@@ -127,7 +131,7 @@ fn main() {
     println!("{}", s.len());
 }
 "#,
-        "option-ref-parameter",
+        "option-box-parameter",
     );
     assert_eq!(
         codes(&stderr),

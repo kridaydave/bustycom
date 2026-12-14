@@ -1041,6 +1041,12 @@ pub mod std {
                 __busty_arc_weak_count(this)
             }
 
+            /// `Arc`'s side of the same test: one strong handle and no `Weak`
+            /// besides the implicit one.
+            pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+                __busty_arc_get_mut(this)
+            }
+
             pub fn downgrade(this: &Arc<T>) -> Weak<T> {
                 __busty_arc_downgrade(this)
             }
@@ -1185,6 +1191,10 @@ pub mod std {
             loop {}
         }
 
+        fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+            loop {}
+        }
+
         // The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
         // one block shape, so one backend arm answers both modules' stub of the
         // same name.
@@ -1252,9 +1262,8 @@ pub mod std {
     /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
     /// reads it and `set` writes it, both through a shared reference, and the width
     /// stored is the value's rather than a word's. `replace` is the two composed,
-    /// which is all rustc's is. `take` needs `T: Default`, which this build has no
-    /// `Default` to call, so it is **refused by name**, not modelled: its declaration
-    /// names an intrinsic with no emission.
+    /// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
+    /// — now that this build has a `Default` to call.
     ///
     /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
     /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
@@ -1318,8 +1327,13 @@ pub mod std {
                 old
             }
 
+            /// rustc's `take` is `replace(T::default())`, and this build now has a
+            /// `Default` to call. The `Copy` bound is this impl's rather than
+            /// rustc's: a `Cell` of a type that is not `Copy` cannot be built here
+            /// at all, so a program that could take a non-`Copy` default was never
+            /// compilable through this `Cell`.
             pub fn take(&self) -> T {
-                __busty_cell_take(self)
+                self.replace(T::default())
             }
         }
 
@@ -1328,10 +1342,6 @@ pub mod std {
         }
 
         fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_cell_take<T>(this: &Cell<T>) -> T {
             loop {}
         }
 
@@ -1880,6 +1890,17 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        // The word is the block's address and the value is that block's first
+        // field, so the target of the dereference is the pointer's own pointee —
+        // the same arrangement `Arc` has.
+        impl<T> core::ops::Deref for Rc<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
         impl<T> Rc<T> {
             pub fn new(value: T) -> Self {
                 __busty_rc_new(value)
@@ -1903,6 +1924,13 @@ pub mod std {
 
             pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
                 __busty_rc_ptr_eq(a, b)
+            }
+
+            /// The value itself while this is the only handle to it. A live
+            /// `Weak` counts as a reader and refuses the borrow, which is rustc's
+            /// rule and not a choice: it could upgrade and see the write.
+            pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+                __busty_rc_get_mut(this)
             }
         }
 
@@ -1952,6 +1980,10 @@ pub mod std {
         }
 
         fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
             loop {}
         }
 
@@ -2531,6 +2563,13 @@ pub mod std {
                 OsString { s: String::new() }
             }
 
+            /// rustc's takes `impl AsRef<OsStr>` and appends the bytes; this
+            /// build appends the text a `&str` carries, which is the one spelling
+            /// every caller in this tree writes.
+            pub fn push(&mut self, value: &str) {
+                self.s.push_str(value);
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2547,6 +2586,13 @@ pub mod std {
         }
 
         impl OsStr {
+            /// rustc's borrows the text it is handed and answers `&OsStr`; this
+            /// build's `OsStr` owns its text, so the answer is a value that copies
+            /// the text — the same divergence `Path::new` carries.
+            pub fn new(value: &str) -> OsStr {
+                OsStr { s: String::from(value) }
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2623,6 +2669,25 @@ pub mod std {
                 OsString { s: String::from(value) }
             }
         }
+
+        // rustc reaches this through `From<String>`; clap's derive writes the
+        // bound `T: Into<OsString>` over the values a user passes
+        // (`Command::new`, `#[arg(env = …)]`), and a `String` is one of them.
+        // rustc's `impl<T: AsRef<OsStr>> From<&T> for OsString` is deliberately
+        // not declared: this build coerces a `&OsStr` to `&str` at an argument
+        // position, so the two impls would answer one call and
+        // `OsString::from(both)` is `E0034` — the borrowed spelling is reached
+        // through `to_owned` instead.
+        impl From<String> for OsString {
+            pub fn from(value: String) -> OsString {
+                // The text is copied rather than the buffer moved: moving a
+                // value out of a parameter into a field is the shape this
+                // build's destructor does not yet prove, and `CString::into_bytes`
+                // names the same limit.
+                OsString { s: String::from(value.as_str()) }
+            }
+        }
+
 
         // `PartialOrd`/`Ord`/`Hash` for both spellings, in rustc's byte order:
         // clap_lex's `ParsedArg` derives all three over a `&OsStr` field, and a
@@ -3014,6 +3079,13 @@ pub mod std {
         impl PathBuf {
             pub fn new() -> PathBuf {
                 PathBuf { s: String::new() }
+            }
+
+            /// rustc's takes `impl AsRef<Path>` and appends it the way `join`
+            /// does, in place: `b` absolute replaces the path, a separator goes
+            /// between them when there is none, and nothing is trimmed.
+            pub fn push(&mut self, other: &str) {
+                self.s = joined(self.s.as_str(), other);
             }
 
             pub fn join(&self, other: &str) -> PathBuf {
@@ -4066,6 +4138,1134 @@ pub mod time {
     }
 "#),
 
+    ("net", r#"
+    /// `std::net`: the address types, their parsers and their printing.
+    ///
+    /// rustc's `Ipv4Addr` is four octets and its `Ipv6Addr` eight big-endian
+    /// groups; so are these, because `serde_core` reads `octets()` and writes
+    /// `segments()` and a layout invented here would print a plausible address
+    /// that is not the one a crate wrote. `AddrParseError` carries the same six
+    /// families rustc's does, and its `Debug` prints them, because a test that
+    /// unwraps a failed parse prints the error.
+    ///
+    /// Every answer below is rustc's, and the corpus compares the two compilers
+    /// on a table of edge cases (`conformance/corpus/net/`): a leading zero in an
+    /// IPv4 field is refused, `::` may elide one run of zero groups and no more,
+    /// an embedded IPv4 tail fills the last two groups, a scope id is decimal and
+    /// only inside brackets, and printing compresses the longest run of zero
+    /// groups (two or more) while an IPv4-mapped address prints in dotted form.
+    pub mod net {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
+        use crate::core::str::FromStr;
+
+        /// The digits and separators the text parsers read, named once.
+        const COLON: u8 = 58;
+        const DOT: u8 = 46;
+        const PERCENT: u8 = 37;
+        const OPEN_BRACKET: u8 = 91;
+        const CLOSE_BRACKET: u8 = 93;
+        const DIGIT_ZERO: u8 = 48;
+        const DIGIT_NINE: u8 = 57;
+
+        /// Which family of address a parse refused: rustc's `AddrParseError` carries
+        /// the same fact, and its `Debug` prints it.
+        pub struct AddrParseError {
+            kind: u8,
+        }
+
+        const KIND_IPV4: u8 = 0;
+        const KIND_IPV6: u8 = 1;
+        const KIND_IP: u8 = 2;
+        const KIND_SOCKET: u8 = 3;
+        const KIND_SOCKET_V4: u8 = 4;
+        const KIND_SOCKET_V6: u8 = 5;
+
+        /// The sentence a failed parse prints. Written into the formatter rather
+        /// than returned: a function whose answer is a borrowed text is refused by
+        /// name in this build, and `AddrParseError` is printed far more often than
+        /// it is stored.
+        fn write_kind_text(f: &mut fmt::Formatter, kind: u8) {
+            if kind == KIND_IPV4 {
+                f.write_str("invalid IPv4 address syntax");
+            } else if kind == KIND_IPV6 {
+                f.write_str("invalid IPv6 address syntax");
+            } else if kind == KIND_IP {
+                f.write_str("invalid IP address syntax");
+            } else if kind == KIND_SOCKET {
+                f.write_str("invalid socket address syntax");
+            } else if kind == KIND_SOCKET_V4 {
+                f.write_str("invalid IPv4 socket address syntax");
+            } else {
+                f.write_str("invalid IPv6 socket address syntax");
+            }
+        }
+
+        /// rustc's `Debug` for the error names the family, so this does too.
+        fn write_kind_debug(f: &mut fmt::Formatter, kind: u8) {
+            if kind == KIND_IPV4 {
+                f.write_str("AddrParseError(Ipv4)");
+            } else if kind == KIND_IPV6 {
+                f.write_str("AddrParseError(Ipv6)");
+            } else if kind == KIND_IP {
+                f.write_str("AddrParseError(Ip)");
+            } else if kind == KIND_SOCKET {
+                f.write_str("AddrParseError(Socket)");
+            } else if kind == KIND_SOCKET_V4 {
+                f.write_str("AddrParseError(SocketV4)");
+            } else {
+                f.write_str("AddrParseError(SocketV6)");
+            }
+        }
+
+        impl Display for AddrParseError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_kind_text(f, self.kind);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for AddrParseError {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_kind_debug(f, self.kind);
+                fmt::Result::Ok(())
+            }
+        }
+
+        /// An IPv4 address: rustc's four octets, network order.
+        pub struct Ipv4Addr {
+            octets: [u8; 4],
+        }
+
+        /// An IPv6 address: rustc's eight groups, network order.
+        pub struct Ipv6Addr {
+            segments: [u16; 8],
+        }
+
+        /// Either family, as rustc's enum.
+        pub enum IpAddr {
+            V4(Ipv4Addr),
+            V6(Ipv6Addr),
+        }
+
+        /// An IPv4 address and a port.
+        pub struct SocketAddrV4 {
+            ip: Ipv4Addr,
+            port: u16,
+        }
+
+        /// An IPv6 address, a port, a flow label and a scope: rustc's four fields.
+        pub struct SocketAddrV6 {
+            ip: Ipv6Addr,
+            port: u16,
+            flowinfo: u32,
+            scope_id: u32,
+        }
+
+        /// Either socket family, as rustc's enum.
+        pub enum SocketAddr {
+            V4(SocketAddrV4),
+            V6(SocketAddrV6),
+        }
+
+        impl Copy for Ipv4Addr {}
+        impl Copy for Ipv6Addr {}
+        impl Copy for IpAddr {}
+        impl Copy for SocketAddrV4 {}
+        impl Copy for SocketAddrV6 {}
+        impl Copy for SocketAddr {}
+
+        impl Clone for Ipv4Addr {
+            fn clone(&self) -> Ipv4Addr {
+                Ipv4Addr { octets: self.octets() }
+            }
+        }
+
+        impl Clone for Ipv6Addr {
+            fn clone(&self) -> Ipv6Addr {
+                Ipv6Addr { segments: self.segments() }
+            }
+        }
+
+        impl Clone for IpAddr {
+            fn clone(&self) -> IpAddr {
+                match *self {
+                    IpAddr::V4(ref a) => IpAddr::V4(a.clone()),
+                    IpAddr::V6(ref a) => IpAddr::V6(a.clone()),
+                }
+            }
+        }
+
+        impl Clone for SocketAddrV4 {
+            fn clone(&self) -> SocketAddrV4 {
+                SocketAddrV4 { ip: self.ip.clone(), port: self.port }
+            }
+        }
+
+        impl Clone for SocketAddrV6 {
+            fn clone(&self) -> SocketAddrV6 {
+                SocketAddrV6 { ip: self.ip.clone(), port: self.port, flowinfo: self.flowinfo, scope_id: self.scope_id }
+            }
+        }
+
+        impl Clone for SocketAddr {
+            fn clone(&self) -> SocketAddr {
+                match *self {
+                    SocketAddr::V4(ref a) => SocketAddr::V4(a.clone()),
+                    SocketAddr::V6(ref a) => SocketAddr::V6(a.clone()),
+                }
+            }
+        }
+
+        impl Ipv4Addr {
+            pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { octets: [0, 0, 0, 0] };
+            pub const LOCALHOST: Ipv4Addr = Ipv4Addr { octets: [127, 0, 0, 1] };
+            pub const BROADCAST: Ipv4Addr = Ipv4Addr { octets: [255, 255, 255, 255] };
+
+            pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+                Ipv4Addr { octets: [a, b, c, d] }
+            }
+
+            pub fn octets(&self) -> [u8; 4] {
+                [self.octets[0], self.octets[1], self.octets[2], self.octets[3]]
+            }
+
+            pub fn is_unspecified(&self) -> bool {
+                self.octets[0] == 0 && self.octets[1] == 0 && self.octets[2] == 0 && self.octets[3] == 0
+            }
+
+            pub fn is_loopback(&self) -> bool {
+                self.octets[0] == 127
+            }
+
+            pub fn is_broadcast(&self) -> bool {
+                self.octets[0] == 255 && self.octets[1] == 255 && self.octets[2] == 255 && self.octets[3] == 255
+            }
+        }
+
+        impl Ipv6Addr {
+            pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 0] };
+            pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
+
+            pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+                Ipv6Addr { segments: [a, b, c, d, e, f, g, h] }
+            }
+
+            pub fn segments(&self) -> [u16; 8] {
+                [
+                    self.segments[0], self.segments[1], self.segments[2], self.segments[3],
+                    self.segments[4], self.segments[5], self.segments[6], self.segments[7],
+                ]
+            }
+
+            pub fn octets(&self) -> [u8; 16] {
+                let mut out: [u8; 16] = [0; 16];
+                let mut i = 0;
+                while i < 8 {
+                    out[i * 2] = (self.segments[i] / 256) as u8;
+                    out[i * 2 + 1] = (self.segments[i] % 256) as u8;
+                    i = i + 1;
+                }
+                out
+            }
+
+            pub fn is_unspecified(&self) -> bool {
+                let mut i = 0;
+                while i < 8 {
+                    if self.segments[i] != 0 {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                true
+            }
+
+            pub fn is_loopback(&self) -> bool {
+                let mut i = 0;
+                while i < 7 {
+                    if self.segments[i] != 0 {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                self.segments[7] == 1
+            }
+
+            /// rustc's `to_ipv4_mapped`: an IPv4-mapped address as its IPv4 form.
+            pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+                let mut i = 0;
+                while i < 5 {
+                    if self.segments[i] != 0 {
+                        return None;
+                    }
+                    i = i + 1;
+                }
+                if self.segments[5] != 0xffff {
+                    return None;
+                }
+                Some(Ipv4Addr {
+                    octets: [
+                        (self.segments[6] / 256) as u8,
+                        (self.segments[6] % 256) as u8,
+                        (self.segments[7] / 256) as u8,
+                        (self.segments[7] % 256) as u8,
+                    ],
+                })
+            }
+        }
+
+        impl SocketAddrV4 {
+            pub fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 {
+                SocketAddrV4 { ip: ip, port: port }
+            }
+
+            pub fn ip(&self) -> Ipv4Addr {
+                self.ip
+            }
+
+            pub fn port(&self) -> u16 {
+                self.port
+            }
+        }
+
+        impl SocketAddrV6 {
+            pub fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 {
+                SocketAddrV6 { ip: ip, port: port, flowinfo: flowinfo, scope_id: scope_id }
+            }
+
+            pub fn ip(&self) -> Ipv6Addr {
+                self.ip
+            }
+
+            pub fn port(&self) -> u16 {
+                self.port
+            }
+
+            pub fn flowinfo(&self) -> u32 {
+                self.flowinfo
+            }
+
+            pub fn scope_id(&self) -> u32 {
+                self.scope_id
+            }
+        }
+
+        impl IpAddr {
+            pub fn is_ipv4(&self) -> bool {
+                match *self {
+                    IpAddr::V4(_) => true,
+                    IpAddr::V6(_) => false,
+                }
+            }
+
+            pub fn is_ipv6(&self) -> bool {
+                match *self {
+                    IpAddr::V4(_) => false,
+                    IpAddr::V6(_) => true,
+                }
+            }
+        }
+
+        impl SocketAddr {
+            pub fn is_ipv4(&self) -> bool {
+                match *self {
+                    SocketAddr::V4(_) => true,
+                    SocketAddr::V6(_) => false,
+                }
+            }
+
+            pub fn is_ipv6(&self) -> bool {
+                match *self {
+                    SocketAddr::V4(_) => false,
+                    SocketAddr::V6(_) => true,
+                }
+            }
+        }
+
+        impl PartialEq for Ipv4Addr {
+            fn eq(&self, other: &Ipv4Addr) -> bool {
+                self.octets[0] == other.octets[0]
+                    && self.octets[1] == other.octets[1]
+                    && self.octets[2] == other.octets[2]
+                    && self.octets[3] == other.octets[3]
+            }
+        }
+
+        impl Eq for Ipv4Addr {}
+
+        impl PartialEq for Ipv6Addr {
+            fn eq(&self, other: &Ipv6Addr) -> bool {
+                let mut i = 0;
+                while i < 8 {
+                    if self.segments[i] != other.segments[i] {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                true
+            }
+        }
+
+        impl Eq for Ipv6Addr {}
+
+        impl PartialEq for SocketAddrV4 {
+            fn eq(&self, other: &SocketAddrV4) -> bool {
+                self.ip == other.ip && self.port == other.port
+            }
+        }
+
+        impl Eq for SocketAddrV4 {}
+
+        impl PartialEq for SocketAddrV6 {
+            fn eq(&self, other: &SocketAddrV6) -> bool {
+                self.ip == other.ip && self.port == other.port && self.flowinfo == other.flowinfo
+                    && self.scope_id == other.scope_id
+            }
+        }
+
+        impl Eq for SocketAddrV6 {}
+
+        impl PartialEq for IpAddr {
+            fn eq(&self, other: &IpAddr) -> bool {
+                match *self {
+                    IpAddr::V4(ref a) => match *other {
+                        IpAddr::V4(ref b) => a == b,
+                        IpAddr::V6(_) => false,
+                    },
+                    IpAddr::V6(ref a) => match *other {
+                        IpAddr::V4(_) => false,
+                        IpAddr::V6(ref b) => a == b,
+                    },
+                }
+            }
+        }
+
+        impl Eq for IpAddr {}
+
+        impl PartialEq for SocketAddr {
+            fn eq(&self, other: &SocketAddr) -> bool {
+                match *self {
+                    SocketAddr::V4(ref a) => match *other {
+                        SocketAddr::V4(ref b) => a == b,
+                        SocketAddr::V6(_) => false,
+                    },
+                    SocketAddr::V6(ref a) => match *other {
+                        SocketAddr::V4(_) => false,
+                        SocketAddr::V6(ref b) => a == b,
+                    },
+                }
+            }
+        }
+
+        impl Eq for SocketAddr {}
+
+        fn write_dec(f: &mut fmt::Formatter, value: u8) -> fmt::Result {
+            if value >= 100 {
+                f.write_uint((value / 100) as u64);
+                f.write_uint(((value / 10) % 10) as u64);
+                f.write_uint((value % 10) as u64);
+                fmt::Result::Ok(())
+            } else if value >= 10 {
+                f.write_uint((value / 10) as u64);
+                f.write_uint((value % 10) as u64);
+                fmt::Result::Ok(())
+            } else {
+                f.write_uint(value as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        fn write_v4_octets(f: &mut fmt::Formatter, octets: [u8; 4]) -> fmt::Result {
+            write_dec(f, octets[0]);
+            f.write_str(".");
+            write_dec(f, octets[1]);
+            f.write_str(".");
+            write_dec(f, octets[2]);
+            f.write_str(".");
+            write_dec(f, octets[3]);
+            fmt::Result::Ok(())
+        }
+
+        fn write_hex_char(f: &mut fmt::Formatter, d: u16) {
+            if d == 0 {
+                f.write_str("0");
+            } else if d == 1 {
+                f.write_str("1");
+            } else if d == 2 {
+                f.write_str("2");
+            } else if d == 3 {
+                f.write_str("3");
+            } else if d == 4 {
+                f.write_str("4");
+            } else if d == 5 {
+                f.write_str("5");
+            } else if d == 6 {
+                f.write_str("6");
+            } else if d == 7 {
+                f.write_str("7");
+            } else if d == 8 {
+                f.write_str("8");
+            } else if d == 9 {
+                f.write_str("9");
+            } else if d == 10 {
+                f.write_str("a");
+            } else if d == 11 {
+                f.write_str("b");
+            } else if d == 12 {
+                f.write_str("c");
+            } else if d == 13 {
+                f.write_str("d");
+            } else if d == 14 {
+                f.write_str("e");
+            } else {
+                f.write_str("f");
+            }
+        }
+
+        fn hex_nibble(value: u16, at: u32) -> u16 {
+            let mut v: u32 = value as u32;
+            let mut i = at;
+            while i > 0 {
+                v = v / 16;
+                i = i - 1;
+            }
+            (v % 16) as u16
+        }
+
+        fn write_hex_group(f: &mut fmt::Formatter, value: u16) -> fmt::Result {
+            let mut at = 3;
+            while at > 0 && hex_nibble(value, at) == 0 {
+                at = at - 1;
+            }
+            while at > 0 {
+                write_hex_char(f, hex_nibble(value, at));
+                at = at - 1;
+            }
+            write_hex_char(f, hex_nibble(value, 0));
+            fmt::Result::Ok(())
+        }
+
+        fn write_v6_segments(f: &mut fmt::Formatter, segments: [u16; 8]) -> fmt::Result {
+            let mut best_start = 8;
+            let mut best_len = 0;
+            let mut i = 0;
+            while i < 8 {
+                if segments[i] == 0 {
+                    let start = i;
+                    let mut j = i;
+                    while j < 8 && segments[j] == 0 {
+                        j = j + 1;
+                    }
+                    if j - start > best_len {
+                        best_len = j - start;
+                        best_start = start;
+                    }
+                    i = j;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if best_len < 2 {
+                best_start = 8;
+            }
+            let mut i = 0;
+            let mut wrote = false;
+            while i < 8 {
+                if i == best_start {
+                    f.write_str("::");
+                    i = best_start + best_len;
+                    wrote = false;
+                } else {
+                    if wrote {
+                        f.write_str(":");
+                    }
+                    write_hex_group(f, segments[i]);
+                    wrote = true;
+                    i = i + 1;
+                }
+            }
+            fmt::Result::Ok(())
+        }
+
+        impl Display for Ipv4Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.octets)
+            }
+        }
+
+        impl Debug for Ipv4Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.octets)
+            }
+        }
+
+        impl Display for Ipv6Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match self.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets)
+                    }
+                    None => write_v6_segments(f, self.segments),
+                }
+            }
+        }
+
+        impl Debug for Ipv6Addr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match self.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets)
+                    }
+                    None => write_v6_segments(f, self.segments),
+                }
+            }
+        }
+
+        impl Display for IpAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
+                    IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
+                }
+            }
+        }
+
+        impl Debug for IpAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
+                    IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
+                }
+            }
+        }
+
+        impl Display for SocketAddrV4 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.ip.octets);
+                f.write_str(":");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for SocketAddrV4 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write_v4_octets(f, self.ip.octets);
+                f.write_str(":");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for SocketAddrV6 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("[");
+                match self.ip.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets);
+                    }
+                    None => { write_v6_segments(f, self.ip.segments); }
+                }
+                if self.scope_id != 0 {
+                    f.write_str("%");
+                    f.write_uint(self.scope_id as u64);
+                }
+                f.write_str("]:");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for SocketAddrV6 {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("[");
+                match self.ip.to_ipv4_mapped() {
+                    Some(v4) => {
+                        f.write_str("::ffff:");
+                        write_v4_octets(f, v4.octets);
+                    }
+                    None => { write_v6_segments(f, self.ip.segments); }
+                }
+                if self.scope_id != 0 {
+                    f.write_str("%");
+                    f.write_uint(self.scope_id as u64);
+                }
+                f.write_str("]:");
+                f.write_uint(self.port as u64);
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for SocketAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    SocketAddr::V4(ref a) => {
+                        write_v4_octets(f, a.ip.octets);
+                        f.write_str(":");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                    SocketAddr::V6(ref a) => {
+                        f.write_str("[");
+                        match a.ip.to_ipv4_mapped() {
+                            Some(v4) => {
+                                f.write_str("::ffff:");
+                                write_v4_octets(f, v4.octets);
+                            }
+                            None => { write_v6_segments(f, a.ip.segments); }
+                        }
+                        if a.scope_id != 0 {
+                            f.write_str("%");
+                            f.write_uint(a.scope_id as u64);
+                        }
+                        f.write_str("]:");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                }
+            }
+        }
+
+        impl Debug for SocketAddr {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    SocketAddr::V4(ref a) => {
+                        write_v4_octets(f, a.ip.octets);
+                        f.write_str(":");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                    SocketAddr::V6(ref a) => {
+                        f.write_str("[");
+                        match a.ip.to_ipv4_mapped() {
+                            Some(v4) => {
+                                f.write_str("::ffff:");
+                                write_v4_octets(f, v4.octets);
+                            }
+                            None => { write_v6_segments(f, a.ip.segments); }
+                        }
+                        if a.scope_id != 0 {
+                            f.write_str("%");
+                            f.write_uint(a.scope_id as u64);
+                        }
+                        f.write_str("]:");
+                        f.write_uint(a.port as u64);
+                        fmt::Result::Ok(())
+                    }
+                }
+            }
+        }
+
+        fn hex_value(c: u8) -> u32 {
+            if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+                (c - DIGIT_ZERO) as u32
+            } else if c >= 97 && c <= 102 {
+                ((c - 97) as u32) + 10
+            } else if c >= 65 && c <= 70 {
+                ((c - 65) as u32) + 10
+            } else {
+                99
+            }
+        }
+
+        fn parse_v4_at(b: &[u8], start: usize, end: usize) -> Option<Ipv4Addr> {
+            let mut out: [u8; 4] = [0; 4];
+            let mut field = 0;
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            let mut i = start;
+            while i < end {
+                let c = b[i];
+                if c == DOT {
+                    if digits == 0 {
+                        return None;
+                    }
+                    out[field] = value as u8;
+                    field = field + 1;
+                    if field > 3 {
+                        return None;
+                    }
+                    value = 0;
+                    digits = 0;
+                } else if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+                    if digits == 3 {
+                        return None;
+                    }
+                    if digits == 1 && value == 0 {
+                        return None;
+                    }
+                    value = value * 10 + ((c - DIGIT_ZERO) as u32);
+                    if value > 255 {
+                        return None;
+                    }
+                    digits = digits + 1;
+                } else {
+                    return None;
+                }
+                i = i + 1;
+            }
+            if digits == 0 || field != 3 {
+                return None;
+            }
+            out[3] = value as u8;
+            Some(Ipv4Addr { octets: out })
+        }
+
+        fn parse_port(b: &[u8], start: usize, end: usize) -> Option<u16> {
+            if start >= end {
+                return None;
+            }
+            let mut value: u32 = 0;
+            let mut i = start;
+            while i < end {
+                let c = b[i];
+                if c < DIGIT_ZERO || c > DIGIT_NINE {
+                    return None;
+                }
+                value = value * 10 + ((c - DIGIT_ZERO) as u32);
+                if value > 65535 {
+                    return None;
+                }
+                i = i + 1;
+            }
+            Some(value as u16)
+        }
+
+        fn parse_v6_at(b: &[u8], start: usize, end: usize) -> Option<Ipv6Addr> {
+            if start >= end {
+                return None;
+            }
+            let mut front: [u16; 8] = [0; 8];
+            let mut back: [u16; 8] = [0; 8];
+            let mut front_n = 0;
+            let mut back_n = 0;
+            let mut in_back = false;
+            let mut saw_double = false;
+            let mut need_piece = false;
+            let mut i = start;
+            while i < end {
+                if b[i] == COLON {
+                    if i + 1 < end && b[i + 1] == COLON {
+                        if saw_double {
+                            return None;
+                        }
+                        saw_double = true;
+                        in_back = true;
+                        i = i + 2;
+                        need_piece = false;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let piece_start = i;
+                    let mut dots = 0;
+                    let mut value: u32 = 0;
+                    let mut digits = 0;
+                    while i < end && b[i] != COLON {
+                        let c = b[i];
+                        if c == DOT {
+                            dots = dots + 1;
+                        } else {
+                            let d = hex_value(c);
+                            if d > 15 {
+                                return None;
+                            }
+                            value = value * 16 + d;
+                            digits = digits + 1;
+                        }
+                        i = i + 1;
+                    }
+                    if dots > 0 {
+                        if i < end {
+                            return None;
+                        }
+                        let addr = match parse_v4_at(b, piece_start, i) {
+                            Some(v4) => v4,
+                            None => return None,
+                        };
+                        let o = addr.octets;
+                        let hi = ((o[0] as u16) * 256) + (o[1] as u16);
+                        let lo = ((o[2] as u16) * 256) + (o[3] as u16);
+                        if in_back {
+                            if back_n + 2 > 8 {
+                                return None;
+                            }
+                            back[back_n] = hi;
+                            back[back_n + 1] = lo;
+                            back_n = back_n + 2;
+                        } else {
+                            if front_n + 2 > 8 {
+                                return None;
+                            }
+                            front[front_n] = hi;
+                            front[front_n + 1] = lo;
+                            front_n = front_n + 2;
+                        }
+                    } else {
+                        if digits == 0 || digits > 4 {
+                            return None;
+                        }
+                        let group = value as u16;
+                        if in_back {
+                            if back_n + 1 > 8 {
+                                return None;
+                            }
+                            back[back_n] = group;
+                            back_n = back_n + 1;
+                        } else {
+                            if front_n + 1 > 8 {
+                                return None;
+                            }
+                            front[front_n] = group;
+                            front_n = front_n + 1;
+                        }
+                    }
+                    need_piece = false;
+                    if i < end {
+                        if i + 1 < end && b[i + 1] == COLON {
+                            if saw_double {
+                                return None;
+                            }
+                            saw_double = true;
+                            in_back = true;
+                            i = i + 2;
+                            need_piece = false;
+                        } else {
+                            i = i + 1;
+                            need_piece = true;
+                        }
+                    }
+                }
+            }
+            if need_piece {
+                return None;
+            }
+            let total = front_n + back_n;
+            if saw_double {
+                if total > 7 {
+                    return None;
+                }
+            } else if total != 8 {
+                return None;
+            }
+            let mut segments: [u16; 8] = [0; 8];
+            let mut k = 0;
+            while k < front_n {
+                segments[k] = front[k];
+                k = k + 1;
+            }
+            let back_at = 8 - back_n;
+            let mut k = 0;
+            while k < back_n {
+                segments[back_at + k] = back[k];
+                k = k + 1;
+            }
+            Some(Ipv6Addr { segments: segments })
+        }
+
+        fn close_bracket(b: &[u8], start: usize, end: usize) -> Option<usize> {
+            if start >= end || b[start] != OPEN_BRACKET {
+                return None;
+            }
+            let mut i = start + 1;
+            while i < end {
+                if b[i] == CLOSE_BRACKET {
+                    return Some(i);
+                }
+                i = i + 1;
+            }
+            None
+        }
+
+        fn parse_v6_bracketed(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV6> {
+            let close = match close_bracket(b, start, end) {
+                Some(at) => at,
+                None => return None,
+            };
+            if close + 1 >= end || b[close + 1] != COLON {
+                return None;
+            }
+            let port = match parse_port(b, close + 2, end) {
+                Some(p) => p,
+                None => return None,
+            };
+            let mut percent = close;
+            let mut i = start + 1;
+            while i < close {
+                if b[i] == PERCENT {
+                    percent = i;
+                    break;
+                }
+                i = i + 1;
+            }
+            let addr = match parse_v6_at(b, start + 1, percent) {
+                Some(a) => a,
+                None => return None,
+            };
+            let mut scope: u32 = 0;
+            if percent < close {
+                let digits = match parse_scope(b, percent + 1, close) {
+                    Some(s) => s,
+                    None => return None,
+                };
+                scope = digits;
+            }
+            Some(SocketAddrV6 { ip: addr, port: port, flowinfo: 0, scope_id: scope })
+        }
+
+        fn parse_scope(b: &[u8], start: usize, end: usize) -> Option<u32> {
+            if start >= end {
+                return None;
+            }
+            let mut value: u32 = 0;
+            let mut i = start;
+            while i < end {
+                let c = b[i];
+                if c < DIGIT_ZERO || c > DIGIT_NINE {
+                    return None;
+                }
+                if value > 429496728 {
+                    return None;
+                }
+                value = value * 10 + ((c - DIGIT_ZERO) as u32);
+                i = i + 1;
+            }
+            Some(value)
+        }
+
+        fn parse_socket_v4_at(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV4> {
+            let mut at = end;
+            let mut found = false;
+            let mut i = start;
+            while i < end {
+                if b[i] == COLON {
+                    at = i;
+                    found = true;
+                }
+                i = i + 1;
+            }
+            if !found || at + 1 >= end {
+                return None;
+            }
+            let ip = match parse_v4_at(b, start, at) {
+                Some(a) => a,
+                None => return None,
+            };
+            let port = match parse_port(b, at + 1, end) {
+                Some(p) => p,
+                None => return None,
+            };
+            Some(SocketAddrV4 { ip: ip, port: port })
+        }
+
+        impl FromStr for Ipv4Addr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> {
+                match parse_v4_at(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_IPV4 }),
+                }
+            }
+        }
+
+        impl FromStr for Ipv6Addr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> {
+                match parse_v6_at(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_IPV6 }),
+                }
+            }
+        }
+
+        impl FromStr for IpAddr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<IpAddr, AddrParseError> {
+                let b = s.as_bytes();
+                match parse_v4_at(b, 0, b.len()) {
+                    Some(addr) => Ok(IpAddr::V4(addr)),
+                    None => match parse_v6_at(b, 0, b.len()) {
+                        Some(addr) => Ok(IpAddr::V6(addr)),
+                        None => Err(AddrParseError { kind: KIND_IP }),
+                    },
+                }
+            }
+        }
+
+        impl FromStr for SocketAddrV4 {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> {
+                match parse_socket_v4_at(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_SOCKET_V4 }),
+                }
+            }
+        }
+
+        impl FromStr for SocketAddrV6 {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<SocketAddrV6, AddrParseError> {
+                match parse_v6_bracketed(s.as_bytes(), 0, s.len()) {
+                    Some(addr) => Ok(addr),
+                    None => Err(AddrParseError { kind: KIND_SOCKET_V6 }),
+                }
+            }
+        }
+
+        impl FromStr for SocketAddr {
+            type Err = AddrParseError;
+            fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
+                let b = s.as_bytes();
+                if b.len() > 0 && b[0] == OPEN_BRACKET {
+                    match parse_v6_bracketed(b, 0, b.len()) {
+                        Some(addr) => Ok(SocketAddr::V6(addr)),
+                        None => Err(AddrParseError { kind: KIND_SOCKET }),
+                    }
+                } else {
+                    match parse_socket_v4_at(b, 0, b.len()) {
+                        Some(addr) => Ok(SocketAddr::V4(addr)),
+                        None => Err(AddrParseError { kind: KIND_SOCKET }),
+                    }
+                }
+            }
+        }
+
+        impl From<[u8; 4]> for Ipv4Addr {
+            fn from(octets: [u8; 4]) -> Ipv4Addr {
+                Ipv4Addr { octets: octets }
+            }
+        }
+
+        impl From<[u8; 16]> for Ipv6Addr {
+            fn from(octets: [u8; 16]) -> Ipv6Addr {
+                let mut segments: [u16; 8] = [0; 8];
+                let mut i = 0;
+                while i < 8 {
+                    segments[i] = ((octets[i * 2] as u16) * 256) + (octets[i * 2 + 1] as u16);
+                    i = i + 1;
+                }
+                Ipv6Addr { segments: segments }
+            }
+        }
+
+        impl From<Ipv4Addr> for IpAddr {
+            fn from(addr: Ipv4Addr) -> IpAddr {
+                IpAddr::V4(addr)
+            }
+        }
+
+        impl From<Ipv6Addr> for IpAddr {
+            fn from(addr: Ipv6Addr) -> IpAddr {
+                IpAddr::V6(addr)
+            }
+        }
+    }
+"#),
+
 ];
 
 /// The line that closes the surface's one `pub mod std`: spliced last, after the
@@ -4086,9 +5286,9 @@ const STD_ARCH: &str = r#"    pub use crate::core::arch;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 15] = [
+pub const DEMANDED: [&str; 16] = [
     "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc",
-    "backtrace", "text",
+    "backtrace", "text", "net",
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -4405,6 +5605,58 @@ pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     words.contains("Rc") || words.contains("Weak")
 }
 
+/// The names a region of the floor declares for a *caller* to write: the trait an
+/// `impl` row is for and the methods it defines.
+///
+/// `declared_names` reads `pub` items, which is what a fragment of types and
+/// traits offers; a block of `impl Clone for i8 { fn clone(..) }` declares no
+/// `pub` name and is still reached by name — `x.clone()`, `u8::default()`,
+/// `#[derive(Clone)]`. Read out of the text rather than listed, so a row added to
+/// the block is a key the same day it is added.
+pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("impl ") {
+            // `impl Trait for Type` names the trait; `impl Type { .. }` names the
+            // type. Either way the first word is what a caller writes — and the
+            // header ends at ` for ` or the body's `{`, so a path *inside* the body
+            // (`String::new()`, `hash::Hasher`) cannot answer for it.
+            let header = rest.split(" for ").next().unwrap_or(rest);
+            let header = header.split('{').next().unwrap_or(header);
+            let rest = header.trim().trim_start_matches("crate::");
+            let rest = rest.rsplit("::").next().unwrap_or(rest);
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if len > 0 && !out.contains(&&rest[..len]) {
+                out.push(&rest[..len]);
+            }
+        }
+        let before = line.split("fn ").nth(1);
+        if let Some(rest) = before {
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if len > 0 && !out.contains(&&rest[..len]) {
+                out.push(&rest[..len]);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the crate writes a name the scalar rows answer.
+///
+/// The rows are 70 lines of `impl Clone`/`Default`/`Hash` over the primitives, and
+/// a crate that writes none of the names they define — `hello` is one — has no
+/// call they could answer. Eager in the safe direction: a crate with a local
+/// called `hash` keeps them, which costs memory and never costs a resolution.
+pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    keys.iter().any(|key| words.contains(key))
+}
+
 /// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
 /// module words, or the mention alone.
 ///
@@ -4588,6 +5840,27 @@ fn code_names(text: &str, word: &str) -> bool {
         index += 1;
     }
     false
+}
+
+/// Whether the crate names `core::iter::ExactSizeIterator`.
+///
+/// The trait is one declaration in the floor's `core::iter`, and a crate that
+/// never writes its name parses nothing of it: always-spliced, the pair cost
+/// `hello` +38 kB of page peak over 40 paired reps (8/40 negative), which is a
+/// large share of the row's margin. The wall it closes is real — `anyhow`
+/// implements it — so the trait is spliced for a crate that names it rather than
+/// dropped.
+pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
+}
+
+/// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
+///
+/// The name is rustc's type, which this build states as an alias to the `Vec` it
+/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
+/// module `use alloc::vec::Vec;` still needs and nothing else.
+pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "IntoIter"))
 }
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
@@ -4796,6 +6069,19 @@ pub const PROC_MACRO_CRATE: &str = r#"
             }
         }
 
+        /// `impl FromStr for TokenStream`: rustc has it on stable, so a bound that
+        /// asks for it — `proc-macro2`'s `trait FromStr2: FromStr<Err = LexError>`
+        /// — is provable here. Calling it goes through `from_str_checked`, which
+        /// outside a procedural macro is the same panic rustc's own bridge gives:
+        /// compiling and panicking, never a fabricated stream.
+        impl core::str::FromStr for TokenStream {
+            type Err = LexError;
+
+            fn from_str(src: &str) -> core::result::Result<TokenStream, LexError> {
+                TokenStream::from_str_checked(src)
+            }
+        }
+
         #[derive(Clone)]
         pub enum TokenTree {
             Group(Group),
@@ -4993,6 +6279,17 @@ pub const PROC_MACRO_CRATE: &str = r#"
             pub fn set_span(&mut self, span: Span) {
                 let _ = span;
                 outside_a_procedural_macro::<u8>();
+            }
+        }
+
+        /// `impl FromStr for Literal`, for the same reason as the stream's: rustc
+        /// has it and `proc-macro2`'s `FromStr2` bound requires it. Reaching the
+        /// parse outside a procedural macro is the panic every bridge member gives.
+        impl core::str::FromStr for Literal {
+            type Err = LexError;
+
+            fn from_str(repr: &str) -> core::result::Result<Literal, LexError> {
+                Literal::from_str_checked(repr)
             }
         }
 
@@ -5309,6 +6606,7 @@ pub fn classify(
     // that never names `thread` splices none of it, and every lookup is absent
     // rather than missing.
     let thread_mod = spliced("thread").ok().flatten();
+    let thread_spawn = thread_mod.map(|module| item(Some(module), "spawn", false)).unwrap_or(0);
     let (thread_join, thread_start, thread_sleep, parallelism) = match thread_mod {
         Some(module) => (
             item(Some(module), "__busty_thread_join", false),
@@ -5325,6 +6623,13 @@ pub fn classify(
     let split = item(str_mod, "Split", true);
     let split_by = item(str_mod, "SplitBy", true);
     let parse_error = item(str_mod, "ParseIntError", true);
+    // `FromStr` is what a `parse` into a type this build has no width for reaches:
+    // a missing row is `None`, because a surface without `std::str` spliced has no
+    // trait for a call to reach and no program to refuse.
+    let from_str = match item(str_mod, "FromStr", true) {
+        0 => None,
+        def => Some(def),
+    };
     let command = item(process_mod, "Command", true);
     let output = item(process_mod, "Output", true);
     let exit_status = item(process_mod, "ExitStatus", true);
@@ -5602,10 +6907,12 @@ pub fn classify(
         split_by,
         iter_once,
         parse_error,
+        from_str,
         command,
         output,
         exit_status,
         stdio,
+        thread_spawn,
         os_string,
         os_str,
         path,
@@ -5675,6 +6982,25 @@ mod tests {
     /// wrote. Asked by text and not by file name: the stdin root is `<stdin>`, so a
     /// scan that filtered names read nothing at all for a crate piped in, and `Rc`
     /// was invisible to it.
+    #[test]
+    fn names_scalar_rows_reads_the_names_its_rows_answer() {
+        // The keys come out of the text, so a row added to the block is a key the
+        // same day: `Clone`, `Default` and `Hash` are the three trait positions.
+        let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+        for key in ["Clone", "Default", "Hash", "clone", "default", "hash"] {
+            assert!(keys.contains(&key), "the scalar rows define `{key}` and it is not a key");
+        }
+        // A crate that writes one of them keeps the rows; one that writes none is
+        // `hello`, which is why the block is spliced conditionally at all.
+        assert!(names_scalar_rows(std::iter::once("#[derive(Clone)]\nstruct S;\n")));
+        assert!(names_scalar_rows(std::iter::once("fn f() -> u8 { u8::default() }\n")));
+        assert!(names_scalar_rows(std::iter::once("use std::hash::Hasher;\nfn g(s: &mut u8) {}\n")));
+        assert!(!names_scalar_rows(std::iter::once("fn main() { println!(\"hello\"); }\n")));
+        // Eager the safe way: a local that happens to be called `hash` keeps them.
+        assert!(names_scalar_rows(std::iter::once("fn main() { let hash = 1; println!(\"{}\", hash); }\n")));
+        assert!(!names_scalar_rows(Vec::new().into_iter()));
+    }
+
     #[test]
     fn names_rc_reads_the_crate_text_whatever_the_file_is_called() {
         assert!(names_rc(std::iter::once("use std::rc::Rc;\nfn main() {}\n")));
