@@ -487,13 +487,30 @@ pub struct SuperTrait {
     pub written: usize,
 }
 
+/// One associated constant a `trait` declaration names.
+#[derive(Clone, Debug)]
+pub struct TraitConst {
+    pub name: String,
+    /// The type the declaration wrote, in the trait's own parameter scope: a
+    /// `Self` in it stands for whichever type implements the trait.
+    pub ty: Ty,
+    pub span: Span,
+    /// The initialiser the declaration wrote, when it wrote one. A constant with
+    /// a default is *provided*: an impl may leave it out and a read of the name
+    /// then folds this expression with `Self` bound to the implementing type,
+    /// which is how a trait states a value derived from ones it does not know.
+    pub default: Option<busty_syntax::ExprTree>,
+}
+
 /// A `trait` declaration.
 #[derive(Clone, Debug)]
 pub struct TraitDef {
     pub def: DefId,
     pub name: String,
     pub methods: Vec<TraitMethod>,
-    pub consts: Vec<(String, Ty, Span)>,
+    /// The associated constants the declaration names, in the order written. An
+    /// impl owes a value for each one that carries no default.
+    pub consts: Vec<TraitConst>,
     /// The associated types the declaration promises, in the order written. An
     /// impl owes a binding for each; a use of one is a projection.
     pub assoc_types: Vec<AssocTyDecl>,
@@ -2234,8 +2251,16 @@ impl Resolution {
         }
         parts.reverse();
         let mut out = parts.join("::");
-        if let Some(rest) = out.strip_prefix("__busty_alloc_crate") {
-            out = format!("alloc{rest}");
+        // Each shipped sysroot crate is a root module under an internal name, and
+        // each is spelled here the way a program spells it. `proc_macro` is bound by
+        // `extern crate proc_macro;` and never reached by a bare path (rustc keeps it
+        // out of the extern prelude), but a member this build does not implement is
+        // still reported against the crate the program wrote.
+        for (internal, spelled) in [("__busty_alloc_crate", "alloc"), ("__busty_proc_macro_crate", "proc_macro")] {
+            if let Some(rest) = out.strip_prefix(internal) {
+                out = format!("{spelled}{rest}");
+                break;
+            }
         }
         out
     }
@@ -4409,10 +4434,13 @@ impl Resolution {
                 });
             }
         }
-        if let Some((name, _, _)) = declared.consts.first() {
+        if let Some(declared_const) = declared.consts.first() {
             return Some((
                 Code::OBJECT_UNSAFE,
-                format!("it declares the associated constant `{name}`, and a table of methods has no slot for a value"),
+                format!(
+                    "it declares the associated constant `{}`, and a table of methods has no slot for a value",
+                    declared_const.name
+                ),
             ));
         }
         for supertrait in declared.supertraits.clone() {
@@ -6289,6 +6317,12 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
 /// sysroot crate this build ships as [`__busty_alloc_crate`]: the item binds its
 /// name to that module, and the module joins the floor roots so `alloc::…` starts
 /// a path from any module, exactly as rustc's extern prelude does.
+///
+/// `proc_macro` is the same shape with one difference that is rustc's rule and not
+/// a choice here: it is **not** in the extern prelude of a crate that is not itself
+/// a proc-macro build, so `proc_macro::TokenStream` written without the item is
+/// `E0433` under rustc and is refused here for the same reason. Only the item binds
+/// the name, and the module stays out of the floor roots.
 fn bind_extern_crates(
     store: &mut Store,
     res: &mut Resolution,
@@ -6301,6 +6335,7 @@ fn bind_extern_crates(
         }
         let target = match krate.as_str() {
             "alloc" => res.child(store, CRATE_ROOT, "__busty_alloc_crate").map(|child| child.module),
+            "proc_macro" => res.child(store, CRATE_ROOT, "__busty_proc_macro_crate").map(|child| child.module),
             _ => None,
         };
         let Some(target) = target else {
@@ -6308,7 +6343,7 @@ fn bind_extern_crates(
                 Code::RESOLVE_FAILED,
                 Span::DUMMY,
                 format!(
-                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`)"
+                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`, `proc_macro`)"
                 ),
             );
             continue;
@@ -6549,6 +6584,80 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             });
             res.sigs.push(def, FnSig { unsafety: false, params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
+        }
+        // A carried type's inherent methods: the dependency's own `impl` rows,
+        // attached here to the def the dependent made for that type so that
+        // `dep::Buffer::new()` and `buffer.format_finite(f)` resolve the way this
+        // crate's own methods do. Without them the leaf method lookup finds
+        // nothing and the call is answered `E0599`, which claims a method that
+        // exists does not — a statement about this build, not about the program.
+        for method in &krate.methods {
+            let Some(adt) = adts.get(&method.ty).copied() else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives a method to `{}`, which its own struct records do not carry",
+                        krate.name, method.ty
+                    ),
+                );
+                continue;
+            };
+            let mut params = Vec::with_capacity(method.params.len());
+            let mut failed = None;
+            for param in &method.params {
+                match resolve_meta_ty(store, param, &adts) {
+                    Some(ty) => params.push(ty),
+                    None => {
+                        failed = Some(param.encode());
+                        break;
+                    }
+                }
+            }
+            let ret = resolve_meta_ty(store, &method.ret, &adts);
+            if failed.is_some() || ret.is_none() {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
+                        krate.name,
+                        method.ty,
+                        method.name,
+                        failed.unwrap_or_else(|| method.ret.encode())
+                    ),
+                );
+                continue;
+            }
+            let Some(ret) = ret else { continue };
+            let receiver = match method.receiver {
+                busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                busty_meta::MetaReceiver::None => None,
+            };
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            // A function *item*'s registered signature is never unsafe: the def
+            // row carries that bit, which is the same rule the `fn` record above
+            // is registered under.
+            let sig = FnSig { unsafety: false, params, ret };
+            let at = res.module_of(adt);
+            res.sigs.push(def, sig.clone());
+            res.extern_symbols.push((def, method.symbol.clone()));
+            res.push_method(Method {
+                self_ty: Ty::Adt(adt),
+                impl_def: def,
+                self_def: adt,
+                vis: Vis::Public,
+                at,
+                params: None,
+                trait_def: None,
+                name: method.name.clone(),
+                def,
+                receiver,
+                sig,
+                provided: None,
+            });
         }
         // A public constant: the value its initialiser folded to, carried as a
         // literal initialiser of its own so every read — a use, a qualified
@@ -9287,6 +9396,10 @@ pub fn register(
     //     out: the row a call finds there names that body, instantiated at the
     //     implementing type.
     register_provided_methods(&mut res);
+    // 7b. The same for a trait constant the declaration gave a value: the impl
+    //     that left it out still reads a value, and it is the declaration's own
+    //     initialiser at that implementing type.
+    register_provided_consts(store, &mut res);
     // Every `impl` has been read, so a length written as an associated constant can
     // no longer be waiting for one: a field that is still unresolved now names a
     // constant nothing provides, and `array_len` says so.
@@ -14464,11 +14577,7 @@ fn register_trait(
     // stay attached if one fails, because an `impl` is checked against this list.
     let mut consts = Vec::with_capacity(tree.consts.len());
     for constant in &tree.consts {
-        if constant.value.is_some() {
-            refusal(diags, constant.span, "a default value on a trait constant");
-            return;
-        }
-        if consts.iter().any(|(name, _, _)| name == &constant.name) {
+        if consts.iter().any(|declared: &TraitConst| declared.name == constant.name) {
             diags.error(
                 Code::DUPLICATE_DEFINITION,
                 constant.name_span,
@@ -14480,7 +14589,7 @@ fn register_trait(
         else {
             return;
         };
-        consts.push((constant.name.clone(), ty, constant.span));
+        consts.push(TraitConst { name: constant.name.clone(), ty, span: constant.span, default: constant.value.clone() });
     }
     if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == def) {
         declared.consts = consts;
@@ -15068,7 +15177,7 @@ fn register_impl(
                     return;
                 }
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
-                    || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
+                    || trait_decl.consts.iter().any(|declared| &declared.name == method.name.as_str())
                     || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
                     || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name);
                 if !member {
@@ -15675,14 +15784,24 @@ fn register_impl(
         }
     }
 
+    // The constants are the same rule: an impl owes the value of every one the
+    // declaration named, except the ones it gave a default — those are provided,
+    // and a read of an omitted one folds the declaration's own initialiser with
+    // `Self` bound to the implementing type.
     if let Some(trait_def) = trait_def {
         if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
-            for (name, _, span) in &trait_decl.consts {
-                if !tree.consts.iter().any(|constant| &constant.name == name) {
+            for declared in &trait_decl.consts {
+                if declared.default.is_some() {
+                    continue;
+                }
+                if !tree.consts.iter().any(|constant| constant.name == declared.name) {
                     diags.error(
                         Code::MISSING_TRAIT_ITEM,
-                        *span,
-                        format!("not all trait items implemented, missing: `{}` of trait `{}`", name, trait_decl.name),
+                        declared.span,
+                        format!(
+                            "not all trait items implemented, missing: `{}` of trait `{}`",
+                            declared.name, trait_decl.name
+                        ),
                     );
                 }
             }
@@ -15867,6 +15986,87 @@ fn register_provided_methods(res: &mut Resolution) {
                 receiver: method.receiver,
                 sig,
                 provided: Some(provided_args.clone().into_boxed_slice()),
+            });
+        }
+    }
+}
+
+/// The value a `trait` declared for a provided constant, registered on every
+/// impl that does not write one — the constant half of [`register_provided_methods`],
+/// and the rule a numeric trait states its derived sizes with: `const NUM_SIG_BITS:
+/// i32 = Self::MANTISSA_DIGITS as i32 - 1;` is a value for every impl that only
+/// says how many bits it has, and rustc reads the omitted one through the
+/// implementing type.
+///
+/// The row is keyed to the implementing type like any written one, so a read
+/// (`Self::NUM_SIG_BITS`, `<f64 as T>::NUM_SIG_BITS`, an array length) finds it
+/// through the same lookup and inlines the declaration's initialiser with `Self`
+/// bound to that type. Registration folds it once, which is only a shortcut: an
+/// initialiser that does not fold here (one that names a constant of the
+/// implementing type, written by an impl this pass has not folded yet) stays
+/// inlined and is folded at its read.
+fn register_provided_consts(store: &mut Store, res: &mut Resolution) {
+    let headers: Vec<(DefId, DefId, Ty, Vec<Ty>)> = res
+        .impls
+        .iter()
+        .filter_map(|header| header.trait_def.map(|trait_def| (header.def, trait_def, header.self_ty, header.trait_args().to_vec())))
+        .collect();
+    for (impl_def, trait_def, self_ty, trait_args) in headers {
+        let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
+        if !decl.consts.iter().any(|constant| constant.default.is_some()) {
+            continue;
+        }
+        // A header that named fewer arguments than the trait declares is one the
+        // impl check already reported; a row for it would substitute at the wrong
+        // arity.
+        let arity = res.params(trait_def).len();
+        if 1 + trait_args.len() != arity {
+            continue;
+        }
+        // The block's own answer wins, in either spelling: an impl that writes the
+        // constant has a row of this name for this type already.
+        let omitted: Vec<(String, Ty, busty_syntax::ExprTree, Span)> = decl
+            .consts
+            .iter()
+            .filter(|constant| constant.default.is_some())
+            .filter(|constant| {
+                !res.consts.iter().any(|row| {
+                    row.trait_def == Some(trait_def)
+                        && row.name == constant.name
+                        && res.overlaps(row.self_ty, self_ty)
+                })
+            })
+            .filter_map(|constant| {
+                constant.default.clone().map(|default| (constant.name.clone(), constant.ty, default, constant.span))
+            })
+            .collect();
+        if omitted.is_empty() {
+            continue;
+        }
+        let at = res.module_of(trait_def);
+        let impl_params = res.params(impl_def).to_vec();
+        let mut args = Vec::with_capacity(1 + trait_args.len());
+        args.push(self_ty);
+        args.extend(trait_args);
+        for (name, declared_ty, default, span) in omitted {
+            // The declaration's type is written in the trait's parameter space, so
+            // `Self` in it is the implementing type and a trait argument is the one
+            // this header named.
+            let ty = res.subst_ty(store, declared_ty, &args).unwrap_or(declared_ty);
+            let mut seen = vec![(self_ty, name.clone())];
+            let init = match const_expr(at, store, res, &default, self_ty, &mut seen) {
+                Some(value) => ConstInit::Scalar(value),
+                None => ConstInit::Inlined(default),
+            };
+            res.consts.push(ConstDef {
+                name,
+                self_ty,
+                impl_params: impl_params.clone(),
+                trait_def: Some(trait_def),
+                ty,
+                init,
+                module: at,
+                span,
             });
         }
     }
@@ -16477,7 +16677,7 @@ fn register_const(
         true => None,
         false => trait_def
             .and_then(|def| res.trait_of(def))
-            .and_then(|decl| decl.consts.iter().find(|(name, _, _)| name == &constant.name).cloned()),
+            .and_then(|decl| decl.consts.iter().find(|declared| declared.name == constant.name).cloned()),
     };
     if let Some(trait_def) = trait_def {
         if declared.is_none() && !foreign_declaration {
@@ -16508,15 +16708,15 @@ fn register_const(
     else {
         return;
     };
-    if let Some((_, declared_ty, _)) = &declared {
+    if let Some(declared) = &declared {
         // The trait declares the constant's type in its own parameter space:
         // `const WIDTH: Self::T` is a projection whose `Self` is the impl's type,
         // so it is read through that type before the two are compared. Comparing
         // the projection itself refused `impl Spec for S { type T = u32; const
         // WIDTH: u32 = 4; }`, which rustc accepts.
-        let declared_ty = match bound_by_the_block(store, res, module, *declared_ty, block, params, self_ty, diags) {
+        let declared_ty = match bound_by_the_block(store, res, module, declared.ty, block, params, self_ty, diags) {
             Some(ty) => ty,
-            None => res.subst_ty(store, *declared_ty, &[self_ty]).unwrap_or(*declared_ty),
+            None => res.subst_ty(store, declared.ty, &[self_ty]).unwrap_or(declared.ty),
         };
         if declared_ty != ty {
             diags.error(

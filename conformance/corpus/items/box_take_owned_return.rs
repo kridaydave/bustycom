@@ -10,10 +10,10 @@
 // "copy" for `String` and `Vec`, so the header was copied out while the box still
 // dropped the pointee.
 //
-// It is its own file because the thing it tests is a drop. `let s = *b; s` passed
-// even then, so the row would be worthless if a neighbouring statement supplied the
-// same free — the tail expression is the position that was wrong, and it is the only
-// statement here.
+// It is its own file because the thing it tests is a drop. Binding the read to a
+// local first passed even then, so the row would be worthless if a neighbouring
+// statement supplied the same free — the tail expression is the position that was
+// wrong, and it is the only statement here.
 // ---
 fn drain(b: Box<String>) -> String {
     *b

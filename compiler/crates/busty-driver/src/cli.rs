@@ -405,6 +405,12 @@ impl Invocation {
         if self.crate_types.iter().any(|t| matches!(t, CrateType::ProcMacro)) {
             out.push("proc_macro".to_owned());
         }
+        // `--test` sets `cfg(test)`, which is what `#[test]` items are gated on: a
+        // test build keeps them (the harness collects them), and a library built as
+        // a dependency, where `cfg(test)` is false, drops every `#[test]` body.
+        if self.test {
+            out.push("test".to_owned());
+        }
         // `--cfg` adds to what this crate is built with, and rustc echoes it here:
         // a build script that asks the compiler what it was told would otherwise see
         // only the target's own configuration.
