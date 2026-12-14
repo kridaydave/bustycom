@@ -955,6 +955,23 @@ pub mod core {
             fn write_char(&mut self, c: char) -> Result;
         }
 
+        /// `impl Write for String`: rustc's sink for text built up in memory, and
+        /// the receiver a crate renders into before it hands the bytes on. Both
+        /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
+        /// after the call propagates; rustc provides `write_char` on the trait and
+        /// this build declares it required, so the impl writes it.
+        impl Write for String {
+            fn write_str(&mut self, s: &str) -> Result {
+                self.push_str(s);
+                Result::Ok(())
+            }
+
+            fn write_char(&mut self, c: char) -> Result {
+                self.push(c);
+                Result::Ok(())
+            }
+        }
+
         impl Formatter {
             pub fn open(kind: i64) -> Formatter {
                 loop {}
