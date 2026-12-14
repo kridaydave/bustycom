@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "16156531084128653017\n16156531084128653017\n15340756661910226257\n4952851536318644461\n2206609067086327257\n7816243547633586376\n3176801644189385908\n11885526660542485940\n17769338264016674405\n12316080486082378083\n3869482056826819348\n2568688906359260860\n13646096770106105413\n17716260058262654081\n8880661182590738257\n"
+// stdout = "16156531084128653017\n16156531084128653017\n15340756661910226257\n4952851536318644461\n2206609067086327257\n7816243547633586376\n3176801644189385908\n11885526660542485940\n17769338264016674405\n12316080486082378083\n3869482056826819348\n2568688906359260860\n13646096770106105413\n17716260058262654081\n16156531084128653017\n16156531084128653017\n8880661182590738257\n"
 // exit = 0
 //
 // `DefaultHasher` is rustc's own hasher — SipHash-1-3 keyed with nothing — so the
@@ -30,11 +30,20 @@
 //      this build walks the items — the same byte stream, a different call shape
 //  12  `Some` mixes `write_isize(1)` and then its payload, not a `u8` tag
 //  13  and `None` is `write_isize(0)` and nothing else
-//  14  a derived struct's container fields follow the same two conventions
-//  15  the writer's own `write_u64` is the same eight bytes rustc writes
+//  14  a `K: Hash` bound at a `String` — and at a `?Sized` `str` — is answered
+//      by the same impl row the call reads, so a generic body that hashes its
+//      parameter produces the same number rustc does
+//  15  a derived struct's container fields follow the same two conventions
+//  16  the writer's own `write_u64` is the same eight bytes rustc writes
 // ---
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+
+fn digest<T: Hash + ?Sized>(value: &T) -> u64 {
+    let mut state = DefaultHasher::new();
+    value.hash(&mut state);
+    state.finish()
+}
 
 #[derive(Hash)]
 struct Row {
@@ -122,6 +131,10 @@ fn main() {
     let mut containers = DefaultHasher::new();
     batch.hash(&mut containers);
     println!("{}", containers.finish());
+
+    let bound = String::from("hello");
+    println!("{}", digest(&bound));
+    println!("{}", digest("hello"));
 
     let mut written = DefaultHasher::new();
     written.write_u64(42);

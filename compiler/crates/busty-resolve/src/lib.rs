@@ -2247,6 +2247,24 @@ impl Resolution {
             if let Some(reason) = self.extern_reason(module, last) {
                 return Err(PathError { code: Code::UNSUPPORTED, message: reason });
             }
+            // A name under a module this build ships and has not built is not a
+            // name that does not exist: rustc resolves `std::slice::from_raw_parts`
+            // and this build refuses it, so `E0425 cannot find value` stated
+            // something false about a legal program and left a build system a code
+            // it reads as a broken crate. The import path said this already
+            // ([`Resolution::import_leaf`]); a *path* — a call's callee, a constant
+            // read, a type's name — went through to the missing-name arm.
+            if self.is_floor(module) {
+                let written = segments.join("::");
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "a path to `{written}` is not implemented in this build: `{}` ships as a module and `{last}` is not built in it yet{}",
+                        self.module_name(module),
+                        not_built_reason(&written)
+                    ),
+                });
+            }
             // A missing type is `E0425`, the same code as a missing value: rustc
             // reports both from one resolution error (probed on 1.96 for a field
             // type, a parameter, a return type and a qualified field type).
@@ -13019,6 +13037,12 @@ fn ty_of(
             // the `&str` view itself, which is this build's spelling of the type.
             Some(Ty::Str) if !*mutable => Some(Ty::Str),
             Some(Ty::Str) => Some(Ty::StrMut),
+            // `&Self::Target` where the block bound `Target = [u8]`: a slice is its
+            // fat pointer here, so a reference to one is the slice itself, exactly
+            // as `&str` above is the string and `*const [T]` below is the pair.
+            // memchr writes its `deref` this way, and left as a reference-to-unsized
+            // pointee it compared `&&[u8]` against the `&[u8]` the body answers.
+            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
             Some(other) => match ElemTy::of(store, other) {
                 Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
