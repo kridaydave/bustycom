@@ -867,6 +867,10 @@ pub struct Prelude {
     /// by name instead of reporting a type with no target at all.
     pub ref_cell_ref: DefId,
     pub ref_cell_ref_mut: DefId,
+    /// `core::num::FpCategory`: the enum `f32`/`f64::classify` answers. The
+    /// checker needs the type because the method's answer is this one enum, and
+    /// the backend needs the variant order the declaration gave it.
+    pub fp_category: DefId,
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
