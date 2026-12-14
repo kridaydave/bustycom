@@ -10921,6 +10921,11 @@ fn libc_declaration(name: &str) -> &'static str {
         "opendir" => "declare ptr @opendir(ptr noundef)\n",
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
+        // The one libc call this build makes whose symbol has no declaration of
+        // its own elsewhere: a call to an undeclared symbol is a module this build's
+        // own reader accepts and one LLVM refuses, which is `BUSTY001` on the
+        // in-process backend.
+        "getcwd" => "declare ptr @getcwd(ptr noundef, i64 noundef)\n",
         "strerror" => "declare ptr @strerror(i32 noundef)\n",
         "exit" => "declare void @exit(i32)\n",
         "getenv" => "declare ptr @getenv(ptr noundef)\n",
