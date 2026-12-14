@@ -59,10 +59,10 @@ pub mod std {
     pub use crate::core::ptr;
     // `std::arch` is the path a crate spells the vector modules by, and rustc's
     // `std` carries it as a re-export of `core::arch` — one declaration reached by
-    // two names, not two copies of it. (`std::ffi` already exists below, beside the
-    // `OsString` this build ships there, so `CStr` joins that module rather than a
-    // second `std::ffi` being declared.)
-    pub use crate::core::arch;
+    // two names, not two copies of it. It is not spliced here: it goes in the
+    // `"arch"` fragment at the end of this surface, because an always-present
+    // `pub use crate::core::arch;` keeps 266 lines of vector types in every crate's
+    // parse, and this re-export and the floor's `CORE_ARCH` are one decision.
     // `std::convert` is rustc's re-export of `core::convert`, and a crate spells
     // `Infallible` through either. The module is declared rather than the item
     // re-exported bare, because a floor module with no items refuses a name the
@@ -3589,9 +3589,23 @@ pub mod time {
     }
 }
 "#),
-    ("", "}"),
-
 ];
+
+/// The line that closes the surface's one `pub mod std`: spliced last, after the
+/// demand-only modules and the `arch` re-export.
+const STD_CLOSE: &str = "}\n";
+
+/// `std::arch`'s re-export: the path a crate spells the vector modules by, and
+/// rustc's `std` carries it as a re-export of `core::arch` — one declaration reached
+/// by two names, not two copies of it.
+///
+/// Spliced exactly when the floor carries `CORE_ARCH` (see [`names_arch`] and
+/// `splice`'s `with_arch`): an always-present `pub use crate::core::arch;` is an
+/// import no crate asked for, and it kept 266 lines of vector types and lane
+/// arithmetic in every crate's parse. It declares no item, so the demand rule cannot
+/// answer for it — the driver decides both halves together, as it does for `rc`.
+const STD_ARCH: &str = r#"    pub use crate::core::arch;
+"#;
 
 /// Every module a crate may reach without needing: the ten `std` modules this
 /// build declares that a program which never names them pays nothing for.
@@ -3604,7 +3618,7 @@ pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "en
 /// ends up: assembling an owned string and adding it copied the surface twice at
 /// once and took the peak *up* by 150 kB, which is the whole point of the split
 /// spent in the wrong direction.
-pub fn splice_text(into: &mut String, demanded: &[&str]) {
+pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
     // The whole surface's length, summed from the fragments rather than written
     // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
     // someone adds a declaration (and one did, within the hour, on a merge), and a
@@ -3612,19 +3626,28 @@ pub fn splice_text(into: &mut String, demanded: &[&str]) {
     // whole compile — 70 kB of the peak for a refactor that was meant to change
     // nothing.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum();
+    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum::<usize>()
+        + if with_arch { STD_ARCH.len() } else { 0 }
+        + STD_CLOSE.len();
     into.reserve(total);
     for (name, body) in FRAGMENTS {
         if wanted(name) {
             into.push_str(body);
         }
     }
+    if with_arch {
+        into.push_str(STD_ARCH);
+    }
+    into.push_str(STD_CLOSE);
 }
 
 /// The same text as a value, for a caller that has no map to write into.
+/// The same text as a value, for a caller that has no map to write into. The
+/// `arch` re-export is a driver decision (`with_arch`), so a caller of this one gets
+/// the surface without it.
 pub fn source(demanded: &[&str]) -> String {
     let mut text = String::new();
-    splice_text(&mut text, demanded);
+    splice_text(&mut text, demanded, false);
     text
 }
 
@@ -3868,6 +3891,25 @@ fn atomic_names() -> Vec<&'static str> {
         .flat_map(|(_, body)| declared_names(body))
         .filter(|name| name.starts_with("Atomic"))
         .collect()
+}
+
+/// Whether the crate reaches `core::arch` / `std::arch`, by any spelling.
+///
+/// The vector types and the `_mm_` intrinsics are the only names the module offers,
+/// and a crate reaches them through the `arch` path — `use core::arch::x86_64::__m128i;`,
+/// `__m128` in a signature, `_mm_add_epi16` in a body. The words are read rather than
+/// a list kept: a name this build adds under `arch` is prefixed `__m` or `_mm_`, and
+/// the module word covers the import that names none of them.
+pub fn names_arch<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.iter().any(|word| {
+        *word == "arch"
+            || (*word).starts_with("__m") && word.len() > 3
+            || (*word).starts_with("_mm_")
+    })
 }
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
@@ -4364,6 +4406,7 @@ pub fn splice(
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
     floor: &str,
+    with_arch: bool,
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
     // Every module, for now: the demand set is the next landing's job, and this one
     // changes only where the text comes from. The assembled copy is dropped as soon
@@ -4402,7 +4445,7 @@ pub fn splice(
         return None;
     };
     let Some(held) = sources.get_mut(file) else { return None };
-    splice_text(&mut held.src, &demanded);
+    splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
@@ -4838,7 +4881,7 @@ mod tests {
     fn the_splice_reserves_exactly_the_text_it_writes() {
         for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
             let mut text = String::new();
-            splice_text(&mut text, demanded);
+            splice_text(&mut text, demanded, false);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
     }
