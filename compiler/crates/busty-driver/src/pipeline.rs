@@ -3378,7 +3378,14 @@ const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
     // flattened supertrait's.
     pub mod error {
         pub trait Error: Debug + Display {
-            fn description(&self) -> &str;
+            /// Provided, as rustc's is: an `impl Error` that writes nothing still
+            /// has a `description` for its vtable, which is what makes
+            /// `impl StdError for Wrap {}` coercible to a `&dyn Error`. Declared
+            /// here as a body rather than a requirement because the requirement
+            /// refused a program rustc builds.
+            fn description(&self) -> &str {
+                "description() is deprecated; use Display"
+            }
         }
     }
 
