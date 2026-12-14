@@ -2042,22 +2042,15 @@ pub mod core {
     pub mod option {
         pub use crate::std::option::Option;
     }
+"#;
 
-    /// `core::sync::atomic`: rustc's defining module for the atomics, which this
-    /// build models at every width it has — declared here under `std` for the same
-    /// reason `Result` is. The re-export names each item rather than globbing, so a
-    /// width added under `std` is invisible here until it is written out: the six
-    /// sub-word widths landed without this line and `core::sync::atomic::AtomicU32`
-    /// stayed refused while `std::sync::atomic::AtomicU32` compiled.
-    pub mod sync {
-        pub mod atomic {
-            pub use crate::std::sync::atomic::{
-                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
-                AtomicU8, AtomicUsize, Ordering,
-            };
-        }
-    }
-
+/// The rest of `core`, from the item after the demand-only `sync` re-export.
+///
+/// Split here rather than at the end of the module so the re-export stays the item
+/// it always was, in the place `core::sync` has always been declared: the block is
+/// spliced back between these two texts when a crate names an atomic, and left out
+/// of the floor when it does not.
+const CORE_PRELUDE_AFTER_SYNC: &str = r#"
     /// `core::alloc::Layout`: a size and an alignment, declared beside the
     /// allocator that allocates with it so one item serves `core::alloc`,
     /// `alloc::alloc` and `std::alloc`.
@@ -2148,22 +2141,50 @@ const ALLOC_CRATE_FFI: &str = r#"
 
 "#;
 
+/// `core::sync::atomic`: rustc's defining module for the atomics, which this build
+/// models at every width it has — declared under `std` for the same reason `Result`
+/// is. The re-export names each item rather than globbing, so a width added under
+/// `std` is invisible here until it is written out: the six sub-word widths landed
+/// without this line and `core::sync::atomic::AtomicU32` stayed refused while
+/// `std::sync::atomic::AtomicU32` compiled.
+///
+/// Spliced by the same scan that decides the `"sync"` fragment (see
+/// [`crate::prelude::names_atomic`]), because this re-export names
+/// `crate::std::sync::atomic`: an always-spliced floor that carried it kept 963 lines
+/// of atomics, `Mutex`, `RwLock` and their kernel stubs in every crate's parse,
+/// which a `fn main()` that names none of them paid for on every compile.
+const CORE_ATOMIC: &str = r#"
+    pub mod sync {
+        pub mod atomic {
+            pub use crate::std::sync::atomic::{
+                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+                AtomicU8, AtomicUsize, Ordering,
+            };
+        }
+    }
+
+"#;
+
 /// The floor text this crate is built with: the `alloc` crate's `rc` module is
 /// spliced only when the crate reaches `std::rc`.
 ///
 /// An always-spliced floor may not name a demand-only module: `alloc::rc` is
-/// `pub use crate::std::rc::{Rc, Weak}`, and resolution walks that import
-/// whether or not a program wrote it — so the re-export and the module it
-/// reaches have to be decided together, by the same word scan that decides the
-/// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
+/// `pub use crate::std::rc::{Rc, Weak}` and `core::sync::atomic` is a re-export of
+/// `crate::std::sync::atomic`, and resolution walks those imports whether or not a
+/// program wrote them — so each re-export and the module it reaches have to be
+/// decided together, by the same word scan that decides the fragment. A crate that
+/// never names `Rc`, `Weak` or an atomic pays for none of them.
 pub(crate) fn core_prelude(
     with_alloc_rc: bool,
     alloc: crate::prelude::AllocModules,
+    with_atomic: bool,
     with_proc_macro: bool,
 ) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
+            + CORE_PRELUDE_AFTER_SYNC.len()
             + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
+            + if with_atomic { CORE_ATOMIC.len() } else { 0 }
             + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
             + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
             + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
@@ -2171,6 +2192,10 @@ pub(crate) fn core_prelude(
             + CORE_PRELUDE_TAIL.len(),
     );
     text.push_str(CORE_PRELUDE);
+    if with_atomic {
+        text.push_str(CORE_ATOMIC);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_SYNC);
     if with_alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
     }
@@ -3565,16 +3590,17 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let (alloc_rc, alloc_modules, proc_macro) = match crate_texts(s) {
+        let (alloc_rc, alloc_modules, atomic, proc_macro) = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 let rc = crate::prelude::names_rc(texts.clone());
+                let atomic = crate::prelude::names_atomic(texts.clone());
                 let proc_macro = crate::prelude::names_proc_macro(texts.clone());
-                (rc, crate::prelude::alloc_modules(texts), proc_macro)
+                (rc, crate::prelude::alloc_modules(texts), atomic, proc_macro)
             }
-            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true),
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true, true),
         };
-        let floor = core_prelude(alloc_rc, alloc_modules, proc_macro);
+        let floor = core_prelude(alloc_rc, alloc_modules, atomic, proc_macro);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -8025,8 +8051,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true, crate::prelude::AllocModules::default(), false);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
+        let with = core_prelude(true, crate::prelude::AllocModules::default(), false, false);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -8037,7 +8063,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false)).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -8046,7 +8072,59 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false)).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"));
+    }
+
+    /// The `core::sync::atomic` re-export and the `"sync"` fragment are one
+    /// decision, on the same rule as `alloc::rc`: a crate that names no atomic keeps
+    /// neither, and a crate that names one keeps both. Before this the floor named
+    /// `crate::std::sync::atomic` in every crate's text, and `demanded_by` keeps a
+    /// module the floor names — so a `fn main()` parsed and laid out 963 lines of
+    /// atomics, `Mutex`, `RwLock` and their kernel stubs it never mentions.
+    #[test]
+    fn the_atomic_re_export_and_the_sync_module_are_spliced_together() {
+        let none = crate::prelude::AllocModules::default();
+        let with = core_prelude(false, none, true, false);
+        let without = core_prelude(false, none, false, false);
+        assert!(with.contains("pub use crate::std::sync::atomic::{"), "the demanded floor lacks the atomic re-export");
+        assert!(!without.contains("crate::std::sync"), "the elided floor still names `std::sync`");
+
+        assert!(crate::prelude::names_atomic(std::iter::once("use std::sync::atomic::AtomicUsize;\n")));
+        assert!(crate::prelude::names_atomic(std::iter::once("static N: AtomicU32 = AtomicU32::new(0);\n")));
+        assert!(crate::prelude::names_atomic(std::iter::once("use core::sync;\n")), "the module word alone is a use");
+        // `std::cmp::Ordering` is a different type with the same name: a crate that
+        // writes it needs no atomic, and a crate writing an atomic names its width.
+        assert!(!crate::prelude::names_atomic(std::iter::once("use std::cmp::Ordering;\n")));
+
+        // A crate that names an atomic keeps the fragment its re-export reaches.
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words("use std::sync::atomic::AtomicUsize;\n", &mut words);
+        assert!(
+            crate::prelude::demanded_by(&words, &core_prelude(false, crate::prelude::AllocModules::default(), true, false))
+                .contains(&"sync"),
+            "the floor re-exports `crate::std::sync::atomic` but `sync` was demanded away"
+        );
+    }
+
+    /// What a three-line `fn main()` materialises, pinned as a set: the `core` floor,
+    /// the `std` floor, and the one `std` module its `println!` reaches. Every other
+    /// module this build declares is a name the program never writes, so it is text
+    /// no compile of `hello` has a reason to parse — and the floor may not name one
+    /// of them, because a floor that names a module keeps it for every crate.
+    #[test]
+    fn a_hello_program_materialises_only_the_module_it_names() {
+        let plain = "fn main() { println!(\"hello, rustc\"); }\n";
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words(plain, &mut words);
+        let demanded = crate::prelude::demanded_by(
+            &words,
+            &core_prelude(false, crate::prelude::AllocModules::default(), false, false),
+        );
+        assert_eq!(demanded, vec!["io"], "`hello` keeps more than the `io` its `println!` reaches");
+        let text = crate::prelude::source(&demanded);
+        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os"] {
+            assert!(!text.contains(&format!("pub mod {elided} ")), "`{elided}` is spliced into a bare `fn main()`");
+        }
     }
 
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
@@ -8055,8 +8133,8 @@ mod tests {
     /// surface, and every other crate pays nothing for it.
     #[test]
     fn the_proc_macro_crate_is_spliced_only_when_a_crate_names_it() {
-        let with = core_prelude(false, crate::prelude::AllocModules::default(), true);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
+        let with = core_prelude(false, crate::prelude::AllocModules::default(), false, true);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
         assert!(with.contains("pub mod __busty_proc_macro_crate"), "the demanded floor lacks the `proc_macro` crate");
         assert!(with.contains("pub fn is_available() -> bool"), "the `proc_macro` crate lacks `is_available`");
         assert!(!without.contains("__busty_proc_macro_crate"), "the elided floor still declares `proc_macro`");
@@ -8089,12 +8167,12 @@ mod tests {
             "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
-        let floor = core_prelude(false, none, false);
+        let floor = core_prelude(false, none, false, false);
         for line in elided {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false);
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false, false);
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -8108,7 +8186,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false)).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false, false)).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";
