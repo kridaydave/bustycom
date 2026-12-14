@@ -141,7 +141,6 @@ const_type_mismatch.rs	E0308	mismatched types
 deref_of_int.rs	E0614	cannot be dereferenced
 use_private_const.rs	E0603	constant `ASCII_START` is private
 use_private_static.rs	E0603	static `CHUNK` is private
-split_wide_separator.rs	BUSTY002	not an ASCII character literal
 command_spawn.rs	BUSTY002	a `Command` method this build does not implement
 hashmap_untyped_new.rs	E0282	type annotations needed
 hashmap_insert_immutable.rs	E0596	cannot borrow `m` as mutable
@@ -225,11 +224,6 @@ mutable_ref_from_shared.rs	BUSTY002	a function that returns a reference
 alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that names another parameter of the same item
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
-refcell_try_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::try_borrow_mut`
-refcell_borrow_mut_refused.rs	BUSTY002	a call to `RefCell::borrow_mut`
-refcell_replace_refused.rs	BUSTY002	a call to `RefCell::replace`
-refcell_into_inner_refused.rs	BUSTY002	a call to `RefCell::into_inner`
-guard_deref_refused.rs	BUSTY002	a dereference of a `RefCell` guard
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
 duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
 for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
@@ -246,3 +240,4 @@ sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
+std_slice_from_raw_parts.rs	BUSTY002	a path to `std::slice::from_raw_parts` is not implemented in this build
