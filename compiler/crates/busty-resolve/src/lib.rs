@@ -790,6 +790,10 @@ pub struct Builtins {
     /// `std::rc::Rc` and `std::rc::Weak`.
     pub rc: Option<DefId>,
     pub rc_weak: Option<DefId>,
+    /// `std::sync::Weak`, the non-owning handle to an `Arc`'s block. The same
+    /// kind as `rc_weak` — one counted block, two spellings — so the two differ
+    /// only in the type their `upgrade` answers.
+    pub arc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
@@ -836,12 +840,13 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 18] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 19] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
             (self.rc, BuiltinKind::Rc),
             (self.rc_weak, BuiltinKind::Weak),
+            (self.arc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
             (self.once_lock, BuiltinKind::OnceLock),
@@ -7841,6 +7846,10 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         // trait with no declaration gets a row and a name.
         let def = if let Some(def) = prelude_trait(store, res, &full) {
             def
+        } else if let Some(def) = aliased_ops_trait(store, res, *from, &leaf.segments) {
+            // `use core::ops;` then `use ops::Deref;`: the trait is the one
+            // `core::ops` carries, and the path's qualifier is the module alias.
+            def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
             // A trait of this name the crate or the floor *declares* is found in
@@ -10003,11 +10012,48 @@ pub fn register(
                     diags.push(diagnostic.clone());
                 }
             }
-            None => diags.error(
-                Code::NOT_BUILT,
-                Span::DUMMY,
-                format!("the fields of def {def} could not be resolved: a type they name is not available"),
-            ),
+            None => {
+                // Which field, and where. Every route that has a reason of its own
+                // has already reported one by now — this pass runs after the alias
+                // fixpoint — so a field whose type still has nothing is one naming a
+                // refused alias or a type this build cannot lay out. Named at the
+                // field, because `BUSTY001 the fields of def 1849 could not be
+                // resolved` reached the reader as an internal code with no span and
+                // a number that meant nothing to them.
+                let mut named = false;
+                if let PendingItem::Struct(s) = item {
+                    for field in &s.fields {
+                        let mut scratch = Diags::new();
+                        let what = format!("a field of `{}`", s.name);
+                        if ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch).is_none()
+                            && !scratch.has_errors()
+                        {
+                            diags.error(
+                                Code::UNSUPPORTED,
+                                field.span,
+                                format!(
+                                    "the type of field `{}` of `{}` has no layout in this build: the type or alias it names was refused where it was declared",
+                                    field.describe(),
+                                    s.name
+                                ),
+                            );
+                            named = true;
+                        }
+                    }
+                }
+                if !named {
+                    // The guard for a route nobody has found yet: located and named,
+                    // so a reader can act on it rather than on a def number.
+                    let row = store.defs.get(def as usize).cloned();
+                    let span = row.as_ref().map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
+                    let name = row.and_then(|row| store.get_str(row.name)).map(str::to_owned).unwrap_or_default();
+                    diags.error(
+                        Code::NOT_BUILT,
+                        span,
+                        format!("the fields of `{name}` could not be resolved: a type they name has no layout in this build"),
+                    );
+                }
+            }
         }
     }
 
@@ -10150,7 +10196,7 @@ pub fn register(
                     header.span,
                     format!(
                         "the trait bound `{}: {}` is not satisfied: `{}` requires it",
-                        obligation_name(&res, header.self_ty, &header.params()),
+                        obligation_name(store, &res, header.self_ty, &header.params()),
                         bound,
                         decl.name
                     ),
@@ -10179,7 +10225,7 @@ pub fn register(
                         header.span,
                         format!(
                             "type mismatch resolving `<{} as {}>::{} == {}`",
-                            obligation_name(&res, header.self_ty, &header.params()),
+                            obligation_name(store, &res, header.self_ty, &header.params()),
                             bound,
                             name,
                             res.ty_name(*wanted)
@@ -10198,7 +10244,7 @@ pub fn register(
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: nothing binds `{}` for this instantiation",
-                            obligation_name(&res, header.self_ty, &header.params()),
+                            obligation_name(store, &res, header.self_ty, &header.params()),
                             bound,
                             name
                         ),
@@ -10209,13 +10255,13 @@ pub fn register(
         for (name, binding) in header.assoc() {
             let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
             for bound in &declared.bounds {
-                if !obligation_holds(&res, *binding, *bound, &header.params()) {
+                if !obligation_holds(store, &res, *binding, *bound, &header.params()) {
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
-                            obligation_name(&res, *binding, &header.params()),
+                            obligation_name(store, &res, *binding, &header.params()),
                             res.trait_name(store, *bound),
                             name
                         ),
@@ -10571,6 +10617,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let arc = lookup(res, &["std", "sync", "Arc"]);
     let rc = lookup(res, &["std", "rc", "Rc"]);
     let rc_weak = lookup(res, &["std", "rc", "Weak"]);
+    let arc_weak = lookup(res, &["std", "sync", "Weak"]);
     let mutex = lookup(res, &["std", "sync", "Mutex"]);
     let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
     let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
@@ -10597,6 +10644,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.arc = arc;
     res.builtins.rc = rc;
     res.builtins.rc_weak = rc_weak;
+    res.builtins.arc_weak = arc_weak;
     res.builtins.mutex = mutex;
     res.builtins.mutex_guard = mutex_guard;
     res.builtins.once_lock = once_lock;
@@ -11220,7 +11268,16 @@ fn strip_binder(bound: &BoundTree) -> Option<BoundTree> {
 fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
     match res.trait_path(store, module, name) {
         Some(def) => Some(def),
-        None => prelude_trait(store, res, name),
+        None => match prelude_trait(store, res, name) {
+            Some(def) => Some(def),
+            // `T: ops::Add<Output = T>` under `use core::ops;`: the qualifier is
+            // the module alias, not the shipped path, so the name is the trait
+            // `core::ops::Add` after the module the alias resolves to is read.
+            None => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                aliased_ops_trait(store, res, module, &segments)
+            }
+        },
     }
 }
 
@@ -14900,6 +14957,35 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     Some(def)
 }
 
+/// The shipped `ops` trait a path names through the module alias it was written
+/// with: `use core::ops;` then `impl ops::Deref for …` or `T: ops::Add<Output =
+/// T>` is the same trait `impl core::ops::Deref` names, and the qualifier the
+/// program wrote is the alias rather than the path. `memchr`'s
+/// `impl<'a> ops::Deref for CowBytes<'a>` and `serde_json`'s
+/// `ops::Add<Output = Self>` in a supertrait list are the two shapes.
+///
+/// The qualifier is read as a module path, so any spelling that resolves to the
+/// shipped `core::ops`/`std::ops` module answers — an import of the module
+/// itself, of `ops` out of a brace list, or under a name of the crate's choosing.
+/// A crate's own `mod ops` is not a floor module and is left to the ordinary
+/// trait lookup, which already reads it.
+fn aliased_ops_trait(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+) -> Option<DefId> {
+    let (name, qualifier) = segments.split_last()?;
+    if qualifier.is_empty() {
+        return None;
+    }
+    let at = leaf_modules(res, store, module, qualifier, false).ok()?;
+    if !res.is_floor(at) || res.modules.modules[at as usize].name != "ops" {
+        return None;
+    }
+    prelude_trait(store, res, &format!("core::ops::{name}"))
+}
+
 fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
@@ -15348,7 +15434,14 @@ fn register_impl(
                     // what decides.
                     None => match prelude_trait(store, res, path) {
                         Some(def) => Some(def),
-                        None => {
+                        // `use core::ops;` then `impl ops::Deref for …`: the
+                        // qualifier is the module alias, and the trait it names is
+                        // the one `impl core::ops::Deref` names. Read before the
+                        // floor refusal below, which is about a name the shipped
+                        // module does not carry.
+                        None => match aliased_ops_trait(store, res, module, &segments) {
+                            Some(def) => Some(def),
+                            None => {
                             // `impl core::ops::RangeBounds for T`: the qualifier is
                             // a module this build ships and the trait is one it has
                             // not built. Refused by name for the same reason an
@@ -15391,7 +15484,8 @@ fn register_impl(
                                 format!("cannot find trait `{path}` in this scope"),
                             );
                             return;
-                        }
+                            }
+                        },
                     },
                 },
             }
@@ -16742,12 +16836,54 @@ fn implies_unargued(res: &Resolution, declared: DefId, wanted: DefId) -> bool {
     false
 }
 
-fn obligation_holds(res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
+/// Whether a trait's own declaration answers a bound on one of its associated
+/// types: serde's delegation impls bind `type Error = A::Error` under
+/// `where A: SeqAccess<'de>`, which owes `A::Error: Error`, and no impl of `Error`
+/// keeps that promise — `trait SeqAccess<'de> { type Error: Error; }` is the
+/// sentence that does. The subject has to be a projection over a parameter that
+/// names the declaring trait, directly or through a supertrait, and the
+/// declaration has to put the asked bound, or one implying it, on that same name:
+/// `type Raw;` with no bound answers nothing, and a bound on a different name is
+/// about a different projection.
+fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: DefId, own: &[GenericParam]) -> bool {
+    let (self_ty, trait_def, name) = match subject {
+        Ty::Assoc(id) => match res.projection_row(id) {
+            Some(row) => (row.self_ty, row.trait_def, row.name),
+            None => return false,
+        },
+        Ty::AssocRef { assoc, .. } => match res.projection_row(assoc) {
+            Some(row) => (row.self_ty, row.trait_def, row.name),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let index = match self_ty {
+        Ty::Param(index) => index,
+        Ty::ParamRef { index, .. } => index,
+        _ => return false,
+    };
+    let Some(mine) = own.get(index as usize) else { return false };
+    let carries = Resolution::bounds_written(&mine.bounds, &mine.applied)
+        .iter()
+        .any(|(declared, _)| *declared == trait_def || res.implies(*declared, trait_def));
+    if !carries {
+        return false;
+    }
+    let Some(decl) = res.trait_of(trait_def) else { return false };
+    let Some(written) = store.get_str(name) else { return false };
+    let Some(assoc) = decl.assoc_types.iter().find(|assoc| assoc.name == written) else { return false };
+    assoc.bounds.iter().any(|declared| res.implies(*declared, wanted))
+}
+
+fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
     // Only a subject that *is* the impl's parameter is discharged by its header:
     // `impl<T: Sealed> Encode for T` says so itself. `impl<T: Sealed> Encode for
     // Wrap<T>` owes `Wrap<T>: Sealed`, which is a claim about the wrapper and only
     // an impl of `Sealed` for `Wrap` can answer it. A bound that names a supertrait
     // of the obligation discharges it too (`T: Sub`, `Sub: Sealed`).
+    if assoc_bound_declared(store, res, subject, bound, own) {
+        return true;
+    }
     if let Ty::Param(index) = subject {
         if let Some(mine) = own.get(index as usize) {
             if mine.bounds.iter().any(|declared| res.implies(*declared, bound)) {
@@ -16774,7 +16910,23 @@ fn first_param(res: &Resolution, ty: Ty) -> Option<u32> {
 
 /// How an obligation names its subject: a parameter by the name the impl gave it,
 /// anything else by the type's own spelling.
-fn obligation_name(res: &Resolution, subject: Ty, own: &[GenericParam]) -> String {
+fn obligation_name(store: &Store, res: &Resolution, subject: Ty, own: &[GenericParam]) -> String {
+    // rustc names a projection instead of its shape: `A::Error` is the binding
+    // that failed, and `{associated type}` names no type the program wrote.
+    let (projection, suffix) = match subject {
+        Ty::Assoc(id) => (Some(id), ""),
+        Ty::AssocRef { assoc, mutable: false } => (Some(assoc), "&"),
+        Ty::AssocRef { assoc, mutable: true } => (Some(assoc), "&mut "),
+        _ => (None, ""),
+    };
+    if let Some(row) = projection.and_then(|id| res.projection_row(id)) {
+        let name = store.get_str(row.name).unwrap_or_default();
+        let head = match row.self_ty {
+            Ty::Param(_) | Ty::ParamRef { .. } => obligation_name(store, res, row.self_ty, own),
+            other => format!("<{} as {}>", res.ty_name(other), res.trait_name(store, row.trait_def)),
+        };
+        return format!("{suffix}{head}::{name}");
+    }
     match first_param(res, subject) {
         Some(index) if matches!(subject, Ty::Param(_)) => own
             .get(index as usize)

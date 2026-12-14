@@ -1,0 +1,13 @@
+[package]
+name = "type_id_across_crate"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "type_id_across_crate"
+path = "main.rs"
+
+[dependencies]
+types = { path = "types" }
+
+[workspace]

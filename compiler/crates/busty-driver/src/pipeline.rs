@@ -223,6 +223,48 @@ pub mod core {
         }
     }
 
+    /// `core::any`: the one name in this module a crate reaches for, which is
+    /// `TypeId`.
+    ///
+    /// The type is a number, not a name: it answers "is this the same type" for
+    /// two instantiations that may sit in different crates, which is what
+    /// `anyhow`'s `downcast` family asks before it reads a payload through a raw
+    /// pointer. The identity the number carries is the mangled symbol the def
+    /// already has — `busty_<crate>_<def>` here, the dependency's own spelling
+    /// for a type read out of another crate's metadata — so two crates that name
+    /// one type compute one number for it. A unit struct, or one constant for
+    /// every `T`, would make `Error::is::<A>()` answer `true` for every `A`: a
+    /// silent wrong value in the one crate whose job is telling error types
+    /// apart, so the value is a real function of the type's identity.
+    ///
+    /// `of` is declared `T: 'static` as rustc's is. The bound is recorded and
+    /// nothing checks it — this build enforces no lifetime — so
+    /// `TypeId::of::<&'a str>()` is accepted where rustc refuses it; that is the
+    /// same lifetime divergence every reference in this build carries, stated
+    /// rather than hidden.
+    pub mod any {
+        /// `core::any::TypeId`: one type's identity, as a number.
+        ///
+        /// `PartialEq`/`Eq`/`Hash` are what a crate compares and keys one by; the
+        /// derived impls read the one field. `Debug` is rustc's field name and
+        /// shape; the number it prints is this build's hash and not rustc's, so a
+        /// program that prints one reads a different value here.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub struct TypeId {
+            t: u64,
+        }
+
+        impl TypeId {
+            pub fn of<T: 'static>() -> TypeId {
+                TypeId { t: __busty_type_id::<T>() }
+            }
+        }
+
+        fn __busty_type_id<T>() -> u64 {
+            loop {}
+        }
+    }
+
 "#;
 
 /// `core::arch`: the target's intrinsics, one module per architecture — 266 lines of
@@ -1063,6 +1105,229 @@ const CORE_PRELUDE_AFTER_ARCH: &str = r#"
                 self.append(&buf[0..len]);
                 Result::Ok(())
             }
+
+            /// rustc's `Formatter::pad`: a value's own text, laid out at the
+            /// placeholder's width. This build does not carry a placeholder's
+            /// spec down to a sink (see `width`, `align`, `fill` and `alternate`
+            /// above), so there is no width to lay text out at, and a width on a
+            /// value whose own `fmt` runs is refused by the checker rather than
+            /// printed unpadded. What is left of `pad` is the leaf `Display` and
+            /// `Debug` bodies reach when they write a value's text through it.
+            pub fn pad(&mut self, s: &str) -> Result {
+                self.write_str(s)
+            }
+
+            /// rustc's `Formatter::debug_struct`: the builder a `Debug` body
+            /// fills with named fields. The builder holds the sink and writes
+            /// through it as fields arrive, so `Name { a: 1, b: 2 }` is emitted
+            /// in rustc's order — the name once, on the first field.
+            pub fn debug_struct(&mut self, name: &str) -> DebugStruct<'_> {
+                DebugStruct { f: self, name, has_fields: false }
+            }
+
+            /// rustc's `Formatter::debug_tuple`: `Name(a, b)`, and the bare name
+            /// when no field is written.
+            pub fn debug_tuple(&mut self, name: &str) -> DebugTuple<'_> {
+                DebugTuple { f: self, name, fields: 0 }
+            }
+
+            /// rustc's `Formatter::debug_list`: `[a, b]`, and `[]` when empty.
+            pub fn debug_list(&mut self) -> DebugList<'_> {
+                DebugList { f: self, has_fields: false }
+            }
+        }
+
+        /// `core::fmt::DebugStruct`: what `Formatter::debug_struct` answers.
+        ///
+        /// rustc's builder is `{ fmt, result, has_fields, empty_non_exhaustive }`
+        /// and takes its values as `&dyn Debug`. This build cannot make a trait
+        /// object out of a `&T` (there is no coercion from a reference to a
+        /// concrete type), so `field` is generic over `T: Debug` instead: every
+        /// call site in the ecosystem writes `field("name", &value)`, which
+        /// settles `T` the same way. The divergence is the erased object, not the
+        /// bytes printed, and it names one wall — a value whose own type is a
+        /// reference cannot be a generic argument here (see the report).
+        pub struct DebugStruct<'a> {
+            f: &'a mut Formatter,
+            name: &'a str,
+            has_fields: bool,
+        }
+
+        impl<'a> DebugStruct<'a> {
+            /// One `name: value` pair. The first writes the struct's name and
+            /// the opening brace; every later one writes the separator.
+            pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
+                if !self.has_fields {
+                    self.has_fields = true;
+                    self.f.write_str(self.name);
+                    self.f.write_str(" { ");
+                } else {
+                    self.f.write_str(", ");
+                }
+                self.f.write_str(name);
+                self.f.write_str(": ");
+                value.fmt(self.f);
+                self
+            }
+
+            /// Close the struct: a ` }` after the last field, and the bare name
+            /// for a struct with no fields, which is rustc's shape for a unit
+            /// struct's derived `Debug`.
+            pub fn finish(&mut self) -> Result {
+                if self.has_fields {
+                    self.f.write_str(" }");
+                } else {
+                    self.f.write_str(self.name);
+                }
+                Result::Ok(())
+            }
+        }
+
+        /// `core::fmt::DebugTuple`: what `Formatter::debug_tuple` answers.
+        pub struct DebugTuple<'a> {
+            f: &'a mut Formatter,
+            name: &'a str,
+            fields: usize,
+        }
+
+        impl<'a> DebugTuple<'a> {
+            pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
+                if self.fields == 0 {
+                    self.f.write_str(self.name);
+                    self.f.write_str("(");
+                } else {
+                    self.f.write_str(", ");
+                }
+                self.fields = self.fields + 1;
+                value.fmt(self.f);
+                self
+            }
+
+            pub fn finish(&mut self) -> Result {
+                if self.fields == 0 {
+                    self.f.write_str(self.name);
+                } else {
+                    self.f.write_str(")");
+                }
+                Result::Ok(())
+            }
+        }
+
+        /// `core::fmt::DebugList`: what `Formatter::debug_list` answers.
+        pub struct DebugList<'a> {
+            f: &'a mut Formatter,
+            has_fields: bool,
+        }
+
+        impl<'a> DebugList<'a> {
+            pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
+                if !self.has_fields {
+                    self.has_fields = true;
+                    self.f.write_str("[");
+                } else {
+                    self.f.write_str(", ");
+                }
+                value.fmt(self.f);
+                self
+            }
+
+            /// rustc's `DebugList::entries`: one entry per item of an iterator.
+            /// It is written as a `loop`/`match` here rather than a `for`,
+            /// because a `for` over an `Iterator` bound is refused by this build
+            /// ("use of moved value"), the same way `Iterator::fold` had to be.
+            pub fn entries<I: IntoIterator<Item = T>, T: Debug>(&mut self, iterable: I) -> &mut DebugList<'a> {
+                let mut it = iterable.into_iter();
+                loop {
+                    match it.next() {
+                        Some(value) => {
+                            self.entry(&value);
+                        }
+                        None => break,
+                    }
+                }
+                self
+            }
+
+            pub fn finish(&mut self) -> Result {
+                if self.has_fields {
+                    self.f.write_str("]");
+                } else {
+                    self.f.write_str("[]");
+                }
+                Result::Ok(())
+            }
+        }
+
+        /// `impl Debug for` the scalars and the two text types, which are what a
+        /// builder's `field` takes most often.
+        ///
+        /// rustc reaches these through a leaf the placeholder itself selects
+        /// (`{:?}` of an integer never calls a `Debug` impl), so they exist here
+        /// for the one path that needs them: a value handed to a generic
+        /// `T: Debug` parameter. Each body is the leaf that prints it, so the
+        /// bytes a builder writes are the bytes `{:?}` writes.
+        ///
+        /// A `char` and a `&str` are **not** among them: `{:?}` of either is a
+        /// leaf that writes its own quotes and escapes (rustc's
+        /// `Debug for char`/`str`), and an impl here would have to choose
+        /// between the quoted form the leaf already prints and the bare one
+        /// `Display` writes. `Debug for String` is `Debug for str`'s text without
+        /// a borrow, so it is spelled through the same leaf.
+        macro_rules! debug_int {
+            ($($ty:ident),*) => {
+                $(
+                    impl Debug for $ty {
+                        fn fmt(&self, f: &mut Formatter) -> Result {
+                            f.write_int(*self as i64);
+                            Result::Ok(())
+                        }
+                    }
+                )*
+            };
+        }
+
+        macro_rules! debug_uint {
+            ($($ty:ident),*) => {
+                $(
+                    impl Debug for $ty {
+                        fn fmt(&self, f: &mut Formatter) -> Result {
+                            f.write_uint(*self as u64);
+                            Result::Ok(())
+                        }
+                    }
+                )*
+            };
+        }
+
+        debug_int!(i8, i16, i32, i64, isize);
+        debug_uint!(u8, u16, u32, u64, usize);
+
+        impl Debug for bool {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_bool(*self);
+                Result::Ok(())
+            }
+        }
+
+        impl Debug for f32 {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_float_debug(*self as f64);
+                Result::Ok(())
+            }
+        }
+
+        impl Debug for f64 {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_float_debug(*self);
+                Result::Ok(())
+            }
+        }
+
+        impl Debug for String {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str_debug(self.as_bytes());
+                Result::Ok(())
+            }
         }
     }
 
@@ -1732,7 +1997,38 @@ const CORE_PRELUDE_AFTER_ARCH: &str = r#"
                 }
             }
         }
+
+    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
+    /// is rustc's own — the second one is answered when it is strictly less
+    /// than the first, so two equal values give back the *first* — because a
+    /// caller can observe which of two equal-but-not-identical values it got
+    /// (`min(&a, &b)` on two equal strings hands back `a`).
+    ///
+    /// The comparison is a borrow, which is what makes this body expressible
+    /// at all: both parameters are read and one of them is returned, and `T`
+    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
+    /// not here — each takes a closure through a `FnMut` bound whose shape
+    /// this build has no row for, and a name it cannot answer is refused
+    /// rather than approximated.
+    pub fn min<T: Ord>(v1: T, v2: T) -> T {
+        if v2 < v1 {
+            v2
+        } else {
+            v1
+        }
     }
+
+    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
+    /// is answered unless it is strictly less than the second, so two equal
+    /// values give back the *first* here too.
+    pub fn max<T: Ord>(v1: T, v2: T) -> T {
+        if v1 < v2 {
+            v2
+        } else {
+            v1
+        }
+    }
+}
 
     // `core::ops`: the range types and the bound that describes them.
     //
@@ -2382,6 +2678,7 @@ const ALLOC_CRATE_RC: &str = r#"
 const ALLOC_CRATE_SYNC: &str = r#"
     pub mod sync {
         pub use crate::std::sync::Arc;
+        pub use crate::std::sync::Weak;
     }
 
 "#;
@@ -4072,6 +4369,33 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
+    // Items whose kind this build does not implement are refused here, by name,
+    // before any body runs and **before registration**. Half a crate compiled is
+    // worse than none: a `struct` this compiler cannot lay out would make every
+    // function that touches it wrong, and the build would say nothing.
+    //
+    // Before registration, and not after, because registration is where a *use* of
+    // the item fails: a `union` a struct field or a signature names was reported as
+    // `E0425 cannot find type `Bits`` with the refusal never printed, which is the
+    // compiler losing the sentence it had for the program it could not compile.
+    // The kind is a fact about the item, so it is decided on the tree alone.
+    //
+    // Item-level macros are left to expansion, which has already refused them by
+    // name; every other item outside the kinds this layer compiles is refused here,
+    // once — and a refusal about an item a macro produced names that macro and its
+    // crate, because the source has no line to look at.
+    let mut unsupported: Vec<(Span, String)> = Vec::new();
+    walk_items(&parsed.items, &mut |item| {
+        if let Some(refused) = refuse_item(item) {
+            unsupported.push(refused);
+        }
+    });
+    if !unsupported.is_empty() {
+        for (span, refused) in unsupported {
+            s.diags.error(Code::UNSUPPORTED, span, refused);
+        }
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
     let mut resolution =
         busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &mut s.diags);
     // The modules the splice left out, recorded against the resolver before any
@@ -4154,28 +4478,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 span,
                 "a variadic function (`...` in the parameter list) is not implemented in this build",
             );
-        }
-        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
-    }
-
-    // Items whose kind this build does not implement are refused here, by name,
-    // before any body runs. Half a crate compiled is worse than none: a `struct`
-    // this compiler cannot lay out would make every function that touches it
-    // wrong, and the build would say nothing.
-    //
-    // Item-level macros are left to expansion, which has already refused them by
-    // name; every other item outside the kinds this layer compiles is refused here,
-    // once — and a refusal about an item a macro produced names that macro and its
-    // crate, because the source has no line to look at.
-    let mut unsupported: Vec<(Span, String)> = Vec::new();
-    walk_items(&parsed.items, &mut |item| {
-        if let Some(refused) = refuse_item(item) {
-            unsupported.push(refused);
-        }
-    });
-    if !unsupported.is_empty() {
-        for (span, refused) in unsupported {
-            s.diags.error(Code::UNSUPPORTED, span, refused);
         }
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
