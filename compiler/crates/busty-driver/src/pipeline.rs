@@ -294,10 +294,14 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
     /// ones included (`_mm_shuffle_epi8`, `_mm_insert_epi64`, `_mm_mullo_epi32`,
     /// `_mm_srli_epi32`, `_mm_storeu_si128`).
     ///
-    /// The set is closed over what an sse2 vector kernel calls when sse4.1 is not
-    /// advertised — the sixteen-op path `zmij` takes at its `src/lib.rs:1042..1340`
-    /// — and nothing more, so it is a subset that can be read in one screen and
-    /// checked lane by lane. `#[target_feature(enable = "sse2")]` is still
+    /// The set is closed over what two vector kernels call when sse4.1 is not
+    /// advertised: the sixteen-op sse2 path `zmij` takes at its
+    /// `src/lib.rs:1042..1340`, and the eleven operations `memchr`'s `Vector` and
+    /// `CmpEq` traits name — `set1_epi8`, `cmpeq_epi8`, `and_si128` and
+    /// `loadu_si128` at sixteen bytes, and `set1_epi8`, `cmpeq_epi8`, `and_si256`,
+    /// `or_si256`, `loadu_si256`, `load_si256` and `movemask_epi8` at thirty-two.
+    /// Nothing more, so the subset can be read in one screen and checked lane by
+    /// lane. `#[target_feature(enable = "sse2")]` is still
     /// refused by name: the attribute promises the *code generator* will use the
     /// feature and this one does not, so a crate that owns an sse2 kernel gate is
     /// a wall at the attribute until the backend does.
@@ -305,8 +309,11 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
     /// Each type is what rustc's `#[repr(simd)]` version is: the same width and
     /// the same alignment, from the same fields, so `size_of` and `align_of` answer
     /// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
-    /// and aligned identically. `__m128i` is `Copy`, as rustc's is, because every
-    /// operation below takes and returns one by value, and every operation is
+    /// and aligned identically. `__m128i` and `__m256i` are `Copy`, as rustc's are,
+    /// because every operation below takes and returns one by value — and because a
+    /// wrapper over one is `Copy` only when its argument is: memchr derives `Copy`
+    /// on `struct One<V>` and on the sse2/avx2 pairs built from it, so a missing
+    /// marker here is `E0204` for a struct that holds the wrapper. Every operation is
     /// declared `unsafe fn` as rustc's is. The signature is the faithful part: this
     /// build's checker enforces `unsafe` at the operation — a raw read, a
     /// `get_unchecked` — and not at the call, so a call written outside an
@@ -321,7 +328,10 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
                 hi: i64,
             }
 
+            /// Four 64-bit quarters, `a` the lowest: `movemask_epi8` numbers its
+            /// thirty-two byte lanes from the same end, and so does `{:?}`.
             #[repr(C, align(32))]
+            #[derive(Clone, Copy)]
             pub struct __m256i {
                 a: i64,
                 b: i64,
@@ -566,6 +576,109 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
             /// rustc: this build reads the two halves and checks no alignment.
             pub unsafe fn _mm_load_si128(p: *const __m128i) -> __m128i {
                 *p
+            }
+
+            // ---- what a 256-bit value is made of -------------------------------
+
+            /// A byte repeated into all sixty-four bits of one 64-bit word.
+            fn splat_byte(byte: u8) -> u64 {
+                (byte as u64) * 0x0101010101010101
+            }
+
+            /// Each byte of one 64-bit word is `0xFF` where the two words' bytes
+            /// are equal and `0x00` where they differ: the eight byte lanes
+            /// `_mm_cmpeq_epi8` writes for one half of a value.
+            fn bytes_cmpeq(x: u64, y: u64) -> u64 {
+                let mut out = 0u64;
+                let mut k: u64 = 0;
+                while k < 8 {
+                    let shift = 8 * k;
+                    if ((x >> shift) & 255) == ((y >> shift) & 255) {
+                        out = out | (255u64 << shift);
+                    }
+                    k += 1;
+                }
+                out
+            }
+
+            /// One bit per byte of one 64-bit word, bit `k` set when byte `k`'s top
+            /// bit is: the eight bits one half contributes to `movemask_epi8`.
+            fn bytes_movemask(word: u64) -> i32 {
+                let mut mask = 0i32;
+                let mut k: u64 = 0;
+                while k < 8 {
+                    mask = mask | ((((word >> (8 * k + 7)) & 1) as i32) << k);
+                    k += 1;
+                }
+                mask
+            }
+
+            // ---- the eleven ops memchr's vector trait needs --------------------
+            //
+            // Each is the instruction's own lane arithmetic over the halves the
+            // value is declared with, so the answer is the sixteen or thirty-two
+            // bytes the hardware answers: an integer op has no rounding and no lane
+            // undefined.
+
+            /// `a`'s low byte repeated into all sixteen: msb of each lane is `a`'s
+            /// top bit, and the sign is the caller's — this is a byte, not an `i8`.
+            pub unsafe fn _mm_set1_epi8(a: i8) -> __m128i {
+                let word = splat_byte(a as u8);
+                __m128i { lo: word as i64, hi: word as i64 }
+            }
+
+            /// `0xFF` in a byte lane where the two values' bytes are equal.
+            pub unsafe fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
+                __m128i { lo: bytes_cmpeq(a.lo as u64, b.lo as u64) as i64, hi: bytes_cmpeq(a.hi as u64, b.hi as u64) as i64 }
+            }
+
+            pub unsafe fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
+                __m128i { lo: a.lo & b.lo, hi: a.hi & b.hi }
+            }
+
+            /// An unaligned load: the pointer's alignment is the caller's promise,
+            /// as in rustc, and a read of the pointee copies its two fields.
+            pub unsafe fn _mm_loadu_si128(p: *const __m128i) -> __m128i {
+                *p
+            }
+
+            pub unsafe fn _mm256_set1_epi8(a: i8) -> __m256i {
+                let word = splat_byte(a as u8) as i64;
+                __m256i { a: word, b: word, c: word, d: word }
+            }
+
+            pub unsafe fn _mm256_cmpeq_epi8(a: __m256i, b: __m256i) -> __m256i {
+                __m256i {
+                    a: bytes_cmpeq(a.a as u64, b.a as u64) as i64,
+                    b: bytes_cmpeq(a.b as u64, b.b as u64) as i64,
+                    c: bytes_cmpeq(a.c as u64, b.c as u64) as i64,
+                    d: bytes_cmpeq(a.d as u64, b.d as u64) as i64,
+                }
+            }
+
+            pub unsafe fn _mm256_and_si256(a: __m256i, b: __m256i) -> __m256i {
+                __m256i { a: a.a & b.a, b: a.b & b.b, c: a.c & b.c, d: a.d & b.d }
+            }
+
+            pub unsafe fn _mm256_or_si256(a: __m256i, b: __m256i) -> __m256i {
+                __m256i { a: a.a | b.a, b: a.b | b.b, c: a.c | b.c, d: a.d | b.d }
+            }
+
+            pub unsafe fn _mm256_loadu_si256(p: *const __m256i) -> __m256i {
+                *p
+            }
+
+            /// A 32-byte aligned load; the pointer is the caller's promise, as in
+            /// rustc, and this build reads the four quarters and checks nothing.
+            pub unsafe fn _mm256_load_si256(p: *const __m256i) -> __m256i {
+                *p
+            }
+
+            /// One bit per byte of all thirty-two, in lane order: bit `8 · q + k` is
+            /// the top bit of byte `k` of quarter `q`.
+            pub unsafe fn _mm256_movemask_epi8(a: __m256i) -> i32 {
+                let low = bytes_movemask(a.a as u64) | (bytes_movemask(a.b as u64) << 8);
+                low | (bytes_movemask(a.c as u64) << 16) | (bytes_movemask(a.d as u64) << 24)
             }
         }
     }"#;
@@ -1256,7 +1369,7 @@ const CORE_FMT_BUILDERS: &str = r#"
                 }
                 self.f.write_str(name);
                 self.f.write_str(": ");
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -1289,7 +1402,7 @@ const CORE_FMT_BUILDERS: &str = r#"
                     self.f.write_str(", ");
                 }
                 self.fields = self.fields + 1;
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -1317,7 +1430,7 @@ const CORE_FMT_BUILDERS: &str = r#"
                 } else {
                     self.f.write_str(", ");
                 }
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -1428,7 +1541,14 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
             }
         }
     }
+"#;
 
+/// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
+///
+/// Split out of [`CORE_PRELUDE_AFTER_FMT`] the way [`CORE_ARCH`] and the case map were,
+/// so the text stays where it was inside `pub mod core`. Twelve of its bodies exist so a
+/// crate can `parse`; a crate that spells none of them pays for none of it.
+const CORE_STR: &str = r#"
     /// `core::str`: the from-string trait every parser implements.
     ///
     /// rustc's `FromStr` names its error as an associated type (`type Err`), and so
@@ -1789,7 +1909,10 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"
                 4
             }
         }
-    }
+    }"#;
+
+/// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
+const CORE_PRELUDE_AFTER_STR: &str = r#"
 
     /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
@@ -3134,6 +3257,9 @@ pub(crate) struct Floor {
     pub casemap: bool,
     /// The concrete hashers `core::hash` carries.
     pub hash: bool,
+    /// `core::str` and the surface's `std::str` copy of it: one decision, because that
+    /// fragment re-exports this module.
+    pub text: bool,
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
@@ -3152,6 +3278,7 @@ impl Floor {
             casemap: true,
             hash: true,
             builders: true,
+            text: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
@@ -3174,6 +3301,8 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + CORE_PRELUDE_AFTER_CASEMAP.len()
             + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_FMT.len()
+            + CORE_PRELUDE_AFTER_STR.len()
+            + if wants.text { CORE_STR.len() } else { 0 }
             + CORE_PRELUDE_AFTER_HASHES.len()
             + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
             + if wants.hash { CORE_HASHERS.len() } else { 0 }
@@ -3200,6 +3329,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_FMT_BUILDERS);
     }
     text.push_str(CORE_PRELUDE_AFTER_FMT);
+    if wants.text {
+        text.push_str(CORE_STR);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_STR);
     if wants.hash {
         text.push_str(CORE_HASHERS);
     }
@@ -4602,7 +4735,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let wants = match crate_texts(s) {
+        let mut wants = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 Floor {
@@ -4612,12 +4745,26 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
+                    // Decided once the surface demand is known, just below: the floor's
+                    // `core::str` and the surface's `std::str` are one decision.
+                    text: false,
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
             }
             None => Floor::every(),
         };
+        // The floor's `core::str` and the surface's `std::str` are spliced together or not
+        // at all, and the surface's demand is read from the crate's own words — so the
+        // answer is taken against a floor without `core::str` and carried into both.
+        let crate_files_now = s.crate_files.clone();
+        let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants));
+        let text = match crate_texts(s) {
+            Some(texts) => crate::prelude::names_text(texts.into_iter()),
+            None => true,
+        } || named.iter().any(|module| crate::prelude::TEXT_DEPENDENTS.contains(module));
+        let demanded_now = crate::prelude::close_text(named, text);
+        wants.text = text;
         let floor = core_prelude(wants);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
@@ -4661,7 +4808,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // census for the same reason the prelude is: the rows are about the crate.
         busty_syntax::census::pause();
         let spliced =
-            crate::prelude::splice(sources, &crate_files, &**frontend, diags, &mut parsed.items, &floor, wants.arch);
+            crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items, demanded_now, wants.arch);
         busty_syntax::census::resume();
         match spliced {
             Some((file, asked)) => {
@@ -9442,9 +9589,9 @@ mod tests {
             &words,
             &core_prelude(Floor::default()),
         );
-        assert_eq!(demanded, vec!["io"], "`hello` keeps more than the `io` its `println!` reaches");
+        assert!(demanded.is_empty(), "`hello` keeps modules it does not name: {demanded:?}");
         let text = crate::prelude::source(&demanded);
-        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os"] {
+        for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os", "io", "str"] {
             assert!(!text.contains(&format!("pub mod {elided} ")), "`{elided}` is spliced into a bare `fn main()`");
         }
     }
@@ -10667,9 +10814,9 @@ mod tests {
     fn registered(s: &mut Session, source: &str) -> busty_resolve::Resolution {
         let file = s.sources.add("probe.rs".to_owned(), source.to_owned()).expect("one source");
         let mut parsed = s.frontend.parse_file(file, source, &mut s.diags).expect("the crate parses");
-        let (_, demanded) =
-            crate::prelude::splice(&mut s.sources, &[file], &*s.frontend, &mut s.diags, &mut parsed.items, CORE_PRELUDE, false)
-                .expect("the prelude splices");
+        let demand = crate::prelude::close_text(crate::prelude::demand(&s.sources, &[file], CORE_PRELUDE), true);
+        let (_, demanded) = crate::prelude::splice(&mut s.sources, &*s.frontend, &mut s.diags, &mut parsed.items, demand, false)
+            .expect("the prelude splices");
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
             &mut s.store,

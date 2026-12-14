@@ -2710,6 +2710,14 @@ fn zero_is_default(ty: Ty) -> bool {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) => true,
         Ty::Array { elem, .. } => zero_is_default(elem.inline_ty().unwrap_or(Ty::Unit)),
+        // A `String` and a `Vec<T>` are three words — the buffer pointer, the live
+        // length and the capacity — and all-zero is an *empty* one: a null pointer
+        // with no length and no capacity, which this build's release frees nothing
+        // for (it frees on capacity, and capacity is zero) and which every read
+        // sees as empty. So `take` on a `&mut String`/`&mut Vec<T>` fills the slot
+        // with the same bytes `T::default()` would own, and the taken value keeps
+        // the original buffer.
+        Ty::String | Ty::Vec { .. } => true,
         _ => false,
     }
 }
@@ -4329,6 +4337,18 @@ impl<'a> Checker<'a> {
                     // `&T`, which is rustc's E0308.
                     Ty::Str if !mutable => Ty::StrPointee,
                     Ty::StrMut if mutable => Ty::StrPointee,
+                    // `&[T]` and `&dyn Trait` are the references to the unsized
+                    // `[T]` and `dyn Trait`, which this build names by that same fat
+                    // pair — binding `T` to it, and `&T` back through `referenced`,
+                    // is the identity `fn need<T: ?Sized>(x: &T)` needs to take a
+                    // slice or an object. A `&&str` and the like arrive as a
+                    // `RefTo`, whose pointee is the value above.
+                    Ty::Slice { elem, mutable: mutability } if mutability == mutable => {
+                        Ty::Slice { elem, mutable: false }
+                    }
+                    Ty::Dyn { def, mutable: mutability, owned: false } if mutability == mutable => {
+                        Ty::Dyn { def, mutable: false, owned: false }
+                    }
                     _ => return None,
                 };
                 match self.generic[var as usize].0 {
@@ -7039,22 +7059,6 @@ self.is_place(base)
             TySrc::Ref { mutable, of } if matches!(**of, TySrc::Str) => {
                 Some(Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), mutable: *mutable })
             }
-            // `&&str`: a reference *to* the two-word text value. A `&str` is the
-            // pair itself in this build (the arm above), so a second `&` would
-            // name a reference to a value the reference rules never had to size;
-            // it read through the thin pointer the pair was collapsed onto, and
-            // a generic `&T` settled at `&str` filled the length from a stack
-            // word — `DebugStruct::field("sym", &self.sym)` printed garbage or
-            // faulted, silently. Refused by name instead: no crate in the
-            // reference tree spells one.
-            TySrc::Ref { of, .. } if matches!(&**of, TySrc::Ref { of: inner, .. } if matches!(**inner, TySrc::Str)) => {
-                refusal(
-                    self.diags,
-                    span,
-                    "a reference to `&str` (a reference here is to a struct, an enum, or a number)",
-                );
-                None
-            }
             // `&Self` inside a declaration's body is legal however `Self` is sized:
             // the reference is what a trait object hands out. The pointee is
             // resolved one depth in, so the bare-`Self` rule above does not fire
@@ -7066,36 +7070,22 @@ self.is_place(base)
                 pointee
             } {
                 Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
-                // A reference to a number, a `bool` or a `char`: the pointee's own
-                // layout sizes it. It is what a slice's `get` hands back and what
-                // `unwrap_or(&0)`'s default argument has. A `String` is not one of
-                // these: it is a three-word value behind the borrow, which is the
-                // pointee-carrying shape below — the same `&mut String` a method
-                // that writes through it takes.
-                Some(other) => match ElemTy::of(self.store, other) {
-                    Some(elem) if !elem.is_open() && !elem.owns_a_block() => {
-                        Some(Ty::PrimRef { elem, mutable: *mutable })
-                    }
-                    // `&Option<T>`: a builtin container borrowed, whose layout is
-                    // known and whose name lives in the pointee row `Ty::RefTo`
-                    // holds — the reference a `match` reads its pattern through.
-                    // `&[T; N]`, `&Vec<T>`, `&String` are the same shape (one
-                    // word over a named pointee), which is what a written
-                    // `&mut [u8; 3]` annotation and a `try_into` target are.
-                    _ if matches!(
-                        other,
-                        Ty::Option { .. }
-                            | Ty::Array { .. }
-                            | Ty::Vec { .. }
-                            | Ty::String
-                            | Ty::Slice { .. }
-                            | Ty::BoxSlice { .. }
-                            | Ty::BoxStr
-                    ) =>
-                    {
-                        Some(Ty::RefTo { pointee: self.store.intern_pointee(other), mutable: *mutable })
-                    }
-                    _ => {
+                // Every other pointee is the reference `referenced` names — the
+                // one recursive answer a written `&T`, a place borrow and a `&T`
+                // substitution share, so a pointee that is itself a reference
+                // (`&&str`, `&&[T]`) is a thin pointer to that value rather than
+                // the value.
+                Some(other) => match busty_resolve::referenced(self.store, other, *mutable) {
+                    // An associated type bound to the unsized `str` reads back as
+                    // `Ty::Str`, so `&Self::Target` is that same `&str` — a written
+                    // reference in the pointee (`&&str`) is the only case that is a
+                    // pointer to the value.
+                    Some(_) if other == Ty::Str && !matches!(of.as_ref(), TySrc::Ref { .. }) => Some(match *mutable {
+                        true => Ty::StrMut,
+                        false => Ty::Str,
+                    }),
+                    Some(reference) => Some(reference),
+                    None => {
                         refusal(
                             self.diags,
                             span,
@@ -15190,6 +15180,10 @@ self.is_place(base)
         // lowers.
         let mut through_user_deref = false;
         let mut walked_user_deref = false;
+        // A box is asked about itself before its pointee: rustc's first probe step
+        // is the receiver as written, and `impl<T> Trait for Box<T>` — serde's
+        // `Serialize for Box<T>` — answers there. The pointee is the step after it.
+        let mut walked_box = false;
         let (method, inst, base_ty) = 'lookup: loop {
             let base_ty = match receiver_ty {
                 Ty::Ref { def, .. } => Ty::Adt(def),
@@ -15198,6 +15192,7 @@ self.is_place(base)
                 // states: a borrow of a number is the number's own method set, and
                 // `impl Step for u64 { fn bump(&mut self) }` is reached through it.
                 Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::Box(_) if !walked_box => receiver_ty,
                 Ty::Box(id) => match self.store.pointee_of(id) {
                     Some(pointee) => pointee,
                     None => Ty::Unit,
@@ -15292,6 +15287,18 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The step after the box itself: its pointee, which is where
+                    // every method the box does not implement is declared
+                    // (`(**b).m()` is the call this reaches).
+                    if !walked_box {
+                        if let Ty::Box(id) = self.representative(receiver_ty) {
+                            if let Some(pointee) = self.store.pointee_of(id) {
+                                walked_box = true;
+                                receiver_ty = pointee;
+                                continue 'lookup;
+                            }
+                        }
+                    }
                     // The impl the receiver is for declares this method and one of
                     // its bounds does not hold: rustc's E0599 says the method exists
                     // "but its trait bounds were not satisfied", and naming no
@@ -16177,9 +16184,12 @@ self.is_place(base)
         match target {
             Ty::Adt(def) => Ty::Ref { def, mutable },
             Ty::App(app) => Ty::AppRef { app, mutable },
-            other => match ElemTy::of(self.store, other) {
-                Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
-                _ => Ty::RefTo { pointee: self.store.intern_pointee(other), mutable },
+            // Every other pointee is the reference `referenced` names, recursing
+            // through the pointee's own type — a `&str` behind the borrow is a
+            // pointer to the pair, never the pair read as one word.
+            other => match busty_resolve::referenced(self.store, other, mutable) {
+                Some(reference) => reference,
+                None => Ty::RefTo { pointee: self.store.intern_pointee(other), mutable },
             },
         }
     }
@@ -16888,9 +16898,25 @@ self.is_place(base)
                 Ty::Ref { def, mutable }
             }
             Ty::App(app) => Ty::AppRef { app, mutable },
-            other => match ElemTy::of(self.store, other) {
-                Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
-                _ => {
+            // Every other element is the reference `referenced` names, recursing
+            // through the element type: `&v[0]` over a `Vec<&str>` is a pointer to
+            // the pair, not the pair.
+            other => match busty_resolve::referenced(self.store, other, mutable) {
+                Some(Ty::PrimRef { elem, mutable }) => {
+                    let settled = self.settle_elem(elem);
+                    let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
+                    Ty::PrimRef { elem: settled, mutable }
+                }
+                Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a reference to `{}` (this build names a slice and a trait object only as their own reference)", self.shown(other)),
+                    );
+                    return Err(());
+                }
+                Some(reference) => reference,
+                None => {
                     refusal(
                         self.diags,
                         span,
@@ -27895,9 +27921,31 @@ self.function_item_of(segments)
                                 Ty::Ref { def, mutable: *mutable }
                             }
                             Ty::App(app) => Ty::AppRef { app, mutable: *mutable },
-                            other => match ElemTy::of(self.store, other) {
-                                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable: *mutable },
-                                _ => {
+                            // The element's reference name, recursing through the
+                            // element type exactly as a place borrow does: `&v[0]`
+                            // over a `Vec<&str>` is a pointer to the pair, not the
+                            // pair.
+                            other => match busty_resolve::referenced(self.store, other, *mutable) {
+                                Some(Ty::PrimRef { elem, mutable }) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                                Some(Ty::PrimRef { elem, mutable }) => {
+                                    let settled = self.settle_elem(elem);
+                                    let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
+                                    Ty::PrimRef { elem: settled, mutable }
+                                }
+                                // `referenced` answered the element itself — a slice
+                                // or a trait object, whose reference and pointee are
+                                // one type here — so `&&[T]` has no distinct type and
+                                // is refused rather than aliased.
+                                Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("a reference to `{}` (this build names a slice and a trait object only as their own reference)", self.shown(other)),
+                                    );
+                                    return Err(());
+                                }
+                                Some(reference) => reference,
+                                None => {
                                     refusal(
                                         self.diags,
                                         span,
@@ -28090,43 +28138,27 @@ self.function_item_of(segments)
                                     _ => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
                                 }),
                             },
-                            // `&&str` / `&&[u8]`: a reference to the two-word text
-                            // value. `ElemTy::of` reads a slice's *element*, so this
-                            // shape used to borrow one word (the pair's address) and
-                            // call it a `&u8`, which a generic `&T` then took for a
-                            // `&str` — `DebugStruct::field("sym", &self.sym)` read the
-                            // length out of a stack word and printed garbage or
-                            // faulted, silently. No crate in the reference tree
-                            // spells one, so it is refused by name rather than sized.
-                            // `&Box<str>`: one word over the boxed string, the same
-                            // pointee-carrying row `&Box<[T]>` and `&String` take.
-                            // It is what `f.write_str(&self.sym)` passes, and the
-                            // deref coercion below turns it into the text view.
-                            Ty::BoxStr | Ty::BoxSlice { .. } => Some(Ty::RefTo {
-                                pointee: self.store.intern_pointee(referent),
-                                mutable: *mutable,
-                            }),
-                            Ty::Slice { .. } | Ty::Str | Ty::StrMut => {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!(
-                                        "a reference to `{}` (a reference here is to a struct, an enum, or a number)",
-                                        self.shown(referent)
-                                    ),
-                                );
-                                return Err(());
-                            }
-                            other => match ElemTy::of(self.store, other) {
+                            // Every other temporary is the reference `referenced`
+                            // names: a place whose own type is a reference (`&str`,
+                            // `&[u8]`) is a thin pointer to that value, so `&&str` is
+                            // a pointer to the pair and not the pair read over one
+                            // word.
+                            other => match busty_resolve::referenced(self.store, other, *mutable) {
                                 // `&y` where nothing has settled `y`'s width: rustc's
                                 // fallback names it (`&2` is `&i32`), and a borrow has
                                 // no other way to take one — `let mut t = 0; t += &y;`
                                 // used to be refused here on a program rustc runs.
-                                Some(elem) => {
+                                Some(Ty::PrimRef { elem, mutable }) => {
                                     let settled = self.settle_elem(elem);
                                     let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
-                                    Some(Ty::PrimRef { elem: settled, mutable: *mutable })
+                                    Some(Ty::PrimRef { elem: settled, mutable })
                                 }
+                                // `referenced` answered the pointee itself — a
+                                // slice or a trait object, whose reference and pointee
+                                // are one type here — so `&&[T]` has no distinct type
+                                // and is refused rather than aliased to the value.
+                                Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => None,
+                                Some(reference) => Some(reference),
                                 None => None,
                             },
                         };
@@ -28288,27 +28320,6 @@ self.function_item_of(segments)
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: *mutable } });
                     }
-                    // `&s` on a `&str` / `&[u8]`: a reference to the two-word text
-                    // value. A `&str` *is* the pair in this build, so a second `&`
-                    // would name a reference to a value no reference rule sizes;
-                    // `ElemTy::of` read the slice's *element*, so the borrow used
-                    // to be one word — the pair's address — called a `&u8`. A
-                    // generic `&T` then took it for the `&str` it displays as and
-                    // filled the length from a stack word, so
-                    // `DebugStruct::field("sym", &self.sym)` printed garbage or
-                    // faulted with nothing said at compile time. No crate in the
-                    // reference tree spells one, so it is refused by name.
-                    Ty::Str | Ty::StrMut | Ty::StrPointee | Ty::Slice { .. } => {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!(
-                                "a reference to `{}` (a reference here is to a struct, an enum, or a number)",
-                                self.shown(referent)
-                            ),
-                        );
-                        return Err(());
-                    }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
                     // known, which is why it is carried as an applied reference.
@@ -28321,17 +28332,34 @@ self.function_item_of(segments)
                         pointee: self.store.intern_pointee(referent),
                         mutable: *mutable,
                     },
-                    // `&s.v` where `v` is a number: the address of the field,
-                    // which is the same pointer the layout already gives it.
-                    other => match ElemTy::of(self.store, other) {
+                    // Every other place is the reference `referenced` names — the
+                    // one recursive answer a written `&T`, a `&T` substitution and
+                    // this borrow share. A place whose own type is a reference
+                    // (`&str`, `&[u8]`, a `&T`) gives a thin pointer to that value,
+                    // so `&self.sym` is `&&str` and not the pair it used to be
+                    // read as over one word.
+                    other => match busty_resolve::referenced(self.store, other, *mutable) {
                         // `&y` where nothing has settled `y`'s width takes rustc's
                         // fallback: `let y = 2; let r = &y;` is `&i32`, and a borrow
                         // has no other way to name one.
-                        Some(elem) => {
+                        Some(Ty::PrimRef { elem, mutable }) => {
                             let settled = self.settle_elem(elem);
                             let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
-                            Ty::PrimRef { elem: settled, mutable: *mutable }
+                            Ty::PrimRef { elem: settled, mutable }
                         }
+                        // `referenced` answered the pointee itself — a slice or a
+                        // trait object, whose reference and pointee are one type in
+                        // this build. `&&[T]` has no distinct type to be, so it is
+                        // refused rather than aliased to the value it borrows.
+                        Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("a reference to `{}` (this build names a slice and a trait object only as their own reference)", self.shown(other)),
+                            );
+                            return Err(());
+                        }
+                        Some(reference) => reference,
                         None => {
                             refusal(
                                 self.diags,
