@@ -3869,6 +3869,17 @@ impl Builder<'_> {
                 self.set_flag(Local(box_local as u32), false);
                 Ok(Operand::Copy(temp))
             }
+            // `Box::from(&str)`: one block holding a copy of the text's bytes, and
+            // the pair — address beside byte length — that owns it. The same
+            // allocation the boxed slice makes: the rvalue reads the two-word view
+            // and lands in the two-word box, and only the element width it copies
+            // by differs.
+            TExprKind::BoxStrFrom(inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::BoxSliceFrom(value));
+                Ok(Operand::Copy(temp))
+            }
             // `Box::from(&[T])`: one block holding a copy of the borrowed slice's
             // elements, and the pair — address beside count — that owns it.
             TExprKind::BoxSliceFrom(inner) => {
