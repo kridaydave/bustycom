@@ -13881,7 +13881,15 @@ self.is_place(base)
         // half's default is the one value no source body can write.
         if name == "to_string_lossy" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
-                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
+                // `rustc`'s method is the four text types' own, so a receiver
+                // written `&OsStr`, `&OsString`, `&Path` or `&PathBuf` answers it
+                // too: the reference's pointee is the type the arm reads, and the
+                // place walk below already steps through the borrow.
+                let text_receiver = match self.representative(base_ty) {
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    other => other,
+                };
+                if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
                     if let Some(cow) = self.res.builtins.cow {
                         let view_place = match &receiver_expr.kind {
                             TExprKind::Local(local) => {
@@ -13909,7 +13917,16 @@ self.is_place(base)
                         };
                         if let Some(base) = view_place {
                             let text = TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } };
-                            let inst = vec![Ty::Str];
+                            // The argument is the *unsized* `str`, the same one
+                            // `arg_of` answers for a written `Cow<str>` at a `?Sized`
+                            // slot, not the two-word pair that is its reference.
+                            // With `Ty::Str` here the `borrowed: &B` field substituted
+                            // to `RefTo{Str}` — a thin pointer to the pair — while the
+                            // view inserted below is the pair itself, so the native
+                            // encoder kept the words side by side and the LLVM module
+                            // was `insertvalue operand and field disagree`. One
+                            // argument, one answer, both backends.
+                            let inst = vec![Ty::StrPointee];
                             let ty = self.res.app(cow, inst.clone());
                             return Ok(TExpr {
                                 ty,
