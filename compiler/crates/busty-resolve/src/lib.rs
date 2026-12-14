@@ -2185,6 +2185,29 @@ impl Resolution {
         Ok(module)
     }
 
+    /// The path a program writes for `def`, for the image to spell a type or a trait
+    /// the **floor** declares: every module name on the chain, the shipped crate's own
+    /// root included (`core::ops::Add`, `core::fmt::Formatter`), then the item's name.
+    ///
+    /// [`Resolution::module_name`] stops at the first module with no parent, which
+    /// for a shipped crate's root is that crate itself — the name a dependent has to
+    /// write. This keeps it. A def at this crate's own root has no prefix.
+    pub fn item_path_of(&self, store: &Store, def: DefId) -> Option<String> {
+        let name = store.get_str(store.defs.get(def as usize)?.name)?.to_owned();
+        let mut parts: Vec<String> = Vec::new();
+        let mut cursor = Some(self.module_of(def));
+        while let Some(id) = cursor {
+            let scope = self.module(id);
+            if !scope.name.is_empty() {
+                parts.push(scope.name.clone());
+            }
+            cursor = scope.parent;
+        }
+        parts.reverse();
+        parts.push(name);
+        Some(parts.join("::"))
+    }
+
     /// How a diagnostic names a module: `crate` for the root, and the full path
     /// below it otherwise.
     ///
@@ -2252,6 +2275,24 @@ impl Resolution {
             // named instead, exactly as an import of it is.
             if let Some(reason) = self.extern_reason(module, last) {
                 return Err(PathError { code: Code::UNSUPPORTED, message: reason });
+            }
+            // A name under a module this build ships and has not built is not a
+            // name that does not exist: rustc resolves `std::slice::from_raw_parts`
+            // and this build refuses it, so `E0425 cannot find value` stated
+            // something false about a legal program and left a build system a code
+            // it reads as a broken crate. The import path said this already
+            // ([`Resolution::import_leaf`]); a *path* — a call's callee, a constant
+            // read, a type's name — went through to the missing-name arm.
+            if self.is_floor(module) {
+                let written = segments.join("::");
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "a path to `{written}` is not implemented in this build: `{}` ships as a module and `{last}` is not built in it yet{}",
+                        self.module_name(module),
+                        not_built_reason(&written)
+                    ),
+                });
             }
             // A missing type is `E0425`, the same code as a missing value: rustc
             // reports both from one resolution error (probed on 1.96 for a field
@@ -3435,11 +3476,29 @@ impl Resolution {
     /// a refusal.
     pub fn impl_method_for_operand(&self, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
         let rhs = self.head(rhs);
-        self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
+        if let Some(found) = self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
             [] => self.head(ty) == rhs,
             [written] => self.head(*written) == rhs,
             _ => false,
-        })
+        }) {
+            return Some(found);
+        }
+        // An impl from a dependency's image wrote no trait arguments the image
+        // carries — a carried row is `impl PartialEq for P`, never
+        // `impl PartialEq<Mask> for Flag` — so the operand rule is the `[]` one: both
+        // sides are the same type. This is what lets `a == b` on two values of a
+        // dependency's type reach its derived `eq`.
+        let head = self.head(ty);
+        match head == rhs {
+            false => None,
+            true => self
+                .methods
+                .with_head(head)
+                .find(|method| {
+                    method.trait_def == Some(trait_def) && method.name == name && self.head(method.self_ty) == head
+                })
+                .map(|method| (method.def, Vec::new())),
+        }
     }
 
     /// How many impls of `trait_def` this crate has for `ty`.
@@ -3922,6 +3981,29 @@ impl Resolution {
     /// other arguments does not answer it. `subst` is the argument list of the item
     /// that wrote the bound, applying to the bound's own `Ty::Param`s.
     pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+        // An obligation can re-ask itself: `impl<T: Copy + Show> Show for T`
+        // answers `u8: Show` by asking its own parameter for `u8: Show`, and
+        // nothing in the question ever becomes smaller. rustc reports that as
+        // E0275 (overflow evaluating the requirement) rather than recursing, and
+        // so does this: past the depth limit the answer is "not proved" and the
+        // flag says why, which is what lets the call site print rustc's code
+        // instead of the process aborting on the stack.
+        let depth = ENTER.with(|cell| {
+            let depth = cell.get();
+            cell.set(depth + 1);
+            depth
+        });
+        if depth >= OBLIGATION_DEPTH_LIMIT {
+            OVERFLOWED.with(|flag| flag.set(true));
+            ENTER.with(|cell| cell.set(depth));
+            return false;
+        }
+        let answer = self.implements_args_inner(ty, trait_def, args, own, subst);
+        ENTER.with(|cell| cell.set(depth));
+        answer
+    }
+
+    fn implements_args_inner(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         let ty = ty_matched(self, ty);
         // A bare marker bound on a scalar, which is a builtin impl rustc ships and
         // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
@@ -4199,6 +4281,32 @@ impl Resolution {
     /// Whether a type satisfies one bound, at the arguments that bound wrote, with
     /// the bound's own parameters read through `subst`.
     pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        self.bound_answer(arg, bound, bound_args, subst) == BoundAnswer::Holds
+    }
+
+    /// The same question, with a third answer: a bound that re-asks itself runs
+    /// out of depth rather than being refuted, which is rustc's E0275 and not its
+    /// E0277. A caller with diagnostics in hand names the difference; every other
+    /// caller reads [`Resolution::bound_holds_in`], where only a proof holds.
+    pub fn bound_answer(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> BoundAnswer {
+        // Only the outermost question owns the flag: a nested one — an impl's own
+        // bound asking the next question — would otherwise clear the record on its
+        // way out and the cycle would read as a plain failure at the top.
+        let outermost = ENTER.with(|cell| cell.get()) == 0;
+        if outermost {
+            OVERFLOWED.with(|flag| flag.set(false));
+        }
+        let holds = self.bound_holds_args(arg, bound, bound_args, subst);
+        if holds {
+            BoundAnswer::Holds
+        } else if outermost && OVERFLOWED.with(|flag| flag.replace(false)) {
+            BoundAnswer::Overflow
+        } else {
+            BoundAnswer::No
+        }
+    }
+
+    fn bound_holds_args(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
         // The bound's own arguments are written in the item's parameter space: one
         // that is not a settled type here says nothing decidable, and judging it
         // would refuse `T: Into<U>` for a `U` the instantiation has not named yet.
@@ -4220,7 +4328,15 @@ impl Resolution {
         if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.auto) {
             return true;
         }
-        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
+        // The marker shortcut is for the *markers* by name, as `implements_args`
+        // spells it: `Neg` and the operator traits are builtin rows too, and a
+        // scalar does not satisfy one of those just by being a scalar — rustc's
+        // `u8: Neg` is E0277, which `primitive_operator` answers below.
+        let marker = self.trait_of(bound).is_some_and(|decl| {
+            decl.builtin
+                && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
+                && marker_on_text(&decl.name, arg)
+        });
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
         // argued types, and `implements_args` answers it below.
@@ -6555,6 +6671,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 // mentions it, so the row is materialised here under the name a
                 // program writes.
                 trait_def = Some(ensure_builtin_trait(store, res, trait_name));
+            }
+            if trait_def.is_none() {
+                // An operator trait — `Add`, `Sub`, `Deref` — is the other family
+                // this build synthesises without a declaration, and its name is
+                // what an `impl std::ops::Add for Q` materialised in the crate that
+                // wrote it. `operator_trait` is the same call that impl makes.
+                trait_def = operator_trait(store, res, trait_name);
             }
             if trait_def.is_none() {
                 let mut segments = trait_module_path.clone();
@@ -10098,6 +10221,30 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
     }
 }
 
+/// The answer to one bound, where "cannot be proved" and "re-asked itself" are
+/// two different facts: rustc reports the second as E0275 rather than E0277.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoundAnswer {
+    Holds,
+    No,
+    Overflow,
+}
+
+/// How many obligations may nest inside one another before a question is called
+/// a cycle. rustc's `recursion_limit` is 128 and the sentence at that depth is
+/// E0275; each nested obligation costs this build a deeper Rust frame than it
+/// costs rustc, so the number is smaller and the answer is the same one.
+const OBLIGATION_DEPTH_LIMIT: u32 = 48;
+
+thread_local! {
+    /// The obligation depth of the question being answered on this thread. The
+    /// compiler resolves one crate at a time, so a thread local is the whole of
+    /// the state this needs; every frame that enters restores the depth it found.
+    static ENTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the question in progress ran past that depth.
+    static OVERFLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// One item's shape before its field types are resolved.
 enum PendingItem<'a> {
     Fn(&'a FnTree),
@@ -13084,6 +13231,12 @@ fn ty_of(
             // the `&str` view itself, which is this build's spelling of the type.
             Some(Ty::Str) if !*mutable => Some(Ty::Str),
             Some(Ty::Str) => Some(Ty::StrMut),
+            // `&Self::Target` where the block bound `Target = [u8]`: a slice is its
+            // fat pointer here, so a reference to one is the slice itself, exactly
+            // as `&str` above is the string and `*const [T]` below is the pair.
+            // memchr writes its `deref` this way, and left as a reference-to-unsized
+            // pointee it compared `&&[u8]` against the `&[u8]` the body answers.
+            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
             Some(other) => match ElemTy::of(store, other) {
                 Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a

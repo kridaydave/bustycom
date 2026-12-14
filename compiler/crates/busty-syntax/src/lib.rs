@@ -7708,6 +7708,16 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
             let mut fields = Vec::with_capacity(literal.fields.len());
             for field in &literal.fields {
+                // `#[cfg]` on a field initializer decides whether it is written at
+                // all: `Cursor { rest, #[cfg(span_locations)] off: … }` is how
+                // `proc-macro2` fills a struct whose `off` field the same cfg gates,
+                // and keeping the initializer regardless named a field the struct no
+                // longer has (rustc's program, this build's `E0560`). The verdict is
+                // the one an item's attributes get, so an expression and the
+                // declaration it names cannot disagree about one build.
+                if !cfg_keeps(lines, &field.attrs) {
+                    continue;
+                }
                 fields.push((
                     match &field.member {
                         syn::Member::Named(ident) => FieldName::Named(ident.to_string()),

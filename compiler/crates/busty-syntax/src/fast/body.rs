@@ -144,6 +144,10 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
+    fn text_between(&self, lo: u32, hi: u32) -> &'a str {
+        &self.src[(lo - self.base) as usize..(hi - self.base) as usize]
+    }
+
     fn text(&self, tok: Token) -> &'a str {
         let lo = (tok.lo - self.base) as usize;
         let hi = (tok.hi - self.base) as usize;
@@ -1698,23 +1702,39 @@ impl<'a> Parser<'a> {
         let scrutinee = self.without_struct(|p| p.expr())?;
         self.expect_open(Delim::Brace)?;
         let mut arms = Vec::new();
+        let mut guard_text: Option<String> = None;
         while !self.at_close(Delim::Brace) && !self.at_eof() {
             let arm_start = self.pos;
             let pattern = self.pattern()?;
-            if self.at_kw("if") {
-                return Ok(ExprTree {
-                    span: self.span_from(start),
-                    kind: ExprKind::Unsupported("a `match` arm with a guard (`if …`)".to_owned()),
-                });
-            }
+            let guard = if self.at_kw("if") {
+                self.bump();
+                let lo = self.tok(0).lo;
+                let parsed = self.expr()?;
+                let hi = self.cur().lo;
+                if guard_text.is_none() {
+                    guard_text = Some(self.text_between(lo, hi).trim().to_owned());
+                }
+                Some(parsed)
+            } else {
+                None
+            };
             self.expect_punct("=>")?;
             let body = self.expr()?;
             self.eat_punct(",");
             let span = self.span_from(arm_start);
-            arms.push(ArmTree { pattern, guard: None, body, span });
+            arms.push(ArmTree { pattern, guard, body, span });
         }
         self.expect_close(Delim::Brace)?;
-        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
+        let span = self.span_from(start);
+        // A guarded arm is a shape this parser does not rebuild: the `syn` front
+        // end turns the whole `match` into an `Unsupported` node, and the two
+        // trees must agree node for node. The arms are still consumed here, so
+        // the refusal covers the `match` and not the statement around it, and the
+        // message carries the guard's own text — the sentence a reader acts on.
+        if let Some(guard) = guard_text {
+            return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("a `match` arm with a guard (`if {}`)", guard)) });
+        }
+        Ok(ExprTree { span, kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
     }
 
     fn closure_expr(&mut self) -> Result<ExprTree, Refusal> {
@@ -1758,6 +1778,45 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
                 });
             }
+            // `Cursor { rest, #[cfg(span_locations)] off: … }`: a field initializer an
+            // attribute gates, which decides whether the field is written at all.
+            // The predicate is read from the source and judged by the same
+            // `cfg_expr`/`CfgSet` the `syn` front end's arm uses, so the two trees
+            // cannot disagree about one build; a predicate this build cannot read
+            // keeps the field, and the judgement refuses it by name downstream
+            // rather than dropping a name quietly.
+            let mut gated_out = false;
+            while self.at_punct("#") {
+                self.bump();
+                let open = self.expect_open(Delim::Bracket)?;
+                let mut close = open;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let token = self.bump();
+                    match token.kind {
+                        Kind::Open(_) => depth += 1,
+                        Kind::Close(_) => {
+                            depth -= 1;
+                            close = token;
+                        }
+                        Kind::Eof => return Err(self.unexpected("`]`")),
+                        _ => {}
+                    }
+                }
+                let inner = self.slice_between(open.hi, close.lo);
+                let argument = inner
+                    .strip_prefix("cfg")
+                    .map(str::trim_start)
+                    .and_then(|rest| rest.strip_prefix('('))
+                    .and_then(|rest| rest.strip_suffix(')'));
+                if let Some(argument) = argument {
+                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
+                        if !self.cfg.holds(&predicate) {
+                            gated_out = true;
+                        }
+                    }
+                }
+            }
             let field_start = self.pos;
             let (field, name_span) = if self.cur().kind == Kind::Int {
                 let t = self.bump();
@@ -1768,13 +1827,17 @@ impl<'a> Parser<'a> {
             };
             if self.eat_punct(":") {
                 let value = self.expr()?;
-                fields.push((field, value, self.span_from(field_start)));
+                if !gated_out {
+                    fields.push((field, value, self.span_from(field_start)));
+                }
             } else {
                 let value = ExprTree {
                     span: name_span,
                     kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], span: name_span })),
                 };
-                fields.push((field, value, self.span_from(field_start)));
+                if !gated_out {
+                    fields.push((field, value, self.span_from(field_start)));
+                }
             }
             if !self.eat_punct(",") {
                 break;
