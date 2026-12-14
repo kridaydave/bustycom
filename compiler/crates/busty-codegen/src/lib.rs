@@ -5385,13 +5385,18 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             out.push_str(&item.symbol_at(def));
             out.push(')');
         }
-        Ty::Dyn { def, mutable, owned } => {
+        Ty::Dyn { def, mutable, owned, markers } => {
             out.push_str("dyn(");
             out.push_str(&item.symbol_at(def));
             out.push(',');
             out.push_str(if mutable { "mut" } else { "const" });
             out.push(',');
             out.push_str(if owned { "owned" } else { "borrowed" });
+            out.push(',');
+            // The auto-trait bounds are part of the object's type: `Box<dyn Error +
+            // Send>` and `Box<dyn Error + Send + Sync>` are two types in rustc and
+            // must not share a `TypeId`.
+            out.push_str(&format!("{}", markers.bits()));
             out.push(')');
         }
         Ty::RefTo { pointee, mutable } => {
@@ -13184,7 +13189,7 @@ mod tests {
     fn a_dispatch_reads_a_slot_past_the_dropper_and_a_build_names_its_table() {
         let backend = backend();
         let mut mir = hello_mir();
-        mir.locals = vec![Ty::Dyn { def: 5, mutable: false, owned: true }, Ty::Int(IntTy::I64)];
+        mir.locals = vec![Ty::Dyn { def: 5, mutable: false, owned: true, markers: Default::default() }, Ty::Int(IntTy::I64)];
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].statements.push(Statement::Assign(

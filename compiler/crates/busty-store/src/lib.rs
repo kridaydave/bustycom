@@ -1246,6 +1246,13 @@ pub enum ElemTy {
     /// exists only in templates; instantiation substitutes the argument, so a
     /// settled `Ty::Option` never carries one.
     Param(u32),
+    /// A trait object as a payload: `Option<&dyn StdError>`, `Option<Box<dyn
+    /// Trait + Send + Sync>>`. The two words `Ty::Dyn` is — the address of the
+    /// table beside the data — and `owned` says whether this payload releases the
+    /// allocation behind it, exactly as [`Ty::Dyn::owned`] does. It is not an
+    /// `OptRef`: that element is one word with a tag beside it, and an object is
+    /// two even when it is borrowed.
+    Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
 }
 
 impl ElemTy {
@@ -1291,6 +1298,11 @@ impl ElemTy {
             // binds [`Ty::GenVar`], and finalisation replaces it with the argument
             // it settled on.
             Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
+            // An object is not an element: a `Vec`'s or an array's element is a
+            // slot a container walks by `elem_size`, and a `Vec<Box<T>>` is already
+            // refused for the same reason. `ElemTy::Dyn` exists for the one shape
+            // that needs it — an `Option`'s payload — and `option_payload` builds
+            // it from the type it holds.
             _ => None,
         }
     }
@@ -1326,6 +1338,7 @@ impl ElemTy {
             ElemTy::GenVar(index) => Ty::GenVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
+            ElemTy::Dyn { def, mutable, owned, markers } => Ty::Dyn { def, mutable, owned, markers },
         })
     }
 
@@ -1343,7 +1356,10 @@ impl ElemTy {
     /// a `String`'s buffer, a vector's block. A `&T` whose element is one of these
     /// is the pointee-carrying `RefTo` row, never a `PrimRef` to the first word.
     pub fn owns_a_block(self) -> bool {
-        matches!(self, ElemTy::String | ElemTy::Vec(_))
+        // An owned trait object's payload is an allocation the object releases
+        // through its table, so an `Option` holding one is move-only for the same
+        // reason a `Box` is.
+        matches!(self, ElemTy::String | ElemTy::Vec(_) | ElemTy::Dyn { owned: true, .. })
     }
 
     /// Whether the checker still has to settle this element.
@@ -1379,6 +1395,80 @@ impl ElemTy {
             ElemTy::Adt(def) | ElemTy::Ref { def, .. } => Some(def),
             _ => None,
         }
+    }
+}
+
+/// The auto-trait bounds written beside a trait object's own trait: `dyn
+/// StdError + Send + Sync`. They are a promise about the value that no vtable
+/// entry answers — every type this build names holds all three, so the object
+/// keeps one shape — and they are part of the type's identity all the same:
+/// rustc's `Box<dyn Error + Send>` and `Box<dyn Error + Send + Sync>` are two
+/// types, and an `impl` written for one is not an `impl` for the other.
+///
+/// One byte, because it rides inside [`Ty`]: a three-field struct here made
+/// `Ty::Array`'s payload wide enough to take `Ty` from 16 bytes to 24 on every
+/// local and every signature, which is a memory cost this compiler cannot pay for
+/// a set of flags.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct AutoTraits(u8);
+
+impl AutoTraits {
+    const SEND: u8 = 1;
+    const SYNC: u8 = 2;
+    const UNPIN: u8 = 4;
+
+    pub fn send(self) -> bool {
+        self.0 & Self::SEND != 0
+    }
+
+    pub fn sync(self) -> bool {
+        self.0 & Self::SYNC != 0
+    }
+
+    pub fn unpin(self) -> bool {
+        self.0 & Self::UNPIN != 0
+    }
+
+    /// This set and `other`, for a bound list written over more than one marker.
+    pub fn union(self, other: AutoTraits) -> AutoTraits {
+        AutoTraits(self.0 | other.0)
+    }
+
+    /// The flags as one byte: the identity a `TypeId`'s spelling is built from.
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The marker a written bound names, if it is one. A qualified name is the
+    /// `core::marker`/`std::marker` path; any other qualifier is a module of the
+    /// reader's and names no auto trait.
+    pub fn named(name: &str) -> Option<AutoTraits> {
+        let (qualifier, bare) = match name.rsplit_once("::") {
+            Some((qualifier, bare)) => (Some(qualifier), bare),
+            None => (None, name),
+        };
+        if qualifier.is_some_and(|head| head != "std::marker" && head != "core::marker") {
+            return None;
+        }
+        Some(match bare {
+            "Send" => AutoTraits(Self::SEND),
+            "Sync" => AutoTraits(Self::SYNC),
+            "Unpin" => AutoTraits(Self::UNPIN),
+            _ => return None,
+        })
+    }
+
+    /// The ` + Send + Sync` a diagnostic writes after the object trait, in the
+    /// order rustc's own type name lists the markers.
+    pub fn suffix(self) -> String {
+        let mut text = String::new();
+        for (written, name) in [(self.send(), "Send"), (self.sync(), "Sync"), (self.unpin(), "Unpin")] {
+            if written {
+                text.push_str(" + ");
+                text.push_str(name);
+            }
+        }
+        text
     }
 }
 
@@ -1570,17 +1660,28 @@ pub enum Ty {
     /// written through, and `owned` is whether dropping the value releases the
     /// allocation behind it.
     ///
+    /// `markers` are the auto-trait bounds written beside the object trait
+    /// (`dyn Trait + Send + Sync`). They name no method, so the table is the same
+    /// either way; they are part of the *type* all the same, because `Box<dyn
+    /// Error + Send>` and `Box<dyn Error + Send + Sync>` are two types in rustc
+    /// and an impl written for one is not an impl for the other.
+    ///
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
-    Dyn { def: DefId, mutable: bool, owned: bool },
-    /// `dyn Trait` itself, without a borrow. It is unsized — no layout, no place,
-    /// no field — so it is never a value; it exists because an `impl` block may be
-    /// *for* one (`impl Display for dyn Expected`), the only position rustc lets
-    /// the bare object be named besides `Self`. It is the head of the three
-    /// [`Ty::Dyn`] spellings, as [`Ty::StrPointee`] is the head of [`Ty::Str`], so
-    /// an impl registered here answers a `&dyn Trait` subject and its methods'
-    /// `&self` is that two-word value.
-    DynPointee { def: DefId },
+    Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// `dyn Trait` itself — the object *type*, not a pointer to one. It is what a
+    /// `Deref::Target` alias names (`type Target = dyn StdError + Send + Sync;`),
+    /// what `&dyn`, `&mut dyn` and `Box<dyn>` point at, and the head of the three
+    /// [`Ty::Dyn`] spellings — as [`Ty::StrPointee`] is the head of [`Ty::Str`] —
+    /// so an `impl` block may be *for* one (`impl Display for dyn Expected`), the
+    /// only position rustc lets the bare object be named besides `Self`.
+    ///
+    /// It has no size: the value's width is the vtable's, so no layout, no place,
+    /// no field and no drop ever holds one. Every use that needs a size meets the
+    /// unsized refusal instead of a number. It exists so a *reference* to the
+    /// object type can be built from the type itself, which is the only way
+    /// `&Self::Target` is spellable when `Target` is an alias for an object.
+    DynPointee { def: DefId, markers: AutoTraits },
     /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
     /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
     /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
@@ -1663,6 +1764,9 @@ impl Ty {
             // `ty_text`.
             Ty::RefTo { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::RefTo { mutable: true, .. } => "&mut {struct}".to_owned(),
+            // The object type itself has no name this method can spell — the
+            // trait's name is a `Store` row, as for `Ty::Dyn`.
+            Ty::DynPointee { .. } => "{trait}".to_owned(),
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
@@ -1758,12 +1862,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `str` has no size at all — that is what an unsized type means, and it is
         // what the `Sized` rule at a call refuses. Nothing sizes one: it reaches
         // no layout and no codegen, only the substitution that turns `&T` at
-        // `T = str` back into a reference.
-        Ty::StrPointee => 0,
-        // `dyn Trait` is unsized for the same reason: the value's width is the
-        // vtable's, and an impl's self type reaches no layout — only the receiver
-        // registration that turns its `&self` into the two-word object.
-        Ty::DynPointee { .. } => 0,
+        // `T = str` back into a reference. A trait object's type is the same
+        // shape of nothing: the value's width is the vtable's, and an impl's self
+        // type reaches no layout — only the receiver registration that turns its
+        // `&self` into the two-word object.
+        Ty::StrPointee | Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's

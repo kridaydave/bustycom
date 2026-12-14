@@ -41,7 +41,7 @@ use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
 };
 use busty_syntax::{
-    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
+    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, DynBound, ExprKind, ExprTree, FieldExpr, FmtExpr,
     FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
     MethodCallExpr, PatTree, PlaceTree,
     PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
@@ -4068,6 +4068,36 @@ impl<'a> Checker<'a> {
         Some(def)
     }
 
+    /// The auto-trait bounds written beside a `dyn` object's own trait, as part of
+    /// its type. A lifetime bound is erased; a trait bound that is not one of the
+    /// three markers asks the object for a second table's methods, which is refused
+    /// here in the same words resolution uses.
+    fn dyn_markers(&mut self, path: &[String], bounds: &[DynBound], span: Span) -> Option<busty_store::AutoTraits> {
+        let mut markers = busty_store::AutoTraits::default();
+        for bound in bounds {
+            let DynBound::Trait(segments) = bound else { continue };
+            match busty_store::AutoTraits::named(&segments.join("::")) {
+                Some(named) => markers = markers.union(named),
+                None => {
+                    let mut written = format!("dyn {}", path.join("::"));
+                    for bound in bounds {
+                        written.push_str(" + ");
+                        written.push_str(&bound.spelling());
+                    }
+                    self.diags.error(
+                        Code::NON_AUTO_TRAIT_BOUND,
+                        span,
+                        format!(
+                            "the type `{written}`: only an auto trait (`Send`, `Sync`, `Unpin`) can stand beside the object's own, and this build's trait object carries one trait's vtable"
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(markers)
+    }
+
     /// The same resolution with nothing printed: a path is read one way and then
     /// another — `m::P` is a module's type, `E::V` an enum's variant — and a
     /// reading that fails is not an error until both have.
@@ -4484,8 +4514,8 @@ impl<'a> Checker<'a> {
                     Ty::Slice { elem, mutable: mutability } if mutability == mutable => {
                         Ty::Slice { elem, mutable: false }
                     }
-                    Ty::Dyn { def, mutable: mutability, owned: false } if mutability == mutable => {
-                        Ty::Dyn { def, mutable: false, owned: false }
+                    Ty::Dyn { def, mutable: mutability, owned: false, markers } if mutability == mutable => {
+                        Ty::Dyn { def, mutable: false, owned: false, markers }
                     }
                     _ => return None,
                 };
@@ -7123,10 +7153,11 @@ self.is_place(base)
             }
             // `Box<T>` is a type of the language, not of a declared item: a `let`
             // annotation names it here, and a signature names it in registration.
-            TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
-                let Some(TySrc::Dyn(path)) = args.first() else { unreachable!("guarded above") };
+            TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn { .. }]) => {
+                let Some(TySrc::Dyn { path, bounds }) = args.first() else { unreachable!("guarded above") };
                 let def = self.dyn_trait_of(path, span)?;
-                Some(Ty::Dyn { def, mutable: false, owned: true })
+                let markers = self.dyn_markers(path, bounds, span)?;
+                Some(Ty::Dyn { def, mutable: false, owned: true, markers })
             }
             TySrc::App { name, args } if name == "Box" => {
                 if args.len() != 1 {
@@ -7275,22 +7306,20 @@ self.is_place(base)
             }
             // A trait object behind `&` or `&mut`: two words, and the same shape
             // however the things it points at differ.
-            TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
-                let TySrc::Dyn(path) = of.as_ref() else { unreachable!("guarded above") };
+            TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
+                let TySrc::Dyn { path, bounds } = of.as_ref() else { unreachable!("guarded above") };
                 let def = self.dyn_trait_of(path, span)?;
-                Some(Ty::Dyn { def, mutable: *mutable, owned: false })
+                let markers = self.dyn_markers(path, bounds, span)?;
+                Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
             }
-            // `dyn Trait` by value has no size, so it has no place.
-            TySrc::Dyn(path) => {
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    span,
-                    format!(
-                        "the size for values of type `dyn {}` cannot be known at compilation time: it is only nameable behind `&`, `&mut` or `Box`",
-                        path.join("::")
-                    ),
-                );
-                None
+            // `dyn Trait` on its own is the object *type*: unsized, and nameable,
+            // but never a value. A reference or a `Box` built from it is the
+            // two-word `Ty::Dyn`; a position that wants a size refuses the object
+            // where the size is asked for, so the row itself is not an error.
+            TySrc::Dyn { path, bounds } => {
+                let def = self.dyn_trait_of(path, span)?;
+                let markers = self.dyn_markers(path, bounds, span)?;
+                Some(Ty::DynPointee { def, markers })
             }
             // `&str` is the slice of bytes the string is: a pointer and a length
             // over UTF-8, which is the type `&[u8]` already has here.
@@ -10469,7 +10498,7 @@ self.is_place(base)
                     let declared_type = self.res.lookup_type(self.store, self.module, "String").is_some();
                     !declared_type && matches!(item.as_str(), "new" | "from" | "with_capacity")
                 }
-                "Vec" => matches!(item.as_str(), "new" | "with_capacity"),
+                "Vec" => matches!(item.as_str(), "new" | "with_capacity" | "from"),
                 "BTreeMap" => item == "new",
                 "Box" => item == "new",
                 _ => false,
@@ -11110,7 +11139,7 @@ self.is_place(base)
             // table the value gets is the finaliser's choice, made once the
             // instantiation settles what `C` is.
             (
-                Ty::Dyn { def: trait_def, mutable: want_mut, owned: want_owned },
+                Ty::Dyn { def: trait_def, mutable: want_mut, owned: want_owned, .. },
                 Ty::Ref { def: concrete, mutable: got_mut },
             ) if !want_owned && (!want_mut || got_mut) => {
                 self.unsize(found, trait_def, Ty::Adt(concrete), expected, span)
@@ -11852,7 +11881,7 @@ self.is_place(base)
         // an impl for `&dyn Expected` — the impl the block around the call is
         // itself writing is for `dyn Expected` — so asking the impl table for
         // `&dyn Expected: Expected` finds nothing and refuses a program rustc runs.
-        if let Ty::Dyn { def, mutable, owned } = receiver_ty {
+        if let Ty::Dyn { def, mutable, owned, .. } = receiver_ty {
             if def == trait_def {
                 let local = match &receiver_arg.kind {
                     ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
@@ -14094,6 +14123,36 @@ self.is_place(base)
                         }
                         return self.whole_sequence_call(name, place, elem, receiver_expr.ty, span);
                     }
+                    // `v.clone()`: rustc's `impl<T: Clone> Clone for Vec<T>`
+                    // allocates a fresh buffer and clones each element into it. An
+                    // element whose bytes are its whole value — a number, a `bool`,
+                    // a `char`, a float, a `&str` or a shared reference — is a byte
+                    // copy of the block, exactly what `to_vec` makes, so that copy
+                    // is the clone. An element that owns storage (a `String`, a
+                    // struct or an enum holding one) needs its own `Clone` run per
+                    // element, which this build does not reach through a container,
+                    // and is refused by name rather than byte-copied into two owners
+                    // of one buffer.
+                    "clone" => {
+                        if !args.is_empty() {
+                            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+                            return Err(());
+                        }
+                        let held = self.representative(elem.ty(self.store));
+                        if self.owns_a_read_value(held) || elem.is_open() {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "`clone` on a `Vec` of `{}` (a clone of an element that owns storage is not implemented in this build; a byte copy of it would be two owners of one buffer)",
+                                    self.shown(held)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        let view = self.sequence_view(place, receiver_expr.ty, elem, None, None, false, span);
+                        return self.copied_sequence(elem, view, span);
+                    }
                     name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
                         refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
                         return Err(());
@@ -15499,8 +15558,15 @@ self.is_place(base)
             // names a concrete type. The table's order is the resolver's
             // `vtable_methods`, which is the same order the backend emits, so the
             // slot number is the whole contract.
-            Ty::Dyn { def: trait_def, mutable, owned } => {
+            Ty::Dyn { def: trait_def, mutable, owned, .. } => {
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
+            }
+            // The same table, reached as the *pointee*: a `Deref` whose `Target`
+            // is an object type hands back `&dyn`, but a chain that walked to the
+            // object itself is looking at the borrowed pair, so the call is the
+            // object's own — `&self` methods, no ownership.
+            Ty::DynPointee { def: trait_def, .. } => {
+                return self.check_dyn_call(trait_def, false, false, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             _ => {}
         }
@@ -15628,6 +15694,14 @@ self.is_place(base)
                 },
                 other => other,
             };
+            // The receiver walked to a trait object — written directly, or reached
+            // through a `Deref` whose `Target` is one (`Deref<Target = dyn Trait>`,
+            // which anyhow uses for `Error`). The method is a slot in the table the
+            // value carries, so it is dispatched here rather than looked up as an
+            // impl.
+            if let Ty::Dyn { def: trait_def, mutable, owned, .. } = base_ty {
+                return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
+            }
             match self.applicable_method(base_ty, name, span, true) {
                 Lookup::Found(method, inst) => break (method, inst, base_ty),
                 Lookup::Ambiguous(undetermined) => {
@@ -16670,6 +16744,9 @@ self.is_place(base)
     fn reference_of(&mut self, target: Ty, mutable: bool) -> Ty {
         match target {
             Ty::Adt(def) => Ty::Ref { def, mutable },
+            // A reference to a trait object's type is the two-word pair itself:
+            // `&Self::Target` where the block bound `Target = dyn Trait`.
+            Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable, owned: false, markers },
             Ty::App(app) => Ty::AppRef { app, mutable },
             // Every other pointee is the reference `referenced` names, recursing
             // through the pointee's own type — a `&str` behind the borrow is a
@@ -16697,6 +16774,9 @@ self.is_place(base)
         match self.representative(ty) {
             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
             Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            // What a `&dyn T` points at is the object type; a place built on it
+            // reads the table, so the pointee is a row rather than `None`.
+            Ty::Dyn { def, markers, .. } => Some(Ty::DynPointee { def, markers }),
             Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
             Ty::RawPtr { elem, .. } => Some(elem.ty(self.store)),
@@ -27362,13 +27442,16 @@ self.is_place(base)
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
         let [head, item] = callee else { return None };
-        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity") {
+        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity" | "from") {
             return None;
         }
         // A crate's own `Vec` — a type or a binding — shadows the built-in one,
         // exactly as it shadows a prelude name of rustc's.
         if self.lookup_local("Vec").is_some() || self.res.lookup_type(self.store, self.module, "Vec").is_some() {
             return None;
+        }
+        if item == "from" {
+            return Some(self.check_vec_from(args, expected, span));
         }
         let elem = match expected.map(|ty| self.representative(ty)) {
             Some(Ty::Vec { elem }) => elem,
@@ -27420,6 +27503,79 @@ self.is_place(base)
             }
         };
         Some(Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecNew { elem, capacity } }))
+    }
+
+    /// `Vec::from(source)`: rustc's `From` family for `Vec<T>`. The sources this
+    /// build answers are the ones it can build a vector from without cloning an
+    /// owning element:
+    ///
+    ///   * a `Vec<T>` — the reflexive `impl<T> From<T> for T`, the same vector
+    ///     moved through;
+    ///   * an array `[T; N]` or a slice `&[T]` whose element is a plain value
+    ///     (a number, a `bool`, a `char`, a float, a `&str`, or a struct/enum
+    ///     that owns nothing) — a byte copy of the elements into a fresh block,
+    ///     the same copy `to_vec` makes.
+    ///
+    /// A source that would need to clone an owning element is refused by name
+    /// rather than byte-copied into two owners of one buffer, and any other
+    /// source is rustc's `E0277` — the trait bound `Vec<T>: From<S>` is not
+    /// satisfied.
+    fn check_vec_from(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        let source = self.check_expr(&args[0], None)?;
+        let source_ty = self.representative(source.ty);
+        let elem = match source_ty {
+            // The reflexive `From<T> for T`: `Vec::from(v)` is `v`, moved through.
+            Ty::Vec { elem } => {
+                let ty = self.expect(span, Ty::Vec { elem }, expected)?;
+                return Ok(TExpr { ty, ..source });
+            }
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem,
+            other => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `Vec<_>: From<{}>` is not satisfied", self.shown(other)),
+                );
+                return Err(());
+            }
+        };
+        // An array *literal* is its element values, not a block to copy: move
+        // (or copy) each into a fresh vector exactly as `vec![…]` does, which is
+        // what rustc's `From<[T; N]>` does with the array it is handed. This is
+        // the one array shape whose element may own storage, because the elements
+        // are moved, not copied.
+        if let TExprKind::Array(items) = &source.kind {
+            let ty = self.expect(span, Ty::Vec { elem }, expected)?;
+            return Ok(TExpr { ty, span, kind: TExprKind::VecLit { elem, items: items.clone(), repeat: None } });
+        }
+        let Some((place, start, end, inclusive, _)) = self.slice_parts_of(&source) else {
+            refusal(self.diags, span, "a `Vec::from` of an array or slice that is not a place (bind it to a `let` first)");
+            return Err(());
+        };
+        let held = self.representative(elem.ty(self.store));
+        if self.owns_a_read_value(held) || elem.is_open() {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "`Vec::from` of a sequence of `{}` (a conversion of an element that owns storage is not implemented in this build; a byte copy of it would be two owners of one buffer)",
+                    self.shown(held)
+                ),
+            );
+            return Err(());
+        }
+        let view = self.sequence_view(place, source_ty, elem, start, end, inclusive, span);
+        let made = self.copied_sequence(elem, view, span)?;
+        let ty = self.expect(span, made.ty, expected)?;
+        Ok(TExpr { ty, ..made })
     }
 
     /// A method argument, checked where a borrow of a literal is admitted: a
