@@ -153,11 +153,10 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 18] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 16] = [
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 15] = [
     "or",
     "filter_map",
     "flatten",
-    "take",
     "replace",
     "insert",
     "get_or_insert",
@@ -748,6 +747,8 @@ pub enum TExprKind {
     /// closure's otherwise. Nothing is read out of the payload, which is what
     /// makes this the one `Option` method that hands a value over whole.
     OptionOrElse { option: Box<TExpr>, closure: Box<TExpr> },
+    /// `o.take()`: the value the option held, and `None` left in its place.
+    OptionTake { place: TPlace },
     /// `o.as_ref()`: the same tag beside the payload's own address — the
     /// `Option<&T>` shape, borrowed where the payload lives rather than moved.
     OptionAsRef { place: TPlace },
@@ -1906,6 +1907,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(option);
             shift_expr(closure);
         }
+        TExprKind::OptionTake { place } => shift_place(place),
         TExprKind::OptionAsRef { place } => shift_place(place),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -14430,6 +14432,27 @@ self.is_place(base)
                         ty: elem_ty,
                         span,
                         kind: TExprKind::OptionUnwrapOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
+                    });
+                }
+                // `o.take()`: the value the option held, with `None` left where
+                // it was. The binding keeps its identity — one option in, one
+                // option out, the payload moving between them — so this is the
+                // shape a `&mut self` builder uses to hand a field out and leave
+                // the field empty.
+                if let ("take", 0) = (name, args.len()) {
+                    let Some(place) = option_ref_place(&receiver_expr) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            "`take` on an `Option` that is not a place (there is nothing to leave `None` in)",
+                        );
+                        return Err(());
+                    };
+                    self.check_place_can_write(&place, span, false)?;
+                    return Ok(TExpr {
+                        ty: Ty::Option { elem },
+                        span,
+                        kind: TExprKind::OptionTake { place },
                     });
                 }
                 // `o.or_else(|| ..)`: this option when it holds a payload, the
@@ -29599,6 +29622,7 @@ impl Finalize<'_> {
                 self.expr(option, false);
                 self.expr(closure, false);
             }
+            TExprKind::OptionTake { .. } => {}
             TExprKind::OptionAsRef { .. } => {}
             TExprKind::StrSplit { value, sep } => {
                 self.expr(value, false);

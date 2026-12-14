@@ -3315,6 +3315,20 @@ impl Builder<'_> {
             // The closure is built where the argument is written — rustc evaluates
             // it before the call decides which arm to take — and called only where
             // there is no payload.
+            // `o.take()`: the option's value into the answer, then `None` stored
+            // back where it came from. The read is a move — the payload's words go
+            // to the answer and the slot is overwritten before anything can look
+            // through it — so no buffer has two owners and none is left unfreed.
+            TExprKind::OptionTake { place } => {
+                let Ty::Option { elem } = expr.ty else { return Err(()) };
+                let slot = self.place(place);
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Read(slot.clone()));
+                let empty = self.temp(expr.ty);
+                self.assign(empty, Rvalue::OptionNone { elem });
+                self.emit(Statement::Store { place: slot, value: Operand::Copy(empty) });
+                Ok(Operand::Copy(dest))
+            }
             // `o.or_else(|| ..)`: the option itself when its tag is set, the
             // closure's answer otherwise. Nothing is read out of the payload —
             // the branch that keeps the option hands the whole value over — so
