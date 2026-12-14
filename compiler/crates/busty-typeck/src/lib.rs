@@ -12021,6 +12021,24 @@ self.is_place(base)
                 applies.push(method);
             }
         }
+        // A raw pointer's own impl is chosen before the coercion: `impl<T> P for
+        // *const T` and `impl<T> P for *mut T` both fit a `*mut` receiver, because a
+        // `*mut` unifies with a `*const` — which is a coercion and not a match.
+        // rustc's probe takes the exact spelling first, so a receiver that has its
+        // own impl is that impl's method; only a receiver with none falls through to
+        // the const spelling's.
+        if applies.len() > 1 {
+            if let Ty::RawPtr { mutable, .. } = ty {
+                let exact: Vec<busty_resolve::Method> = applies
+                    .iter()
+                    .filter(|method| matches!(method.self_ty, Ty::RawPtr { mutable: own, .. } if own == mutable))
+                    .cloned()
+                    .collect();
+                if exact.len() == 1 {
+                    applies = exact;
+                }
+            }
+        }
         // An inherent method wins over a trait method of the same name. Two trait
         // methods of different traits on one type are rustc's E0034, not a choice.
         let chosen = match applies.iter().find(|method| method.trait_def.is_none()) {
