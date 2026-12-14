@@ -6258,18 +6258,32 @@ impl Builder<'_> {
             // `Some(A | B)`: the payload is read out of the option into a local and
             // the nested pattern is matched against that local, so the value has
             // one owner and the alternatives have a place to be compared in.
-            TPat::OptionNested { payload, inner, .. } => {
+            TPat::OptionNested { payload, inner, by_ref, .. } => {
                 let matched = self.new_block();
                 let Some(cond) = self.pattern_test(pattern, place) else { return Err(()) };
                 self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail });
                 self.switch_to(matched);
-                self.assign(Local(*payload), Rvalue::OptionPayload(Operand::Copy(place.local)));
-                if owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
-                    || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                // Read through a reference the payload is its address: the local
+                // holds the borrow and the nested pattern walks it, so nothing here
+                // owns what the option behind the reference still owns. A copy would
+                // be a second owner, and the arm's end would free it.
+                let value = match by_ref {
+                    true => Rvalue::Borrow(option_payload_place(place)),
+                    false => Rvalue::OptionPayload(Operand::Copy(place.local)),
+                };
+                self.assign(Local(*payload), value);
+                if !*by_ref
+                    && !pattern_moves_owned(self.store, &self.mir.locals, inner)
+                    && (owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                        || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit)))
                 {
                     self.set_flag(Local(*payload), true);
                 }
-                let payload_place = Place { local: Local(*payload), projections: Vec::new() };
+                let through = match by_ref {
+                    true => vec![Projection::Deref],
+                    false => Vec::new(),
+                };
+                let payload_place = Place { local: Local(*payload), projections: through };
                 self.lower_pattern(inner, &payload_place, on_match, on_fail)?;
                 Ok(())
             }

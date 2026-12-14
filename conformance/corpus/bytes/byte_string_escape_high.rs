@@ -2,7 +2,7 @@
 // stdout = "255 10 2\n255 1\n[255, 254, 255] 3\n[0, 97, 98, 0] 4\n127 1 | 128 1\n"
 // exit = 0
 //
-// A `\xNN` escape in a byte string is **one byte**, for every `NN` in 0x00..=0xFF.
+// A `\xNN` escape in a byte string is **one byte**, for every `NN` from 0x00 to 0xFF.
 // This build read the same escape as the codepoint `U+00NN` and wrote its UTF-8,
 // so `b"\xff"` was `C3 BF`: two bytes here, and `195 2` for a two-byte literal.
 // Every binary literal a program writes this way — a protocol frame, a JPEG
