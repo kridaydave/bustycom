@@ -3044,7 +3044,7 @@ impl Resolution {
                 Some(sig) => {
                     let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
                     let ret = self.subst_shape(store, sig.ret, args);
-                    Ty::FnPtr(store.intern_fn_ptr(FnSig { params, ret }))
+                    Ty::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
                 }
                 None => ty,
             },
@@ -4829,7 +4829,7 @@ impl Resolution {
             // function item are concrete: an instantiation never renames one.
             Ty::FnPtr(id) => {
                 let sig = store.fn_ptrs.get(id as usize)?.clone();
-                let mut mapped = FnSig { params: Vec::with_capacity(sig.params.len()), ret: Ty::Unit };
+                let mut mapped = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: Ty::Unit };
                 for param in &sig.params {
                     mapped.params.push(self.subst_ty(store, *param, args)?);
                 }
@@ -5111,7 +5111,7 @@ impl Resolution {
                 }
                 let ret = self.subst_ty(store, sig.ret, args)?;
                 let def = store.add_def(DefRow { sig: row.sig & !busty_store::def_sig::GENERICS, ..row });
-                self.sigs.push(def, FnSig { params, ret });
+                self.sigs.push(def, FnSig { unsafety: sig.unsafety, params, ret });
                 // The instantiation's parameters are its template's, with the
                 // bounds and bindings stripped: one row for the template, and the
                 // clone def pointed at it, rather than a copy per instantiation.
@@ -6504,7 +6504,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 imported: false,
                 owner: None,
             });
-            res.sigs.push(def, FnSig { params, ret: ret.unwrap() });
+            res.sigs.push(def, FnSig { unsafety: false, params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
         }
         // A public constant: the value its initialiser folded to, carried as a
@@ -10344,7 +10344,7 @@ fn ty_src_names_param(src: &busty_syntax::TySrc, params: &[GenericParam]) -> boo
             S::App { name, args } => named(name) || args.iter().any(|arg| walk(arg, params)),
             S::Ref { of, .. } | S::Slice { of, .. } | S::Ptr { of, .. } => walk(of, params),
             S::Array { elem, .. } => walk(elem, params),
-            S::Fn { params: args, ret } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
+            S::Fn { params: args, ret, .. } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
             S::Tuple(items) => items.iter().any(|item| walk(item, params)),
             S::Qualified { self_ty, .. } => walk(self_ty, params),
             _ => false,
@@ -10643,7 +10643,7 @@ fn apply_bound(
                 _ => CallKind::FnOnce,
             };
             let scope = Scope::plain(all, self_ty);
-            let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
+            let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
             let mut resolved = true;
             for input in inputs {
                 match ty_of(store, res, module, input, &scope, "a call-trait bound", span, diags) {
@@ -12994,8 +12994,8 @@ fn ty_of(
                 }
             }
         }
-        TySrc::Fn { params, ret } => {
-            let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+        TySrc::Fn { unsafety, params, ret } => {
+            let mut sig = FnSig { unsafety: *unsafety, params: Vec::with_capacity(params.len()), ret: Ty::Unit };
             for param in params {
                 sig.params.push(ty_of(store, res, module, param, scope, what, span, diags)?);
             }
@@ -13959,7 +13959,7 @@ fn signature_of(
         refusal(diags, item_span, &message);
         return None;
     }
-    Some(FnSig { params, ret })
+    Some(FnSig { unsafety: false, params, ret })
 }
 
 /// Register one `trait`: the methods and constants it promises.
@@ -14544,7 +14544,7 @@ fn register_trait(
             sig_params.extend(receiver_ty);
             sig_params.extend(params.iter().copied());
             res.generics.push(body_def, method_params.clone());
-            res.sigs.push(body_def, FnSig { params: sig_params, ret });
+            res.sigs.push(body_def, FnSig { unsafety: false, params: sig_params, ret });
             res.provided_bodies.insert(body_def, def);
             Some(body_def)
         } else {

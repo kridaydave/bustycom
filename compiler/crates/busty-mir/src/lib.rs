@@ -6253,7 +6253,7 @@ mod tests {
             owner: 0,
             body: 0,
             ty: Ty::Unit,
-            sig: busty_store::FnSig { params: Vec::new(), ret: Ty::Unit },
+            sig: busty_store::FnSig { unsafety: false, params: Vec::new(), ret: Ty::Unit },
             locals: vec![local("text", receiver_ty), local("t0", Ty::Int(IntTy::U64))],
             params: Vec::new(),
             block: TBlock { stmts: stmt.into_iter().collect(), tail: None, ty: Ty::Unit, diverges: false },

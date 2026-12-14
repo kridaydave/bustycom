@@ -2185,7 +2185,7 @@ fn call_bound_failure(
         if !res.is_closed(arg) {
             continue;
         }
-        let mut want = FnSig { params: Vec::with_capacity(bound.sig.params.len()), ret: Ty::Unit };
+        let mut want = FnSig { unsafety: bound.sig.unsafety, params: Vec::with_capacity(bound.sig.params.len()), ret: Ty::Unit };
         for ty in &bound.sig.params {
             want.params.push(res.subst_ty(store, *ty, args)?);
         }
@@ -2256,7 +2256,12 @@ fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
         Ty::FnPtr(id) => match store.fn_ptrs.get(id as usize) {
             Some(sig) => {
                 let params: Vec<String> = sig.params.iter().map(|ty| ty_text(store, res, *ty)).collect();
-                format!("fn({}) -> {}", params.join(", "), ty_text(store, res, sig.ret))
+                format!(
+                    "{}fn({}) -> {}",
+                    if sig.unsafety { "unsafe " } else { "" },
+                    params.join(", "),
+                    ty_text(store, res, sig.ret)
+                )
             }
             None => "{function pointer}".to_owned(),
         },
@@ -2914,7 +2919,7 @@ pub fn check_body(
         );
         return None;
     };
-    let mut sig = FnSig { params: Vec::with_capacity(template_sig.params.len()), ret: template_sig.ret };
+    let mut sig = FnSig { unsafety: template_sig.unsafety, params: Vec::with_capacity(template_sig.params.len()), ret: template_sig.ret };
     for param in &template_sig.params {
         match res.subst_ty(store, *param, subst) {
             Some(ty) => sig.params.push(ty),
@@ -4340,7 +4345,15 @@ impl<'a> Checker<'a> {
             Ty::FnPtr(id) => match self.store.fn_ptrs.get(id as usize) {
                 Some(sig) => {
                     let params: Vec<String> = sig.params.iter().map(|ty| self.ty_text(*ty)).collect();
-                    format!("fn({}) -> {}", params.join(", "), self.ty_text(sig.ret))
+                    // `unsafe fn(..)` is a different type from `fn(..)`, so a
+                    // diagnostic that dropped the word would name the type the
+                    // program did not write.
+                    format!(
+                        "{}fn({}) -> {}",
+                        if sig.unsafety { "unsafe " } else { "" },
+                        params.join(", "),
+                        self.ty_text(sig.ret)
+                    )
                 }
                 None => "{function pointer}".to_owned(),
             },
@@ -4595,6 +4608,11 @@ impl<'a> Checker<'a> {
                     self.representative(expected),
                     Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)
                 );
+                // A safe function pointer where an `unsafe fn(..)` one is
+                // expected: the same word, a weaker contract.
+                if self.pointer_coerces_to(expected, ty) {
+                    return Ok(self.representative(expected));
+                }
                 match self.unify(ty, expected) {
                     Some(_) if diverges && open => Ok(Ty::Never),
                     Some(ty) => Ok(self.representative(ty)),
@@ -4602,6 +4620,74 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// Whether a function pointer of type `have` may stand where one of type
+    /// `want` is expected. One code pointer backs either: what differs is the
+    /// contract at the call, and a safe pointer keeps a promise an `unsafe fn(..)`
+    /// one only asks for, so it coerces into it and never the other way round.
+    fn pointer_coerces_to(&self, want: Ty, have: Ty) -> bool {
+        let (Ty::FnPtr(want), Ty::FnPtr(have)) = (self.representative(want), self.representative(have)) else {
+            return false;
+        };
+        match (self.store.fn_ptrs.get(want as usize), self.store.fn_ptrs.get(have as usize)) {
+            (Some(want), Some(have)) => {
+                want.unsafety && !have.unsafety && want.params == have.params && want.ret == have.ret
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a function item may back the function pointer `want`, which is the
+    /// one rule its coercion is checked by: the pointer's safety has to admit the
+    /// item's — an `unsafe fn` never backs a safe `fn(..)`, rustc's E0308 with
+    /// "unsafe functions cannot be coerced into safe function pointers" — and the
+    /// two signatures have to be the same one. A signature naming an open
+    /// parameter is the instantiation's question, so it is left to the call.
+    fn pointer_admits_item(&mut self, want: Ty, item: DefId, span: Span) -> Result<(), ()> {
+        let Ty::FnPtr(id) = self.representative(want) else { return Ok(()) };
+        let Some(pointer) = self.store.fn_ptrs.get(id as usize).cloned() else { return Ok(()) };
+        let unsafe_item = self.store.defs.get(item as usize).is_some_and(|row| row.sig & def_sig::UNSAFE != 0);
+        if unsafe_item && !pointer.unsafety {
+            let name = self.store.def_name(item).unwrap_or("this function").to_owned();
+            let written = self.ty_text(want);
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected `{written}`, found the unsafe function `{name}`: unsafe functions cannot be coerced into safe function pointers"
+                ),
+            );
+            return Err(());
+        }
+        let Some(declared) = self.res.sig(item).cloned() else { return Ok(()) };
+        let open = declared.params.iter().any(|ty| self.names_open_parameter(*ty)) || self.names_open_parameter(declared.ret);
+        if open {
+            return Ok(());
+        }
+        let same = declared.params.len() == pointer.params.len()
+            && declared
+                .params
+                .iter()
+                .zip(&pointer.params)
+                .all(|(a, b)| self.representative(*a) == self.representative(*b))
+            && self.representative(declared.ret) == self.representative(pointer.ret);
+        if same {
+            return Ok(());
+        }
+        let name = self.store.def_name(item).unwrap_or("this function").to_owned();
+        let written = self.ty_text(want);
+        let params: Vec<String> = declared.params.iter().map(|ty| self.ty_text(*ty)).collect();
+        self.diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!(
+                "mismatched types: expected `{written}`, found the function `{name}` with `fn({}) -> {}`",
+                params.join(", "),
+                self.ty_text(declared.ret)
+            ),
+        );
+        Err(())
     }
 
     fn declare_params(&mut self, sig: &FnSig, names: &[ParamName]) -> Vec<LocalId> {
@@ -5233,7 +5319,7 @@ impl<'a> Checker<'a> {
         // `char` and a capturing closure is refused by the fn-pointer
         // coercion (its environment has nowhere to go in a `SplitBy`).
         if matches!(sep.kind, ExprKind::Closure(_)) {
-            let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { params: vec![Ty::Char], ret: Ty::Bool }));
+            let want = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params: vec![Ty::Char], ret: Ty::Bool }));
             let pred = self.check_expr(sep, Some(want))?;
             let pred = self.coerce(span, want, pred)?;
             return Ok(TExpr {
@@ -6744,8 +6830,8 @@ self.is_place(base)
             // `fn(A) -> B`: a function pointer's signature, interned so two equal
             // signatures are one type. A parameter inside one is the instantiation's
             // argument, which `ty_of` reads like any other type.
-            TySrc::Fn { params, ret } => {
-                let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+            TySrc::Fn { unsafety, params, ret } => {
+                let mut sig = FnSig { unsafety: *unsafety, params: Vec::with_capacity(params.len()), ret: Ty::Unit };
                 for param in params {
                     sig.params.push(self.ty_of(param, span)?);
                 }
@@ -7873,7 +7959,7 @@ self.is_place(base)
                 refusal(self.diags, arg.span, "a trait object formatted with no `fmt` to dispatch");
                 return Err(());
             };
-            let sig = self.store.intern_fn_ptr(FnSig { params: method.params.clone(), ret: method.ret });
+            let sig = self.store.intern_fn_ptr(FnSig { unsafety: false, params: method.params.clone(), ret: method.ret });
             TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }
         }
         // `Result`/`Option` Debug is rustc's builtin shape — `Ok(v)`, `Err(e)`,
@@ -9714,7 +9800,7 @@ self.is_place(base)
                     None => return Err(()),
                 }
             }
-            let mut shape = FnSig { params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
+            let mut shape = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
             for param in &sig.params {
                 shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
             }
@@ -9727,7 +9813,7 @@ self.is_place(base)
             return Ok((sig.clone(), checked, Vec::new()));
         }
         let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
-        let mut shape = FnSig { params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
+        let mut shape = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
         for param in &sig.params {
             shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
         }
@@ -9747,7 +9833,7 @@ self.is_place(base)
                     .position(|ty| matches!(ty, Ty::GenVar(other) if *other == g))
                     .and_then(|index| params.get(index))
                     .and_then(|param| param.call.as_ref())
-                    .map(|bound| FnSig {
+                    .map(|bound| FnSig { unsafety: bound.sig.unsafety,
                         params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, &inst)).collect(),
                         ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, &inst),
                     }),
@@ -9942,7 +10028,7 @@ self.is_place(base)
                 false => {}
             }
         }
-        let declared = FnSig { params: method.params.clone(), ret: method.ret };
+        let declared = FnSig { unsafety: false, params: method.params.clone(), ret: method.ret };
         let checked = self.check_args(&declared, args, span, &[], None)?;
         // The signature the call is made at is interned here, while the trait's
         // declaration is in hand: a table slot is an address, and the type it is
@@ -9972,7 +10058,7 @@ self.is_place(base)
         self.unify(have.ret, hint.ret);
         let ret = self.representative(have.ret);
         if let Some(row) = self.store.closures.get_mut(id as usize) {
-            row.sig = FnSig { params, ret };
+            row.sig = FnSig { unsafety: false, params, ret };
         }
     }
 
@@ -10103,10 +10189,17 @@ self.is_place(base)
             (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: true }) if want == got => {
                 Ok(TExpr { ty: Ty::Ref { def: got, mutable: false }, ..found })
             }
+            // A safe function pointer where an `unsafe fn(..)` one is expected:
+            // one code pointer, and the block the pointer asks for belongs to the
+            // caller.
+            (Ty::FnPtr(_), Ty::FnPtr(_)) if self.pointer_coerces_to(expected, found.ty) => {
+                Ok(TExpr { ty: expected, ..found })
+            }
             // A function item and a closure that captured nothing coerce to a
             // function pointer: the value is already the address, and a closure
             // that captures keeps an environment a pointer has nowhere to put.
-            (Ty::FnPtr(_), Ty::FnItem(_)) => {
+            (Ty::FnPtr(_), Ty::FnItem(def)) => {
+                self.pointer_admits_item(expected, def, span)?;
                 Ok(TExpr { ty: expected, kind: TExprKind::CoerceFnPtr(Box::new(found)), span })
             }
             (Ty::FnPtr(_), Ty::Closure(id)) if self.store.closures.get(id as usize).is_some_and(|row| row.captures.is_empty()) => {
@@ -10983,7 +11076,7 @@ self.is_place(base)
                 Some(true)
             }
         };
-        let args_sig = FnSig {
+        let args_sig = FnSig { unsafety: shape.unsafety,
             params: shape.params.iter().skip(1).copied().collect(),
             ret: shape.ret,
         };
@@ -11716,7 +11809,7 @@ self.is_place(base)
             params.push(self.res.subst_shape(&mut *self.store, *param, inst));
         }
         let ret = self.res.subst_shape(&mut *self.store, sig.ret, inst);
-        FnSig { params, ret }
+        FnSig { unsafety: sig.unsafety, params, ret }
     }
 
     /// A struct literal or an enum-variant constructor's arguments, positionally
@@ -13061,7 +13154,7 @@ self.is_place(base)
                     // (`|e| e.len()` answers `usize` from a `&str`), and
                     // hinting `seen` refuses exactly that.
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { params: vec![seen], ret: fresh };
+                    let hint = FnSig { unsafety: false, params: vec![seen], ret: fresh };
                     let f = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13546,7 +13639,7 @@ self.is_place(base)
                 if let ("map", 1) = (name, args.len()) {
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                    let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                     let f = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13595,7 +13688,7 @@ self.is_place(base)
                 if let ("and_then", 1) = (name, args.len()) {
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                    let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                     let f = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13672,7 +13765,7 @@ self.is_place(base)
                         ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
                         other => Ty::PrimRef { elem: other, mutable: false },
                     };
-                    let hint = FnSig { params: vec![seen], ret: Ty::Bool };
+                    let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
                     let predicate = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13733,7 +13826,7 @@ self.is_place(base)
                     // A closure written in place is checked against the signature
                     // rustc's bound gives it, which is where its return type comes
                     // from; a named one keeps its own and is unified below.
-                    let hint = FnSig { params: Vec::new(), ret: elem_ty };
+                    let hint = FnSig { unsafety: false, params: Vec::new(), ret: elem_ty };
                     let closure = match &args[0].kind {
                         ExprKind::Closure(payload) => {
                             let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -13797,7 +13890,7 @@ self.is_place(base)
                             other => Ty::PrimRef { elem: other, mutable },
                         };
                         let fresh = self.fresh_generic(span);
-                        let hint = FnSig { params: vec![elem_ty], ret: fresh };
+                        let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                         let f = match &args[0].kind {
                             ExprKind::Closure(payload) => {
                                 let ClosureExpr { params, body, by_move, ret } = &**payload;
@@ -14341,7 +14434,7 @@ self.is_place(base)
         // The receiver is the callee's first parameter in the ABI, but a method
         // call's argument list never names it: this is the signature the written
         // arguments are checked against.
-        let args_sig = FnSig { params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
+        let args_sig = FnSig { unsafety: shape.unsafety, params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
         let callee = method.def;
         let (receiver_expr, autoref) = match receiver_ty {
             // A reference receiver passes straight through when the method takes
@@ -18499,8 +18592,11 @@ self.is_place(base)
                 row.sig.clone()
             }
             Ty::FnPtr(id) => {
-                let Some(sig) = self.store.fn_ptrs.get(id as usize) else { return Err(()) };
-                sig.clone()
+                let Some(sig) = self.store.fn_ptrs.get(id as usize).cloned() else { return Err(()) };
+                if sig.unsafety {
+                    self.require_unsafe(span, "a call through an `unsafe fn` pointer")?;
+                }
+                sig
             }
             Ty::FnItem(def) => match self.res.sig(def).cloned() {
                 Some(sig) => sig,
@@ -18512,7 +18608,7 @@ self.is_place(base)
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
             Ty::Param(index) => match self.res.params(self.param_owner).get(index as usize).and_then(|param| param.call.clone()) {
-                Some(bound) => FnSig {
+                Some(bound) => FnSig { unsafety: bound.sig.unsafety,
                     params: bound.sig.params.clone(),
                     ret: bound.sig.ret,
                 },
@@ -18613,7 +18709,7 @@ self.is_place(base)
         annotated: &Option<TySrc>,
         expected: Option<&FnSig>,
     ) -> Result<TExpr, ()> {
-        let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+        let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(params.len()), ret: Ty::Unit };
         let mut written: Vec<Option<Ty>> = Vec::with_capacity(params.len());
         for (index, param) in params.iter().enumerate() {
             let ty = match &param.ty {
@@ -18761,7 +18857,7 @@ self.is_place(base)
         // The signature is registered *before* the body is checked: a call of a
         // parameter inside the body reads the type the closure wrote for it, and the
         // bound that type names is what says whether the call consumes it.
-        self.res.sigs.push(shim, FnSig { params: sig.params.clone(), ret: sig.ret });
+        self.res.sigs.push(shim, FnSig { unsafety: sig.unsafety, params: sig.params.clone(), ret: sig.ret });
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
         // Computed before `sub` borrows the store: whether each parameter's
@@ -19050,7 +19146,7 @@ self.is_place(base)
             owner: shim,
             body: body_id,
             ty: checked_block.ty,
-            sig: FnSig { params: sig.params.clone(), ret: sig.ret },
+            sig: FnSig { unsafety: sig.unsafety, params: sig.params.clone(), ret: sig.ret },
             locals,
             params: param_ids,
             block: checked_block,
@@ -19081,7 +19177,7 @@ self.is_place(base)
         if captures.is_empty() {
             drop_local_zero(&mut checked);
         }
-        let shim_sig = FnSig {
+        let shim_sig = FnSig { unsafety: sig.unsafety,
             params: {
                 let mut params = Vec::with_capacity(sig.params.len() + 1);
                 if !captures.is_empty() {
@@ -24335,7 +24431,7 @@ self.is_place(base)
                             return Err(());
                         }
                         let fresh = self.fresh_generic(span);
-                        let hint = FnSig { params: Vec::new(), ret: fresh };
+                        let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
                         self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
                     }
                     _ => self.check_expr(&args[0], None)?,
@@ -24459,8 +24555,9 @@ self.function_item_of(segments)
                 },
                 _ => None,
             } {
-                let item = TExpr { ty: Ty::FnItem(def), span, kind: TExprKind::FnItem(def) };
                 let ty = expected.expect("an expected type was just matched");
+                self.pointer_admits_item(ty, def, span)?;
+                let item = TExpr { ty: Ty::FnItem(def), span, kind: TExprKind::FnItem(def) };
                 return Ok(TExpr { ty, span, kind: TExprKind::CoerceFnPtr(Box::new(item)) });
             }
         }
@@ -26925,6 +27022,9 @@ self.function_item_of(segments)
         // second is the first of its two words.
         if let Some(want) = expected.map(|ty| self.representative(ty)) {
             if matches!(want, Ty::FnPtr(_)) && (matches!(kind, TExprKind::FnItem(_)) || self.captures_nothing(ty)) {
+                if let TExprKind::FnItem(def) = &kind {
+                    self.pointer_admits_item(want, *def, span)?;
+                }
                 let inner = TExpr { ty, span, kind };
                 return Ok(TExpr { ty: want, span, kind: TExprKind::CoerceFnPtr(Box::new(inner)) });
             }
