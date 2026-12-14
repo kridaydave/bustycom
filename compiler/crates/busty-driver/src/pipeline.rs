@@ -1166,7 +1166,18 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
-            fn write_char(&mut self, c: char) -> Result;
+            /// rustc's provided `write_char`: one scalar, encoded as UTF-8 by
+            /// appending it to a string, then handed to `write_str`. A sink that
+            /// writes only `write_str` — which is every sink in rustc's own tree —
+            /// omits this method, and a call to it on such a sink runs this body
+            /// instantiated at that type (`anyhow`'s `Indented` is one). The
+            /// declaration has to carry the body for that to hold: an impl owes
+            /// only what the declaration did not provide.
+            fn write_char(&mut self, c: char) -> Result {
+                let mut text = String::new();
+                text.push(c);
+                self.write_str(text.as_str())
+            }
 
             fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
                 self.write_str(args.text.as_str())
@@ -1176,8 +1187,9 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
         /// `impl Write for String`: rustc's sink for text built up in memory, and
         /// the receiver a crate renders into before it hands the bytes on. Both
         /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
-        /// after the call propagates; rustc provides `write_char` on the trait and
-        /// this build declares it required, so the impl writes it.
+        /// after the call propagates. `write_char` is provided by the declaration
+        /// above, but this impl writes it anyway: `push` appends a scalar without
+        /// the intermediate string the provided body builds.
         impl Write for String {
             fn write_str(&mut self, s: &str) -> Result {
                 self.push_str(s);
