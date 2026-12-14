@@ -65,9 +65,24 @@ on:
 # run that climbs the whole memory ladder, which needs 11-30 minutes, and a
 # landing every 6-8 minutes cancelled every one of them while they shared
 # master's group (14 of 14 push runs, 88-1,772 s of ladder each).
+#
+# A **landing** is the second exception, and it is about being observable rather
+# than about time. `cancel-in-progress` reads "the newest run owns the group", and
+# at this wave's landing rate that meant no push run ever finished: on 14 Dec
+# every landing of the hour — `d4d977f`, `5f484fe`, `c832bd1` — was cancelled by
+# the next one before it built anything, so the trunk's own `build` and `selftest`
+# were never seen together. A green pull request is not a green master, and a run
+# that is always cancelled means the trunk has no verdict at all. So a push to
+# master takes a group of its own with cancellation off: the running landing
+# finishes (its `settle` stands it down in one poll if a newer landing owns the
+# tip, which is the decision it already makes), and the newest queued landing
+# verifies the trunk to completion. GitHub keeps one pending run per group, so a
+# burst costs one verifying run at a time, not one per landing — the same shape as
+# the nightly's exception above, for the same reason: a run that is never seen is
+# a gate that is not read.
 concurrency:
-  group: ${{ github.event_name == 'schedule' && format('busty-nightly-{0}', github.run_id) || format('busty-{0}', github.ref) }}
-  cancel-in-progress: true
+  group: ${{ (github.event_name == 'schedule' && format('busty-nightly-{0}', github.run_id)) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'busty-trunk-verify') || format('busty-{0}', github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
 
 permissions:
   contents: read
@@ -296,8 +311,73 @@ jobs:
     if: always() && (github.event_name != 'push' || needs.settle.outputs.verify != 'no')
     runs-on: *pr-lane-runner
     timeout-minutes: 20
+    outputs:
+      # Whether this change can move the compiler's own peak, decided once here because
+      # every lane that needs it already waits for this job. `run` unless the change set
+      # is provably inert — the default is the measurement, so a decision that could not
+      # be made is a lane that runs (see the decider below).
+      peak: ${{ steps.peak.outputs.peak }}
+      peak_reason: ${{ steps.peak.outputs.peak_reason }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Two commits, because the peak decider below diffs this checkout against the
+          # commit it was made from: `HEAD^1` is the pull request's base tip and
+          # `HEAD^1..HEAD` is exactly what this change does to the tree. Depth 1 carries
+          # neither, and the depth difference is one commit on a 40 s lane.
+          fetch-depth: 2
+
+      - name: Decide whether this change can move the compiler's own peak
+        id: peak
+        # The memory lane is a merge block because it grades the compiler's own peak, and
+        # four to fourteen minutes of runner is what that costs. Half of this wave's pull
+        # requests cannot move that peak at all — a corpus row, a doc page, a harness test —
+        # and they were queueing behind the lane whose subject they do not touch. So the
+        # lane is scoped the way `distance` and `codegen` are scoped by what they measure:
+        # it runs for everything that can move the peak and skips, with a reason `verdict`
+        # prints, for a change set that cannot.
+        #
+        # Fail OPEN, in the direction this repository has already paid for twice: the
+        # lane runs unless every changed path is on the inert list, and it runs when the
+        # change set cannot be named at all (no base commit, an empty diff, a git that
+        # failed). A decider that produced nothing must never read as "no measurement
+        # needed" — that is the `settle` empty-answer bug in a new place. `verdict` then
+        # refuses a skipped `memory` that this step did not declare, so a lane that
+        # neither runs nor is named still fails the run.
+        #
+        # Inert, and why each one cannot move the peak: `conformance/` is the differential
+        # corpus (compiled by `selftest`'s lane, and these rows are what it is compared
+        # against); `docs/`, `*.md`, `results/`, `handoffs/`, `reports/` are prose;
+        # `harness/` builds the `busty` CLI, never `bustc`; `scripts/` is the measurement
+        # and gate machinery, exercised by its own tests in `selftest`'s harness lane.
+        # `compiler/` (sources, the prelude splice, the release profile, the toolchain
+        # pin), `bench/` (the rung inputs), the workflow and the composite actions are all
+        # NOT inert, and neither is anything the list has not seen: an unknown path runs.
+        shell: bash
+        run: |
+          set -uo pipefail
+          decide() { printf 'peak=%s\npeak_reason=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
+            decide run "a ${GITHUB_EVENT_NAME:-unknown} run measures the trunk"
+            exit 0
+          fi
+          if ! changed=$(git diff --name-only HEAD^1 HEAD 2>/dev/null); then
+            decide run "this checkout carries no base commit, so the change set cannot be named"
+            exit 0
+          fi
+          if [ -z "$changed" ]; then
+            decide run "the change set is empty, so nothing shows this change cannot move the peak"
+            exit 0
+          fi
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+              conformance/*|docs/*|harness/*|scripts/*|results/*|handoffs/*|reports/*|*.md) ;;
+              *) decide run "$path is a path whose change can move the compiler's own peak"
+                 exit 0 ;;
+            esac
+          done <<< "$changed"
+          decide skip "$(printf '%s' "$changed" | tr '\n' ' ' | cut -c1-240) — every changed path is inert for the compiler's own peak (corpus rows, prose, harness or script tests)"
 
       - name: Give this job scratch and a build tree of its own
         id: scratch
@@ -595,6 +675,8 @@ jobs:
           LANE_BUILD: ${{ needs.build.result }}
           LANE_SELFTEST: ${{ needs.selftest.result }}
           LANE_MEMORY: ${{ needs.memory.result }}
+          PEAK: ${{ needs.build.outputs.peak }}
+          PEAK_REASON: ${{ needs.build.outputs.peak_reason }}
         shell: bash
         run: |
           set -uo pipefail
@@ -615,8 +697,30 @@ jobs:
           case "$LANE_BUILD" in success|failure|cancelled) ;; *) bad="$bad build=$LANE_BUILD" ;; esac
           case "$LANE_SELFTEST" in success|failure|cancelled) ;; *) bad="$bad selftest=$LANE_SELFTEST" ;; esac
           # `memory` is a nightly's lane: it is off a landing by design and required everywhere else.
+          #
+          # A `skipped` memory is a pass only when `build` declared it: the lane is scoped to
+          # changes that can move the compiler's own peak, and a skip with no declaration
+          # behind it is the failure this job exists for — so the two are read together and
+          # the declared one is printed rather than swallowed. `peak` empty (a build that
+          # produced no decision, a re-run of an old attempt) lands in the fail branch.
           if [ "$EVENT_NAME" != "push" ]; then
-            case "$LANE_MEMORY" in success|failure|cancelled) ;; *) bad="$bad memory=$LANE_MEMORY" ;; esac
+            case "$LANE_MEMORY" in
+              success|failure|cancelled) ;;
+              skipped)
+                if [ "${PEAK:-}" = "skip" ] && [ -n "${PEAK_REASON:-}" ]; then
+                  echo "::notice::the 10x bar was not measured on this change, by declaration: $PEAK_REASON"
+                  {
+                    echo "### the 10x bar was not measured on this change"
+                    echo ""
+                    echo "$PEAK_REASON"
+                    echo ""
+                    echo "The \`memory\` lane is unchanged and still blocks every change that can move the compiler's own peak; \`build\` decided this change set cannot. The decision and its reason are in \`build\`'s \`Decide whether this change can move the compiler's own peak\` step."
+                  } >> "$GITHUB_STEP_SUMMARY"
+                else
+                  bad="$bad memory=$LANE_MEMORY(no declaration: peak='${PEAK:-}')"
+                fi ;;
+              *) bad="$bad memory=$LANE_MEMORY" ;;
+            esac
           fi
           if [ -n "$bad" ]; then
             echo "::error::a required lane never started:$bad. A skipped required check reads as a pass, so this job turns the skip into a failure rather than letting a merge take a tree whose gate did not run."
@@ -1504,7 +1608,16 @@ jobs:
     # entries rather than once per entry.
     # `always()` for the same reason as `selftest`: `settle` is skipped on everything but a
     # push, and a skipped need two levels up skips this job whatever its own `if` says.
-    if: always() && needs.build.result == 'success' && github.event_name != 'push'
+    #
+    # The last clause is the only way this lane skips: `build` decided that every changed
+    # path is inert for the compiler's own peak (corpus rows, prose, harness or script
+    # tests) and said so in its outputs. That is a narrowing of who the 10x bar applies to,
+    # not a weakening of it — the lane, its rungs and the bar are untouched, and a change
+    # that can move the peak (the compiler, the prelude splice, the release profile, the
+    # rung inputs, this workflow) still runs it. `verdict` reads the same two outputs and
+    # prints the reason, so a skip is never silent, and a skip this job cannot point at a
+    # declaration for still fails the run.
+    if: always() && needs.build.result == 'success' && github.event_name != 'push' && needs.build.outputs.peak != 'skip'
     # `needs: build` for the debug driver in the run's handoff, and for nothing
     # else: the shipped `--release` driver is compiled in this job's own tree, by
     # the step that measures it. That moved here for the wall — 52 s of `build`

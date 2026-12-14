@@ -238,93 +238,14 @@ impl<'a> CodegenItem<'a> {
     /// LLVM type — rustc's backend gives a ZST none either — so it is `void` and
     /// no instruction touches it.
     fn llvm(&self, ty: Ty) -> String {
-        match ty {
-            Ty::Bool => "i1".to_owned(),
-            // rustc's `char` is a 32-bit scalar holding a Unicode code point; it
-            // is never negative, so every operation on it is unsigned.
-            Ty::Char => "i32".to_owned(),
-            Ty::Int(int) => format!("i{}", int.bits()),
-            Ty::Float(busty_store::FloatTy::F32) => "float".to_owned(),
-            Ty::Float(busty_store::FloatTy::F64) => "double".to_owned(),
-            Ty::Unit | Ty::Never => "void".to_owned(),
-            Ty::Ref { .. } => "ptr".to_owned(),
-            // An array is its length of elements back to back, and a slice is the
-            // pair rustc's fat pointer is: a data pointer and a length. LLVM's
-            // pointers are opaque here, so every slice of every element is one
-            // type.
-            Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem_ty(self, elem))),
-            // A boxed slice is the same pair with the allocation's address in
-            // place of the borrowed one: rustc's `Box<[T]>` is `(ptr, len)`.
-            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => "{ ptr, i64 }".to_owned(),
-            // `str` is unsized: it is never a value, so no LLVM type describes it.
-            // A body that reaches here is a refusal the checker should have made.
-            Ty::StrPointee => "void".to_owned(),
-            // A `Vec` is three words — the buffer, the live length and the
-            // capacity — and an `Option` is its tag beside its payload. Both are
-            // written here rather than as a `%adtN`: they are built in, so no
-            // registration row describes them.
-            Ty::Vec { .. } => "{ ptr, i64, i64 }".to_owned(),
-            // A `String` is the same three words in the same order: the buffer,
-            // the live length and the capacity.
-            Ty::String => "{ ptr, i64, i64 }".to_owned(),
-            Ty::Option { elem } => format!("{{ i1, {} }}", self.value_llvm(elem_ty(self, elem))),
-            // A function pointer and a function item are one word; a captured
-            // address is too.
-            Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => "ptr".to_owned(),
-            // A reference to a container is one address, the same word every other
-            // reference is.
-            Ty::RefTo { .. } => "ptr".to_owned(),
-            // A raw pointer, and a reference to a number, are one word; the
-            // option `get` returns is that word beside its tag.
-            Ty::RawPtr { .. } | Ty::PrimRef { .. } => "ptr".to_owned(),
-            Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
-            // A closure value is its shim's address beside its environment's: two
-            // words, whether or not there is an environment to point at.
-            Ty::Closure(_) => "{ ptr, ptr }".to_owned(),
-            // A trait object is the value's address beside its vtable's — the same
-            // pair a slice is, with a table where the length would sit.
-            Ty::Dyn { .. } => "{ ptr, ptr }".to_owned(),
-            Ty::Adt(def) => match self.layout(def) {
-                Some(layout) if layout.is_zst() => "void".to_owned(),
-                _ => format!("%adt{def}"),
-            },
-            // A tuple is an unpacked LLVM struct of its elements, which is the same
-            // shape rustc's tuple has: `(u128, u64)` is `{ i128, i64 }`.
-            Ty::Tuple(index) => match self.tuples.get(index as usize) {
-                Some(elements) => {
-                    let listed: Vec<String> = elements.iter().map(|element| self.value_llvm(*element)).collect();
-                    format!("{{ {} }}", listed.join(", "))
-                }
-                None => "void".to_owned(),
-            },
-            // An inference variable here would be a body that left the checker
-            // unresolved; the checker finalizes every type before MIR exists. So
-            // does a parameter or an open application: monomorphisation replaces
-            // every one of them with the instantiation it names, and reaching
-            // codegen with one is this compiler's own bug.
-            Ty::IntVar(_) | Ty::FloatVar(_) => "i32".to_owned(),
-            // So would a projection: an associated type is normalised where its
-            // self type becomes concrete, and one reaching codegen is this
-            // compiler's own bug for the same reason a parameter is.
-            Ty::Param(_)
-            | Ty::GenVar(_)
-            | Ty::App(_)
-            | Ty::AppRef { .. }
-            | Ty::ParamRef { .. }
-            | Ty::GenRef { .. }
-            | Ty::Assoc(_)
-            | Ty::AssocRef { .. }
-            // An array whose length is still a parameter is open for the same
-            // reason: instantiation rewrites the length to a number, and one that
-            // arrived here means this compiler failed to.
-            | Ty::ArrayParam { .. }
-            | Ty::Const(_)
-            | Ty::ConstParam(_)
-            // An opaque type reaching codegen unsettled is the same class of
-            // bug: the item pass retries a body that met one, and a body
-            // still carrying one after its retries is refused upstream.
-            | Ty::Opaque(_) => "i32".to_owned(),
-        }
+        // The arms live in `irwrite::ty`, which appends them into a buffer: this
+        // call is 250+ times an item, and a `format!` per type made it 224 M
+        // instructions of the `tier:10k` item pass, 7% of it. Where the text is
+        // only tested (`llvm(ty) == "void"`) or only appended, the caller uses
+        // `irwrite::is_void`/`irwrite::ty` and no `String` exists at all.
+        let mut out = String::with_capacity(16);
+        irwrite::ty(&mut out, self, ty);
+        out
     }
 
     /// A value of no bytes where a value has to sit: `void` is allowed only as a
@@ -333,20 +254,24 @@ impl<'a> CodegenItem<'a> {
     /// module every assembler rejects, which is why the text of a zero-sized
     /// value and the text of a `()` result are two different questions.
     fn value_llvm(&self, ty: Ty) -> String {
-        match self.llvm(ty) {
-            llvm if llvm == "void" => "{}".to_owned(),
-            llvm => llvm,
-        }
+        let mut out = String::with_capacity(16);
+        irwrite::value_ty(&mut out, self, ty);
+        out
     }
 
     /// One operand in text — a call argument, an `insertvalue`'s inserted value:
     /// its type beside its value. A value of no bytes has no constant to name, so
     /// it is `{} zeroinitializer` rather than `{} 0`.
     fn operand_llvm(&self, ty: Ty, value: &str) -> String {
-        match self.value_llvm(ty) {
-            ty if ty == "{}" => "{} zeroinitializer".to_owned(),
-            ty => format!("{ty} {value}"),
+        let mut out = String::with_capacity(24);
+        if irwrite::is_void(self, ty) {
+            out.push_str("{} zeroinitializer");
+        } else {
+            irwrite::ty(&mut out, self, ty);
+            out.push(' ');
+            out.push_str(value);
         }
+        out
     }
 
     /// Every function this module takes an address of: a function item used as a
@@ -1299,22 +1224,22 @@ impl LlvmBackend {
             // A payload field of type `()` is a member with no value — `Ok(())`
             // is `{ i32, {}, %adtError }` — because a `void` member is not a
             // struct type at all.
-            let members: Vec<String> = layout
-                .members()
-                .iter()
-                .map(|ty| match ty {
-                    Ty::Unit => "{}".to_owned(),
-                    // A zero-sized field is a member with no value too: `void` is
-                    // only allowed as a function result, so a `{ void, i16 }` row
-                    // is a module clang rejects while the value it describes has a
-                    // layout like any other (`{ {}, i16 }`).
-                    other => match item.llvm(*other) {
-                        llvm if llvm == "void" => "{}".to_owned(),
-                        llvm => llvm,
-                    },
-                })
-                .collect();
-            ir.push_str(&format!("%adt{def} = type {{ {} }}\n", members.join(", ")));
+            // A zero-sized field is a member with no value too: `void` is only
+            // allowed as a function result, so a `{ void, i16 }` row is a module
+            // clang rejects while the value it describes has a layout like any
+            // other (`{ {}, i16 }`), which is what `value_ty` writes.
+            ir.push_str("%adt");
+            irwrite::dec(&mut ir, def as u64);
+            ir.push_str(" = type { ");
+            let mut first = true;
+            for ty in layout.members() {
+                if !first {
+                    ir.push_str(", ");
+                }
+                first = false;
+                irwrite::value_ty(&mut ir, item, ty);
+            }
+            ir.push_str(" }\n");
         }
         if !adts.is_empty() {
             ir.push('\n');
@@ -1793,7 +1718,7 @@ impl LlvmBackend {
             .iter()
             .filter(|entry| {
                 let ty = item.mir.locals[entry.local.0 as usize];
-                item.llvm(ty) != "void"
+                !irwrite::is_void(item, ty)
                     && match entry.flag {
                         Some(_) => needs_glue(item, ty),
                         None => matches!(ty, Ty::Vec { .. }),
@@ -2394,7 +2319,7 @@ impl LlvmBackend {
                     // null box and releases nothing.
                     Statement::Inert(place) => {
                         let root = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                        if item.llvm(root) == "void" {
+                        if irwrite::is_void(item, root) {
                             continue;
                         }
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
@@ -2411,7 +2336,7 @@ impl LlvmBackend {
                         // A value with no storage — a zero-sized struct — owns
                         // nothing: there is no address to drop and no glue to run.
                         let root = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                        if item.llvm(root) == "void" {
+                        if irwrite::is_void(item, root) {
                             continue;
                         }
                         // The type dropped is the place's, not its root local's: a
@@ -2612,7 +2537,7 @@ impl LlvmBackend {
                             let mut current = "undef".to_owned();
                             for (at, field) in fields.iter().enumerate() {
                                 let (value, ty) = value_of(item, field, &mut temps, &mut ir)?;
-                                if item.llvm(ty) == "void" {
+                                if irwrite::is_void(item, ty) {
                                     continue;
                                 }
                                 let slot = format!("%{}", temps.next());
@@ -2653,7 +2578,7 @@ impl LlvmBackend {
                                     continue;
                                 }
                                 let (value, ty) = value_of(item, field, &mut temps, &mut ir)?;
-                                if item.llvm(ty) == "void" {
+                                if irwrite::is_void(item, ty) {
                                     // `Ok(())` carries a payload of no bits: the
                                     // member exists in the struct and holds nothing.
                                     continue;
@@ -2739,8 +2664,11 @@ impl LlvmBackend {
                     // is why the copy is guarded rather than sized zero.
                     Rvalue::BoxSliceFrom(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        // `Box<str>` is the same pair over bytes: one element is
+                        // one byte, so the copy is the text's own length.
                         let elem = match dest_ty {
                             Ty::BoxSlice { elem } => elem,
+                            Ty::BoxStr => ElemTy::Int(IntTy::U8),
                             other => return Err(format!("a `Box` of a slice into a `{}`", other.name())),
                         };
                         let data = temps.next();
@@ -3443,7 +3371,7 @@ impl LlvmBackend {
                     }
                     Rvalue::Index { base, index } => {
                         let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;
-                        if item.llvm(elem) != "void" {
+                        if !irwrite::is_void(item, elem) {
                             let loaded = temps.next();
                             ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.llvm(elem)));
                             ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.llvm(elem), dest.0));
@@ -3671,7 +3599,7 @@ impl LlvmBackend {
                         } else {
                             ir.push_str(&format!("  %{temp} = extractvalue {} {value}, 1\n", item.llvm(pointee)));
                         }
-                        if item.llvm(dest_ty) != "void" {
+                        if !irwrite::is_void(item, dest_ty) {
                             ir.push_str(&format!("  store {payload_ty} %{temp}, ptr %l{}\n", dest.0));
                         }
                     }
@@ -4007,7 +3935,7 @@ impl LlvmBackend {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         let temp = temps.next();
                                         ir.push_str(&format!("  %{temp} = call i64 @busty_fmt_open(i64 {value})\n"));
-                                        if item.llvm(dest_ty) != "void" {
+                                        if !irwrite::is_void(item, dest_ty) {
                                             ir.push_str(&format!("  store i64 %{temp}, ptr %l{}\n", dest.0));
                                         }
                                     }
@@ -4017,7 +3945,7 @@ impl LlvmBackend {
                                         ir.push_str(&format!(
                                             "  %{temp} = call {{ ptr, i64, i64 }} @busty_fmt_take_string(ptr {value})\n"
                                         ));
-                                        if item.llvm(dest_ty) != "void" {
+                                        if !irwrite::is_void(item, dest_ty) {
                                             ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{temp}, ptr %l{}\n", dest.0));
                                         }
                                     }
@@ -4025,7 +3953,7 @@ impl LlvmBackend {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         let temp = temps.next();
                                         ir.push_str(&format!("  %{temp} = call i64 @busty_fmt_take(ptr {value})\n"));
-                                        if item.llvm(dest_ty) != "void" {
+                                        if !irwrite::is_void(item, dest_ty) {
                                             ir.push_str(&format!("  store i64 %{temp}, ptr %l{}\n", dest.0));
                                         }
                                     }
@@ -4909,10 +4837,10 @@ fn behind_ref(item: &CodegenItem<'_>, ty: Ty) -> String {
 /// `()` — is a zero-sized value in Rust and one padding byte here, because an LLVM
 /// struct cannot have a `void` member.
 fn member_llvm(item: &CodegenItem<'_>, ty: Ty) -> String {
-    match item.llvm(ty) {
-        text if text == "void" => "i8".to_owned(),
-        text => text,
+    if irwrite::is_void(item, ty) {
+        return "i8".to_owned();
     }
+    item.llvm(ty)
 }
 
 /// How much a type's storage has to be aligned: what an atomic instruction
@@ -5154,7 +5082,7 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
 /// arity; the body never names it, because its slot is the one the locals loop
 /// already skips.
 fn moves_bytes(item: &CodegenItem<'_>, ty: Ty) -> bool {
-    item.llvm(ty) != "void"
+    !irwrite::is_void(item, ty)
 }
 
 /// The LLVM type and alignment a load or a store of `ty` is written with, and
@@ -6271,6 +6199,18 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
             ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
         }
+        // `RefCell`'s guards read and write the value the cell holds, and a guard is
+        // one pointer to it: the address of the second field, which is the value
+        // (`{ borrow: Cell<isize>, value: UnsafeCell<T> }`, the count first, as
+        // rustc lays it out). A source body cannot take a `&mut` out of a `&self`,
+        // so the borrow that makes `borrow_mut` sound is the backend's.
+        "__busty_refcell_ptr" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let place = temps.next();
+            ir.push_str(&format!("  %{place} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 1\n"));
+            store_result(ir, "ptr", &format!("%{place}"));
+        }
         // The `LinkedList` model's leaves: the node list is `std_runtime.c`, and
         // `list` owns what each entry point's argument shapes are.
         name if list::is_list_name(name) => {
@@ -7108,6 +7048,11 @@ enum BuiltinRelease {
     /// The same block, allocated on the first write rather than at construction, so
     /// a value that was never written holds null and there is nothing to release.
     CellIfSet,
+    /// A `RefCell` guard: its first field is a reference to the cell's borrow count,
+    /// and giving the count back is the whole release. A `Ref` takes one off.
+    SharedBorrow,
+    /// A `Ref`'s exclusive counterpart: its release clears the count to zero.
+    ExclusiveBorrow,
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
@@ -7130,6 +7075,8 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
         BuiltinKind::Mutex => BuiltinRelease::Cell,
+        BuiltinKind::RefGuard => BuiltinRelease::SharedBorrow,
+        BuiltinKind::RefMutGuard => BuiltinRelease::ExclusiveBorrow,
         // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
         // allocates nothing, so the release must ask before it frees.
         BuiltinKind::OnceLock => BuiltinRelease::CellIfSet,
@@ -7188,6 +7135,26 @@ fn emit_adt_glue(
             let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
             let _ = key_ty;
             ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
+        }
+        // A `RefCell` guard gives its borrow back: the first word is a reference to
+        // the cell's count, and the end of the guard's binding takes one off it
+        // (`Ref`) or clears it (`RefMut`). The count is a `Cell<isize>` — an
+        // eight-byte field at the cell's address — so the store is `i64` at the
+        // reference the guard holds, with no type knowledge the guard lacks.
+        BuiltinRelease::SharedBorrow | BuiltinRelease::ExclusiveBorrow => {
+            let field = temps.next();
+            let cell = temps.next();
+            let count = temps.next();
+            ir.push_str(&format!("  %{field} = getelementptr i8, ptr {pointer}, i64 0\n"));
+            ir.push_str(&format!("  %{cell} = load ptr, ptr %{field}\n"));
+            if builtin == Some(busty_store::BuiltinKind::RefGuard) {
+                let next = temps.next();
+                ir.push_str(&format!("  %{count} = load i64, ptr %{cell}\n"));
+                ir.push_str(&format!("  %{next} = sub i64 %{count}, 1\n"));
+                ir.push_str(&format!("  store i64 %{next}, ptr %{cell}\n"));
+            } else {
+                ir.push_str(&format!("  store i64 0, ptr %{cell}\n"));
+            }
         }
         // A list's glue frees its nodes, and only its nodes: the three words are the
         // program's own value, and `clear` empties them.
@@ -7542,18 +7509,35 @@ fn checked_element(
     let (index_value, _) = value_of(item, index, temps, ir)?;
     let (data, len, elem) = sequence_parts(item, base, temps, ir)?;
     let ok = temps.next();
-    ir.push_str(&format!("  %{ok} = icmp ult i64 {index_value}, {len}\n"));
-    ir.push_str(&format!("  br i1 %{ok}, label %{ok}.in, label %{ok}.out\n"));
-    ir.push_str(&format!(
-        "{ok}.out:\n  call void @busty_panic_index(i64 {len}, i64 {index_value})\n  unreachable\n"
-    ));
-    ir.push_str(&format!("{ok}.in:\n"));
+    ir.push_str("  %");
+    ir.push_str(&ok);
+    ir.push_str(" = icmp ult i64 ");
+    ir.push_str(&index_value);
+    ir.push_str(", ");
+    ir.push_str(&len);
+    ir.push_str("\n  br i1 %");
+    ir.push_str(&ok);
+    ir.push_str(", label %");
+    ir.push_str(&ok);
+    ir.push_str(".in, label %");
+    ir.push_str(&ok);
+    ir.push_str(".out\n");
+    // The failure path panics in rustc's words; both blocks are named for the
+    // check so a module reads top to bottom.
+    ir.push_str(&ok);
+    ir.push_str(".out:\n  call void @busty_panic_index(i64 ");
+    ir.push_str(&len);
+    ir.push_str(", i64 ");
+    ir.push_str(&index_value);
+    ir.push_str(")\n  unreachable\n");
+    ir.push_str(&ok);
+    ir.push_str(".in:\n");
     let element = temps.next();
-    ir.push_str(&format!(
-        "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
-        item.llvm(elem)
-    ));
-    Ok((format!("%{element}"), elem))
+    irwrite::gep(ir, &element, item, elem, &data);
+    ir.push_str(", i64 ");
+    ir.push_str(&index_value);
+    ir.push('\n');
+    Ok((irwrite::ssa(&element), elem))
 }
 
 /// A place holding an array or a slice, as the pointer to its first element and
@@ -7583,9 +7567,10 @@ fn sequence_parts(
                 _ => Ty::Int(busty_store::IntTy::U8),
             };
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            irwrite::gep(ir, &slot, item, ty, &pointer);
+            ir.push_str(", i32 0, i32 0\n");
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            irwrite::load_ptr(ir, &data, &irwrite::ssa(&slot));
             let length_slot = temps.next();
             ir.push_str(&format!(
                 "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
@@ -7599,9 +7584,10 @@ fn sequence_parts(
         // exactly as a slice's fat pointer is read.
         Ty::BoxSlice { elem } => {
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            irwrite::gep(ir, &slot, item, ty, &pointer);
+            ir.push_str(", i32 0, i32 0\n");
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            irwrite::load_ptr(ir, &data, &irwrite::ssa(&slot));
             let length_slot = temps.next();
             ir.push_str(&format!(
                 "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
@@ -7616,7 +7602,7 @@ fn sequence_parts(
         Ty::Vec { elem } => {
             let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            irwrite::load_ptr(ir, &data, &ptr_slot);
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem_ty(item, elem)))
@@ -7634,7 +7620,7 @@ fn sequence_parts(
         Ty::String => {
             let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            irwrite::load_ptr(ir, &data, &ptr_slot);
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), Ty::Int(busty_store::IntTy::U8)))
@@ -9476,7 +9462,7 @@ fn place_address(
     // no address is ever read. A method call on a unit struct is the shape that
     // needs one (`impl Cites for Marker { fn get(&self) .. }`): the callee's
     // `&self` is this word.
-    if item.llvm(ty) == "void" {
+    if irwrite::is_void(item, ty) {
         let align = ty_shape(item, ty).1.max(1);
         let temp = temps.next();
         ir.push_str(&format!("  %{temp} = inttoptr i64 {align} to ptr\n"));
@@ -9494,6 +9480,18 @@ fn place_address(
                     ty = Ty::Slice { elem, mutable: false };
                     continue;
                 }
+                // A boxed string is the same retype over text: its two words are
+                // the `str` view's, so the deref moves no byte and every reader
+                // below reads the block as the text it owns.
+                if ty == Ty::BoxStr {
+                    ty = Ty::Str;
+                    continue;
+                }
+                // The star on a text view is the same retype: this build's `&str`
+                // is the two words themselves, so the dereference keeps them.
+                if ty == Ty::Str {
+                    continue;
+                }
                 // A box: the local holds the allocation's address, and the value
                 // lives there.
                 if let Ty::Box(id) = ty {
@@ -9501,7 +9499,7 @@ fn place_address(
                         return Err(format!("a box of pointee {id}, which is not declared"));
                     };
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = pointee;
                     continue;
@@ -9513,7 +9511,7 @@ fn place_address(
                         return Err(format!("a dereference of pointee {pointee}, which is not declared"));
                     };
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = target;
                     continue;
@@ -9526,7 +9524,7 @@ fn place_address(
                     other => return Err(format!("a dereference of a `{}`", other.name())),
                 };
                 let temp = temps.next();
-                ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                irwrite::load_ptr(ir, &temp, &pointer);
                 pointer = irwrite::ssa(&temp);
                 ty = pointee;
             }
@@ -9538,7 +9536,7 @@ fn place_address(
                 // here exactly as the `Deref` arm walks a `PrimRef`.
                 if let Ty::PrimRef { elem, .. } = ty {
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = elem_ty(item, elem);
                 }
@@ -9557,6 +9555,29 @@ fn place_address(
                     ir.push('\n');
                     pointer = irwrite::ssa(&temp);
                     ty = elements.get(*index as usize).copied().unwrap_or(Ty::Unit);
+                    continue;
+                }
+                // An `Option` is a tag beside its payload — `{ i1, T }` for a
+                // value, `{ i1, ptr }` for a borrowed one — so member one is the
+                // payload and member zero the tag. A pattern binding a payload by
+                // reference takes this field's address, which is the one place a
+                // borrowed option's payload can be borrowed from.
+                if let Ty::Option { elem } = ty {
+                    let temp = temps.next();
+                    ir.push_str("  %");
+                    ir.push_str(&temp);
+                    ir.push_str(" = getelementptr inbounds ");
+                    irwrite::ty(ir, item, ty);
+                    ir.push_str(", ptr ");
+                    ir.push_str(&pointer);
+                    ir.push_str(", i32 0, i32 ");
+                    irwrite::dec(ir, *index as u64);
+                    ir.push('\n');
+                    pointer = irwrite::ssa(&temp);
+                    ty = match *index {
+                        0 => Ty::Bool,
+                        _ => elem_ty(item, elem),
+                    };
                     continue;
                 }
                 let Ty::Adt(def) = ty else {
@@ -9640,7 +9661,7 @@ pub(crate) fn value_of(
             let ty = item.mir.locals.get(*index as usize).copied().unwrap_or(Ty::Unit);
             // `()`, `!` and a zero-sized struct have no LLVM type: a load of one
             // is not an instruction.
-            if item.llvm(ty) == "void" {
+            if irwrite::is_void(item, ty) {
                 return Ok(("0".to_owned(), Ty::Unit));
             }
             let temp = temps.next();

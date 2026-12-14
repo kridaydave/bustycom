@@ -639,16 +639,41 @@ class TheRowHasToNameItsProvenance(unittest.TestCase):
         self.assertTrue(verdict["ok"], verdict["problems"])
 
 
-class TheDroppedRepsAreSaid(unittest.TestCase):
-    def test_a_row_says_which_band_it_used_and_what_fell_outside(self):
+class ThePageGapIsSaid(unittest.TestCase):
+    """A low rep is described and still paired; a rep with no reading is a failure.
+
+    The own-basis ratio pairs every rep that produced a reading. A rep that read a few MB
+    under the best is a sample of that spread, not a miss to be cut -- the band that cut
+    them left `tier:10k`'s row unpriced on a 2-vCPU box. A rep that produced **no**
+    reading is a gap, and a gap makes the artifact's verdict fail even when another rung
+    in it priced cleanly.
+    """
+
+    def test_a_low_rep_is_reported_and_paired(self):
         row = _row(own=9.4, own_range=(9.3, 9.5))
-        row["arms"]["rustc"].update({"process_rss_kb": [82700, 82600, 80000, 79600],
-                                     "process_rss_dropped_reps": 2,
-                                     "process_rss_excluded": [80000, 79600]})
+        row["arms"]["rustc"].update({"process_rss_observed": [82700, 82600, 80000, 79600],
+                                     "process_rss_peak_kb": 82700,
+                                     "process_rss_band_kb": 1600.0,
+                                     "process_rss_low_reps": [80000, 79600],
+                                     "process_rss_missing_reps": 0})
         message = " ".join(check_bar.judge(_payload([row]))["problems"] or [""])
-        self.assertIn("two scaled MADs of the best", message)
-        self.assertIn("excluded 2 of 4", message)
-        self.assertIn("78.1 MB", message, "the excluded peaks are reported, not deleted")
+        self.assertIn("every one is paired", message)
+        self.assertIn("77.7-78.1 MB", message, "the low peaks are reported, not deleted")
+        self.assertIn("2 of 4 reps", message)
+
+    def test_a_rep_with_no_reading_fails_the_verdict(self):
+        healthy = _row(name="hello", own=11.0, own_range=(10.9, 11.1))
+        gapped = _row(name="tier:10k", own=1.0, own_range=(0.99, 1.01))
+        gapped["own_ratio"] = {"value": None, "claimable": False, "resolved": False,
+                               "refused": "fewer than two paired reps, so no ratio is claimable"}
+        gapped["arms"]["rustc"].update({"process_rss_observed": [82700],
+                                        "process_rss_missing_reps": 4})
+        verdict = check_bar.judge(_payload([healthy, gapped]))
+        self.assertFalse(verdict["ok"], "a gap passed because another rung priced")
+        message = " ".join(verdict["problems"])
+        self.assertIn("tier:10k", message)
+        self.assertIn("lost 4 of its reps", message)
+        self.assertIn("narrower sample", message)
 
 
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):

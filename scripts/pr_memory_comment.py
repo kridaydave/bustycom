@@ -298,57 +298,33 @@ def render(payload, facts, sha=None, run_url=None):
     return "\n".join(lines + _dependencies(facts, payload, sha, run_url)) + "\n"
 
 
-def _ms(ms):
-    return "—" if ms is None else ("%.0f ms" % ms if ms >= 100 else "%.1f ms" % ms)
-
-
-def _speed_cell(row, key):
-    """A time ratio, only when its own paired floor allows it to be claimed."""
-    return _claimed_cell(row.get(key) or {}, loser="rustc faster")
-
-
-def _speed_range(row, key):
-    ratio = row.get(key) or {}
-    rng = ratio.get("range")
-    if not rng or not ratio.get("claimable"):
-        return "—"
-    return "%.2f–%.2f" % (rng[0], rng[1])
-
-
 def _speed_table(rows):
-    """The wall row: the same rungs, the same two bases, measured in the same job.
+    """Why this comment carries no time row, in the artifact's own words.
 
-    Both arms are timed in the same sweep on the same host, which is the only way a
-    time ratio is claimable at all: a recorded millisecond figure belongs to the machine
-    it was taken on, and a shared runner's wall moves by several percent between reps.
-    Nothing here is gated -- the spread is published beside the ratio so a reader can
-    see how much of the difference the host could have made.
+    It used to print both arms' wall and CPU beside a ratio, "nothing here is gated --
+    the spread is published beside the ratio". Both figures were wrong and one was 3x
+    wrong: `head_to_head.py` reads its peak by freezing the child (`SIGSTOP`) and walking
+    its page tables on every new high-water mark, so the clock it records includes the
+    sampler's stops -- the same `tier:10k` compile reads 740 ms through plain fork/exec
+    and 1,742-2,308 ms through the harness, and a 12 MB `bustc` loses far less than a
+    222 MB `rustc` to the same treatment. A figure that can be 3x wrong is not published
+    here at all; the sentence the harness put on the row is.
     """
-    measured = [r for r in rows if r.get("status") == "measured"
-                and ((r.get("cpu_ratio") or {}).get("value") is not None)]
-    if not measured:
-        return ("**Wall time**: not measured on this sweep (a harness that reports no time "
-                "for both arms has nothing to divide).")
-    out = ["| rung | rustc own CPU | bustc own CPU | ratio (own) | range "
-           "| rustc wall | bustc wall | wall ratio | range |",
-           "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    for row in measured:
-        arms = row.get("arms") or {}
-        rustc, bustc = arms.get("rustc") or {}, arms.get("bustc") or {}
-        out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |"
-                   % (_rung_name(row),
-                      _ms(rustc.get("cpu_median_ms")), _ms(bustc.get("cpu_median_ms")),
-                      _speed_cell(row, "cpu_ratio"), _speed_range(row, "cpu_ratio"),
-                      _ms(rustc.get("wall_median_ms")), _ms(bustc.get("wall_median_ms")),
-                      _speed_cell(row, "wall_ratio"), _speed_range(row, "wall_ratio")))
-    out.append("")
-    out.append("**Which time is which.** *own CPU* is the compiler process's own "
-               "user+system time (every thread it ran, none of the children it waited "
-               "on) — the same basis the memory table leads with. *wall* is elapsed time "
-               "from spawn to exit, so on a rung that links it carries the system linker "
-               "both arms run. Both arms are timed in this job on this host: a recorded "
-               "millisecond figure belongs to the machine it was taken on.")
-    return "\n".join(out)
+    reason = None
+    for row in rows:
+        for key in ("wall_ratio", "cpu_ratio"):
+            refused = (row.get(key) or {}).get("refused")
+            if (row.get(key) or {}).get("publishing") == "refused" and refused:
+                reason = refused
+                break
+        if reason:
+            break
+    if not reason:
+        return ("**Time**: not published from this sweep. A wall or CPU ratio belongs to a "
+                "timer that reads nothing of the target's `/proc`; this harness freezes the "
+                "child to read its peak, so the two are different measurements and this "
+                "comment does not divide one by the other.")
+    return "**Time**: not published from this sweep. " + reason.capitalize() + "."
 
 
 def _children_paragraph(rows):

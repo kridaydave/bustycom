@@ -335,6 +335,35 @@ pub mod core {
                 b: f64,
             }
 
+            // rustc's `Debug` for a vector writes the type's own name and then
+            // its 64-bit lanes, low first: `__m128i(1, 2)`. The same text here,
+            // because `Vector`'s supertrait is `core::fmt::Debug` and a crate that
+            // bounds a kernel on it (`memchr`'s `trait Vector: Copy + Debug`) is
+            // refused at the bound without an impl to satisfy it.
+            impl core::fmt::Debug for __m128i {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m128i({}, {})", self.lo, self.hi)
+                }
+            }
+
+            impl core::fmt::Debug for __m256i {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m256i({}, {}, {}, {})", self.a, self.b, self.c, self.d)
+                }
+            }
+
+            impl core::fmt::Debug for __m128 {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m128({:?}, {:?}, {:?}, {:?})", self.a, self.b, self.c, self.d)
+                }
+            }
+
+            impl core::fmt::Debug for __m128d {
+                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    write!(f, "__m128d({:?}, {:?})", self.a, self.b)
+                }
+            }
+
             /// One 64-bit half of a value: `which` is 0 for the low half, which
             /// holds lanes 0.. of every narrower width.
             fn half(v: __m128i, which: i32) -> u64 {
@@ -987,14 +1016,43 @@ pub mod core {
         ///
         /// rustc's trait also has a provided `write_fmt`; this build's `write!`
         /// lowers straight to `Formatter`'s own leaves rather than through this
-        /// trait, so only the two required methods are declared here. A crate that
-        /// implements `Write` for its own type gets method dispatch on that type;
-        /// `write!(my_writer, …)` is still the `&mut Formatter` form the macro
-        /// checks, and `compiler/corpus/README.md` names that divergence.
+        /// trait, so a `write!(my_writer, …)` over a crate's own sink is the
+        /// `&mut Formatter` form the macro checks and is refused
+        /// (`compiler/corpus/README.md` names that divergence). A sink's own
+        /// methods are dispatch on that type, and `write_fmt` is the one method
+        /// rustc provides: an `Arguments` here already holds its formatted text,
+        /// so the body appends it as one string.
+        ///
+        /// The body is only reached through a *method* call. A fully-qualified
+        /// `Write::write_fmt(&mut w, args)` — serde_core's spelling in a trait
+        /// default body — type-checks and then fails to link, because a provided
+        /// body reached that way is never instantiated; that is the trait lane's
+        /// (BUST-313), not this one's.
         pub trait Write {
             fn write_str(&mut self, s: &str) -> Result;
 
             fn write_char(&mut self, c: char) -> Result;
+
+            fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
+                self.write_str(args.text.as_str())
+            }
+        }
+
+        /// `impl Write for String`: rustc's sink for text built up in memory, and
+        /// the receiver a crate renders into before it hands the bytes on. Both
+        /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
+        /// after the call propagates; rustc provides `write_char` on the trait and
+        /// this build declares it required, so the impl writes it.
+        impl Write for String {
+            fn write_str(&mut self, s: &str) -> Result {
+                self.push_str(s);
+                Result::Ok(())
+            }
+
+            fn write_char(&mut self, c: char) -> Result {
+                self.push(c);
+                Result::Ok(())
+            }
         }
 
         impl Formatter {
@@ -1842,6 +1900,17 @@ pub mod core {
             NonZeroI128(i128),
             NonZeroIsize(isize),
         }
+
+        /// `core::num::TryFromIntError`: the `Err` payload of every integer
+        /// conversion that can lose a value, so `u8::try_from(300i32)` answers
+        /// `Result<u8, TryFromIntError>` and a crate may name that type in an
+        /// annotation or bind the `Err` arm to it. rustc's is a struct with one
+        /// private field and is one byte, not zero, so `size_of` and `align_of`
+        /// answer 1 here as they do for `std::num::TryFromIntError`; nothing reads
+        /// the field and no method is declared on the type.
+        pub struct TryFromIntError {
+            _private: u8,
+        }
     }
 
     /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
@@ -2304,10 +2373,18 @@ pub mod core {
 
     // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
     // trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
-    // over it; both are declarations here, and one implementation of the sink is
-    // shipped, `Fnv`, which is 64-bit FNV-1a. rustc's `DefaultHasher` is SipHash-1-3
-    // with a seed it randomises per process, so no program can name a hash value in
-    // either compiler and the corpus compares the shape instead.
+    // over it; both are declarations here, and the sink shipped under
+    // `DefaultHasher`'s name is `SipHasher13` — rustc's own: SipHash-1-3 keyed with
+    // nothing, so `DefaultHasher::new().finish()` is a number both compilers print
+    // and a corpus case can pin. `Fnv`, 64-bit FNV-1a, stays because the table
+    // runtime's hash and the earlier cases are written against it.
+    //
+    // A hash value is not observable across a program boundary — only a program
+    // that mixes and prints one sees it — so what has to agree with rustc is the
+    // *bytes* each `Hash` impl feeds: `write_u8` mixes one byte and `write_u64`
+    // eight, `str` mixes its bytes and then `0xff`, and a 16-byte integer is two
+    // little-endian words. That is why the scalar impls below call the writer of
+    // their own width instead of spilling every value through `write_u64`.
     //
     // Every method is required rather than defaulted: this build refuses a trait
     // method with a body, so a crate implementing `Hasher` writes each of them.
@@ -2329,6 +2406,210 @@ pub mod core {
             fn write_i64(&mut self, value: i64);
             fn write_isize(&mut self, value: isize);
             fn finish(&self) -> u64;
+        }
+
+        /// `core::hash::SipHasher13`: SipHash-1-3, the function `DefaultHasher`
+        /// runs. The state is core's: four words keyed from the two 64-bit keys
+        /// (zero for `new`), an eight-byte tail, and the byte count `finish` folds
+        /// into the last block. `write` streams into it a byte at a time so any
+        /// prefix length works, which is what makes `write_u8` and `write_u64`
+        /// agree with rustc's `write(&value.to_ne_bytes())`.
+        pub struct SipHasher13 {
+            v0: u64,
+            v1: u64,
+            v2: u64,
+            v3: u64,
+            tail: u64,
+            ntail: usize,
+            length: usize,
+        }
+
+        impl SipHasher13 {
+            /// rustc's `DefaultHasher::new`: the zero-keyed SipHash-1-3, the one
+            /// hasher whose value a program can print and two compilers compare.
+            pub fn new() -> SipHasher13 {
+                SipHasher13::new_with_keys(0, 0)
+            }
+
+            pub fn new_with_keys(k0: u64, k1: u64) -> SipHasher13 {
+                SipHasher13 {
+                    v0: k0 ^ 0x736f6d6570736575,
+                    v1: k1 ^ 0x646f72616e646f6d,
+                    v2: k0 ^ 0x6c7967656e657261,
+                    v3: k1 ^ 0x7465646279746573,
+                    tail: 0,
+                    ntail: 0,
+                    length: 0,
+                }
+            }
+
+            fn round(&mut self) {
+                self.v0 = self.v0.wrapping_add(self.v1);
+                self.v1 = (self.v1 << 13) | (self.v1 >> 51);
+                self.v1 = self.v1 ^ self.v0;
+                self.v0 = (self.v0 << 32) | (self.v0 >> 32);
+                self.v2 = self.v2.wrapping_add(self.v3);
+                self.v3 = (self.v3 << 16) | (self.v3 >> 48);
+                self.v3 = self.v3 ^ self.v2;
+                self.v0 = self.v0.wrapping_add(self.v3);
+                self.v3 = (self.v3 << 21) | (self.v3 >> 43);
+                self.v3 = self.v3 ^ self.v0;
+                self.v2 = self.v2.wrapping_add(self.v1);
+                self.v1 = (self.v1 << 17) | (self.v1 >> 47);
+                self.v1 = self.v1 ^ self.v2;
+                self.v2 = (self.v2 << 32) | (self.v2 >> 32);
+            }
+
+            fn compress(&mut self, m: u64) {
+                self.v3 = self.v3 ^ m;
+                self.round();
+                self.v0 = self.v0 ^ m;
+            }
+
+            pub fn write_bytes(&mut self, bytes: &[u8]) {
+                self.length = self.length + bytes.len();
+                let mut i: usize = 0;
+                if self.ntail != 0 {
+                    while self.ntail < 8 && i < bytes.len() {
+                        self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
+                        self.ntail = self.ntail + 1;
+                        i = i + 1;
+                    }
+                    if self.ntail == 8 {
+                        let m = self.tail;
+                        self.compress(m);
+                        self.tail = 0;
+                        self.ntail = 0;
+                    }
+                }
+                while i + 8 <= bytes.len() {
+                    let mut j: usize = 0;
+                    let mut m: u64 = 0;
+                    while j < 8 {
+                        m = m | ((bytes[i + j] as u64) << (8 * j));
+                        j = j + 1;
+                    }
+                    self.compress(m);
+                    i = i + 8;
+                }
+                while i < bytes.len() {
+                    self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
+                    self.ntail = self.ntail + 1;
+                    i = i + 1;
+                }
+            }
+
+            /// One word of `value`'s little-endian bytes: the shape
+            /// `to_ne_bytes` names on a 64-bit host, written without it because
+            /// the writer is what a `Hasher` impl has to answer.
+            fn fold_word(&mut self, value: u64) {
+                let mut i: usize = 0;
+                while i < 8 {
+                    let byte = ((value >> (8 * i)) & 255) as u8;
+                    self.write_bytes(&[byte]);
+                    i = i + 1;
+                }
+            }
+
+            fn fold_bytes(&mut self, value: u64, count: usize) {
+                let mut i: usize = 0;
+                while i < count {
+                    let byte = ((value >> (8 * i)) & 255) as u8;
+                    self.write_bytes(&[byte]);
+                    i = i + 1;
+                }
+            }
+        }
+
+        impl Hasher for SipHasher13 {
+            fn write(&mut self, bytes: &[u8]) {
+                self.write_bytes(bytes);
+            }
+
+            fn write_u8(&mut self, value: u8) {
+                self.fold_bytes(value as u64, 1);
+            }
+
+            fn write_u16(&mut self, value: u16) {
+                self.fold_bytes(value as u64, 2);
+            }
+
+            fn write_u32(&mut self, value: u32) {
+                self.fold_bytes(value as u64, 4);
+            }
+
+            fn write_u64(&mut self, value: u64) {
+                self.fold_word(value);
+            }
+
+            fn write_usize(&mut self, value: usize) {
+                self.fold_word(value as u64);
+            }
+
+            fn write_i8(&mut self, value: i8) {
+                self.fold_bytes(value as u64, 1);
+            }
+
+            fn write_i16(&mut self, value: i16) {
+                self.fold_bytes(value as u64, 2);
+            }
+
+            fn write_i32(&mut self, value: i32) {
+                self.fold_bytes(value as u64, 4);
+            }
+
+            fn write_i64(&mut self, value: i64) {
+                self.fold_word(value as u64);
+            }
+
+            fn write_isize(&mut self, value: isize) {
+                self.fold_word(value as u64);
+            }
+
+            fn finish(&self) -> u64 {
+                let mut v0 = self.v0;
+                let mut v1 = self.v1;
+                let mut v2 = self.v2;
+                let mut v3 = self.v3;
+                let mut b: u64 = ((self.length as u64) & 255) << 56;
+                b = b | self.tail;
+                v3 = v3 ^ b;
+                v0 = v0.wrapping_add(v1);
+                v1 = (v1 << 13) | (v1 >> 51);
+                v1 = v1 ^ v0;
+                v0 = (v0 << 32) | (v0 >> 32);
+                v2 = v2.wrapping_add(v3);
+                v3 = (v3 << 16) | (v3 >> 48);
+                v3 = v3 ^ v2;
+                v0 = v0.wrapping_add(v3);
+                v3 = (v3 << 21) | (v3 >> 43);
+                v3 = v3 ^ v0;
+                v2 = v2.wrapping_add(v1);
+                v1 = (v1 << 17) | (v1 >> 47);
+                v1 = v1 ^ v2;
+                v2 = (v2 << 32) | (v2 >> 32);
+                v0 = v0 ^ b;
+                v2 = v2 ^ 255;
+                let mut n: usize = 0;
+                while n < 3 {
+                    v0 = v0.wrapping_add(v1);
+                    v1 = (v1 << 13) | (v1 >> 51);
+                    v1 = v1 ^ v0;
+                    v0 = (v0 << 32) | (v0 >> 32);
+                    v2 = v2.wrapping_add(v3);
+                    v3 = (v3 << 16) | (v3 >> 48);
+                    v3 = v3 ^ v2;
+                    v0 = v0.wrapping_add(v3);
+                    v3 = (v3 << 21) | (v3 >> 43);
+                    v3 = v3 ^ v0;
+                    v2 = v2.wrapping_add(v1);
+                    v1 = (v1 << 17) | (v1 >> 47);
+                    v1 = v1 ^ v2;
+                    v2 = (v2 << 32) | (v2 >> 32);
+                    n = n + 1;
+                }
+                v0 ^ v1 ^ v2 ^ v3
+            }
         }
 
         pub struct Fnv {
@@ -2390,10 +2671,10 @@ pub mod core {
         pub struct RandomState;
 
         impl BuildHasher for RandomState {
-            type Hasher = Fnv;
+            type Hasher = SipHasher13;
 
-            fn build_hasher(&self) -> Fnv {
-                Fnv::new()
+            fn build_hasher(&self) -> SipHasher13 {
+                SipHasher13::new()
             }
         }
 
@@ -2463,13 +2744,22 @@ pub mod core {
             fn hash<H: Hasher>(&self, state: &mut H);
         }
 
+        /// `std::hash::DefaultHasher`: rustc's name for the zero-keyed SipHash-1-3
+        /// that `std::collections::hash_map::DefaultHasher` also is. `RandomState`
+        /// above is already a `core::hash` type here, so `std::hash::RandomState`
+        /// resolves through the module re-export without a second declaration.
+        pub use crate::core::hash::SipHasher13 as DefaultHasher;
+
         /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
         /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
         /// here is the `&str` view this build spells as one value, so this impl is
-        /// also the `&str` one; declaring both would be one type twice.
+        /// also the `&str` one; declaring both would be one type twice. The bytes
+        /// are rustc's `Hasher::write_str` expansion: the text, then `0xff`, which
+        /// is what keeps `"a"` and `"a\0"` apart without a length prefix.
         impl Hash for str {
             fn hash<H: Hasher>(&self, state: &mut H) {
-                state.write_str(self);
+                state.write(self.as_bytes());
+                state.write_u8(0xff);
             }
         }
     }
@@ -2478,9 +2768,10 @@ pub mod core {
     // core writes one by one. They are what a generic body dispatches to when
     // its parameter settles on a number — a derived `Clone` over `T` clones
     // through `T`'s impl at the instantiation, and without these rows there is
-    // no method there to call. Hashing a wide integer mixes its low word, the
-    // same narrowing the derived `Hash` already applies to an integer field;
-    // a hash is only ever compared inside the program that mixes it.
+    // no method there to call. Each `Hash` mixes its own width — one byte for
+    // `u8`, two for `u16` — and a 128-bit integer mixes both of its words, the
+    // bytes rustc's `write_u128` writes; the value is not observable outside the
+    // program that mixes it, but the *bytes* are what a printed hash compares.
     impl Clone for i8 { fn clone(&self) -> i8 { *self } }
     impl Clone for i16 { fn clone(&self) -> i16 { *self } }
     impl Clone for i32 { fn clone(&self) -> i32 { *self } }
@@ -2524,15 +2815,15 @@ pub mod core {
     impl crate::core::hash::Hash for i16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i16(*self); } }
     impl crate::core::hash::Hash for i32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i32(*self); } }
     impl crate::core::hash::Hash for i64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self); } }
-    impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); } }
+    impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); state.write_i64((*self >> 64) as i64); } }
     impl crate::core::hash::Hash for isize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_isize(*self); } }
     impl crate::core::hash::Hash for u8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self); } }
     impl crate::core::hash::Hash for u16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u16(*self); } }
     impl crate::core::hash::Hash for u32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self); } }
     impl crate::core::hash::Hash for u64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self); } }
-    impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); } }
+    impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); state.write_u64((*self >> 64) as u64); } }
     impl crate::core::hash::Hash for usize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_usize(*self); } }
-    impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_bool(*self); } }
+    impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
     impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 
     // `core::error::Error`: the trait an error type is, and the one a program
@@ -4325,6 +4616,33 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
+    // Items whose kind this build does not implement are refused here, by name,
+    // before any body runs and **before registration**. Half a crate compiled is
+    // worse than none: a `struct` this compiler cannot lay out would make every
+    // function that touches it wrong, and the build would say nothing.
+    //
+    // Before registration, and not after, because registration is where a *use* of
+    // the item fails: a `union` a struct field or a signature names was reported as
+    // `E0425 cannot find type `Bits`` with the refusal never printed, which is the
+    // compiler losing the sentence it had for the program it could not compile.
+    // The kind is a fact about the item, so it is decided on the tree alone.
+    //
+    // Item-level macros are left to expansion, which has already refused them by
+    // name; every other item outside the kinds this layer compiles is refused here,
+    // once — and a refusal about an item a macro produced names that macro and its
+    // crate, because the source has no line to look at.
+    let mut unsupported: Vec<(Span, String)> = Vec::new();
+    walk_items(&parsed.items, &mut |item| {
+        if let Some(refused) = refuse_item(item) {
+            unsupported.push(refused);
+        }
+    });
+    if !unsupported.is_empty() {
+        for (span, refused) in unsupported {
+            s.diags.error(Code::UNSUPPORTED, span, refused);
+        }
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
     let mut resolution =
         busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &mut s.diags);
     // The modules the splice left out, recorded against the resolver before any
@@ -4407,28 +4725,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 span,
                 "a variadic function (`...` in the parameter list) is not implemented in this build",
             );
-        }
-        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
-    }
-
-    // Items whose kind this build does not implement are refused here, by name,
-    // before any body runs. Half a crate compiled is worse than none: a `struct`
-    // this compiler cannot lay out would make every function that touches it
-    // wrong, and the build would say nothing.
-    //
-    // Item-level macros are left to expansion, which has already refused them by
-    // name; every other item outside the kinds this layer compiles is refused here,
-    // once — and a refusal about an item a macro produced names that macro and its
-    // crate, because the source has no line to look at.
-    let mut unsupported: Vec<(Span, String)> = Vec::new();
-    walk_items(&parsed.items, &mut |item| {
-        if let Some(refused) = refuse_item(item) {
-            unsupported.push(refused);
-        }
-    });
-    if !unsupported.is_empty() {
-        for (span, refused) in unsupported {
-            s.diags.error(Code::UNSUPPORTED, span, refused);
         }
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
@@ -4557,7 +4853,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             .get(owner as usize)
             .map(|row| preludes.contains(&row.file))
             .unwrap_or(false);
-        if from_prelude || resolution.builtins.methods.contains_key(&owner) {
+        // A `Drop::drop` body the floor declares is emitted even though the floor's
+        // own bodies wait for a call: a value's glue names that function's symbol
+        // directly, so there is no call site to reach it from, and a declaration
+        // without its body is a link error naming `glue_<n>`.
+        let drop_of_a_floor_type = from_prelude && resolution.drops.iter().any(|(_, method)| *method == owner);
+        if (from_prelude && !drop_of_a_floor_type) || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         let job = Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() };
@@ -4618,6 +4919,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // The object stem every item's file/member name carries, built once
     // rather than formatted per item.
     let object_stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
+    // The parsed trees of the last few deferred bodies: a template's
+    // instantiations are queued together and each one used to parse the same
+    // text off the source again.
+    let mut body_cache = BodyCache::new();
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
             s.items_checked += 1;
@@ -4646,19 +4951,27 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         };
         let ast = match deferred {
             Some(span) => {
-                let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
-                    s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
-                    return finish(s, inv, input_path.as_deref());
-                };
-                let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
-                    Some(body) => body,
-                    // The refusal is already the diagnostic: the body parser
-                    // named the program's own syntax at the byte that failed,
-                    // and a second error blaming the item pass would be this
-                    // compiler reporting its own reading of text it has the
-                    // span of.
-                    None => return finish(s, inv, input_path.as_deref()),
-                };
+                // The text behind a span is parsed once per body while a burst of
+                // instantiations needs it, not once per instantiation: see
+                // [`BodyCache`]. A miss is the only read of the source, so the
+                // copy of the body's bytes is inside it.
+                if body_cache.get(job.body).is_none() {
+                    let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
+                        s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("body {} names a file the session does not hold", job.body));
+                        return finish(s, inv, input_path.as_deref());
+                    };
+                    let body = match parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) {
+                        Some(body) => body,
+                        // The refusal is already the diagnostic: the body parser
+                        // named the program's own syntax at the byte that failed,
+                        // and a second error blaming the item pass would be this
+                        // compiler reporting its own reading of text it has the
+                        // span of.
+                        None => return finish(s, inv, input_path.as_deref()),
+                    };
+                    body_cache.insert(job.body, body);
+                }
+                let body = body_cache.get(job.body).expect("the body was parsed above");
                 // The body's macros expand here, under the scope of the item
                 // that wrote them — the expansion the crate-wide pass used to
                 // do while every tree was resident.
@@ -4666,7 +4979,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // A deferred body was re-read from a real file, whose directory the
                 // engine already holds by `FileId`; nothing was spliced.
                 s.expansion.set_item_dir(None);
-                match s.expansion.expand_body(&body, &mut s.diags) {
+                match s.expansion.expand_body(body, &mut s.diags) {
                     Some(expanded) => expanded,
                     None => return finish(s, inv, input_path.as_deref()),
                 }
@@ -8197,6 +8510,58 @@ fn lower_body(
     Some(body_id as usize)
 }
 
+/// The parsed trees of the last few deferred bodies, so a burst of
+/// instantiations parses one body once.
+///
+/// The item pass reads a body off its span, checks it and drops the tree with the
+/// object. A template's instantiations are queued together, so the same body is
+/// asked for again a few items later: at `tier:10k`, 2,803 of 3,829 body reads
+/// re-parsed text parsed within the previous eight items. Keeping the last few
+/// trees makes those reads a lookup; artifacts are unchanged, because a tree is
+/// a function of the text and the cfgs alone and every instantiation still
+/// expands and checks it as its own body.
+///
+/// The window is bounded by entries and by bytes and is dropped with the item
+/// pass, so residency stays the few bodies a burst spans, never the crate's. A
+/// body older than the window is re-parsed exactly as it always was. One
+/// consequence of not re-reading the text: an inner `#![…]` in a body is
+/// reported once per body rather than once per instantiation.
+struct BodyCache {
+    /// Oldest first; a body that repeats is found by scanning, never re-added.
+    entries: std::collections::VecDeque<(u32, BodyTree)>,
+    bytes: u64,
+}
+
+impl BodyCache {
+    /// How wide a burst gets, with room to spare: the widest gap measured at
+    /// `tier:10k` between two instantiations of one template is 8 items.
+    const ENTRIES: usize = 8;
+    /// Nothing is kept past this. A crate of very large bodies then pays for the
+    /// one body the pass is checking, not for eight of them.
+    const BYTES: u64 = 64 * 1024;
+
+    fn new() -> BodyCache {
+        BodyCache { entries: std::collections::VecDeque::new(), bytes: 0 }
+    }
+
+    /// The tree this body parsed to, while it is still inside the window.
+    fn get(&self, body: u32) -> Option<&BodyTree> {
+        self.entries.iter().find(|(known, _)| *known == body).map(|(_, tree)| tree)
+    }
+
+    fn insert(&mut self, body: u32, tree: BodyTree) {
+        self.bytes += tree.capacity_bytes();
+        self.entries.push_back((body, tree));
+        // The newest entry stays even when it alone is over the byte bound: the
+        // pass is holding that tree anyway, and its own instantiations are the
+        // likeliest repeats. What the bound rules out is holding several.
+        while self.entries.len() > Self::ENTRIES || (self.bytes > Self::BYTES && self.entries.len() > 1) {
+            let (_, dropped) = self.entries.pop_front().expect("the window is not empty");
+            self.bytes -= dropped.capacity_bytes();
+        }
+    }
+}
+
 /// Re-read one stripped body slice, by default with the zero-`syn` fast parser.
 ///
 /// `BUSTY_BODY_PARSER=syn` forces the `syn` front end (escape hatch). Otherwise
@@ -10724,5 +11089,50 @@ mod tests {
         // Not a monotone series: the kernel lowers VmHWM when reclaim runs. What
         // must hold is that every reading is a reading.
         assert!(s.stamps.stamps.iter().all(|stamp| stamp.vm_rss_kb > 0), "a zero reading is a stamp that never happened");
+    }
+
+    /// A body asked for again inside the window is a lookup: this is the shape a
+    /// template's instantiations arrive in, and the parse is what the window
+    /// exists to avoid.
+    #[test]
+    fn a_body_inside_the_window_is_parsed_once() {
+        let mut cache = BodyCache::new();
+        let mut parses = 0;
+        for body in [7u32, 7, 9, 7, 9, 7, 7] {
+            if cache.get(body).is_none() {
+                parses += 1;
+                cache.insert(body, BodyTree::default());
+            }
+        }
+        assert_eq!(parses, 2, "the two bodies are parsed once each");
+        assert!(cache.get(7).is_some() && cache.get(9).is_some(), "both are still inside the window");
+    }
+
+    /// The window is bounded: past `ENTRIES` bodies the oldest is gone, and the
+    /// body that falls out is parsed again rather than answered wrongly.
+    #[test]
+    fn the_window_forgets_the_oldest_body() {
+        let mut cache = BodyCache::new();
+        for body in 0..BodyCache::ENTRIES as u32 {
+            cache.insert(body, BodyTree::default());
+        }
+        assert!(cache.get(0).is_some(), "the first body is inside a full window");
+        cache.insert(BodyCache::ENTRIES as u32, BodyTree::default());
+        assert_eq!(cache.entries.len(), BodyCache::ENTRIES, "the window grew past its bound");
+        assert!(cache.get(0).is_none(), "the oldest body outlived its window");
+        assert!(cache.get(BodyCache::ENTRIES as u32).is_some(), "the newest body was not kept");
+    }
+
+    /// A body too large to keep leaves one entry behind — itself — so the bound a
+    /// crate of very large bodies pays is the body the pass is checking.
+    #[test]
+    fn a_body_over_the_byte_bound_evicts_the_window_but_stays() {
+        let big = (BodyCache::BYTES as usize / std::mem::size_of::<busty_syntax::StmtTree>()) + 1;
+        let mut cache = BodyCache::new();
+        cache.insert(1, BodyTree::default());
+        cache.insert(2, BodyTree { stmts: Vec::with_capacity(big), tail: None });
+        assert!(cache.get(2).is_some(), "the body just parsed was dropped");
+        assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
+        assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
     }
 }
