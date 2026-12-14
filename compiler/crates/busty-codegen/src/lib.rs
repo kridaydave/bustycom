@@ -1737,45 +1737,7 @@ impl LlvmBackend {
         // this module's bodies can reach, and their definitions. They are internal
         // to the module because every item is its own module here, and a program
         // that never indexes emits none of them.
-        let mut panics: Vec<&'static str> = Vec::new();
-        for block in &item.mir.blocks {
-            for statement in &block.statements {
-                match statement {
-                    Statement::Assign(_, Rvalue::Index { .. })
-                    | Statement::Assign(_, Rvalue::ElementRef { .. })
-                    | Statement::Assign(_, Rvalue::ElementLen { .. })
-                    | Statement::Assign(_, Rvalue::Remove { .. })
-                    | Statement::StoreIndex { .. }
-                    | Statement::Swap { .. } => panics.push("index"),
-                    // `insert` is both: the bound is an index check and the growth
-                    // is a capacity one. It is its own arm because a pattern that
-                    // shares an arm stops at the first arm it matches, and the index
-                    // arm is above the capacity one.
-                    Statement::Insert { .. } => {
-                        panics.push("index");
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
-                        panics.push("start");
-                        panics.push("end");
-                        panics.push("order");
-                    }
-                    Statement::Assign(_, Rvalue::VecWithCapacity { .. })
-                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
-                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
-                    | Statement::Push { .. }
-                    | Statement::Reserve { .. } => {
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
-                        int_method_panics(&mut panics, item, *op, value);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        panics.sort_unstable();
-        panics.dedup();
+        let panics = panic_kinds(item);
         // What a panic unwinding through this frame releases, and the record the
         // walker finds it by. A local whose type has no glue has nothing to
         // release, and a zero-sized one has no storage to point at.
@@ -2066,45 +2028,7 @@ impl LlvmBackend {
         // this module's bodies can reach, and their definitions. They are internal
         // to the module because every item is its own module here, and a program
         // that never indexes emits none of them.
-        let mut panics: Vec<&'static str> = Vec::new();
-        for block in &item.mir.blocks {
-            for statement in &block.statements {
-                match statement {
-                    Statement::Assign(_, Rvalue::Index { .. })
-                    | Statement::Assign(_, Rvalue::ElementRef { .. })
-                    | Statement::Assign(_, Rvalue::ElementLen { .. })
-                    | Statement::Assign(_, Rvalue::Remove { .. })
-                    | Statement::StoreIndex { .. }
-                    | Statement::Swap { .. } => panics.push("index"),
-                    // `insert` is both: the bound is an index check and the growth
-                    // is a capacity one. It is its own arm because a pattern that
-                    // shares an arm stops at the first arm it matches, and the index
-                    // arm is above the capacity one.
-                    Statement::Insert { .. } => {
-                        panics.push("index");
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
-                        panics.push("start");
-                        panics.push("end");
-                        panics.push("order");
-                    }
-                    Statement::Assign(_, Rvalue::VecWithCapacity { .. })
-                    | Statement::Assign(_, Rvalue::StrRepeat { .. })
-                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
-                    | Statement::Push { .. }
-                    | Statement::Reserve { .. } => {
-                        panics.push("capacity");
-                    }
-                    Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
-                        int_method_panics(&mut panics, item, *op, value);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        panics.sort_unstable();
-        panics.dedup();
+        let panics = panic_kinds(item);
         if !panics.is_empty() || needs_panic_message {
             // `exit` itself is declared once above, as a libc call this body makes
             // or by the formatter's runtime — the walker's only use of it.
@@ -11913,7 +11837,7 @@ entry:
 // already released, instead of aborting as rustc does. A catch therefore
 // owns the clear: its trampoline resets the chain and the guard before the
 // longjmp, so a later panic outside any catch unwinds normally.
-const UNWIND_RUNTIME: &str = r#"@busty_unwind_top = linkonce_odr global ptr null
+pub(crate) const UNWIND_RUNTIME: &str = r#"@busty_unwind_top = linkonce_odr global ptr null
 @busty_unwinding = linkonce_odr global i8 0
 
 define linkonce_odr void @busty_unwind() {
@@ -11975,7 +11899,54 @@ spared:
 /// prints before the message (`at src/main.rs:2:13`) is not here: MIR carries no
 /// spans in this build, and `compiler/corpus/README.md` names that difference
 /// rather than inventing a line number.
-fn panic_helper(kind: &str) -> String {
+/// Which run-time checks this body's statements can fail, in the one spelling the
+/// panic helpers and the text writer share: `index` for a bounds check, `capacity`
+/// for a growth, `start`/`end`/`order` for a subslice, `div`/`rem` and their
+/// overflow forms for an integer method.
+pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
+    let mut panics: Vec<&'static str> = Vec::new();
+    for block in &item.mir.blocks {
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign(_, Rvalue::Index { .. })
+                | Statement::Assign(_, Rvalue::ElementRef { .. })
+                | Statement::Assign(_, Rvalue::ElementLen { .. })
+                | Statement::Assign(_, Rvalue::Remove { .. })
+                | Statement::StoreIndex { .. }
+                | Statement::Swap { .. } => panics.push("index"),
+                // `insert` is both: the bound is an index check and the growth
+                // is a capacity one. It is its own arm because a pattern that
+                // shares an arm stops at the first arm it matches, and the index
+                // arm is above the capacity one.
+                Statement::Insert { .. } => {
+                    panics.push("index");
+                    panics.push("capacity");
+                }
+                Statement::Assign(_, Rvalue::SliceRange { .. }) => {
+                    panics.push("start");
+                    panics.push("end");
+                    panics.push("order");
+                }
+                Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                | Statement::Assign(_, Rvalue::StrRepeat { .. })
+                | Statement::Assign(_, Rvalue::StringWithCapacity(_))
+                | Statement::Push { .. }
+                | Statement::Reserve { .. } => {
+                    panics.push("capacity");
+                }
+                Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
+                    int_method_panics(&mut panics, item, *op, value);
+                }
+                _ => {}
+            }
+        }
+    }
+    panics.sort_unstable();
+    panics.dedup();
+    panics
+}
+
+pub(crate) fn panic_helper(kind: &str) -> String {
     // A capacity this build cannot represent is rustc's `capacity overflow` panic
     // and its exit status, with no count to print.
     if kind == "capacity" {
