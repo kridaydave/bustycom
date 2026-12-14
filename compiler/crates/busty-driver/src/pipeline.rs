@@ -6111,6 +6111,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // thousand items keeps RSS tracking live heap instead. Cost is a
         // trim walk per few thousand items — noise against an item's
         // check+codegen.
+        //
+        // The cadence is for the big rungs and does nothing for the small ones:
+        // at `portable:2k` (154 items) it never fires, and firing it every 256, 64
+        // or 16 items there reads +40, +40 and +88 kB against the shipped row
+        // while `portable:20k` gains 52, 180 and 208 kB (measured, BUST-434). So
+        // this call is not what holds the peak below a few thousand items — the
+        // arena is sized by the parse phase's own peak (1,931 kB on `2k`, against
+        // 432 kB live when parse ends), and `malloc_trim` cannot return free space
+        // in the interior of an arena, only its tail.
         if position % 4096 == 0 {
             crate::trim_heap();
             // A body parsed through the `syn` fallback leaves its text in
