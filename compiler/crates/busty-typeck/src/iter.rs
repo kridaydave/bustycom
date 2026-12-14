@@ -44,7 +44,7 @@ use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPla
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 7] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip"];
+const ADAPTERS: [&str; 9] = ["map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied"];
 /// The calls that end a sequence with a value.
 const CONSUMERS: [&str; 11] = [
     "collect", "count", "sum", "for_each", "last", "next", "find", "fold", "any", "all", "position",
@@ -90,6 +90,10 @@ enum Step {
     /// is a sequence, not a cursor — and the loop that walks the first reads that
     /// vector by an index of its own, stopping when it runs out.
     Zip { vec: TExpr, elem: ElemTy, tuple: u32 },
+    /// `cloned`/`copied`: nothing to do. rustc's item here is `&T` and the adapter
+    /// takes the value out of the reference; this build's item is already the
+    /// value, so the copy rustc spells is the read the chain already does.
+    Copied,
     Rev,
 }
 
@@ -168,6 +172,8 @@ enum Prepared {
     /// `zip`: the collected second sequence and the position in it this item is
     /// paired with.
     Zip { vec: LocalId, elem: ElemTy, index: LocalId },
+    /// `cloned`/`copied`: the item is already the value, so the step is empty.
+    Copied,
     Rev,
 }
 
@@ -524,6 +530,29 @@ match name.as_str() {
             chain.steps.push(Step::Rev);
             return Ok(());
         }
+        if name == "cloned" || name == "copied" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
+                return Err(());
+            }
+            // rustc's `cloned`/`copied` turn `&T` into `T`. The one thing they
+            // cannot do is make a value out of an element the sequence still owns:
+            // `iter()` over a `Vec<String>` here reads a copy of the header, and
+            // two owners of one buffer is a release too many.
+            if self.layout_holds_a_string(item, 0) {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a `cloned`/`copied` whose item owns something (`{}`): the item of a chain is a value here, and a second owner of one buffer is a release too many",
+                        self.shown(item)
+                    ),
+                );
+                return Err(());
+            }
+            chain.steps.push(Step::Copied);
+            return Ok(());
+        }
         if args.len() != 1 {
             self.diags.error(
                 Code::WRONG_ARG_COUNT,
@@ -597,7 +626,7 @@ match name.as_str() {
                 // releases nothing: an element that owns its buffer would be
                 // copied out of a slot it still owns. rustc's `zip` pairs by
                 // reference for the same reason, and the item here is a value.
-                if !self.copies_by_read(elem.ty(self.store)) {
+                if self.layout_holds_a_string(elem.ty(self.store), 0) {
                     refusal(
                         self.diags,
                         span,
@@ -931,6 +960,26 @@ match name.as_str() {
     /// One chain lowered: the block that walks it and answers with the consumer's
     /// value.
     fn chain_block(&mut self, mut chain: Chain, ask: Ask, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
+        // The item of a chain is a value, and a value cannot be read out of a
+        // sequence that still owns it: `v.iter()` over a `Vec<String>` would take a
+        // copy of the header, and the loop's release of the item would free a
+        // buffer the vector still names. rustc hands the closure a `&String` and
+        // this build has no borrow as an item, so the chain is refused by name
+        // rather than lowered into a second owner.
+        if let Source::Slice { elem, .. } = &chain.source {
+            let elem = *elem;
+            if self.layout_holds_a_string(elem.ty(self.store), 0) {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an iterator chain over `{}` elements: the item of a chain is a value here, and reading one out of a borrowed sequence would free a buffer it still owns",
+                        self.shown(elem.ty(self.store))
+                    ),
+                );
+                return Err(());
+            }
+        }
         // The type the position asks for is what settles an item nothing else did:
         // `let v: Vec<i64> = xs.iter().map(|x| x * 2).collect();` reads the `Vec<i64>`
         // the way rustc's `collect` does, through the elements.
@@ -1143,6 +1192,7 @@ match name.as_str() {
                     block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
                     Prepared::Enumerate { count }
                 }
+                Step::Copied => Prepared::Copied,
                 Step::Zip { vec, elem, .. } => {
                     let local = self.mint(vec.ty, true, span);
                     block.push(TStmt::Let { local, init: Some(vec.clone()) });
@@ -1289,6 +1339,7 @@ match name.as_str() {
                     cur_ty = next.ty(self.store);
                 }
                 Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
+                Prepared::Copied => {}
                 Prepared::Zip { vec, elem: held, index } => {
                     // Both sides are pulled one item per turn, and the loop stops
                     // when the shorter one runs out — read here as the second
