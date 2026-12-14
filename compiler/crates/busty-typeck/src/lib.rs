@@ -232,7 +232,7 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 10] = [
 /// which would say no such method exists on a type that has it. `first`, `last`,
 /// `get`, `as_slice` and `to_vec` are registered; these are the rest of the
 /// slice surface a distance-tree crate reaches for.
-const UNIMPLEMENTED_SLICE_METHODS: [&str; 16] = [
+const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
     "windows",
     "chunks",
     "chunks_mut",
@@ -241,7 +241,6 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 16] = [
     "sort_by",
     "sort_unstable",
     "swap",
-    "copy_from_slice",
     "binary_search",
     "contains",
     "iter",
@@ -963,6 +962,12 @@ pub enum TFmtTarget {
     Sink { kind: i64, formatter: Ty, panic: bool },
     /// `&mut Formatter`, already checked.
     Writer(Box<TExpr>),
+    /// `&mut W` where `W: core::fmt::Write` and not a `Formatter`: `write!(w, …)`
+    /// over a crate's own sink. Each piece is formatted into a buffer of its own
+    /// and handed to the sink's `write_str`, which is the granularity rustc's
+    /// adapter writes at — one call per literal and per argument, so a sink that
+    /// decorates each call still sees the pieces it would see under rustc.
+    WriteSink { writer: Box<TExpr>, write_str: DefId, formatter: Ty, ref_ty: Ty },
 }
 
 /// One instruction in a formatting expression.
@@ -1779,8 +1784,10 @@ fn shift_expr(expr: &mut TExpr) {
             }
         }
         TExprKind::Fmt { target, parts } => {
-            if let TFmtTarget::Writer(writer) = target {
-                shift_expr(writer);
+            match target {
+                TFmtTarget::Writer(writer) => shift_expr(writer),
+                TFmtTarget::WriteSink { writer, .. } => shift_expr(writer),
+                TFmtTarget::Sink { .. } => {}
             }
             for part in parts.iter_mut() {
                 match part {
@@ -13468,6 +13475,12 @@ self.is_place(base)
         // them and no trait provides them.
         match base_ty {
             Ty::Vec { elem } => {
+                // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
+                // through the same deref `get` and `first` take, so the vector's
+                // buffer is written where it is.
+                if name == "copy_from_slice" && args.len() == 1 && type_args.is_empty() {
+                    return self.copy_from_slice_call(receiver_expr, &args[0], span);
+                }
                 // `v.split_at(k)`: rustc reaches `[T]::split_at` through
                 // `Deref<Target = [T]>`, so the vector's own buffer is the base and
                 // the halves are the slice views the cut composes. The view is
@@ -14071,6 +14084,8 @@ self.is_place(base)
                     let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
                     let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
                     return self.split_at_slice(receiver_expr, index, span);
+                } else if name == "copy_from_slice" && args.len() == 1 && type_args.is_empty() {
+                    return self.copy_from_slice_call(receiver_expr, &args[0], span);
                 } else if matches!(name, "chunks" | "chunks_exact" | "windows") && args.len() == 1 && type_args.is_empty() {
                     // The walk exists, as a loop's head: a chain here would need an
                     // iterator of slices, and this build's iterator is a
@@ -16266,6 +16281,42 @@ self.is_place(base)
         }
     }
 
+    /// The two methods a `write!` sink's pieces go through, when the writer is a
+    /// `&mut W` with `W: core::fmt::Write` rather than a `&mut Formatter`.
+    ///
+    /// `None` for a type that implements neither, which the caller reports as the
+    /// type error it is. The methods are looked up on the pointee, so a generic
+    /// sink (`&mut D where D: Write`) settles through its bound and a concrete one
+    /// through its impl; either way the call this returns is the sink's own.
+    fn fmt_write_sink(&mut self, writer: &TExpr, span: Span) -> Result<Option<(Ty, DefId)>, ()> {
+        // `write!(w, …)` over a `w` the program declared itself names the sink by
+        // value; rustc autorefs it to `&mut W`, and the reference this answers is
+        // the same one `reference_of` builds for a written `&mut W`.
+        let Some(pointee) = self.reference_target(writer.ty).or_else(|| Some(self.representative(writer.ty))) else {
+            return Ok(None);
+        };
+        // A sink whose type is the body's own parameter (`write!(w, …)` inside
+        // `fn f<W: Write>(w: &mut W)`) resolves its `write_str` through the bound,
+        // and the call this build emits for one names a body monomorphisation
+        // never instantiates: the program type-checks and then fails to *link*
+        // (`undefined reference to busty_<crate>_<n>`). Refused by name instead —
+        // anyhow's `Indented<'_, D>` is the shape, and its `Debug` chain is the
+        // one caller this costs.
+        let ref_ty = self.reference_of(pointee, true);
+        if !self.res.is_closed(ref_ty) {
+            refusal(
+                self.diags,
+                span,
+                "a `write!` into a sink whose type is not settled here (a generic parameter, or a type with one inside it: its `write_str` is reached through a bound)",
+            );
+            return Err(());
+        }
+        let Lookup::Found(write_str, _) = self.applicable_method(pointee, "write_str", span, true) else {
+            return Ok(None);
+        };
+        Ok(Some((ref_ty, write_str.def)))
+    }
+
     /// Why an expression cannot be an array's element, for a refusal that names
     /// the actual problem rather than every element rule at once.
     fn element_refusal(&mut self, ty: Ty) -> &'static str {
@@ -16873,6 +16924,163 @@ self.is_place(base)
             span,
             kind: TExprKind::If { cond: Box::new(cond), then, otherwise: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Block(otherwise) })) },
         })
+    }
+
+    /// `dst.copy_from_slice(src)`: `[T]::copy_from_slice`, which rustc writes as a
+    /// length check and a `ptr::copy_nonoverlapping`. Both sides are slices of one
+    /// element type, so the guard compares the two lengths and the copy is the
+    /// `PtrCopy` rvalue `ptr::copy_nonoverlapping` already lowers to — no shape
+    /// reaches MIR or either backend that they did not already carry.
+    fn copy_from_slice_call(&mut self, receiver: TExpr, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let Some((dst, elem)) = self.copy_view(receiver, true, span)? else {
+            refusal(self.diags, span, "a `copy_from_slice` on a sequence this build does not hold as a slice");
+            return Err(());
+        };
+        // rustc's bound here is `T: Copy`, and the question that bound exists to
+        // answer is whether the copy may be a memcpy of the elements' bytes. That is
+        // the ownership question every read in this build asks — `owns_a_read_value`
+        // — not `is_copy`, which answers `true` for `String` and `Vec` because a
+        // builtin carries no `Copy` row to fail. An element that owns a buffer would
+        // be handed to two owners by a memcpy, which is the shape that frees one
+        // allocation twice. It is asked before the argument is read, because the
+        // destination's element type is what the argument is coerced to: a
+        // `Vec<String>` source is this refusal, not a shape that is not a slice.
+        if self.owns_a_read_value(elem.ty(self.store)) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `copy_from_slice` of `{}`, which owns a buffer (the copy would duplicate what each element owns, and only a `Copy` element may be copied)",
+                    self.shown(elem.ty(self.store))
+                ),
+            );
+            return Err(());
+        }
+        // The argument is coerced to `&[T]` — rustc's signature — so `&v`, `&arr`
+        // and a borrowed array literal all arrive as the slice view they are.
+        let source = self.check_expr(arg, Some(Ty::Slice { elem, mutable: false }))?;
+        let source = match self.representative(source.ty) {
+            Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. } => source,
+            _ => match self.coerce(span, Ty::Slice { elem, mutable: false }, source) {
+                Ok(coerced) => coerced,
+                Err(()) => {
+                    refusal(self.diags, span, "a `copy_from_slice` from a value that is not a slice, an array or a vector");
+                    return Err(());
+                }
+            },
+        };
+        let Some((src, src_elem)) = self.copy_view(source, false, arg.span)? else {
+            refusal(self.diags, span, "a `copy_from_slice` from a value this build does not hold as a slice");
+            return Err(());
+        };
+        if elem != src_elem {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected `&[{}]`, found `&[{}]`",
+                    elem.ty(self.store).name(),
+                    src_elem.ty(self.store).name()
+                ),
+            );
+            return Err(());
+        }
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let len_of = |view: &TExpr| TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(view.clone())) };
+        let equal = TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::Binary(BinOp::Eq, Box::new(len_of(&dst)), Box::new(len_of(&src))),
+        };
+        let data = |view: &TExpr, mutable: bool| TExpr {
+            ty: Ty::RawPtr { elem, mutable },
+            span,
+            kind: TExprKind::SliceDataPtr { value: Box::new(view.clone()) },
+        };
+        let count = len_of(&dst);
+        let copy = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::PtrCopy {
+                src: Box::new(data(&src, false)),
+                dst: Box::new(data(&dst, true)),
+                count: Box::new(count),
+                overlapping: false,
+            },
+        };
+        // rustc's own panic, without its two numbers: the message shape this build
+        // panics with is a constant.
+        let panic = TExpr {
+            ty: Ty::Never,
+            span,
+            kind: TExprKind::Panic { message: "source slice length does not match destination slice length".to_owned() },
+        };
+        Ok(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(equal),
+                then: TBlock { stmts: Vec::new(), tail: Some(Box::new(copy)), ty: Ty::Unit, diverges: false },
+                otherwise: Some(Box::new(panic)),
+            },
+        })
+    }
+
+    /// One side of a `copy_from_slice`: the slice view it names — the destination
+    /// written, the source read — from a slice, an array or a vector, with the
+    /// element type the two sides have to agree on.
+    ///
+    /// Writability is a property of the *place*, not of the spelling: a subslice
+    /// of a `&mut [T]` is typed as a slice here and is still writable, so the
+    /// destination asks `check_place_can_write` rather than reading a mutability
+    /// bit, and the view it builds is the one this build's writes go through.
+    fn copy_view(&mut self, value: TExpr, mutable: bool, span: Span) -> Result<Option<(TExpr, ElemTy)>, ()> {
+        let sequence = self.representative(value.ty);
+        let elem = match sequence {
+            Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Vec { elem } => elem,
+            _ => return Ok(None),
+        };
+        if let Ty::Vec { elem } = sequence {
+            let Some(place) = crate::iter::sequence_place(&value) else {
+                refusal(
+                    self.diags,
+                    span,
+                    "a `copy_from_slice` on a vector that is not a name (bind it to a `let` first, because the view borrows it)",
+                );
+                return Err(());
+            };
+            if mutable {
+                self.check_place_can_write(&place, span, false)?;
+            }
+            return Ok(Some((
+                TExpr { ty: Ty::Slice { elem, mutable }, span, kind: TExprKind::MakeSlice { place, mutable, elem, len: 0 } },
+                elem,
+            )));
+        }
+        // The source is only ever read, and both `Len` and `SliceDataPtr` read a
+        // slice *value*: a borrowed array literal (`&[7, 8, 9]`) has no place of
+        // its own and needs none. The destination is written, so it needs the
+        // place the write goes through.
+        if !mutable {
+            return Ok(Some((TExpr { ty: Ty::Slice { elem, mutable: false }, ..value }, elem)));
+        }
+        let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&value) else {
+            refusal(
+                self.diags,
+                span,
+                "a `copy_from_slice` on a sequence that is not a name (bind it to a `let` first, because the view borrows it)",
+            );
+            return Err(());
+        };
+        self.check_place_can_write(&place, span, false)?;
+        Ok(Some((
+            TExpr {
+                ty: Ty::Slice { elem, mutable },
+                span,
+                kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem },
+            },
+            elem,
+        )))
     }
 
     /// `split_at(index)`: the two subslices at the cut, as a tuple.
@@ -29524,22 +29732,59 @@ self.function_item_of(segments)
                         TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
                     ),
                     FmtTarget::Writer(writer) => {
-                        let writer = self.check_expr(writer, None)?;
-                        let usable = matches!(
+                        // A writer the program named is *borrowed*, as rustc
+                        // autorefs it for `write_fmt`: checking it as a value
+                        // moved the sink binding, so `w.text` after the macro was
+                        // "borrow of moved value". A writer that is not a place (a
+                        // call's result) is still checked as a value and borrowed
+                        // in MIR.
+                        let writer = if self.is_place(writer) {
+                            let (place, ty) = self.check_place(writer)?;
+                            let rep = self.representative(ty);
+                            match rep {
+                                Ty::Ref { mutable: true, .. } | Ty::RefTo { mutable: true, .. } | Ty::ParamRef { mutable: true, .. } => {
+                                    TExpr { ty: rep, span, kind: TExprKind::Read { place } }
+                                }
+                                _ => {
+                                    let borrowed = self.reference_of(rep, true);
+                                    TExpr { ty: borrowed, span, kind: TExprKind::Borrow { place, mutable: true } }
+                                }
+                            }
+                        } else {
+                            self.check_expr(writer, None)?
+                        };
+                        let is_formatter = matches!(
                             self.representative(writer.ty),
                             Ty::Ref { def, mutable: true } if def == formatter
                         );
-                        if !usable {
-                            self.diags.error(
-                                Code::TYPE_MISMATCH,
-                                writer.span,
-                                format!(
-                                    "mismatched types: `write!` writes through a `&mut Formatter`, and this is `{}`",
-                                    self.shown(writer.ty)
-                                ),
-                            );
-                            return Err(());
-                        }
+                        // `write!` is `write_fmt` in rustc, and that is a call on
+                        // `core::fmt::Write`: a `&mut Formatter` is one sink of
+                        // that trait, and a crate's own `Write` impl is the other.
+                        // The sink's own `write_str` is what the pieces go
+                        // through, so a decorator that brackets each call (anyhow's
+                        // `Indented`, clap's markdown writer) sees the same calls
+                        // rustc makes.
+                        let sink = if is_formatter { None } else { self.fmt_write_sink(&writer, span)? };
+                        let target = match (is_formatter, sink) {
+                            (true, _) => TFmtTarget::Writer(Box::new(writer)),
+                            (false, Some((ref_ty, write_str))) => TFmtTarget::WriteSink {
+                                writer: Box::new(writer),
+                                write_str,
+                                formatter: Ty::Adt(formatter),
+                                ref_ty,
+                            },
+                            (false, None) => {
+                                self.diags.error(
+                                    Code::TYPE_MISMATCH,
+                                    writer.span,
+                                    format!(
+                                        "mismatched types: `write!` writes through a `&mut Formatter` or a `&mut W` where `W: core::fmt::Write`, and this is `{}`",
+                                        self.shown(writer.ty)
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        };
                         // `write!` is a `write_fmt` call in rustc, so its value is
                         // the nominal `core::fmt::Result` — the type a `fmt` body
                         // returns and the one `write!(f, …)?` propagates. The writes
@@ -29550,7 +29795,7 @@ self.function_item_of(segments)
                             refusal(self.diags, span, "a formatting macro, and this crate was built without its `core::fmt` floor");
                             return Err(());
                         };
-                        (Ty::Adt(result), TFmtTarget::Writer(Box::new(writer)))
+                        (Ty::Adt(result), target)
                     }
                 };
                 (out, TExprKind::Fmt { target, parts })
@@ -31455,8 +31700,10 @@ impl Finalize<'_> {
                 self.expr(count, false);
             }
             TExprKind::Fmt { target, parts } => {
-                if let TFmtTarget::Writer(writer) = target {
-                    self.expr(writer, false);
+                match target {
+                    TFmtTarget::Writer(writer) => self.expr(writer, false),
+                    TFmtTarget::WriteSink { writer, .. } => self.expr(writer, false),
+                    TFmtTarget::Sink { .. } => {}
                 }
                 for part in parts.iter_mut() {
                     match part {

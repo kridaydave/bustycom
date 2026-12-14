@@ -617,6 +617,21 @@ pub enum Intrinsic {
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
     SetClear,
+    /// `env::current_dir() -> Result<PathBuf, Error>`: one `getcwd` into a
+    /// stack buffer, whose bytes become a `PathBuf` of its own. Appended last so
+    /// no existing id moves.
+    CurrentDir,
+    /// `thread::spawn(f)`: the closure's environment copied onto the heap, a
+    /// `pthread_create` on it, and the `JoinHandle` the two blocks make. Appended
+    /// so no existing id moves.
+    ThreadStart,
+    /// `JoinHandle::join()`: `pthread_join`, the value the thread stored, and both
+    /// blocks given back. Appended last for the same reason.
+    ThreadJoin,
+    /// `thread::sleep(d)`: one `nanosleep` over the `Duration`'s two fields.
+    ThreadSleep,
+    /// `thread::available_parallelism()`: one `sysconf(_SC_NPROCESSORS_ONLN)`.
+    AvailableParallelism,
 }
 
 impl Intrinsic {
@@ -803,6 +818,14 @@ impl Intrinsic {
             98 => Intrinsic::WriteF64Spec,
             99 => Intrinsic::WriteStrSpec,
             100 => Intrinsic::WriteBoolSpec,
+            // `env::current_dir`, then the thread surface appended after it: 127
+            // is `CurrentDir`, 128 `ThreadStart`, 129 `ThreadJoin`, 130
+            // `ThreadSleep` and 131 `AvailableParallelism`.
+            127 => Intrinsic::CurrentDir,
+            128 => Intrinsic::ThreadStart,
+            129 => Intrinsic::ThreadJoin,
+            130 => Intrinsic::ThreadSleep,
+            131 => Intrinsic::AvailableParallelism,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -2717,5 +2740,8 @@ mod tests {
         // above them, and this is the line that would have caught it.
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
+        assert_eq!(Intrinsic::CurrentDir.code(), 127);
+        assert_eq!(Intrinsic::ThreadStart.code(), 128);
+        assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
     }
 }
