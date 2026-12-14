@@ -624,6 +624,10 @@ pub fn emit(
             ir.push_str(&format!("  %{idx} = alloca i64\n"));
             ir.push_str(&format!("  store i64 0, ptr %{idx}\n"));
             let (head, body, exit) = (temps.label(), temps.label(), temps.label());
+            // A block starts at a terminator's branch, never by falling into a
+            // label: without this the module reads under the native encoder and is
+            // `expected instruction opcode` to LLVM.
+            ir.push_str(&format!("  br label %{head}\n"));
             ir.push_str(&format!("{head}:\n"));
             let i = temps.next();
             ir.push_str(&format!("  %{i} = load i64, ptr %{idx}\n"));

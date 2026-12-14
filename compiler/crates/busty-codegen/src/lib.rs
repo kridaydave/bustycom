@@ -1942,6 +1942,13 @@ impl LlvmBackend {
             }
             declares.push_str(libc_declaration(name));
         }
+        // `env::args_os` reads the argument table `main` captured into these two
+        // globals. That resolves at link under the native encoder and is
+        // `use of undefined value '@busty_argc'` to an LLVM parser, so a module
+        // that is not `main` says where they come from.
+        if used_intrinsics.contains(&Intrinsic::ArgsOs) && item.symbol != "main" {
+            declares.push_str("@busty_argc = external global i32\n@busty_argv = external global ptr\n");
+        }
         ir.push_str(&declares);
         if !declares.is_empty() {
             ir.push('\n');
