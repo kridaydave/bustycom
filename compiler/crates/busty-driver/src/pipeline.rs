@@ -4894,6 +4894,69 @@ fn metadata_image(
             });
         }
     }
+    // A carried type's inherent methods, because a type is reached through its
+    // own name rather than through a module: `Buffer::new` is no entry in any
+    // module's value namespace, so the loop above cannot see it however public
+    // it is. Each row names the type it hangs from and the symbol this crate
+    // emitted for it, and its signature is written receiver-first, the way a
+    // call lowers the receiver into argument zero.
+    //
+    // Two shapes are left out and said out loud: a method that declares type
+    // parameters of its own (or sits in an `impl` that does — the image carries
+    // no generics), and one whose signature names a type the image cannot
+    // spell. Both are what a free function with the same shape is refused by.
+    for (def, type_path) in &kept {
+        let self_ty = Ty::Adt(*def);
+        for method in res.methods.with_head(self_ty) {
+            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
+                continue;
+            }
+            let item_path = format!("{type_path}::{}", method.name);
+            if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: it or its `impl` declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                    ),
+                ));
+                index.opaque.push(busty_meta::MetaOpaque {
+                    path: item_path,
+                    shape: busty_meta::MetaShape::Generic,
+                });
+                continue;
+            }
+            let spell = |ty: Ty| ty_to_meta(ty, &published_name);
+            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
+            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
+                index.opaque.push(busty_meta::MetaOpaque {
+                    path: item_path.clone(),
+                    shape: busty_meta::MetaShape::Unspellable,
+                });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: a parameter's or the return type is not a type this image can spell, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
+            index.methods.push(busty_meta::MetaMethod {
+                ty: type_path.clone(),
+                name: method.name.clone(),
+                symbol: busty_codegen::item_symbol(&prefix, method.def),
+                receiver: match method.receiver {
+                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                    None => busty_meta::MetaReceiver::None,
+                },
+                params,
+                ret,
+            });
+        }
+    }
     // Public constants, the same surface rule: a `pub const` whose initialiser
     // folds to a scalar is written with its value, so a dependent reads the
     // value where it names the constant — in a `use`, in a path, in a length.
