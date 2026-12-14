@@ -9511,6 +9511,26 @@ self.is_place(base)
                                 },
                             });
                         }
+                        // `u8::try_from(x)`: the associated-function spelling of
+                        // rustc's `impl TryFrom<i32> for u8`. The value is the
+                        // range check the method spelling makes, answered as
+                        // `Result<u8, TryFromIntError>`; an argument that is not
+                        // an integer falls through to the ordinary lookup, which
+                        // reports the name rustc cannot satisfy either.
+                        if item == "try_from" {
+                            if args.len() != 1 {
+                                self.diags.error(
+                                    Code::WRONG_ARG_COUNT,
+                                    callee_span,
+                                    format!("this function takes 1 argument but {} were supplied", args.len()),
+                                );
+                                return Err(());
+                            }
+                            if let Some(converted) = self.int_try_from(int, &args[0], span)? {
+                                let ty = self.expect(span, converted.ty, hint)?;
+                                return Ok(TExpr { ty, ..converted });
+                            }
+                        }
                     }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span);
                 }
@@ -17175,7 +17195,21 @@ self.is_place(base)
             span,
             kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::I128) },
         };
-        let lit = |value: i128| TExpr { ty: Ty::Int(IntTy::I128), span, kind: TExprKind::Int(value) };
+        // A bound is spelled the way the front end spells a negative literal —
+        // a `-` over its magnitude — because a bare negative `i128` value is a
+        // bit pattern the literal range check reads as out of range. The one
+        // magnitude with no positive counterpart is `i128::MIN`, whose
+        // `wrapping_neg` is itself and which the negation accepts.
+        let lit = |value: i128| {
+            let ty = Ty::Int(IntTy::I128);
+            match value < 0 {
+                true => {
+                    let magnitude = TExpr { ty, span, kind: TExprKind::Int(value.wrapping_neg()) };
+                    TExpr { ty, span, kind: TExprKind::Unary(UnOp::Neg, Box::new(magnitude)) }
+                }
+                false => TExpr { ty, span, kind: TExprKind::Int(value) },
+            }
+        };
         let mut lo = target_ty.min();
         if source_ty == IntTy::U128 {
             lo = lo.max(0);
@@ -17227,7 +17261,8 @@ self.is_place(base)
         let Some(prelude) = self.store.prelude else { return Err(()) };
         let (result_def, ok, err) = (prelude.result, prelude.ok, prelude.err);
         let target = Ty::Int(target_ty);
-        let inst = vec![target, Ty::Unit];
+        let (err_ty, err_value) = self.try_from_int_error(span);
+        let inst = vec![target, err_ty];
         let result_ty = self.res.app(result_def, inst.clone());
         let fits = self.int_fits(source.clone(), source_ty, target_ty, span);
         let converted = TExpr {
@@ -17243,12 +17278,7 @@ self.is_place(base)
         let err_value = TExpr {
             ty: result_ty,
             span,
-            kind: TExprKind::Struct {
-                def: result_def,
-                inst,
-                variant: Some(err),
-                fields: vec![TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit }],
-            },
+            kind: TExprKind::Struct { def: result_def, inst, variant: Some(err), fields: vec![err_value] },
         };
         Ok(TExpr {
             ty: result_ty,
@@ -17259,6 +17289,38 @@ self.is_place(base)
                 otherwise: Some(Box::new(err_value)),
             },
         })
+    }
+
+    /// The `Err` payload of an integer conversion: rustc's
+    /// `core::num::TryFromIntError`, a struct of private zero-sized field this
+    /// build's floor declares, and a value of it. A floor without the name (a
+    /// splice that dropped `core::num`) answers `()` — the payload this build
+    /// used before the type existed — so the conversion still has a type.
+    fn try_from_int_error(&self, span: Span) -> (Ty, TExpr) {
+        let path = ["core".to_owned(), "num".to_owned(), "TryFromIntError".to_owned()];
+        let found = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, span);
+        match found {
+            Ok(def) => {
+                let ty = Ty::Adt(def);
+                let byte = TExpr { ty: Ty::Int(IntTy::U8), span, kind: TExprKind::Int(0) };
+                let value = TExpr {
+                    ty,
+                    span,
+                    kind: TExprKind::Struct { def, inst: Vec::new(), variant: None, fields: vec![byte] },
+                };
+                (ty, value)
+            }
+            Err(_) => (Ty::Unit, TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit }),
+        }
+    }
+
+    /// `u8::try_from(x)`: the associated-function spelling of the conversion
+    /// rustc writes as `impl TryFrom<i32> for u8`, and the same range check the
+    /// method spelling `x.try_into()` makes. `None` when the argument is not an
+    /// integer at all, so the ordinary associated-item lookup reports the name.
+    fn int_try_from(&mut self, target_ty: IntTy, arg: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some((source, source_ty)) = self.int_receiver(arg, span)? else { return Ok(None) };
+        Ok(Some(self.int_try_into_result(source, source_ty, target_ty, span)?))
     }
 
     /// `int.try_into()`: a widening or same-width conversion always fits, a
