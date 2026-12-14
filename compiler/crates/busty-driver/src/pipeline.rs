@@ -1673,6 +1673,22 @@ pub mod core {
             }
         }
 
+        /// `core::hash::RandomState`: the state rustc's `HashMap` and `HashSet`
+        /// give their hasher parameter by default. Every table in this build
+        /// hashes with FNV-1a and keeps no state of its own, so this carries
+        /// nothing; it exists because rustc's tables declare that third
+        /// parameter, and a crate writing `HashMap<K, V, S>` or spelling the
+        /// default has to find a type there.
+        pub struct RandomState;
+
+        impl BuildHasher for RandomState {
+            type Hasher = Fnv;
+
+            fn build_hasher(&self) -> Fnv {
+                Fnv::new()
+            }
+        }
+
         impl Hasher for Fnv {
             fn write(&mut self, bytes: &[u8]) {
                 let mut i: usize = 0;
