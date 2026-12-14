@@ -1,0 +1,46 @@
+//! `core::fmt`: the module a `{}` or a `{:?}` dispatches to, and the case
+//! helpers `char`'s methods lower to.
+
+use busty_store::{Intrinsic, Store};
+
+use super::{item, value, Area, Builtins, TraitRow};
+use crate::Resolution;
+
+pub(super) const AREA: Area = Area {
+    qualifiers: &["core::fmt", "std::fmt"],
+    traits: &[
+        TraitRow::materialised("Display").requires(&["fmt"]),
+        TraitRow::materialised("Debug").requires(&["fmt"]),
+    ],
+    locate: Some(locate),
+    signature: None,
+};
+
+/// Find the shipped `core::fmt` floor in the registered tree. Absent when the
+/// prelude was not spliced (a test that builds a tree by hand), and every caller
+/// treats that as "no formatting surface" rather than panicking.
+pub(super) fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
+    if let Some(fmt) = res.child_module(store, res.root(), "core").and_then(|core| res.child_module(store, core, "fmt")) {
+        out.fmt = Some(fmt);
+        out.formatter = res.lookup_type(store, fmt, "Formatter");
+        out.string = res.lookup_type(store, fmt, "String");
+        out.error = res.lookup_type(store, fmt, "Error");
+        out.display = res.lookup_type(store, fmt, "Display");
+        out.debug = res.lookup_type(store, fmt, "Debug");
+        out.result = res.lookup_type(store, fmt, "Result");
+        if let Some(formatter) = out.formatter {
+            for method in &res.methods {
+                if method.self_def != formatter {
+                    continue;
+                }
+                if let Some(intrinsic) = Intrinsic::of(&method.name) {
+                    out.methods.insert(method.def, intrinsic);
+                }
+            }
+        }
+    }
+    out.char_case = item(store, res, &["core", "fmt", "CaseMap"]);
+    out.char_is_lower = value(store, res, &["core", "fmt", "is_lowercase_char"]);
+    out.char_is_upper = value(store, res, &["core", "fmt", "is_uppercase_char"]);
+    out.char_is_alphanumeric = value(store, res, &["core", "fmt", "is_alphanumeric_char"]);
+}
