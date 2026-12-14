@@ -6301,6 +6301,25 @@ impl Builder<'_> {
         }
     }
 
+    /// The scalar a scalar pattern tests, and the type it compares at: the
+    /// scrutinee itself, or the value it points at when the scrutinee is a
+    /// reference. That read is match ergonomics — `iter()` over a byte slice
+    /// yields `&u8`, and `match c { b'0'..=b'9' => … }` tests the byte rather
+    /// than the address, which a comparison of the reference would answer
+    /// `false` for every value.
+    fn scalar_test_operand(&mut self, place: &Place) -> (Operand, Ty) {
+        let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+        if let Ty::PrimRef { elem, .. } = ty {
+            if matches!(place.projections.as_slice(), [Projection::Deref]) {
+                let pointee = elem.ty(self.store);
+                let read = self.temp(pointee);
+                self.assign(read, Rvalue::Deref(Operand::Copy(place.local)));
+                return (Operand::Copy(read), pointee);
+            }
+        }
+        (Operand::Copy(place.local), ty)
+    }
+
     /// The test one pattern makes against the value in `place`, emitted into the
     /// current block: the operand that is true where the pattern matches, or
     /// `None` for a pattern that covers everything. An or-pattern's test is the
@@ -6339,25 +6358,26 @@ impl Builder<'_> {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
             }
             TPat::Int { value, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Int(*value, ty)));
+                let (operand, ty) = self.scalar_test_operand(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Int(*value, ty)));
             }
             TPat::Bool(value) => {
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
+                let (operand, _) = self.scalar_test_operand(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
             TPat::IntRange { lo, hi, inclusive, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let (operand, ty) = self.scalar_test_operand(place);
                 let above = self.temp(Ty::Bool);
-                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                self.assign(above, Rvalue::Binary(BinOp::Ge, operand.clone(), Operand::Int(*lo, ty)));
                 let below = self.temp(Ty::Bool);
                 let op = match inclusive {
                     true => BinOp::Le,
                     false => BinOp::Lt,
                 };
-                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(below, Rvalue::Binary(op, operand, Operand::Int(*hi, ty)));
                 self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
             }
             // The length is the whole test: `[a, b]` matches a slice of two and

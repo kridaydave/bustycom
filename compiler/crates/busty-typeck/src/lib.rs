@@ -10575,6 +10575,12 @@ self.is_place(base)
             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
             Ty::AppRef { app, .. } => Some(Ty::App(app)),
             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
+            // A reference to a scalar reads through the same way: `iter()` over a
+            // byte slice yields `&u8`, and `match c { b'0'..=b'9' => … }` tests
+            // the byte, not the address. One rule for every reference rather than
+            // a second family for ranges, so a literal, a range and a `bool`
+            // behind a reference all take this path.
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
             _ => None,
         }
     }
