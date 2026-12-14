@@ -359,6 +359,13 @@ impl Code {
     /// A trait bound a call site does not satisfy. rustc's code, and the one a
     /// bound is checked under at the instantiation that needs it.
     pub const TRAIT_NOT_IMPLEMENTED: Code = Code("E0277");
+    /// A bound that re-asks itself and never becomes smaller, so nothing settles
+    /// it: rustc's E0275, "overflow evaluating the requirement". Distinct from
+    /// E0277 because the program is not simply missing an impl — `impl<T: Copy +
+    /// Show> Show for T` asks its own parameter for the obligation it is
+    /// answering, and rustc names that cycle rather than reporting the bound
+    /// unsatisfied.
+    pub const TRAIT_OVERFLOW: Code = Code("E0275");
     /// A `Self` whose size is unknown where rustc demands one: rustc's E0277,
     /// "the size for values of type `Self` cannot be known at compilation time".
     /// A `Self` inside an applied type reaches this rather than E0038, because

@@ -963,6 +963,16 @@ fn option_owns(store: &Store, ty: Ty) -> bool {
     }
 }
 
+/// The place a `Some` payload lives in, given the place the option was read from.
+/// The option is a tag beside its payload, so member one is the payload, one step
+/// past whatever reference the scrutinee came through. A borrow of this place is
+/// the payload's address, which is what a binding by reference stores.
+fn option_payload_place(place: &Place) -> Place {
+    let mut projections = place.projections.clone();
+    projections.push(Projection::Field(1));
+    Place { local: place.local, projections }
+}
+
 /// Whether a pattern takes the matched value over: some binding of it by value
 /// that owns something, of the whole scrutinee (`x => …`) or of one of its fields
 /// (`E::A(n) => …`). A `_`, a tag-only variant arm (`E::B => …`) and a literal
@@ -982,10 +992,15 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         owns_something(store, ty) || owns_buffer(ty)
     };
     match pattern {
-        TPat::Bind(local) | TPat::OptionSome(local) => owns(local),
+        TPat::Bind(local) => owns(local),
+        TPat::OptionSome { local, by_ref } => !*by_ref && owns(local),
         TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local, by_ref)| !*by_ref && owns(local)),
         TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| owns(local)),
-        TPat::OptionTuple { payload, elements } => owns(payload) || elements.iter().any(owns),
+        // A binding filled with the payload's address holds a borrow: the option
+        // behind the reference keeps the owner, exactly as a written `ref` does.
+        TPat::OptionTuple { payload, elements, payload_by_ref } => {
+            (!*payload_by_ref && owns(payload)) || elements.iter().any(|(local, by_ref)| !*by_ref && owns(local))
+        }
         TPat::OptionNested { payload, inner, .. } => owns(payload) || pattern_moves_owned(store, locals, inner),
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
@@ -3808,6 +3823,17 @@ impl Builder<'_> {
                 self.set_flag(Local(box_local as u32), false);
                 Ok(Operand::Copy(temp))
             }
+            // `Box::from(&str)`: one block holding a copy of the text's bytes, and
+            // the pair — address beside byte length — that owns it. The same
+            // allocation the boxed slice makes: the rvalue reads the two-word view
+            // and lands in the two-word box, and only the element width it copies
+            // by differs.
+            TExprKind::BoxStrFrom(inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::BoxSliceFrom(value));
+                Ok(Operand::Copy(temp))
+            }
             // `Box::from(&[T])`: one block holding a copy of the borrowed slice's
             // elements, and the pair — address beside count — that owns it.
             TExprKind::BoxSliceFrom(inner) => {
@@ -5205,12 +5231,13 @@ impl Builder<'_> {
         // and the `Utf8Error` a byte string that is not text produces.
         let (error_ty, fields) = match intrinsic {
             Intrinsic::StrFromUtf8 => {
-                let valid = self.temp(Ty::Int(IntTy::Usize));
-                self.assign(
-                    valid,
-                    Rvalue::Binary(BinOp::Sub, Operand::Copy(raw), Operand::Int(1, Ty::Int(IntTy::I64))),
-                );
-                (error_ty, vec![Operand::Copy(valid)])
+                // The check packs both numbers an `Utf8Error` carries into its one
+                // answer, `((valid_up_to + 1) << 3) | error_len`, and the error
+                // keeps that word: `valid_up_to` unpacks it in the backend and
+                // `error_len` in source, so both read the slot the check wrote.
+                let packed = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(packed, Rvalue::Cast { value: Operand::Copy(raw), to: Ty::Int(IntTy::Usize) });
+                (error_ty, vec![Operand::Copy(packed)])
             }
             // A `parse` failure carries no `errno`: the kind byte says only that
             // the digits were not a number of this width, and `raw_os_error` is
@@ -5885,9 +5912,13 @@ impl Builder<'_> {
         }
         // A reference scrutinee is read through itself before the patterns see it:
         // `match self` inside an `&self` method compares the tag of the value the
-        // receiver points at, not the pointer.
+        // receiver points at, not the pointer. A `&Option<T>` is a `RefTo` row, and
+        // its payload is where a `Some` binding by reference takes its address, so
+        // that row is walked too — the option rvalues read through the operand's
+        // own type and ignore this projection, which is why it was not needed until
+        // a payload was borrowed rather than copied.
         let through = match scrutinee.ty {
-            Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
+            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } => vec![Projection::Deref],
             _ => Vec::new(),
         };
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
@@ -5939,7 +5970,7 @@ impl Builder<'_> {
             if let Some((place, elem)) = &moved_from {
                 if matches!(
                     arm.pattern,
-                    TPat::OptionSome(_) | TPat::OptionTuple { .. } | TPat::OptionNested { .. }
+                    TPat::OptionSome { .. } | TPat::OptionTuple { .. } | TPat::OptionNested { .. }
                 ) {
                     let empty = self.temp(Ty::Option { elem: *elem });
                     self.assign(empty, Rvalue::OptionNone { elem: *elem });
@@ -6051,7 +6082,7 @@ impl Builder<'_> {
                     Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(*variant as i128, Ty::Int(IntTy::I32))),
                 );
             }
-            TPat::OptionSome(_) | TPat::OptionTuple { .. } | TPat::OptionNested { .. } => {
+            TPat::OptionSome { .. } | TPat::OptionTuple { .. } | TPat::OptionNested { .. } => {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: false });
             }
             TPat::OptionNone => {
@@ -6165,16 +6196,38 @@ impl Builder<'_> {
                     }
                 }
             }
-            TPat::OptionSome(local) => {
-                bind(self, Local(*local), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)));
+            TPat::OptionSome { local, by_ref } => {
+                // A binding by reference holds the payload's address rather than a
+                // copy of its words: the option behind the reference keeps the
+                // owner, and copying the header here would free one buffer twice.
+                let value = match by_ref {
+                    true => Rvalue::Borrow(option_payload_place(place)),
+                    false => Rvalue::OptionPayload(Operand::Copy(scrutinee_local)),
+                };
+                bind(self, Local(*local), value);
             }
-            TPat::OptionTuple { payload, elements } => {
-                // The payload local holds the tuple copied out of the option;
-                // each element local reads its field out of it.
-                bind(self, Local(*payload), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)));
-                for (index, local) in elements.iter().enumerate() {
-                    let place = Place { local: Local(*payload), projections: vec![Projection::Field(index as u32)] };
-                    bind(self, Local(*local), Rvalue::Read(place));
+            TPat::OptionTuple { payload, elements, payload_by_ref } => {
+                // The payload local holds the tuple read out of the option — the
+                // tuple's address when the option was read through a reference —
+                // and each element local reads or borrows its field out of it.
+                let value = match payload_by_ref {
+                    true => Rvalue::Borrow(option_payload_place(place)),
+                    false => Rvalue::OptionPayload(Operand::Copy(scrutinee_local)),
+                };
+                bind(self, Local(*payload), value);
+                let through = match payload_by_ref {
+                    true => vec![Projection::Deref],
+                    false => Vec::new(),
+                };
+                for (index, (local, by_ref)) in elements.iter().enumerate() {
+                    let mut projections = through.clone();
+                    projections.push(Projection::Field(index as u32));
+                    let place = Place { local: Local(*payload), projections };
+                    let value = match by_ref {
+                        true => Rvalue::Borrow(place),
+                        false => Rvalue::Read(place),
+                    };
+                    bind(self, Local(*local), value);
                 }
             }
             TPat::Slice { bindings, .. } => {
