@@ -137,7 +137,7 @@ pub mod std {
         // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
         // the same function. `drop` stays declared above rather than re-exported
         // because its body is this module's own.
-        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, MaybeUninit};
+        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
     }
     /// `std::hint`: rustc re-exports `core::hint`, which is where this build
     /// declares `unreachable_unchecked`.
@@ -4012,6 +4012,13 @@ pub fn classify(
         .and_then(|core| module(core, "mem"))
         .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
         .unwrap_or(0);
+    // `core::mem::ManuallyDrop` is a declared type the backend gives one rule to —
+    // no release through it, whatever the payload owns — and the one method it does
+    // not build is named in the table below.
+    let manually_drop = module(0, "core")
+        .and_then(|core| module(core, "mem"))
+        .map(|mem_mod| item(Some(mem_mod), "ManuallyDrop", true))
+        .unwrap_or(0);
     // `core::num::FpCategory`: declared under `core::num` and re-exported at
     // `std::num`, so the two spellings are one enum. `classify` answers it, which
     // is why the checker needs the def and not just the name.
@@ -4039,6 +4046,11 @@ pub fn classify(
         None => (0, 0, 0),
     };
     let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str, &'static str)> = Vec::new();
+    if manually_drop != 0 {
+        if let Some(def) = res.method(manually_drop, "into_inner").map(|method| method.def) {
+            not_built.push((def, "ManuallyDrop", "into_inner", "handing the payload out by value, a move out of a generic struct this build does not lower"));
+        }
+    }
     if ref_cell != 0 {
         for (name, why) in [
             ("borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
