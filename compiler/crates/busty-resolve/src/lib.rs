@@ -802,12 +802,11 @@ pub struct Builtins {
     /// registration accepts).
     pub char_indices: Option<DefId>,
     pub chars: Option<DefId>,
-    /// `core::fmt::{lower_char, upper_char}`: the floor's one-scalar case
-    /// mappings, called by the checker for `char::to_lowercase` /
-    /// `char::to_uppercase`, whose rustc iterators also carry the
-    /// multi-scalar expansions this answer cannot spell.
-    pub char_lower: Option<DefId>,
-    pub char_upper: Option<DefId>,
+    /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
+    /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
+    /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
+    /// rather than dropped.
+    pub char_case: Option<DefId>,
     /// `core::fmt::{is_lowercase_char, is_uppercase_char, is_alphanumeric_char}`:
     /// the floor's case predicates, called by the checker for
     /// `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`.
@@ -9991,8 +9990,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
-    let char_lower = lookup_value(res, &["core", "fmt", "lower_char"]);
-    let char_upper = lookup_value(res, &["core", "fmt", "upper_char"]);
+    let char_case = lookup(res, &["core", "fmt", "CaseMap"]);
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
     let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
     let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
@@ -10016,8 +10014,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
-    res.builtins.char_lower = char_lower;
-    res.builtins.char_upper = char_upper;
+    res.builtins.char_case = char_case;
     res.builtins.char_is_lower = char_is_lower;
     res.builtins.char_is_upper = char_is_upper;
     res.builtins.char_is_alphanumeric = char_is_alphanumeric;

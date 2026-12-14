@@ -13537,20 +13537,23 @@ self.is_place(base)
                 });
             }
             // `char::to_lowercase` / `to_uppercase`: rustc answers an iterator
-            // over the expansion, which also carries the multi-scalar cases
-            // (`ß` to `SS`); this build answers the one-scalar mapping
-            // through the floor's `lower_char`/`upper_char`, so a caller that
-            // walks the iterator is refused by the ordinary lookup and the
-            // divergence is the floor comment's, not a silent wrong answer.
+            // over the expansion, and this build answers the floor's `CaseMap`,
+            // which carries every scalar of it — the multi-scalar cases (`ß`
+            // to `SS`, `İ` to `i` and U+0307) included, where a single `char`
+            // answer dropped the rest. Construction is the floor's own
+            // `CaseMap::upper`/`lower`, looked up as an inherent method so the
+            // answer's type is the one the floor declares.
             Ty::Char if (name == "to_lowercase" || name == "to_uppercase") && args.is_empty() => {
-                let callee = if name == "to_lowercase" { self.res.builtins.char_lower } else { self.res.builtins.char_upper };
-                let Some(callee) = callee else { return Err(()) };
-                let arg = self.coerce(span, Ty::Char, receiver_expr)?;
-                return Ok(TExpr {
-                    ty: Ty::Char,
-                    span,
-                    kind: TExprKind::Call { callee, inst: Vec::new(), args: vec![arg] },
-                });
+                let Some(case_map) = self.res.builtins.char_case else { return Err(()) };
+                let ctor = if name == "to_lowercase" { "lower" } else { "upper" };
+                let Lookup::Found(method, inst) = self.applicable_method(Ty::Adt(case_map), ctor, span, false) else {
+                    return Err(());
+                };
+                let sig = self.shape_of_sig(&method.sig, &inst);
+                let Some(param) = sig.params.first().copied() else { return Err(()) };
+                let arg = self.coerce(span, param, receiver_expr)?;
+                self.check_own_bounds(&method, &inst, span)?;
+                return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } });
             }
             // `String`'s own methods: the three a builder reads and the two that
             // hand out a view of what it holds. `String` is a built-in type here,

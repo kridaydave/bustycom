@@ -1,9 +1,10 @@
-// `char::to_lowercase`/`to_uppercase` answer the mapped scalar (the
-// multi-scalar expansions rustc's iterators carry are the divergence the
-// floor names), `char::from_u32` answers `Some` inside the scalar range and
-// `None` in the surrogate gap, and a `_` inside a tuple pattern binds
-// nothing — the payload slot beside it is synthetic, not a second binding
-// of the empty name.
+// `char::to_lowercase`/`to_uppercase` answer the mapped scalar here (the
+// multi-scalar expansions `conformance/corpus/fmt/char_case_expand.rs` pins;
+// a letter outside the floor's blocks still comes back unchanged, which the
+// corpus page names), `char::from_u32` answers `Some` inside the scalar
+// range and `None` in the surrogate gap, and a `_` inside a tuple pattern
+// binds nothing — the payload slot beside it is synthetic, not a second
+// binding of the empty name.
 fn main() {
     println!("{}", 'A'.to_lowercase());
     println!("{}", 'a'.to_uppercase());
