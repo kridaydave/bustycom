@@ -1263,6 +1263,38 @@ match name.as_str() {
     /// materialised into a vector and reversed, and everything after walks that
     /// reversal.
     #[allow(clippy::too_many_arguments)]
+    /// The item as the closure at `f_ty` takes it. The chain carries items by
+    /// value, so a closure written `|n: &u16|` declared a *pointer*: passing the
+    /// value where a pointer was declared makes the body dereference a payload that
+    /// was never an address — a one-word read of two bytes, which crashes or, when
+    /// it happens to survive, answers wrongly. The closure's own parameter decides
+    /// how the item is passed, and this is the one place that answers it.
+    fn closure_item(&self, f_ty: Ty, cur: LocalId, cur_ty: Ty, span: Span) -> TExpr {
+        let declared = self.callable_sig(f_ty).and_then(|sig| sig.params.first().copied());
+        let wanted = declared.map(|ty| self.representative(ty));
+        let (mutable, pointee) = match wanted {
+            Some(Ty::Ref { def, mutable }) => (Some(mutable), Some(Ty::Adt(def))),
+            Some(Ty::PrimRef { elem, mutable }) => (Some(mutable), Some(elem.ty(self.store))),
+            Some(Ty::AppRef { app, mutable }) => (Some(mutable), Some(Ty::App(app))),
+            Some(Ty::RefTo { pointee, mutable }) => (Some(mutable), self.store.pointee_of(pointee)),
+            _ => (None, None),
+        };
+        // The item is already the closure's type — a chain over elements that own a
+        // buffer carries its item as the address of the element (#815), so `&Arg`
+        // meets `&Arg` and nothing has to be added. Only a closure that declares a
+        // reference *to* the item — `|n: &u16|` over `u16` items — is asking for an
+        // address this loop has to take.
+        let asks_for_the_item = pointee.is_some_and(|pointee| {
+            self.representative(pointee) == self.representative(cur_ty)
+        });
+        match (mutable, declared) {
+            (Some(mutable), Some(ty)) if asks_for_the_item => {
+                TExpr { ty, span, kind: TExprKind::Borrow { place: place(cur), mutable } }
+            }
+            _ => read(cur, cur_ty, span),
+        }
+    }
+
     fn run(
         &mut self,
         input: Input,
@@ -1335,9 +1367,9 @@ match name.as_str() {
                     // sequence still names.
                     let ret_ty = self.callable_sig(*f_ty).map(|sig| sig.ret).unwrap_or_else(|| next.ty(self.store));
                     let called = if by_ref.is_some() && matches!(self.representative(ret_ty), Ty::Ref { .. } | Ty::PrimRef { .. }) {
-                        TExpr { ty: next.ty(self.store), span, kind: TExprKind::Deref(Box::new(call(read(*f, *f_ty, span), read(cur, cur_ty, span), ret_ty, span))) }
+                        TExpr { ty: next.ty(self.store), span, kind: TExprKind::Deref(Box::new(call(read(*f, *f_ty, span), self.closure_item(*f_ty, cur, cur_ty, span), ret_ty, span))) }
                     } else {
-                        call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(self.store), span)
+                        call(read(*f, *f_ty, span), self.closure_item(*f_ty, cur, cur_ty, span), next.ty(self.store), span)
                     };
                     let y = self.mint(next.ty(self.store), false, span);
                     body.push(TStmt::Let { local: y, init: Some(called) });
@@ -1348,7 +1380,8 @@ match name.as_str() {
                     // `if !f(x) { continue; }` — written as an `if` whose *else*
                     // continues, so the build's negation of a closure's `bool` is
                     // never a second construct.
-                    let cond = call(read(*f, *f_ty, span), read(cur, cur_ty, span), Ty::Bool, span);
+                    let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                    let cond = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
                     body.push(if_stmt(
                         cond,
                         TBlock {
@@ -1457,7 +1490,8 @@ match name.as_str() {
                 body.push(assign(*acc, sum, span));
             }
             Terminal::ForEach { f, f_ty } => {
-                body.push(TStmt::Expr(call(read(*f, *f_ty, span), value, Ty::Unit, span)));
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                body.push(TStmt::Expr(call(read(*f, *f_ty, span), arg, Ty::Unit, span)));
             }
             Terminal::Last { r } => {
                 body.push(assign(*r, some(value, item, span), span));
@@ -1467,7 +1501,8 @@ match name.as_str() {
                 body.push(TStmt::Expr(diverging(TExprKind::Break, span)));
             }
             Terminal::Find { r, f, f_ty } => {
-                let hit = call(read(*f, *f_ty, span), value.clone(), Ty::Bool, span);
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                let hit = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
                 body.push(if_stmt(
                     hit,
                     TBlock {
@@ -1487,13 +1522,15 @@ match name.as_str() {
             // the accumulator and the item in that order.
             Terminal::Fold { acc, f, f_ty } => {
                 let acc_ty = self.locals[*acc as usize].ty;
-                let stepped = call2(read(*f, *f_ty, span), read(*acc, acc_ty, span), value, acc_ty, span);
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                let stepped = call2(read(*f, *f_ty, span), read(*acc, acc_ty, span), arg, acc_ty, span);
                 body.push(assign(*acc, stepped, span));
             }
             // `any`/`all`: the answer is only ever turned over, and the loop stops
             // the first time it is.
             Terminal::Any { r, f, f_ty } => {
-                let hit = call(read(*f, *f_ty, span), value, Ty::Bool, span);
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                let hit = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
                 body.push(if_stmt(
                     hit,
                     TBlock {
