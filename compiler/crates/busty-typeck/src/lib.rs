@@ -1389,14 +1389,19 @@ pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: T
         Some((def, _)) => Ty::Adt(def),
         None => ty,
     };
-    uncovered_value(res, &covered, ty).is_none()
+    uncovered_value(res, &covered, ty, &[]).is_none()
 }
 
 /// The first value of `ty` these covers leave unmatched, if any: `None` when they
 /// cover every value, and the name the diagnostic prints when they do not. `match`
 /// and a `let` both ask this, so an or-pattern an arm may match is one a `let` may
 /// bind.
-fn uncovered_value(res: &busty_resolve::Resolution, covered: &[Cover], ty: Ty) -> Option<String> {
+fn uncovered_value(
+    res: &busty_resolve::Resolution,
+    covered: &[Cover],
+    ty: Ty,
+    dead: &[bool],
+) -> Option<String> {
     if covered.iter().any(|cover| matches!(cover, Cover::All)) {
         return None;
     }
@@ -1408,6 +1413,12 @@ fn uncovered_value(res: &busty_resolve::Resolution, covered: &[Cover], ty: Ty) -
                 return Some("_".to_owned());
             }
             for (index, variant) in adt.variants.iter().enumerate() {
+                // A variant no value can have needs no arm: `match r { Ok(v) =>
+                // v }` over a `Result<T, Infallible>` is exhaustive in rustc,
+                // and `Err` is the arm the empty enum makes unreachable.
+                if dead.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
                 let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
                 if !hit {
                     return Some(format!("{}::{}", adt.name, variant.name));
@@ -22878,7 +22889,7 @@ self.is_place(base)
                                 // irrefutability is the one that decides it.
                                 let mut nested = Vec::new();
                                 note_cover(&mut nested, &inner);
-                                let covers_all = uncovered_value(self.res, &nested, payload).is_none();
+                                let covers_all = uncovered_value(self.res, &nested, payload, &[]).is_none();
                                 return Ok(TPat::OptionNested {
                                     payload: payload_local,
                                     inner: Box::new(inner),
@@ -23637,7 +23648,83 @@ self.is_place(base)
         None
     }
 
+    /// Which of a shape's variants no value can have, in declaration order; empty
+    /// for a shape that is not an enum.
+    fn dead_variants(&mut self, ty: Ty) -> Vec<bool> {
+        let Some((def, args)) = self.decompose(ty) else { return Vec::new() };
+        let Some(adt) = self.adt(def) else { return Vec::new() };
+        if adt.kind != AdtKind::Enum {
+            return Vec::new();
+        }
+        let variants: Vec<Vec<Ty>> =
+            adt.variants.iter().map(|variant| variant.fields.iter().map(|field| field.ty).collect()).collect();
+        let mut dead = Vec::with_capacity(variants.len());
+        for fields in variants {
+            let mut visited = vec![def];
+            dead.push(fields.into_iter().any(|field| {
+                let field = self.res.subst_shape(&mut *self.store, field, &args);
+                self.uninhabited(field, &mut visited)
+            }));
+        }
+        dead
+    }
+
+    /// Whether a type has no values at all: an enum with no variants, an enum
+    /// every variant of which carries an uninhabited payload, a struct with such
+    /// a field, a tuple with such an element, an array of one with any elements.
+    ///
+    /// The question recurses through every container rather than listing the ones
+    /// a program has needed, because the shapes nest — `Result<T, Infallible>` is
+    /// inhabited while its `Err` is not — and a second predicate answering the
+    /// same question is how two callers drift apart. `visited` is the chain of
+    /// declarations already being asked about: `enum List { Nil, Cons(..) }` asks
+    /// about itself through a payload, and a cycle whose other variants are
+    /// inhabited is inhabited, which is the answer `false` at the revisit.
+    fn uninhabited(&self, ty: Ty, visited: &mut Vec<DefId>) -> bool {
+        match ty {
+            Ty::Adt(def) => {
+                if visited.contains(&def) {
+                    return false;
+                }
+                let Some(adt) = self.res.adt(def) else { return false };
+                visited.push(def);
+                let answer = match adt.kind {
+                    // Every variant must be unconstructible for the enum to have
+                    // no values; an empty enum trivially is.
+                    AdtKind::Enum => adt
+                        .variants
+                        .iter()
+                        .all(|variant| variant.fields.iter().any(|field| self.uninhabited(field.ty, visited))),
+                    // A struct is built from its fields, so one field with no
+                    // value is enough.
+                    _ => adt
+                        .variants
+                        .first()
+                        .is_some_and(|variant| variant.fields.iter().any(|field| self.uninhabited(field.ty, visited))),
+                };
+                visited.pop();
+                answer
+            }
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elems| elems.iter().any(|elem| self.uninhabited(*elem, visited))),
+            Ty::Array { elem, len } => len > 0 && self.uninhabited(elem.ty(self.store), visited),
+            // Every other shape has a value: a scalar, a reference (a null-able
+            // address is still a value this build never reads a tag from), an
+            // `Option` (`None` is one), and a parameter, whose instantiation this
+            // body cannot see — answering `true` there would refuse a `match`
+            // rustc accepts.
+            _ => false,
+        }
+    }
+
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+        // The variants a value cannot have, read off the shape *with* its
+        // arguments — `Result<T, Infallible>`'s `Err` is dead and the declaration's
+        // own `E` is a parameter that could be anything. Reading them needs the
+        // substitution, which is why this is here and not inside the walk.
+        let dead = self.dead_variants(scrutinee_ty);
         // An instantiation that is still an application names the declaration its
         // variants come from, the same way the clone does.
         let scrutinee_ty = match self.decompose(scrutinee_ty) {
@@ -23646,7 +23733,7 @@ self.is_place(base)
         };
         // One question, asked by `match` here and by a `let` through
         // `covers_every_value`: what does this set of covers leave out?
-        match uncovered_value(self.res, covered, scrutinee_ty) {
+        match uncovered_value(self.res, covered, scrutinee_ty, &dead) {
             None => Ok(()),
             Some(missing) => {
                 self.diags.error(
