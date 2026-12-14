@@ -272,6 +272,7 @@ fn class_of(kind: &ExprKind) -> (&'static str, u64) {
         ExprKind::Unary(_, _) => ("unary", 1),
         ExprKind::Binary(_, _, _) => ("binary", 2),
         ExprKind::Call { .. } => ("call", 0),
+        ExprKind::CallValue(_) => ("call", 0),
         ExprKind::MethodCall { .. } => ("method_call", 0),
         ExprKind::Field { .. } => ("field", 1),
         ExprKind::StructLit { .. } => ("struct_lit", 0),
