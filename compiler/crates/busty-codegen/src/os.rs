@@ -105,7 +105,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::StrFromUtf8Unchecked => &[],
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
-        Intrinsic::ArgsOs => &["malloc", "strlen"],
+        Intrinsic::ArgsOs => &["malloc", "strlen", "llvm.memcpy"],
         Intrinsic::SplitNext | Intrinsic::SplitPredNext => &[],
         Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp"],
         Intrinsic::StrParseInt => &[],
@@ -158,6 +158,9 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::RawAllocError => &["exit"],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
+        // One `getcwd` into a stack buffer, whose bytes are copied out into the
+        // path: the buffer is the process's, the string is the caller's.
+        Intrinsic::CurrentDir => &["getcwd", "strlen", "malloc", "llvm.memcpy"],
         // The `HashMap` table's calls are the map runtime's own, declared where
         // they are emitted.
         Intrinsic::MapNew
@@ -618,17 +621,27 @@ pub fn emit(
             ir.push_str(&format!("  %{arg} = load ptr, ptr %{slot}\n"));
             let len = temps.next();
             ir.push_str(&format!("  %{len} = call i64 @strlen(ptr %{arg})\n"));
+            // Each word is copied into a block of its own. The table `main`
+            // received belongs to the C runtime, not to the allocator, and an
+            // `OsString` here is a `String`: its release is a `free` of the first
+            // word, so a word that pointed at `argv` would be an invalid free the
+            // moment a vector of them was dropped.
+            let len_bytes = temps.next();
+            ir.push_str(&format!("  %{len_bytes} = add i64 %{len}, 1\n"));
+            let word = temps.next();
+            ir.push_str(&format!("  %{word} = call ptr @malloc(i64 %{len_bytes})\n"));
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{word}, ptr %{arg}, i64 %{len_bytes}, i1 false)\n"));
             let off = temps.next();
             ir.push_str(&format!("  %{off} = mul i64 %{i}, 24\n"));
             let elem = temps.next();
             ir.push_str(&format!("  %{elem} = getelementptr i8, ptr %{buf}, i64 %{off}\n"));
-            ir.push_str(&format!("  store ptr %{arg}, ptr %{elem}\n"));
+            ir.push_str(&format!("  store ptr %{word}, ptr %{elem}\n"));
             let len_at = temps.next();
             ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr %{elem}, i64 8\n"));
             ir.push_str(&format!("  store i64 %{len}, ptr %{len_at}\n"));
             let cap_at = temps.next();
             ir.push_str(&format!("  %{cap_at} = getelementptr i8, ptr %{elem}, i64 16\n"));
-            ir.push_str(&format!("  store i64 %{len}, ptr %{cap_at}\n"));
+            ir.push_str(&format!("  store i64 %{len_bytes}, ptr %{cap_at}\n"));
             let next = temps.next();
             ir.push_str(&format!("  %{next} = add i64 %{i}, 1\n"));
             ir.push_str(&format!("  store i64 %{next}, ptr %{idx}\n"));
@@ -641,6 +654,49 @@ pub fn emit(
             let cap_slot = temps.next();
             ir.push_str(&format!("  %{cap_slot} = getelementptr i8, ptr %l{}, i64 16\n", dest.0));
             ir.push_str(&format!("  store i64 %{argc}, ptr %{cap_slot}\n"));
+            Ok(())
+        }
+        // `env::current_dir`: one `getcwd` into a stack buffer, and the bytes
+        // copied out into memory the `PathBuf` owns — one allocation, so the
+        // path is the caller's and nothing points at the stack frame that read
+        // it. The first byte is cleared before the call so a failed `getcwd`
+        // leaves a buffer `strlen` can read; every field is then selected on the
+        // call's own word, and a failure hands back the empty string a `String`
+        // releases as `free(null)`. The word this returns is 0 or -1, which is
+        // what the `Result` the source declared is built from.
+        Intrinsic::CurrentDir => {
+            // The only argument: `env::current_dir` takes none of its own, so the
+            // path this fills is the first, where `fs::metadata`'s is the second.
+            let out = pointer_arg(item, args, 0, temps, ir)?;
+            let buffer = temps.slot(&format!("[{} x i8]", PATH_BUF));
+            let base = temps.next();
+            ir.push_str(&format!("  %{base} = getelementptr inbounds [{} x i8], ptr %{buffer}, i64 0, i64 0\n", PATH_BUF));
+            ir.push_str(&format!("  store i8 0, ptr %{base}\n"));
+            let status = temps.next();
+            ir.push_str(&format!("  %{status} = call ptr @getcwd(ptr %{base}, i64 {PATH_BUF})\n"));
+            let ok = temps.next();
+            ir.push_str(&format!("  %{ok} = icmp ne ptr %{status}, null\n"));
+            let measured = temps.next();
+            ir.push_str(&format!("  %{measured} = call i64 @strlen(ptr %{base})\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = select i1 %{ok}, i64 %{measured}, i64 0\n"));
+            let bytes = temps.next();
+            ir.push_str(&format!("  %{bytes} = add i64 %{len}, 1\n"));
+            let want = temps.next();
+            ir.push_str(&format!("  %{want} = select i1 %{ok}, i64 %{bytes}, i64 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = call ptr @malloc(i64 %{want})\n"));
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{data}, ptr %{base}, i64 %{want}, i1 false)\n"));
+            ir.push_str(&format!("  store ptr %{data}, ptr {out}\n"));
+            let len_at = temps.next();
+            ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr {out}, i64 8\n"));
+            ir.push_str(&format!("  store i64 %{len}, ptr %{len_at}\n"));
+            let cap_at = temps.next();
+            ir.push_str(&format!("  %{cap_at} = getelementptr i8, ptr {out}, i64 16\n"));
+            ir.push_str(&format!("  store i64 %{want}, ptr %{cap_at}\n"));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = select i1 %{ok}, i64 0, i64 -1\n"));
+            store_raw(item, dest, dest_ty, &result, ir);
             Ok(())
         }
         Intrinsic::ReadDirNext => {
