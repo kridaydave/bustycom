@@ -1536,13 +1536,16 @@ static void busty_btree_release_all(busty_btree *m) {
     m->len = 0;
 }
 static int busty_btree_cmp_scalar(const unsigned char *a, const unsigned char *b, size_t width, int is_signed) {
-    if (!is_signed) {
-        return memcmp(a, b, width);
-    }
+    /* The highest differing byte decides, because a scalar is stored in the
+     * host's byte order and the host is little-endian: `memcmp` reads the low
+     * byte first and calls 256 less than 1, which ordered every unsigned key
+     * wider than a byte — and every `char` — by its remainder. The signed arm
+     * is this same walk with the sign bit flipped on the top byte, which is
+     * what makes a negative number sort below a positive one. */
     for (size_t i = width; i-- > 0;) {
         unsigned char ua = a[i];
         unsigned char ub = b[i];
-        if (i == width - 1) {
+        if (is_signed && i == width - 1) {
             ua = (unsigned char)(ua ^ 0x80u);
             ub = (unsigned char)(ub ^ 0x80u);
         }
@@ -2279,4 +2282,177 @@ void *busty_deque_at(void *dp, size_t i) {
         return NULL;
     }
     return (void *)busty_deque_slot(d, i);
+}
+
+/* `std::collections::BinaryHeap`'s runtime, for the unit that removes
+ * `serde_core`'s first wall (`src/lib.rs:106`, the `crate_root!()` re-export of
+ * `alloc::collections::BinaryHeap`).
+ *
+ * The storage is the vector growth policy's — doubling from eight — and the
+ * element comparison is the `BTreeMap` key's, not a second one: `kind` is width,
+ * or width | 0x80 for a signed width, or 0 for a `&str`, exactly as
+ * `busty_btree`'s carries it. `busty_heap_cmp` reads that answer out of the one
+ * comparator rather than restating it, because two comparators drift.
+ *
+ * Place this after the `busty_btree` section: it calls `busty_btree_cmp` and
+ * `busty_std_alloc`, and every program that names the type declares these.
+ */
+
+typedef struct {
+    size_t len;
+    size_t cap;
+    size_t esize;
+    size_t kind;
+    unsigned char *data;
+} busty_heap;
+
+static int busty_heap_cmp(const busty_heap *h, const unsigned char *a, const unsigned char *b) {
+    /* A view with no storage: the comparator reads `kind` and the two elements'
+     * bytes, and `owned` decides nothing about an order, so it stays zero. */
+    busty_btree view = {0};
+    view.ksize = h->esize;
+    view.kind = h->kind;
+    return busty_btree_cmp(&view, a, b);
+}
+
+static unsigned char *busty_heap_slot(const busty_heap *h, size_t at) {
+    return h->data + at * h->esize;
+}
+
+static void busty_heap_swap(busty_heap *h, size_t a, size_t b) {
+    if (a == b) {
+        return;
+    }
+    unsigned char *pa = busty_heap_slot(h, a);
+    unsigned char *pb = busty_heap_slot(h, b);
+    for (size_t i = 0; i < h->esize; i++) {
+        unsigned char t = pa[i];
+        pa[i] = pb[i];
+        pb[i] = t;
+    }
+}
+
+void *busty_heap_new(size_t esize, size_t kind) {
+    busty_heap *h = (busty_heap *)busty_std_alloc(sizeof(busty_heap));
+    h->len = 0;
+    h->cap = 0;
+    h->esize = esize;
+    h->kind = kind;
+    h->data = NULL;
+    return h;
+}
+
+static void busty_heap_grow(busty_heap *h, size_t need) {
+    if (need <= h->cap) {
+        return;
+    }
+    size_t cap = h->cap == 0 ? 8 : h->cap;
+    while (cap < need) {
+        cap *= 2;
+    }
+    h->data = (unsigned char *)realloc(h->data, cap * h->esize);
+    if (h->data == NULL) {
+        busty_std_oom();
+    }
+    h->cap = cap;
+}
+
+/* `with_capacity(n)`: one block of `n` slots and no elements. The slots are not
+ * written, so a reservation larger than the program needs costs address space
+ * and nothing else. */
+void *busty_heap_with_capacity(size_t esize, size_t kind, size_t n) {
+    busty_heap *h = (busty_heap *)busty_heap_new(esize, kind);
+    if (n == 0) {
+        return h;
+    }
+    /* Exactly `n`, as rustc's `BinaryHeap::with_capacity` gives it: a heap that
+     * answered eight for a request of three would be a capacity rustc never
+     * reports, and the block is the caller's to size. */
+    h->data = (unsigned char *)realloc(h->data, n * esize);
+    if (h->data == NULL) {
+        busty_std_oom();
+    }
+    h->cap = n;
+    return h;
+}
+
+void busty_heap_reserve(void *hp, size_t additional) {
+    busty_heap *h = (busty_heap *)hp;
+    busty_heap_grow(h, h->len + additional);
+}
+
+size_t busty_heap_len(void *hp) {
+    const busty_heap *h = (const busty_heap *)hp;
+    return h == NULL ? 0 : h->len;
+}
+
+int busty_heap_is_empty(void *hp) {
+    return busty_heap_len(hp) == 0;
+}
+
+void busty_heap_clear(void *hp) {
+    busty_heap *h = (busty_heap *)hp;
+    if (h == NULL) {
+        return;
+    }
+    h->len = 0;
+}
+
+/* `push`: append, then sift up while the element orders above its parent. A max
+ * heap, which is `BinaryHeap`'s own order. */
+void busty_heap_push(void *hp, const void *elem) {
+    busty_heap *h = (busty_heap *)hp;
+    busty_heap_grow(h, h->len + 1);
+    memcpy(busty_heap_slot(h, h->len), elem, h->esize);
+    size_t at = h->len;
+    h->len++;
+    while (at > 0) {
+        size_t parent = (at - 1) / 2;
+        if (busty_heap_cmp(h, busty_heap_slot(h, at), busty_heap_slot(h, parent)) <= 0) {
+            break;
+        }
+        busty_heap_swap(h, at, parent);
+        at = parent;
+    }
+}
+
+/* `pop`: the root written to `out` and 1, or 0 when the heap is empty — the
+ * `Option` is the compiler's to build, as `BTreeMap::get`'s is. */
+int busty_heap_pop(void *hp, void *out) {
+    busty_heap *h = (busty_heap *)hp;
+    if (h->len == 0) {
+        return 0;
+    }
+    memcpy(out, busty_heap_slot(h, 0), h->esize);
+    h->len--;
+    if (h->len > 0) {
+        memcpy(busty_heap_slot(h, 0), busty_heap_slot(h, h->len), h->esize);
+        size_t at = 0;
+        for (;;) {
+            size_t left = 2 * at + 1;
+            size_t right = left + 1;
+            size_t largest = at;
+            if (left < h->len && busty_heap_cmp(h, busty_heap_slot(h, left), busty_heap_slot(h, largest)) > 0) {
+                largest = left;
+            }
+            if (right < h->len && busty_heap_cmp(h, busty_heap_slot(h, right), busty_heap_slot(h, largest)) > 0) {
+                largest = right;
+            }
+            if (largest == at) {
+                break;
+            }
+            busty_heap_swap(h, at, largest);
+            at = largest;
+        }
+    }
+    return 1;
+}
+
+void busty_heap_free(void *hp) {
+    busty_heap *h = (busty_heap *)hp;
+    if (h == NULL) {
+        return;
+    }
+    free(h->data);
+    free(h);
 }

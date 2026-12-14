@@ -83,6 +83,12 @@ builtin_kinds! {
     /// whole contract, so the ring's wrap is the runtime's business and this
     /// build's business is that every method reads it in logical order.
     VecDeque,
+    /// `std::collections::BinaryHeap`: a max-heap a runtime owns, reached
+    /// through the compiler's own methods as `VecDeque` is. The element order is
+    /// the `BTreeMap` key comparator's — one comparator, not a second one — and
+    /// the storage is the vector growth policy's, so the kind adds a sift on top
+    /// of a layout the runtime already has rather than a new container.
+    BinaryHeap,
 }
 
 impl BuiltinKind {
@@ -109,7 +115,8 @@ impl BuiltinKind {
             | BuiltinKind::BTreeSet
             | BuiltinKind::HashSet
             | BuiltinKind::LinkedList
-            | BuiltinKind::VecDeque => true,
+            | BuiltinKind::VecDeque
+            | BuiltinKind::BinaryHeap => true,
             BuiltinKind::Ordering
             | BuiltinKind::MutexGuard
             | BuiltinKind::PoisonError
@@ -593,6 +600,25 @@ pub enum Intrinsic {
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
     SetClear,
+    /// `BinaryHeap::new()`: the heap's block, from the C runtime. The element's
+    /// width and its order kind are the compiler's arguments, since the runtime
+    /// cannot read a type.
+    HeapNew,
+    /// `BinaryHeap::with_capacity(n)`: one block of exactly `n` slots.
+    HeapWithCapacity,
+    /// `BinaryHeap::reserve(n)`: room for `n` more than the length.
+    HeapReserve,
+    /// `BinaryHeap::push(v)`: append, then sift up while the element orders above
+    /// its parent — a max-heap, which is `BinaryHeap`'s own order.
+    HeapPush,
+    /// `BinaryHeap::pop()`: 1 and the root written out when there was one, else 0.
+    HeapPop,
+    /// `BinaryHeap::clear()`: the length back to zero, the block kept.
+    HeapClear,
+    /// `BinaryHeap::len()`.
+    HeapLen,
+    /// `BinaryHeap::is_empty()`.
+    HeapIsEmpty,
 }
 
 impl Intrinsic {
@@ -635,10 +661,26 @@ impl Intrinsic {
         )
     }
 
+    /// `BinaryHeap`'s runtime entry points, which is what decides whether a module
+    /// declares the heap's functions.
+    pub fn is_heap(self) -> bool {
+        matches!(
+            self,
+            Intrinsic::HeapNew
+                | Intrinsic::HeapWithCapacity
+                | Intrinsic::HeapReserve
+                | Intrinsic::HeapPush
+                | Intrinsic::HeapPop
+                | Intrinsic::HeapClear
+                | Intrinsic::HeapLen
+                | Intrinsic::HeapIsEmpty
+        )
+    }
+
     /// Whether this intrinsic is served by the C std runtime (`std_runtime.c`)
     /// rather than by code the module emits itself.
     pub fn is_std_runtime(self) -> bool {
-        matches!(self, Intrinsic::StrReplace | Intrinsic::CatchSet) || self.is_btree() || self.is_deque()
+        matches!(self, Intrinsic::StrReplace | Intrinsic::CatchSet) || self.is_btree() || self.is_deque() || self.is_heap()
     }
 
     /// The id a def row and a MIR callee carry.

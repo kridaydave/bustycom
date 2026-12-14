@@ -40,6 +40,14 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::DequeReserve
         | Intrinsic::DequeLen
         | Intrinsic::DequeAt
+        | Intrinsic::HeapNew
+        | Intrinsic::HeapWithCapacity
+        | Intrinsic::HeapReserve
+        | Intrinsic::HeapPush
+        | Intrinsic::HeapPop
+        | Intrinsic::HeapClear
+        | Intrinsic::HeapLen
+        | Intrinsic::HeapIsEmpty
         | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString
@@ -216,6 +224,14 @@ pub fn emit(
         | Intrinsic::DequeReserve
         | Intrinsic::DequeLen
         | Intrinsic::DequeAt
+        | Intrinsic::HeapNew
+        | Intrinsic::HeapWithCapacity
+        | Intrinsic::HeapReserve
+        | Intrinsic::HeapPush
+        | Intrinsic::HeapPop
+        | Intrinsic::HeapClear
+        | Intrinsic::HeapLen
+        | Intrinsic::HeapIsEmpty
         | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString

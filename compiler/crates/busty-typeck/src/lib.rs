@@ -651,6 +651,20 @@ pub enum TExprKind {
     DequeIter { deque: TPlace, deque_ty: Ty },
     /// `for v in &deque { body }`: one turn per element, front to back.
     ForDeque { var: LocalId, deque: Box<TExpr>, body: TBlock },
+    /// `BinaryHeap::new()` / `BinaryHeap::with_capacity(n)`: the element type comes
+    /// from the annotation, as a vector's does — rustc's E0282 otherwise.
+    HeapNew { elem: ElemTy, capacity: Option<Box<TExpr>> },
+    /// `h.push(v)`: append, then sift up while the element orders above its
+    /// parent — a max-heap, which is `BinaryHeap`'s own order.
+    HeapPush { heap: TPlace, heap_ty: Ty, elem: ElemTy, value: Box<TExpr> },
+    /// `h.pop()`: the greatest element, or `None` when the heap is empty.
+    HeapPop { heap: Box<TExpr>, elem: ElemTy },
+    /// `h.clear()`: the length back to zero, the block kept.
+    HeapClear { heap: TPlace, heap_ty: Ty },
+    /// `h.reserve(n)`: room for `n` more than the length.
+    HeapReserve { heap: TPlace, heap_ty: Ty, elem: ElemTy, additional: Box<TExpr> },
+    /// `h.len()`.
+    HeapLen(Box<TExpr>),
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -1854,6 +1868,21 @@ fn shift_expr(expr: &mut TExpr) {
             shift_local(var);
             shift_expr(deque);
             shift_block(body);
+        }
+        TExprKind::HeapNew { capacity, .. } => {
+            if let Some(capacity) = capacity.as_mut() {
+                shift_expr(capacity);
+            }
+        }
+        TExprKind::HeapPush { heap, value, .. } => {
+            shift_place(heap);
+            shift_expr(value);
+        }
+        TExprKind::HeapPop { heap, .. } | TExprKind::HeapLen(heap) => shift_expr(heap),
+        TExprKind::HeapClear { heap, .. } => shift_place(heap),
+        TExprKind::HeapReserve { heap, additional, .. } => {
+            shift_place(heap);
+            shift_expr(additional);
         }
         TExprKind::Some(value) => shift_expr(value),
         TExprKind::OptionUnwrapOr { option, default } => {
@@ -13989,6 +14018,9 @@ self.is_place(base)
         if let Some(checked) = self.check_deque_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
+        if let Some(checked) = self.check_heap_method(receiver_expr.clone(), name, args, span) {
+            return checked;
+        }
         if let Some(checked) = self.check_list_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
@@ -23735,6 +23767,246 @@ self.is_place(base)
         }
     }
 
+    /// The element a `BinaryHeap` instantiation holds, checked where a program
+    /// names one.
+    ///
+    /// The heap sifts by asking the `BTreeMap` key's comparator, so the elements it
+    /// can order are exactly the keys that comparator answers — an integer, a
+    /// `bool`, a `char` and a `&str` — and nothing that owns a buffer: the block's
+    /// bytes are the heap's whole contents, so an element's own glue would never
+    /// run. A type parameter is refused by the sentence the generic spelling needs:
+    /// this type is built for a concrete element only.
+    fn heap_elem(&mut self, elem: Ty, span: Span) -> Option<ElemTy> {
+        let held = self.representative(elem);
+        let name = self.shown(held);
+        if matches!(held, Ty::Param(_) | Ty::Assoc(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `BinaryHeap` of `{name}` (built for a concrete element only)"),
+            );
+            return None;
+        }
+        if !matches!(held, Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Str) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `BinaryHeap` of `{name}` (a heap orders through the map key's comparator, which this build answers for an integer, a `bool`, a `char` or a `&str`)"
+                ),
+            );
+            return None;
+        }
+        let Some(elem) = ElemTy::of(self.store, held) else {
+            refusal(self.diags, span, &format!("a `BinaryHeap` of `{name}` (not an element this build lays out)"));
+            return None;
+        };
+        Some(elem)
+    }
+
+    /// `BinaryHeap::new()` and `BinaryHeap::with_capacity(n)`, beside
+    /// `check_deque_ctor`. Neither names its element, so the annotation is where it
+    /// comes from — rustc's E0282 for a program without one, exactly as `Vec::new()`
+    /// is answered here.
+    fn check_heap_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "BinaryHeap" {
+            return None;
+        }
+        let def = self.try_type_path(&callee[..1], span)?;
+        if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BinaryHeap, _))) {
+            return None;
+        }
+        match item.as_str() {
+            "new" | "with_capacity" => {}
+            other => {
+                refusal(self.diags, span, &format!("a `BinaryHeap` constructor this build does not implement (`{other}`)"));
+                return Some(Err(()));
+            }
+        }
+        let capacity = if item == "new" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
+                return Some(Err(()));
+            }
+            None
+        } else {
+            if args.len() != 1 {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
+                return Some(Err(()));
+            }
+            let cap = match self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize))) {
+                Ok(cap) => cap,
+                Err(()) => return Some(Err(())),
+            };
+            match self.coerce(span, Ty::Int(IntTy::Usize), cap) {
+                Ok(cap) => Some(Box::new(cap)),
+                Err(()) => return Some(Err(())),
+            }
+        };
+        let Some(ty) = expected.map(|expected| self.representative(expected)) else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some((busty_store::BuiltinKind::BinaryHeap, params)) = self.res.builtin_kind(match ty {
+            Ty::Adt(def) => def,
+            _ => 0,
+        }) else {
+            self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BinaryHeap<_>`", self.shown(ty)));
+            return Some(Err(()));
+        };
+        let Some(&elem_ty) = params.first() else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some(elem) = self.heap_elem(elem_ty, span) else { return Some(Err(())) };
+        Some(Ok(TExpr { ty, span, kind: TExprKind::HeapNew { elem, capacity } }))
+    }
+
+    /// A `BinaryHeap`'s methods, beside `check_deque_method`: the heap is the
+    /// runtime's, so every method is the compiler's rather than a declared body's.
+    fn check_heap_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let base_ty = match &receiver_expr.kind {
+            TExprKind::Local(local) => match receiver_expr.ty {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                Ty::Box(_) => match self.representative(receiver_expr.ty) {
+                    Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            TExprKind::Read { place } => match receiver_expr.ty {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (place, def) = base_ty;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::BinaryHeap) {
+            return None;
+        }
+        let Some(&elem_ty) = params.first() else {
+            refusal(self.diags, span, "a `BinaryHeap` instantiation with no element");
+            return Some(Err(()));
+        };
+        let Some(elem) = self.heap_elem(elem_ty, span) else { return Some(Err(())) };
+        let arity = |expected: usize, checker: &mut Self| -> bool {
+            if args.len() == expected {
+                return true;
+            }
+            checker.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()));
+            false
+        };
+        let mut writer = |checker: &mut Self| -> Result<(), ()> { checker.check_place_can_write(&place, span, false) };
+        // The heap read through the place the receiver names: a method on a
+        // `&BinaryHeap` still answers with the value behind the borrow, which is
+        // what the runtime takes.
+        let through = TExpr { ty: Ty::Adt(def), span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
+        match name {
+            "push" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                let value = match self.check_expr(&args[0], Some(elem.ty(self.store))) {
+                    Ok(value) => value,
+                    Err(()) => return Some(Err(())),
+                };
+                let value = match self.coerce(span, elem.ty(self.store), value) {
+                    Ok(value) => value,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::HeapPush { heap: place, heap_ty: Ty::Adt(def), elem, value: Box::new(value) },
+                }))
+            }
+            "pop" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr {
+                    ty: Ty::Option { elem },
+                    span,
+                    kind: TExprKind::HeapPop { heap: Box::new(through), elem },
+                }))
+            }
+            "clear" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::HeapClear { heap: place, heap_ty: Ty::Adt(def) } }))
+            }
+            "reserve" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = writer(self) {
+                    return Some(Err(()));
+                }
+                let additional = match self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize))) {
+                    Ok(additional) => additional,
+                    Err(()) => return Some(Err(())),
+                };
+                let additional = match self.coerce(span, Ty::Int(IntTy::Usize), additional) {
+                    Ok(additional) => additional,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::HeapReserve { heap: place, heap_ty: Ty::Adt(def), elem, additional: Box::new(additional) },
+                }))
+            }
+            "len" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::HeapLen(Box::new(through)) }))
+            }
+            "is_empty" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::HeapLen(Box::new(through)) };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) }))
+            }
+            other => {
+                refusal(self.diags, span, &format!("a `BinaryHeap` method this build does not implement (`{other}`)"));
+                Some(Err(()))
+            }
+        }
+    }
+
     /// The `btree_map::Entry` instantiation an `entry` call answers: the enum the
     /// prelude declares in `btree_map`, reached by its module path.
     fn btree_map_entry_ty(&mut self, key: Ty, value: Ty, span: Span) -> Option<DefId> {
@@ -24349,6 +24621,10 @@ self.is_place(base)
             }
             // `VecDeque::new()` and `VecDeque::with_capacity(n)`.
             if let Some(made) = self.check_deque_ctor(callee, args, expected, span) {
+                return made;
+            }
+            // `BinaryHeap::new()` and `BinaryHeap::with_capacity(n)`.
+            if let Some(made) = self.check_heap_ctor(callee, args, expected, span) {
                 return made;
             }
             // `Box::new(x)` is the language's allocation, not a call to a declared
@@ -28376,6 +28652,15 @@ impl Finalize<'_> {
                 self.expr(deque, false);
                 self.block(body);
             }
+            TExprKind::HeapNew { capacity, .. } => {
+                if let Some(capacity) = capacity.as_mut() {
+                    self.expr(capacity, false);
+                }
+            }
+            TExprKind::HeapPush { value, .. } => self.expr(value, false),
+            TExprKind::HeapPop { heap, .. } | TExprKind::HeapLen(heap) => self.expr(heap, false),
+            TExprKind::HeapClear { .. } => {}
+            TExprKind::HeapReserve { additional, .. } => self.expr(additional, false),
             TExprKind::Some(value) => self.expr(value, false),
             TExprKind::OptionUnwrapOr { option, default } => {
                 self.expr(option, false);

@@ -54,6 +54,7 @@ use busty_syntax::{BinOp, UnOp};
 
 mod btree;
 mod hashmap;
+mod heap;
 mod list;
 mod os;
 mod vecdeque;
@@ -1859,6 +1860,21 @@ impl LlvmBackend {
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
                     }
+                    // A heap's block grows inside the runtime, which cannot reach a
+                    // module's panic helper; the size a program *names* is checked
+                    // here instead, before the call, exactly as a vector's is.
+                    Statement::Assign(
+                        _,
+                        Rvalue::Call {
+                            callee:
+                                Callee::Intrinsic(
+                                    Intrinsic::HeapWithCapacity | Intrinsic::HeapPush | Intrinsic::HeapReserve,
+                                ),
+                            ..
+                        },
+                    ) => {
+                        panics.push("capacity");
+                    }
                     Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
                         int_method_panics(&mut panics, item, *op, value);
                     }
@@ -2029,6 +2045,14 @@ impl LlvmBackend {
                 declares.push('\n');
             }
         }
+        if used_intrinsics.iter().copied().any(heap::is_heap)
+            || glue_defs.iter().any(|def| heap::is_heap_adt(item, *def))
+        {
+            for declaration in heap::DECLARATIONS {
+                declares.push_str(declaration);
+                declares.push('\n');
+            }
+        }
         if uses_vec_eq {
             declares.push_str("declare i32 @busty_vec_eq(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef, i64 noundef)\n");
         }
@@ -2163,6 +2187,21 @@ impl LlvmBackend {
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
+                        panics.push("capacity");
+                    }
+                    // A heap's block grows inside the runtime, which cannot reach a
+                    // module's panic helper; the size a program *names* is checked
+                    // here instead, before the call, exactly as a vector's is.
+                    Statement::Assign(
+                        _,
+                        Rvalue::Call {
+                            callee:
+                                Callee::Intrinsic(
+                                    Intrinsic::HeapWithCapacity | Intrinsic::HeapPush | Intrinsic::HeapReserve,
+                                ),
+                            ..
+                        },
+                    ) => {
                         panics.push("capacity");
                     }
                     Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
@@ -2968,7 +3007,7 @@ impl LlvmBackend {
                         let (cap_value, _) = value_of(item, cap, &mut temps, &mut ir)?;
                         let (_, len_slot, cap_slot, ptr_slot) =
                             vec_words(item, &Place { local: *dest, projections: Vec::new() }, &mut temps, &mut ir)?;
-                        let bytes = allocation_bytes(item, &cap_value, *elem, &mut temps, &mut ir);
+                        let bytes = allocation_bytes(&cap_value, elem_bytes(item, *elem), &mut temps, &mut ir);
                         let pointer = temps.next();
                         ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef {bytes})\n"));
                         checked_allocation(&format!("%{pointer}"), &mut temps, &mut ir);
@@ -3724,6 +3763,9 @@ impl LlvmBackend {
                             // element's width from the instantiation.
                             Callee::Intrinsic(intrinsic) if vecdeque::is_deque(*intrinsic) => {
                                 vecdeque::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                            }
+                            Callee::Intrinsic(intrinsic) if heap::is_heap(*intrinsic) => {
+                                heap::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
                             // A dispatch through a trait object. The receiver's own
                             // two words are the first argument: the value's address
@@ -6613,6 +6655,8 @@ enum BuiltinRelease {
     List,
     /// A ring `busty_deque_free` takes from the value's one word.
     Deque,
+    /// A heap `busty_heap_free` takes from the value's one word.
+    Heap,
     /// A counted block: the count comes off, and the block goes back at zero.
     Counted { arc: bool },
     /// One block holding the value at offset 0, freed after the value's glue.
@@ -6635,6 +6679,7 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::BTreeMap | BuiltinKind::BTreeSet => BuiltinRelease::BTree,
         BuiltinKind::LinkedList => BuiltinRelease::List,
         BuiltinKind::VecDeque => BuiltinRelease::Deque,
+        BuiltinKind::BinaryHeap => BuiltinRelease::Heap,
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
         BuiltinKind::Mutex => BuiltinRelease::Cell,
@@ -6707,6 +6752,14 @@ fn emit_adt_glue(
             let block = temps.next();
             ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
             ir.push_str(&format!("  call void @busty_deque_free(ptr noundef %{block})\n"));
+        }
+        // A heap's glue gives its block back. The block is the struct's one word and
+        // the elements are bytes the block owns — the checker admits only elements
+        // that own nothing — so the block is the whole of what goes.
+        BuiltinRelease::Heap => {
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+            ir.push_str(&format!("  call void @busty_heap_free(ptr noundef %{block})\n"));
         }
         // An `Rc` and a `Weak` are one counted handle: the block they name is the
         // allocation, and the count that comes off here is the handle's.
@@ -7411,7 +7464,7 @@ fn emit_vec_ensure(
     ir.push_str(&format!("  %{short} = icmp ult i64 %{floored}, {needed}\n"));
     let want = temps.next();
     ir.push_str(&format!("  %{want} = select i1 %{short}, i64 {needed}, i64 %{floored}\n"));
-    let bytes = allocation_bytes(item, &format!("%{want}"), elem, temps, ir);
+    let bytes = allocation_bytes(&format!("%{want}"), elem_bytes(item, elem), temps, ir);
     let old = temps.next();
     ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
     let buffer = temps.next();
@@ -7523,7 +7576,7 @@ fn emit_vec_extend(
     ir.push_str(&format!("  %{smallest} = icmp ult i64 %{doubled}, {min}\n"));
     let want = temps.next();
     ir.push_str(&format!("  %{want} = select i1 %{smallest}, i64 {min}, i64 %{doubled}\n"));
-    let bytes = allocation_bytes(item, &format!("%{want}"), elem, temps, ir);
+    let bytes = allocation_bytes(&format!("%{want}"), elem_bytes(item, elem), temps, ir);
     let old = temps.next();
     ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
     let buffer = temps.next();
@@ -8437,14 +8490,8 @@ fn emit_vec_free_from(
 /// can be represented at all. rustc bounds a vector's capacity by `isize::MAX` bytes
 /// and panics `capacity overflow` past it; without the check the multiply wraps and
 /// a short allocation is handed a capacity it does not have.
-fn allocation_bytes(
-    item: &CodegenItem<'_>,
-    count: &str,
-    elem: ElemTy,
-    temps: &mut TempCounter,
-    ir: &mut String,
-) -> String {
-    let size = elem_bytes(item, elem).max(1);
+fn allocation_bytes(count: &str, size: u64, temps: &mut TempCounter, ir: &mut String) -> String {
+    let size = size.max(1);
     let limit = (i64::MAX as u64) / size;
     let over = temps.next();
     ir.push_str(&format!("  %{over} = icmp ugt i64 {count}, {limit}\n"));

@@ -2715,7 +2715,7 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::DequePop { deque, front, .. } => {
-                let block = self.deque_block_expr(deque)?;
+                let block = self.one_word_block_expr(deque)?;
                 let callee = match front {
                     true => Intrinsic::DequePopFront,
                     false => Intrinsic::DequePopBack,
@@ -2738,7 +2738,7 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::DequeLen(inner) => {
-                let block = self.deque_block_expr(inner)?;
+                let block = self.one_word_block_expr(inner)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeLen), args: vec![block] });
                 Ok(Operand::Copy(temp))
@@ -2748,6 +2748,47 @@ impl Builder<'_> {
                 Ok(block)
             }
             TExprKind::ForDeque { var, deque, body } => self.lower_for_deque(*var, deque, body),
+            TExprKind::HeapNew { capacity, .. } => {
+                let (callee, cap) = match capacity {
+                    Some(cap) => (Intrinsic::HeapWithCapacity, self.lower_expr(cap)?),
+                    None => (Intrinsic::HeapNew, Operand::Int(0, Ty::Int(IntTy::Usize))),
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(callee), args: vec![cap] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HeapPush { heap, heap_ty, value, .. } => {
+                let block = self.map_block(heap, *heap_ty);
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::HeapPush), args: vec![block, value] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HeapPop { heap, .. } => {
+                let block = self.one_word_block_expr(heap)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::HeapPop), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HeapClear { heap, heap_ty } => {
+                let block = self.map_block(heap, *heap_ty);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::HeapClear), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HeapReserve { heap, heap_ty, additional, .. } => {
+                let block = self.map_block(heap, *heap_ty);
+                let additional = self.lower_expr(additional)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::HeapReserve), args: vec![block, additional] });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::HeapLen(inner) => {
+                let block = self.one_word_block_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::HeapLen), args: vec![block] });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::ListClear { list, elem } => {
                 let unit = self.temp(Ty::Unit);
                 self.assign(unit, Rvalue::ListClear { list: self.place(list), elem: *elem });
@@ -5424,10 +5465,11 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
-    /// The ring's block out of an expression: the value behind the borrow a
-    /// `&VecDeque` receiver is, read at the deque's own type. A `Read` place
-    /// already carries the dereference the checker put there.
-    fn deque_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
+    /// The one-word block behind an expression that holds a container the runtime
+    /// owns — a deque's ring, a heap's block. The value behind a borrow is read at
+    /// the container's own type, and a `Read` place already carries the
+    /// dereference the checker put there.
+    fn one_word_block_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
         match (&expr.kind, expr.ty) {
             (TExprKind::Read { place }, Ty::Adt(def)) => Ok(self.map_block(place, Ty::Adt(def))),
             (TExprKind::Local(local), Ty::Adt(def)) => {
@@ -5442,7 +5484,7 @@ impl Builder<'_> {
     /// head — so a wrapped ring is walked in order and nothing here knows the
     /// capacity.
     fn lower_for_deque(&mut self, var: u32, deque: &TExpr, body: &TBlock) -> Result<Operand, ()> {
-        let block = self.deque_block_expr(deque)?;
+        let block = self.one_word_block_expr(deque)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
         self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));

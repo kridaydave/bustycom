@@ -773,6 +773,8 @@ pub struct Builtins {
     pub linkedlist: Option<DefId>,
     /// `std::collections::VecDeque`.
     pub vecdeque: Option<DefId>,
+    /// `std::collections::BinaryHeap`.
+    pub binary_heap: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -801,7 +803,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 17] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 18] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -820,6 +822,7 @@ impl Builtins {
             (self.hashset, BuiltinKind::HashSet),
             (self.linkedlist, BuiltinKind::LinkedList),
             (self.vecdeque, BuiltinKind::VecDeque),
+            (self.binary_heap, BuiltinKind::BinaryHeap),
         ]
     }
 }
@@ -9876,6 +9879,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let hashset = lookup(res, &["std", "collections", "HashSet"]);
     let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
+    let binary_heap = lookup(res, &["std", "collections", "BinaryHeap"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -9901,6 +9905,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.hashset = hashset;
     res.builtins.linkedlist = linkedlist;
     res.builtins.vecdeque = vecdeque;
+    res.builtins.binary_heap = binary_heap;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;

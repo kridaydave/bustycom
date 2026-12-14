@@ -79,7 +79,7 @@ fn key_is_owned(key: Ty) -> bool {
 /// Widths for the runtime: the key's slot width (its layout size; a `&str`
 /// key's two words) and its `kind` code — 0 for a text key, the scalar width
 /// otherwise, with the top bit set for a signed key.
-fn key_shape(key: Ty) -> Result<(u64, u64), String> {
+pub(crate) fn key_shape(key: Ty) -> Result<(u64, u64), String> {
     match key {
         Ty::Str | Ty::String => Ok((16, 0)),
         Ty::Bool => Ok((1, 1)),

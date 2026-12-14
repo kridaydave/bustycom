@@ -1529,6 +1529,16 @@ pub mod std {
         pub struct VecDeque<T> {
             p: __ptr<u8>,
         }
+
+        // `BinaryHeap`: a max-heap a runtime owns (`std_runtime.c`), reached
+        // through the compiler's own methods — `new`, `with_capacity`,
+        // `reserve`, `push`, `pop`, `clear`, `len`, `is_empty` — so no body here
+        // is reached. The block rides as one pointer, exactly as the two maps'
+        // and the ring's do. The element's order is the `BTreeMap` key
+        // comparator's, so one comparator answers both containers.
+        pub struct BinaryHeap<T> {
+            p: __ptr<u8>,
+        }
     }
 
 "#),
@@ -3760,7 +3770,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }
