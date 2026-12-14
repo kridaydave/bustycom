@@ -1157,7 +1157,7 @@ pub enum TySrc {
     /// declares it, which is how a crate disambiguates one and how `itoa` writes
     /// the buffer it reads through. The type is resolved like `T::Item`, with the
     /// trait fixed by the path rather than searched for among the bounds.
-    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, name: String },
+    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, trait_args: Vec<TySrc>, name: String },
     /// `dyn Trait`: a trait object. Unsized on its own, so it only appears as the
     /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
     /// written, which resolution walks like any other path.
@@ -1172,6 +1172,15 @@ pub enum TySrc {
     /// tuple; `(A,)` is a one-element tuple, as rustc reads the trailing comma.
     Tuple(Vec<TySrc>),
     Unsupported(String),
+}
+
+/// The arguments a qualified path's trait carries, spelled for a diagnostic:
+/// `""` for none, `<u8>` for one, `<u8, u16>` for two.
+fn args_of(args: &[TySrc]) -> String {
+    match args.is_empty() {
+        true => String::new(),
+        false => format!("<{}>", args.iter().map(TySrc::spelling).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 impl TySrc {
@@ -1200,8 +1209,8 @@ impl TySrc {
                 format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("the type `<{} as {}>::{name}`", self_ty.describe(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                format!("the type `<{} as {}{}>::{name}`", self_ty.describe(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
@@ -1386,8 +1395,8 @@ impl TySrc {
                     _ => format!("({})", written.join(", ")),
                 }
             }
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("<{} as {}>::{name}", self_ty.spelling(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                format!("<{} as {}{}>::{name}", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Dyn(path) => format!("dyn {}", path.join("::")),
             TySrc::Unsupported(text) => text.clone(),
@@ -6865,14 +6874,39 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 }
                 syn::PathArguments::Parenthesized(_) => false,
             };
-            if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
+            // Every trait segment but the last is a module path, which carries no
+            // arguments; the last is the trait itself, and `<T as Tr<u8>>::Out`
+            // applies it to a type the impl rows are keyed by.
+            if segments.iter().take(position.saturating_sub(1)).any(|segment| !lifetime_only(segment)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+            }
+            let mut trait_args = Vec::new();
+            if position > 0 {
+                match &segments[position - 1].arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(arguments) => {
+                        trait_args.reserve(arguments.args.len());
+                        for argument in &arguments.args {
+                            match argument {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => match generic_arg_src(argument) {
+                                    Some(src) => trait_args.push(src),
+                                    None => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+                                },
+                            }
+                        }
+                    }
+                    syn::PathArguments::Parenthesized(_) => {
+                        return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+                    }
+                }
             }
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
                 [name] if position > 0 => TySrc::Qualified {
                     self_ty: Box::new(ty_src(&qself.ty)),
                     trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
+                    trait_args,
                     name: name.clone(),
                 },
                 _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
@@ -7040,17 +7074,25 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         syn::Type::ImplTrait(written) => {
             TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
         }
-        syn::Type::TraitObject(object) => match object.bounds.first() {
-            Some(syn::TypeParamBound::Trait(bound))
-                if object.bounds.len() == 1
-                    && matches!(bound.modifier, syn::TraitBoundModifier::None)
-                    && bound.lifetimes.is_none()
-                    && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
-            {
-                TySrc::Dyn(path_segments(&bound.path))
+        // `dyn Expected + '_`: a lifetime bound beside the one trait bound is the
+        // same object. This build erases lifetimes (`&'a T` and a lifetime-generic
+        // trait's arguments are dropped the same way), and the lifetime in `dyn T +
+        // '_` says only how long a borrow of the object lives — nothing about the
+        // table or the value. Only lifetimes are read past: a second *trait* bound
+        // is still the promise about thread safety the arm below refuses.
+        syn::Type::TraitObject(object) => {
+            let mut traits = object.bounds.iter().filter(|bound| !matches!(bound, syn::TypeParamBound::Lifetime(_)));
+            match (traits.next(), traits.next()) {
+                (Some(syn::TypeParamBound::Trait(bound)), None)
+                    if matches!(bound.modifier, syn::TraitBoundModifier::None)
+                        && bound.lifetimes.is_none()
+                        && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
+                {
+                    TySrc::Dyn(path_segments(&bound.path))
+                }
+                _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             }
-            _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
-        },
+        }
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }

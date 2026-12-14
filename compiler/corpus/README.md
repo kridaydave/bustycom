@@ -1719,9 +1719,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     where rustc's does; `p39_iter_lazy` is the case that holds that.
   - **A `Vec` is this build's iterator value**, so the adapters and consumers are
     also methods of `Vec` and consume it where rustc borrows: `v.next()` takes the
-    first element out of `v` and shifts the rest down, `v.iter()` copies the
-    elements into a new vector, and `vec.map(f)` compiles here where rustc has no
-    such method. `into_iter` moves a vector that is a *name* and is refused by name
+    first element out of `v` and shifts the rest down, `v.next_back()` takes the
+    last one out — `alloc::vec::IntoIter<T>` is an alias to that vector here, not a
+    cursor, so the name resolves and the take from the end is the vector's `pop`,
+    where rustc's answer to `v.next_back()` on a `Vec` is `E0599` — `v.iter()`
+    copies the elements into a new vector, and `vec.map(f)` compiles here where
+    rustc has no such method. `into_iter` moves a vector that is a *name* and is refused by name
     for a vector held in a field (`self.items.into_iter()`): moving one out of a
     field needs the field emptied, which this build has no place to do. `iter_mut`
     is refused by name instead of answered wrongly (`refusals/iter_mut_item.rs`)
@@ -1812,11 +1815,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   `BuiltinKind` beside substituted arguments for a prelude one — and rustc's is its
   own 128-bit hash. So the equality a program reads is the same and the bytes it
   would print are not: no case prints an id. A `T: 'static` bound is written and
-  nothing checks it, the lifetime divergence every reference here carries. And a
-  *public* signature that names `TypeId` has no spelling in the metadata image —
-  it is a prelude type, spliced per crate — so a dependency may compute and compare
-  ids but may not export one (`BUSTY002`; `crate/type_id_across_crate` passes the
-  `bool` and not the id).
+  nothing checks it, the lifetime divergence every reference here carries. A
+  *public* signature may name `TypeId`: the image spells a shipped type by the path
+  a program writes and carries the type's own symbol, so a `TypeId` crosses a crate
+  boundary as a value and `dep::e_id() == TypeId::of::<dep::E>()` is one number
+  computed in two crates (`crate/type_id_across_crate`).
 - **Trait objects are a fat pointer this backend defines, not rustc's.** A `dyn`
   value is two words — the value's address and its table's — which is the same
   shape rustc gives one, but the *table* is this compiler's own and is not rustc's

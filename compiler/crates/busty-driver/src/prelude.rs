@@ -1041,6 +1041,12 @@ pub mod std {
                 __busty_arc_weak_count(this)
             }
 
+            /// `Arc`'s side of the same test: one strong handle and no `Weak`
+            /// besides the implicit one.
+            pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+                __busty_arc_get_mut(this)
+            }
+
             pub fn downgrade(this: &Arc<T>) -> Weak<T> {
                 __busty_arc_downgrade(this)
             }
@@ -1185,6 +1191,10 @@ pub mod std {
             loop {}
         }
 
+        fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+            loop {}
+        }
+
         // The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
         // one block shape, so one backend arm answers both modules' stub of the
         // same name.
@@ -1252,9 +1262,8 @@ pub mod std {
     /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
     /// reads it and `set` writes it, both through a shared reference, and the width
     /// stored is the value's rather than a word's. `replace` is the two composed,
-    /// which is all rustc's is. `take` needs `T: Default`, which this build has no
-    /// `Default` to call, so it is **refused by name**, not modelled: its declaration
-    /// names an intrinsic with no emission.
+    /// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
+    /// — now that this build has a `Default` to call.
     ///
     /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
     /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
@@ -1318,8 +1327,13 @@ pub mod std {
                 old
             }
 
+            /// rustc's `take` is `replace(T::default())`, and this build now has a
+            /// `Default` to call. The `Copy` bound is this impl's rather than
+            /// rustc's: a `Cell` of a type that is not `Copy` cannot be built here
+            /// at all, so a program that could take a non-`Copy` default was never
+            /// compilable through this `Cell`.
             pub fn take(&self) -> T {
-                __busty_cell_take(self)
+                self.replace(T::default())
             }
         }
 
@@ -1328,10 +1342,6 @@ pub mod std {
         }
 
         fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_cell_take<T>(this: &Cell<T>) -> T {
             loop {}
         }
 
@@ -1880,6 +1890,17 @@ pub mod std {
             p: __ptr<T>,
         }
 
+        // The word is the block's address and the value is that block's first
+        // field, so the target of the dereference is the pointer's own pointee —
+        // the same arrangement `Arc` has.
+        impl<T> core::ops::Deref for Rc<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
         impl<T> Rc<T> {
             pub fn new(value: T) -> Self {
                 __busty_rc_new(value)
@@ -1903,6 +1924,13 @@ pub mod std {
 
             pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
                 __busty_rc_ptr_eq(a, b)
+            }
+
+            /// The value itself while this is the only handle to it. A live
+            /// `Weak` counts as a reader and refuses the borrow, which is rustc's
+            /// rule and not a choice: it could upgrade and see the write.
+            pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+                __busty_rc_get_mut(this)
             }
         }
 
@@ -1952,6 +1980,10 @@ pub mod std {
         }
 
         fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+            loop {}
+        }
+
+        fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
             loop {}
         }
 
@@ -2531,6 +2563,13 @@ pub mod std {
                 OsString { s: String::new() }
             }
 
+            /// rustc's takes `impl AsRef<OsStr>` and appends the bytes; this
+            /// build appends the text a `&str` carries, which is the one spelling
+            /// every caller in this tree writes.
+            pub fn push(&mut self, value: &str) {
+                self.s.push_str(value);
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2547,6 +2586,13 @@ pub mod std {
         }
 
         impl OsStr {
+            /// rustc's borrows the text it is handed and answers `&OsStr`; this
+            /// build's `OsStr` owns its text, so the answer is a value that copies
+            /// the text — the same divergence `Path::new` carries.
+            pub fn new(value: &str) -> OsStr {
+                OsStr { s: String::from(value) }
+            }
+
             pub fn is_empty(&self) -> bool {
                 self.s.is_empty()
             }
@@ -2623,6 +2669,25 @@ pub mod std {
                 OsString { s: String::from(value) }
             }
         }
+
+        // rustc reaches this through `From<String>`; clap's derive writes the
+        // bound `T: Into<OsString>` over the values a user passes
+        // (`Command::new`, `#[arg(env = …)]`), and a `String` is one of them.
+        // rustc's `impl<T: AsRef<OsStr>> From<&T> for OsString` is deliberately
+        // not declared: this build coerces a `&OsStr` to `&str` at an argument
+        // position, so the two impls would answer one call and
+        // `OsString::from(both)` is `E0034` — the borrowed spelling is reached
+        // through `to_owned` instead.
+        impl From<String> for OsString {
+            pub fn from(value: String) -> OsString {
+                // The text is copied rather than the buffer moved: moving a
+                // value out of a parameter into a field is the shape this
+                // build's destructor does not yet prove, and `CString::into_bytes`
+                // names the same limit.
+                OsString { s: String::from(value.as_str()) }
+            }
+        }
+
 
         // `PartialOrd`/`Ord`/`Hash` for both spellings, in rustc's byte order:
         // clap_lex's `ParsedArg` derives all three over a `&OsStr` field, and a
@@ -3014,6 +3079,13 @@ pub mod std {
         impl PathBuf {
             pub fn new() -> PathBuf {
                 PathBuf { s: String::new() }
+            }
+
+            /// rustc's takes `impl AsRef<Path>` and appends it the way `join`
+            /// does, in place: `b` absolute replaces the path, a separator goes
+            /// between them when there is none, and nothing is trimmed.
+            pub fn push(&mut self, other: &str) {
+                self.s = joined(self.s.as_str(), other);
             }
 
             pub fn join(&self, other: &str) -> PathBuf {
@@ -4590,6 +4662,27 @@ fn code_names(text: &str, word: &str) -> bool {
     false
 }
 
+/// Whether the crate names `core::iter::ExactSizeIterator`.
+///
+/// The trait is one declaration in the floor's `core::iter`, and a crate that
+/// never writes its name parses nothing of it: always-spliced, the pair cost
+/// `hello` +38 kB of page peak over 40 paired reps (8/40 negative), which is a
+/// large share of the row's margin. The wall it closes is real — `anyhow`
+/// implements it — so the trait is spliced for a crate that names it rather than
+/// dropped.
+pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
+}
+
+/// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
+///
+/// The name is rustc's type, which this build states as an alias to the `Vec` it
+/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
+/// module `use alloc::vec::Vec;` still needs and nothing else.
+pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "IntoIter"))
+}
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
@@ -5185,6 +5278,8 @@ pub fn splice(
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
     };
+    let report = std::env::var_os("BUSTY_PRELUDE_REPORT").is_some();
+    let t_splice = std::time::Instant::now();
     let Some(held) = sources.get_mut(file) else { return None };
     splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
@@ -5192,6 +5287,16 @@ pub fn splice(
         Some(parsed) => parsed,
         None => return None,
     };
+    if report {
+        // Assembled and parsed, not one of them: the clock starts before `splice_text`,
+        // and a number that measured only the assembly read 11 µs for 256 lines.
+        eprintln!(
+            "busty-prelude: surface {} bytes {} lines assemble+parse {:?}",
+            text.len(),
+            text.lines().count(),
+            t_splice.elapsed()
+        );
+    }
     declared.append(items);
     *items = declared;
     // The demand set travels back with the file: the driver records the modules it
@@ -5297,6 +5402,7 @@ pub fn classify(
     // that never names `thread` splices none of it, and every lookup is absent
     // rather than missing.
     let thread_mod = spliced("thread").ok().flatten();
+    let thread_spawn = thread_mod.map(|module| item(Some(module), "spawn", false)).unwrap_or(0);
     let (thread_join, thread_start, thread_sleep, parallelism) = match thread_mod {
         Some(module) => (
             item(Some(module), "__busty_thread_join", false),
@@ -5594,6 +5700,7 @@ pub fn classify(
         output,
         exit_status,
         stdio,
+        thread_spawn,
         os_string,
         os_str,
         path,
