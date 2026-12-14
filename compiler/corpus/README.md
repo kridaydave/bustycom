@@ -736,7 +736,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   and answer the trait's `fmt::Result`, which is what lets a `Display` body buffer
   its text before handing it on. `writeln!(&mut s, …)` is still refused, for the
   macro's reason rather than the trait's — `write!` lowers to a `&mut Formatter`,
-  and this build has no reference to a `String` to make that borrow.
+  and this build has no reference to a `String` to make that borrow. The trait
+  also carries rustc's provided `write_fmt`, which appends the `Arguments`' own
+  text, so a sink's `w.write_fmt(format_args!(…))` runs
+  (`conformance/corpus/fmt/write_fmt_methods.rs`); a fully-qualified
+  `Write::write_fmt(&mut w, args)` — serde_core's spelling inside a trait default
+  body — still fails to link, because a provided body reached that way is never
+  instantiated.
   `Formatter::debug_struct`, `debug_tuple` and `debug_list` ship with
   `DebugStruct`, `DebugTuple` and `DebugList` (`field`, `entry`, `entries`,
   `finish`) and `Formatter::pad`, so a `Debug` body that fills a builder prints
