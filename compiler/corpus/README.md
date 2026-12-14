@@ -1721,7 +1721,23 @@ because they are runtime behaviour this layer deliberately does not implement:
   instantiation it cannot infer, and both work. `MaybeUninit::<[u8; 4]>::uninit()`
   is refused by name (`BUSTY002`) with the spelling that works — the type on the
   binding — because the argument list sits on a *type* in the middle of the path,
-  and this build settles type arguments for the function at its end.
+  and this build settles type arguments for the function at its end. The one list
+  rustc binds to the *last* segment that this build can tell apart by arity is a
+  list written on a type with no parameters of its own: `TypeId::of::<E>()` is
+  `TypeId::of::<E>` and not `TypeId::<E>::of`, so the list settles `of`'s parameter
+  (`crate/type_id.rs`); a zero-parameter type had nothing a list could apply to.
+- **`TypeId` is this build's own identity, not rustc's number.**
+  `core::any::TypeId` and `std::any::TypeId` are one type, `TypeId::of::<T>()`
+  folds to a value and `==` compares it, but the *number* is a 64-bit hash of the
+  type's mangled identity here — `busty_<crate>_<def>` for a declared type,
+  `BuiltinKind` beside substituted arguments for a prelude one — and rustc's is its
+  own 128-bit hash. So the equality a program reads is the same and the bytes it
+  would print are not: no case prints an id. A `T: 'static` bound is written and
+  nothing checks it, the lifetime divergence every reference here carries. And a
+  *public* signature that names `TypeId` has no spelling in the metadata image —
+  it is a prelude type, spliced per crate — so a dependency may compute and compare
+  ids but may not export one (`BUSTY002`; `crate/type_id_across_crate` passes the
+  `bool` and not the id).
 - **Trait objects are a fat pointer this backend defines, not rustc's.** A `dyn`
   value is two words — the value's address and its table's — which is the same
   shape rustc gives one, but the *table* is this compiler's own and is not rustc's
