@@ -1302,6 +1302,18 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     /// zero-sized payload in a `Result` is a shape this build refuses, and nothing in
     /// a program can observe the difference (both are matched as `Err(_)`).
 "#),
+    // num
+    //
+    // `std::num` re-exports `core::num`, and that floor module is demand-only: a crate
+    // that names none of these pays for neither. The `pub use` is one line because
+    // `declared_names` reads a re-export from the line it is written on — a brace list
+    // wrapped across two declares nothing, and the fragment is then kept only by the
+    // word `num` rather than by every name it serves.
+    ("num", r#"    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
+    pub mod num {
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+    }
+"#),
     // cell
     ("cell", r#"    pub mod cell {
         pub struct UnsafeCell<T> {
@@ -1855,17 +1867,6 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
-    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
-    /// wrappers through whichever of the two paths it writes. The items stay
-    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
-    /// are one type rather than two that happen to share a shape.
-    pub mod num {
-        pub use crate::core::num::{
-            FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
-            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating,
-            TryFromIntError, Wrapping,
-        };
-    }
 
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
     /// module. `String` itself is a builtin of this build, reached by its own path.
@@ -5305,8 +5306,8 @@ const STD_ARCH: &str = r#"    pub use crate::core::arch;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 19] = [
-    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace", "text", "net", "mem", "cmp", "ops"
+pub const DEMANDED: [&str; 20] = [
+    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace", "text", "net", "mem", "cmp", "ops", "num"
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -5921,6 +5922,55 @@ pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "IntoIter"))
 }
+
+/// Whether the crate names an item `core::num` declares.
+///
+/// The module is the two wrappers, the twelve `NonZero` members, the float kinds and
+/// the conversion error: 204 lines spliced into every crate, and a crate that names
+/// none of them has nothing in it to resolve. `hello` is such a crate.
+///
+/// A word scan rather than a declaration walk, because the answer feeds the floor's
+/// own splice (`Floor::num`) and the surface's `std::num` is decided by the same
+/// names — see [`NUM_NAMES`] for the two entries that are not the module's own
+/// declarations.
+pub fn names_num<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    NUM_NAMES.iter().any(|name| words.contains(name))
+}
+
+/// The names a crate spells to reach `core::num`. Every item the module declares
+/// `pub`, and `the_num_names_cover_every_item_the_module_declares` in the pipeline
+/// fails on one it gains without the scan learning it.
+///
+/// Two entries are not declarations of the module. `classify` is a float's own
+/// method and answers a `FpCategory`, so `1.5f32.classify()` reaches the module
+/// without writing the enum's name. `from_str_radix` is an integer's associated
+/// function: it is a row the checker answers today, and the radix parsers are
+/// declared in `core::num` by the impl-set split (#763), so a crate that writes the
+/// call keeps the module whether or not that landing is in.
+pub const NUM_NAMES: &[&str] = &[
+    "FpCategory",
+    "NonZeroI128",
+    "NonZeroI16",
+    "NonZeroI32",
+    "NonZeroI64",
+    "NonZeroI8",
+    "NonZeroIsize",
+    "NonZeroU128",
+    "NonZeroU16",
+    "NonZeroU32",
+    "NonZeroU64",
+    "NonZeroU8",
+    "NonZeroUsize",
+    "Saturating",
+    "TryFromIntError",
+    "Wrapping",
+    "classify",
+    "from_str_radix",
+];
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude

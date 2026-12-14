@@ -2004,9 +2004,13 @@ const CORE_STR: &str = r#"
     }"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
-const CORE_PRELUDE_AFTER_STR: &str = r#"
-
-    /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
+/// `core::num`: the integer wrappers, the float kinds and the conversion error.
+///
+/// Split out of [`CORE_PRELUDE_AFTER_STR`] and spliced between its halves. The module
+/// has to land inside `pub mod core`, and the part that carried it also carries
+/// `core`'s closing braces: pushed after the whole part, `pub mod num` sits at the
+/// crate root and every `core::num` name refuses while the floor's bytes look right.
+const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
     /// `NonZeroU8`, `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
     /// build of them is an ordinary value with a field, `get` reads it back, and
@@ -2209,7 +2213,11 @@ const CORE_PRELUDE_AFTER_STR: &str = r#"
         pub struct TryFromIntError {
             _private: u8,
         }
-    }
+    }"#;
+
+/// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module: `core::borrow` to `core::iter`.
+const CORE_PRELUDE_AFTER_STR: &str = r#"
+
 
     /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
     /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
@@ -3622,6 +3630,9 @@ pub(crate) struct Floor {
     /// `core::fmt`'s `Debug` builders and `Formatter::pad`, which a derive's body
     /// reaches without the crate naming the method it calls.
     pub builders: bool,
+    /// `core::num`: the integer wrappers, the twelve `NonZero` members, the float kinds
+    /// and the conversion error.
+    pub num: bool,
     /// The scalar `Clone`/`Default`/`Hash` rows, which a call reaches by name:
     /// `x.clone()`, `u8::default()`, a `#[derive(Hash)]`.
     pub scalar_rows: bool,
@@ -3653,6 +3664,7 @@ impl Floor {
             builders: true,
             scalar_rows: true,
             text: true,
+            num: true,
             proc_macro: true,
             exact_size: true,
             vec_into_iter: true,
@@ -3679,6 +3691,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("casemap", CORE_CASEMAP, wants.casemap),
         ("builders", CORE_FMT_BUILDERS, wants.builders),
         ("str", CORE_STR, wants.text),
+        ("num", CORE_NUM, wants.num),
         ("hashers", CORE_HASHERS, wants.hash),
         ("atomic", CORE_ATOMIC, wants.atomic),
         ("alloc_rc", ALLOC_CRATE_RC, wants.alloc_rc),
@@ -3701,6 +3714,7 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_CASEMAP)
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
+            + if wants.num { stripped(CORE_NUM) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_STR)
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
@@ -3747,6 +3761,12 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         crate::prelude::push_without_comment_lines(&mut text, CORE_FMT_BUILDERS);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
+    // `core::num` is a member of `pub mod core`, and the part that carried it also
+    // carries that module's closing braces: it is spliced between the halves of the
+    // part, never after it.
+    if wants.num {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_NUM);
+    }
     if wants.text {
         crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
     }
@@ -5202,6 +5222,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
+                    num: crate::prelude::names_num(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
@@ -5229,6 +5250,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // A range value walked by a `for` reaches `impl IntoIterator for Range<T>`,
         // and the literal that builds it (`0..4`) is no word the scan can see.
         wants.ops = named.contains(&"ops") || crate_texts(s).is_some_and(|t| crate::prelude::names_range_syntax(t.into_iter()));
+        // The surface's `std::num` is `pub use crate::core::num::{..}`, so the two are
+        // one decision: a crate that keeps that fragment keeps the floor module it
+        // names. The surface's answer is the wider of the two — its fragment is
+        // demanded by the word `num` alone — so it decides, as it does for `text`.
+        wants.num = wants.num || named.contains(&"num");
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,
@@ -9096,6 +9122,7 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
             .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
             .chain(std::iter::once(CORE_HASHERS))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
+            .chain(std::iter::once(CORE_NUM))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
             .chain(crate::prelude::every_fragment());
         // One scanner for this question too: `collect_words` is the answer the
@@ -11458,6 +11485,88 @@ mod tests {
         assert!(!without.contains("impl Clone for i8"));
         assert!(!without.contains("impl crate::core::hash::Hash for u8"));
     }
+
+    /// `core::num` is a demand-only part of the floor, and the two directions fail
+    /// differently: a crate that names one of its items and does not get the module
+    /// refuses a name rustc accepts, and that is the direction that has already
+    /// shipped once — the part was pushed *after* the half that closes `pub mod
+    /// core`, so the bytes were right and every `core::num` path was empty.
+    #[test]
+    fn core_num_is_spliced_only_for_a_crate_that_names_it() {
+        let plain = "fn main() { println!(\"hello\"); }\n";
+        let named = "fn f() -> Option<core::num::NonZeroU8> { core::num::NonZeroU8::new(1) }\n";
+        assert!(!crate::prelude::names_num(std::iter::once(plain)));
+        assert!(crate::prelude::names_num(std::iter::once(named)));
+        // A float's own method answers a `FpCategory` without the crate writing the
+        // enum's name, so the scan has to see the method.
+        assert!(crate::prelude::names_num(std::iter::once("fn f(x: f32) -> bool { x.classify() == x.classify() }\n")));
+
+        let without = core_prelude(Floor::default());
+        let with = core_prelude(Floor { num: true, ..Floor::default() });
+        assert!(!without.contains("pub mod num"));
+        assert!(with.contains("    pub mod num {"));
+        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_NUM));
+
+        // The module is a member of `pub mod core`, not a root module: the splice
+        // sits between the two halves of the part that carried it, so the module is
+        // in front of the text that closes `core` rather than behind it.
+        let module = with.find("    pub mod num {").expect("num is not spliced");
+        let borrow = with.find("    pub mod borrow {").expect("borrow is gone");
+        assert!(module < borrow, "`num` is spliced after the part that closes `core`");
+        let rest = &with[module + crate::prelude::without_comment_lines_len(CORE_NUM)..];
+        assert!(rest.trim_start().starts_with("pub mod borrow {"), "the part's text and the half after it are one splice");
+    }
+
+
+    /// Every name a crate has to spell to reach `core::num` is in [`crate::prelude::NUM_NAMES`]:
+    /// the scan is the module's gate, so a type the module gains without the list
+    /// learning its name is a crate that refuses an item it was allowed to write.
+    #[test]
+    fn the_num_names_cover_every_item_the_module_declares() {
+        let mut declared: Vec<&str> = Vec::new();
+        // Comments name the members in prose, so the scan reads code lines only.
+        let code: Vec<&str> = CORE_NUM.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+        for line in &code {
+            let line = line.trim_start();
+            for head in ["pub struct ", "pub enum ", "pub trait "] {
+                if let Some(rest) = line.strip_prefix(head) {
+                    let name = &rest[..rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len())];
+                    if !name.is_empty() {
+                        declared.push(name);
+                    }
+                }
+            }
+        }
+        // The nine members `nonzero_integers!` writes are a `$name`, so the list they
+        // are expanded from is read too.
+        let invocation: String = code.join("\n");
+        let invocation = invocation.split("nonzero_integers! {").nth(1).unwrap_or("").split('}').next().unwrap_or("");
+        for member in invocation.split(',') {
+            let member = member.trim();
+            if let Some((name, _)) = member.split_once('(') {
+                declared.push(name.trim());
+            }
+        }
+        assert!(declared.len() >= 13, "the module declares {} items to scan", declared.len());
+        for name in declared {
+            assert!(crate::prelude::NUM_NAMES.contains(&name), "`{name}` is declared in `core::num` and `NUM_NAMES` does not keep it");
+        }
+    }
+
+
+    /// The floor's `core::num` and the surface's `std::num` are one decision: the
+    /// surface fragment is `pub use crate::core::num::{…}`, so a crate that keeps it
+    /// with the floor module elided is an import no program wrote.
+    #[test]
+    fn the_surface_num_fragment_is_demanded_by_the_names_it_re_exports() {
+        let mut words = std::collections::HashSet::new();
+        crate::prelude::collect_words("use std::num::Saturating;\nfn f() -> Saturating<u8> { Saturating(1) }\n", &mut words);
+        let demanded = crate::prelude::demanded_by(&words, &core_prelude(Floor::default()));
+        assert!(demanded.contains(&"num"), "`Saturating` does not keep `std::num`");
+        let floor = core_prelude(Floor { num: crate::prelude::names_num(std::iter::once("Saturating")), ..Floor::default() });
+        assert!(floor.contains("    pub mod num {"), "the surface keeps `std::num` and the floor does not");
+    }
+
 
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
