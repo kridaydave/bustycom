@@ -3407,9 +3407,19 @@ impl Builder<'_> {
                 Ok(Operand::Unit)
             }
             TExprKind::CowView { value } => {
-                let value = self.lower_expr(value)?;
+                // `as_ref` and `{}`'s `Display` borrow the `Cow`: the borrowed
+                // or owned half is read where it lives, not taken over. A bare
+                // binding read through the whole-value (move) path cleared its
+                // drop flag, so the guarded `Drop` at the end of its scope never
+                // ran and a `Cow::Owned`'s buffer leaked. A place is read as
+                // itself; anything else — a temporary `Cow` — is built and kept
+                // alive until the statement ends so its view is valid.
+                let operand = match &value.kind {
+                    TExprKind::Local(local) => Operand::Copy(Local(*local)),
+                    _ => self.lower_expr(value)?,
+                };
                 let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::CowView(value));
+                self.assign(dest, Rvalue::CowView(operand));
                 Ok(Operand::Copy(dest))
             }
             TExprKind::OptionIntoIter { option } => {
