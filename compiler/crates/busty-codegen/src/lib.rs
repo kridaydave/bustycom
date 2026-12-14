@@ -7467,18 +7467,35 @@ fn checked_element(
     let (index_value, _) = value_of(item, index, temps, ir)?;
     let (data, len, elem) = sequence_parts(item, base, temps, ir)?;
     let ok = temps.next();
-    ir.push_str(&format!("  %{ok} = icmp ult i64 {index_value}, {len}\n"));
-    ir.push_str(&format!("  br i1 %{ok}, label %{ok}.in, label %{ok}.out\n"));
-    ir.push_str(&format!(
-        "{ok}.out:\n  call void @busty_panic_index(i64 {len}, i64 {index_value})\n  unreachable\n"
-    ));
-    ir.push_str(&format!("{ok}.in:\n"));
+    ir.push_str("  %");
+    ir.push_str(&ok);
+    ir.push_str(" = icmp ult i64 ");
+    ir.push_str(&index_value);
+    ir.push_str(", ");
+    ir.push_str(&len);
+    ir.push_str("\n  br i1 %");
+    ir.push_str(&ok);
+    ir.push_str(", label %");
+    ir.push_str(&ok);
+    ir.push_str(".in, label %");
+    ir.push_str(&ok);
+    ir.push_str(".out\n");
+    // The failure path panics in rustc's words; both blocks are named for the
+    // check so a module reads top to bottom.
+    ir.push_str(&ok);
+    ir.push_str(".out:\n  call void @busty_panic_index(i64 ");
+    ir.push_str(&len);
+    ir.push_str(", i64 ");
+    ir.push_str(&index_value);
+    ir.push_str(")\n  unreachable\n");
+    ir.push_str(&ok);
+    ir.push_str(".in:\n");
     let element = temps.next();
-    ir.push_str(&format!(
-        "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
-        item.llvm(elem)
-    ));
-    Ok((format!("%{element}"), elem))
+    irwrite::gep(ir, &element, item, elem, &data);
+    ir.push_str(", i64 ");
+    ir.push_str(&index_value);
+    ir.push('\n');
+    Ok((irwrite::ssa(&element), elem))
 }
 
 /// A place holding an array or a slice, as the pointer to its first element and
@@ -7508,9 +7525,10 @@ fn sequence_parts(
                 _ => Ty::Int(busty_store::IntTy::U8),
             };
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            irwrite::gep(ir, &slot, item, ty, &pointer);
+            ir.push_str(", i32 0, i32 0\n");
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            irwrite::load_ptr(ir, &data, &irwrite::ssa(&slot));
             let length_slot = temps.next();
             ir.push_str(&format!(
                 "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
@@ -7524,9 +7542,10 @@ fn sequence_parts(
         // exactly as a slice's fat pointer is read.
         Ty::BoxSlice { elem } => {
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            irwrite::gep(ir, &slot, item, ty, &pointer);
+            ir.push_str(", i32 0, i32 0\n");
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            irwrite::load_ptr(ir, &data, &irwrite::ssa(&slot));
             let length_slot = temps.next();
             ir.push_str(&format!(
                 "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
@@ -7541,7 +7560,7 @@ fn sequence_parts(
         Ty::Vec { elem } => {
             let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            irwrite::load_ptr(ir, &data, &ptr_slot);
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem_ty(item, elem)))
@@ -7559,7 +7578,7 @@ fn sequence_parts(
         Ty::String => {
             let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            irwrite::load_ptr(ir, &data, &ptr_slot);
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), Ty::Int(busty_store::IntTy::U8)))
@@ -9426,7 +9445,7 @@ fn place_address(
                         return Err(format!("a box of pointee {id}, which is not declared"));
                     };
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = pointee;
                     continue;
@@ -9438,7 +9457,7 @@ fn place_address(
                         return Err(format!("a dereference of pointee {pointee}, which is not declared"));
                     };
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = target;
                     continue;
@@ -9451,7 +9470,7 @@ fn place_address(
                     other => return Err(format!("a dereference of a `{}`", other.name())),
                 };
                 let temp = temps.next();
-                ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                irwrite::load_ptr(ir, &temp, &pointer);
                 pointer = irwrite::ssa(&temp);
                 ty = pointee;
             }
@@ -9463,7 +9482,7 @@ fn place_address(
                 // here exactly as the `Deref` arm walks a `PrimRef`.
                 if let Ty::PrimRef { elem, .. } = ty {
                     let temp = temps.next();
-                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    irwrite::load_ptr(ir, &temp, &pointer);
                     pointer = irwrite::ssa(&temp);
                     ty = elem_ty(item, elem);
                 }
