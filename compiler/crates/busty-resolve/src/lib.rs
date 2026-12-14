@@ -1126,7 +1126,11 @@ fn open_head(head: Ty) -> bool {
             | Ty::Assoc(_)
             | Ty::AssocRef { .. }
             | Ty::ConstParam(_)
-    ) || matches!(head, Ty::Array { elem, .. } if elem.is_open())
+    ) || matches!(head, Ty::Array { elem, .. } | Ty::Vec { elem } if elem.is_open())
+        // Every `Ty::Box` is a blanket head: its pointee is a row in the store, and
+        // this predicate has no store to ask whether that row is still open. A box
+        // impl is a handful per crate, so a by-name list is the right price for not
+        // threading the store through here.
 }
 
 impl std::ops::Deref for Methods {
@@ -4524,6 +4528,10 @@ impl Resolution {
             // the element binds the impl's parameter exactly as an ADT's argument
             // does. A settled element is the same element: `impl Show for [M; 9]`
             // reaches `[M; 9]` and not `[N; 9]`.
+            Ty::Vec { elem } => match actual {
+                Ty::Vec { elem: theirs } => self.match_template_elem(elem, theirs, binds),
+                _ => false,
+            },
             Ty::Array { elem, len } => match actual {
                 Ty::Array { elem: theirs, len: their_len } if their_len == len => {
                     self.match_template_elem(elem, theirs, binds)
@@ -10094,7 +10102,7 @@ fn reference_pointee(ty: Ty) -> bool {
 /// [`register_impl`]).
 fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
         // `[T; 9]` is not one of these: its element is inline and its length is
         // part of the type, so the header is a template a call settles (see the
         // array arm in [`Resolution::match_template_in`]). A length that is the
@@ -10102,12 +10110,15 @@ fn open_container_element(store: &Store, ty: Ty) -> bool {
         // answer for every length, and nothing here keys a call on a const.
         Ty::ArrayParam { .. } => true,
         // A box whose pointee is still the impl's own parameter — `impl<T> Serialize
-        // for Box<T>`, serde's own header. A method is reached through the head of
-        // its self type, and an open `Box<T>` is not a row a call settles either:
-        // left unrefused, the call carried no emission this backend has and the
-        // program left with an internal error instead of a named surface.
+        // for Box<T>`, serde's own header. Left unrefused the call does not select
+        // the impl's method at all: `impl<T: Show> Show for Box<T> { fn show(&self)
+        // -> i64 { 42 } }` called on a `Box<Val>` whose `Val::show` is `3` printed
+        // **3** — the lookup answered the *pointee's* method through the box's own
+        // deref, a silently wrong program rather than a refusal. (It was an internal
+        // error before that, which is how the surface was first noticed.) Refused
+        // until a call can select the impl's method over the pointee's.
         Ty::Box(pointee) => store.pointee_of(pointee).is_some_and(|row| {
-            matches!(row, Ty::Param(_)) || matches!(row, Ty::App(_)) || matches!(row, Ty::GenVar(_))
+            matches!(row, Ty::Param(_) | Ty::App(_) | Ty::GenVar(_))
         }),
         _ => false,
     }
