@@ -5732,7 +5732,7 @@ impl<'a> Checker<'a> {
     /// instance, which a call to a function never does.
     fn report_broken_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
         let params = self.res.params(template).to_vec();
-        let broken = self.res.broken_bounds(template, args);
+        let broken = self.res.broken_bounds_with(self.store, template, args);
         let found = broken.into_iter().find(|(arg, bound, _)| bound_really_broken(self.res, self.store, *arg, *bound));
         let Some((arg, bound, bound_args)) = found else {
             return true;
@@ -7416,10 +7416,11 @@ self.is_place(base)
                         refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
                         return None;
                     }
-                    Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                        refusal(self.diags, span, "a `Box` of a zero-sized type");
-                        return None;
-                    }
+                    // `Box<Z>` for a zero-sized `Z` is a box of nothing that has an
+                    // address: the value occupies no bytes, so no block is allocated
+                    // and the release frees none either (`Rvalue::Heap`'s zero-sized
+                    // arm and the `Ty::Box` glue). rustc's is the same shape — an
+                    // aligned, non-null address with nothing behind it.
                     // `Box<[T]>`: the block's address beside its length, which is
                     // its own type — the box owns the block and a `&[T]` borrows
                     // one, so the two spellings are two shapes.
@@ -12866,7 +12867,7 @@ self.is_place(base)
             'params: for (index, param) in method.impl_params().iter().enumerate() {
                 let arg = resolved.get(index).copied().unwrap_or(Ty::Unit);
                 for (bound, bound_args) in self.res.param_bounds(param) {
-                    if !self.res.bound_holds_in(arg, bound, bound_args, &resolved) {
+                    if !self.res.bound_holds_in_with(&self.store, arg, bound, bound_args, &resolved) {
                         self.bound_failure = Some((
                             method.name.clone(),
                             self.res.ty_name(arg),
@@ -23318,15 +23319,11 @@ self.is_place(base)
             );
             return Err(());
         }
-        // A zero-sized pointee has no storage to allocate: the written form is
-        // refused at registration, and the inferred one (`Box::new(Marker)`) here.
+        // A box of an unsized pointee has no block to own; a box of a *zero-sized*
+        // one is a different shape and is admitted (no allocation, no release).
         if let Ty::Adt(def) = pointee {
             if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
                 refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
-                return Err(());
-            }
-            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                refusal(self.diags, span, "a `Box` of a zero-sized type");
                 return Err(());
             }
         }
@@ -32168,7 +32165,7 @@ impl Finalize<'_> {
                     self.ok = false;
                     continue;
                 }
-                if !self.res.bound_holds_in(*arg, bound, bound_args, &args)
+                if !self.res.bound_holds_in_with(&self.store, *arg, bound, bound_args, &args)
                     && bound_really_broken(self.res, self.store, *arg, bound)
                 {
                                 report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
