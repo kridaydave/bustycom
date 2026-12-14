@@ -909,6 +909,10 @@ pub struct Prelude {
     /// by name instead of reporting a type with no target at all.
     pub ref_cell_ref: DefId,
     pub ref_cell_ref_mut: DefId,
+    /// `core::num::FpCategory`: the enum `f32`/`f64::classify` answers. The
+    /// checker needs the type because the method's answer is this one enum, and
+    /// the backend needs the variant order the declaration gave it.
+    pub fp_category: DefId,
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -1812,6 +1816,12 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// Whether the pointer was written `unsafe fn(..)`. It is part of the type:
+    /// a call through one needs a block, a safe function pointer coerces into it,
+    /// and it does not coerce back. A function *item*'s registered signature is
+    /// never unsafe — its own def row carries that bit — so only a pointer's
+    /// signature reports `true` here.
+    pub unsafety: bool,
 }
 
 /// Which of the three call traits a closure implements. It is inferred from what

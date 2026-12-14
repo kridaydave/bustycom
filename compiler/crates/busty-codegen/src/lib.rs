@@ -416,6 +416,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
+                    Rvalue::StringWithCapacity(cap) => vec![cap],
                     Rvalue::OptionTag { value, .. } => vec![value],
                     Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::Deref(operand) => vec![operand],
@@ -1637,6 +1638,7 @@ impl LlvmBackend {
                     rvalue,
                     Rvalue::VecNew { .. }
                         | Rvalue::VecWithCapacity { .. }
+                        | Rvalue::StringWithCapacity(_)
                         | Rvalue::Capacity(_)
                         | Rvalue::Pop(_)
                         | Rvalue::PopFront(_)
@@ -1856,6 +1858,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2185,6 +2188,7 @@ impl LlvmBackend {
                         panics.push("order");
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
+                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2849,6 +2853,22 @@ impl LlvmBackend {
                     Rvalue::StringFrom(source) => {
                         emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
                     }
+                    // The buffer a `Vec<u8>` of this capacity would own, with no
+                    // bytes in it: `with_capacity` promises the room and nothing
+                    // live, which is the promise `String::with_capacity` makes.
+                    Rvalue::StringWithCapacity(cap) => {
+                        let (cap_value, _) = value_of(item, cap, &mut temps, &mut ir)?;
+                        let (_, len_slot, cap_slot, ptr_slot) =
+                            vec_words(item, &Place { local: *dest, projections: Vec::new() }, &mut temps, &mut ir)?;
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = add i64 {cap_value}, 1\n"));
+                        let pointer = temps.next();
+                        ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef %{bytes})\n"));
+                        checked_allocation(&format!("%{pointer}"), &mut temps, &mut ir);
+                        ir.push_str(&format!("  store ptr %{pointer}, ptr {ptr_slot}\n"));
+                        ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+                        ir.push_str(&format!("  store i64 {cap_value}, ptr {cap_slot}\n"));
+                    }
                     Rvalue::BTreeLen(map) => {
                         let block = Operand::Copy(map.local);
                         btree::emit(item, Intrinsic::BTreeLen, None, &[block], *dest, dest_ty, &mut temps, &mut ir)?;
@@ -2875,7 +2895,7 @@ impl LlvmBackend {
                         emit_cow_into_owned(item, *dest, value, &mut temps, &mut ir)?;
                     }
                     Rvalue::FloatMethod { op, value } => {
-                        emit_float_method(item, *dest, *op, value, &mut temps, &mut ir)?;
+                        emit_float_method(item, *dest, dest_ty, *op, value, &mut temps, &mut ir)?;
                     }
                     Rvalue::FloatFromBits { value, float } => {
                         let (bits, _) = value_of(item, value, &mut temps, &mut ir)?;
@@ -7939,10 +7959,14 @@ fn emit_cow_into_owned(
     Ok(())
 }
 
-/// A float's own method: `to_bits` reinterprets, `abs` drops the sign.
+/// A float's own method: `to_bits` reinterprets, `abs` drops the sign, and
+/// `classify` answers the kind the value falls into as a `core::num::FpCategory`
+/// tag — a question the exponent and mantissa answer, which is why this is three
+/// integer tests rather than a floating-point comparison.
 fn emit_float_method(
     item: &CodegenItem<'_>,
     dest: Local,
+    dest_ty: Ty,
     op: busty_mir::FloatMethod,
     value: &Operand,
     temps: &mut TempCounter,
@@ -7977,6 +8001,45 @@ fn emit_float_method(
                 ir.push_str(&format!("  %{mag} = call double @llvm.fabs.f64(double {v})\n"));
                 ir.push_str(&format!("  store double %{mag}, ptr %l{}\n", dest.0));
             }
+        }
+        busty_mir::FloatMethod::Classify => {
+            // `FpCategory::{Nan, Infinite, Zero, Subnormal, Normal}` are tags
+            // 0..=4 in the declaration order the prelude gives them. The sign bit
+            // sits above the exponent, so it is masked off after the shift.
+            let (bits_ty, float_ty, exp_shift, exp_mask, mant_mask) = if is_f32 {
+                ("i32", "float", 23u32, 255u64, 8_388_607u64)
+            } else {
+                ("i64", "double", 52u32, 2047u64, 4_503_599_627_370_495u64)
+            };
+            let bits = temps.next();
+            ir.push_str(&format!("  %{bits} = bitcast {float_ty} {v} to {bits_ty}\n"));
+            let shifted = temps.next();
+            ir.push_str(&format!("  %{shifted} = lshr {bits_ty} %{bits}, {exp_shift}\n"));
+            let exp = temps.next();
+            ir.push_str(&format!("  %{exp} = and {bits_ty} %{shifted}, {exp_mask}\n"));
+            let mant = temps.next();
+            ir.push_str(&format!("  %{mant} = and {bits_ty} %{bits}, {mant_mask}\n"));
+            let exp_zero = temps.next();
+            ir.push_str(&format!("  %{exp_zero} = icmp eq {bits_ty} %{exp}, 0\n"));
+            let exp_max = temps.next();
+            ir.push_str(&format!("  %{exp_max} = icmp eq {bits_ty} %{exp}, {exp_mask}\n"));
+            let mant_zero = temps.next();
+            ir.push_str(&format!("  %{mant_zero} = icmp eq {bits_ty} %{mant}, 0\n"));
+            // A zero exponent with a zero mantissa is `Zero`, and with a non-zero
+            // one `Subnormal`; a full exponent is `Infinite` or `Nan` by the same
+            // question; every other exponent is `Normal`.
+            let sub_or_zero = temps.next();
+            ir.push_str(&format!("  %{sub_or_zero} = select i1 %{mant_zero}, i32 2, i32 3\n"));
+            let inf_or_nan = temps.next();
+            ir.push_str(&format!("  %{inf_or_nan} = select i1 %{mant_zero}, i32 1, i32 0\n"));
+            let finite = temps.next();
+            ir.push_str(&format!("  %{finite} = select i1 %{exp_zero}, i32 %{sub_or_zero}, i32 4\n"));
+            let tag = temps.next();
+            ir.push_str(&format!("  %{tag} = select i1 %{exp_max}, i32 %{inf_or_nan}, i32 %{finite}\n"));
+            let adt_ty = item.llvm(dest_ty);
+            let tagged = temps.next();
+            ir.push_str(&format!("  %{tagged} = insertvalue {adt_ty} undef, i32 %{tag}, 0\n"));
+            ir.push_str(&format!("  store {adt_ty} %{tagged}, ptr %l{}\n", dest.0));
         }
     }
     Ok(())
@@ -11802,7 +11865,7 @@ mod tests {
             Rvalue::Call { callee: Callee::Func(7), args: vec![Operand::Int(2, Ty::Int(IntTy::I32))] },
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
+        let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
         let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
@@ -11861,8 +11924,8 @@ mod tests {
                 args: vec![Operand::Copy(Local(0))],
             },
         ));
-        let sigs: busty_resolve::Table<FnSig> = [(42, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }), (43, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) })].into_iter().collect();
-        let fn_ptrs = vec![FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
+        let sigs: busty_resolve::Table<FnSig> = [(42, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }), (43, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) })].into_iter().collect();
+        let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
         let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();
