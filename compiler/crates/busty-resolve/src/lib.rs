@@ -42,6 +42,16 @@ use std::collections::HashMap;
 mod const_fn;
 pub use const_fn::{ConstFn, ConstFns};
 
+mod shipped;
+pub use shipped::{
+    Builtins, arch_intrinsic_message, arch_missing, builtin_trait, builtin_trait_alternatives,
+    builtin_trait_module, builtin_trait_required, trait_provided_members,
+};
+use shipped::{
+    arch_intrinsic, locate_builtins, mark_floor, materialisable_builtin_bound, mirror_floor_items,
+    not_built_reason, prelude_trait_name, push_floor_module, register_floor, trait_member_signature,
+};
+
 use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{FileId, Footprint, Span};
@@ -410,8 +420,18 @@ impl Method {
 #[derive(Clone, Debug)]
 pub struct AssocTyDecl {
     pub name: String,
-    /// The traits a binding must implement, by def.
-    pub bounds: Vec<DefId>,
+    /// The traits a binding must implement, each with the arguments and
+    /// associated-type bindings the declaration wrote after the name.
+    ///
+    /// A bound after the colon is the same promise a supertrait list writes —
+    /// `type SerializeSeq: SerializeSeq<Ok = Self::Ok, Error = Self::Error>` says
+    /// the binding implements `SerializeSeq` at that instantiation *and* binds
+    /// `Ok` to `Self::Ok` — so it is carried as the same row: [`SuperTrait`]'s
+    /// `def`, `args` and `bindings`, resolved in the declaring trait's parameter
+    /// scope, where `Ty::Param(0)` is `Self`. Returning the bare def would accept
+    /// a binding that implements `Carrier<i64>` where the declaration asked for
+    /// `Carrier<u8>`.
+    pub bounds: Vec<SuperTrait>,
     /// Whether the declaration wrote `: 'static`. Nothing is checked for it: a
     /// binding this build can name holds no borrowed reference, so the bound holds.
     pub static_bound: bool,
@@ -757,112 +777,6 @@ pub struct InstRow {
     pub def: DefId,
     pub template: DefId,
     pub args: Box<[Ty]>,
-}
-
-/// The standard library items this build compiles natively, located by the path
-/// the prelude declares them at. Filled once resolution is complete; every slot is
-/// `None` for a crate built without the prelude, which is what a unit test that
-/// builds one item at a time sees.
-///
-/// Two floors live here and they are not the same library. `fmt`, `formatter`,
-/// `string`, `result` (that is `core::fmt::Result`), `error`, `display`, `debug`
-/// and `methods` are the shipped `core::fmt` a `{}` or a `{:?}` dispatches to;
-/// `ordering`, `arc`, `mutex`, `mutex_guard`, `once_lock`, `std_result`, `option`
-/// and `poison_error` are the `std::sync` surface the prelude declares. A name in
-/// both — `result` above all — keeps the two apart in the one struct.
-#[derive(Clone, Debug, Default)]
-pub struct Builtins {
-    /// `core::fmt` itself: the module a `format` call is driven through.
-    pub fmt: Option<ModuleId>,
-    pub formatter: Option<DefId>,
-    pub string: Option<DefId>,
-    /// `core::fmt::Result`.
-    pub result: Option<DefId>,
-    pub error: Option<DefId>,
-    pub display: Option<DefId>,
-    pub debug: Option<DefId>,
-    /// The prelude methods the compiler lowers, by def.
-    pub methods: HashMap<DefId, Intrinsic>,
-    /// `std::sync::atomic::Ordering`.
-    pub ordering: Option<DefId>,
-    /// `std::sync::Arc`, `Mutex`, `MutexGuard`, `OnceLock`.
-    pub arc: Option<DefId>,
-    /// `std::rc::Rc` and `std::rc::Weak`.
-    pub rc: Option<DefId>,
-    pub rc_weak: Option<DefId>,
-    /// `std::sync::Weak`, the non-owning handle to an `Arc`'s block. The same
-    /// kind as `rc_weak` — one counted block, two spellings — so the two differ
-    /// only in the type their `upgrade` answers.
-    pub arc_weak: Option<DefId>,
-    pub mutex: Option<DefId>,
-    pub mutex_guard: Option<DefId>,
-    pub once_lock: Option<DefId>,
-    /// `std::collections::HashMap` and its `Entry`.
-    pub hashmap: Option<DefId>,
-    pub map_entry: Option<DefId>,
-    /// `std::collections::BTreeMap`, and `BTreeSet` — the same table
-    /// without a value column.
-    pub btreemap: Option<DefId>,
-    pub btreeset: Option<DefId>,
-    /// `std::collections::HashSet`: `HashMap`'s table without a value column.
-    pub hashset: Option<DefId>,
-    /// `std::collections::LinkedList`.
-    pub linkedlist: Option<DefId>,
-    /// `std::collections::VecDeque`.
-    pub vecdeque: Option<DefId>,
-    /// `core::mem::ManuallyDrop`: the wrapper whose end of scope releases nothing.
-    pub manually_drop: Option<DefId>,
-    /// `std::alloc::borrow::Cow`.
-    pub cow: Option<DefId>,
-    /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
-    pub std_result: Option<DefId>,
-    pub option: Option<DefId>,
-    pub poison_error: Option<DefId>,
-    /// `core::str::{CharIndices, Chars, Bytes}`: the text iterators a `&str`'s own
-    /// `char_indices()`/`chars()`/`bytes()` answers, constructed by the checker
-    /// through their `from_text` constructors (an inherent `impl str` is not a
-    /// shape registration accepts).
-    pub char_indices: Option<DefId>,
-    pub chars: Option<DefId>,
-    pub bytes: Option<DefId>,
-    /// `core::fmt::CaseMap`: the floor's full case expansion, constructed by
-    /// the checker for `char::to_lowercase` / `char::to_uppercase` so the
-    /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
-    /// rather than dropped.
-    pub char_case: Option<DefId>,
-    /// `core::fmt::{is_lowercase_char, is_uppercase_char, is_alphanumeric_char}`:
-    /// the floor's case predicates, called by the checker for
-    /// `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`.
-    pub char_is_lower: Option<DefId>,
-    pub char_is_upper: Option<DefId>,
-    pub char_is_alphanumeric: Option<DefId>,
-}
-
-impl Builtins {
-    /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 19] {
-        [
-            (self.ordering, BuiltinKind::Ordering),
-            (self.arc, BuiltinKind::Arc),
-            (self.rc, BuiltinKind::Rc),
-            (self.rc_weak, BuiltinKind::Weak),
-            (self.arc_weak, BuiltinKind::Weak),
-            (self.mutex, BuiltinKind::Mutex),
-            (self.mutex_guard, BuiltinKind::MutexGuard),
-            (self.once_lock, BuiltinKind::OnceLock),
-            (self.std_result, BuiltinKind::Result),
-            (self.option, BuiltinKind::Option),
-            (self.poison_error, BuiltinKind::PoisonError),
-            (self.hashmap, BuiltinKind::HashMap),
-            (self.map_entry, BuiltinKind::MapEntry),
-            (self.btreemap, BuiltinKind::BTreeMap),
-            (self.btreeset, BuiltinKind::BTreeSet),
-            (self.hashset, BuiltinKind::HashSet),
-            (self.linkedlist, BuiltinKind::LinkedList),
-            (self.vecdeque, BuiltinKind::VecDeque),
-            (self.manually_drop, BuiltinKind::ManuallyDrop),
-        ]
-    }
 }
 
 /// A `(DefId, V)` table indexed by its key.
@@ -2965,6 +2879,9 @@ impl Resolution {
             return ty;
         }
         match ty {
+            // `Box<str>` names no parameter of its own: both of its words are fixed
+            // by the length of the text, so substitution has nothing to rewrite.
+            Ty::BoxStr => ty,
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             // A const parameter's value, and an array whose length is one, fold the
             // same way they do in `subst_ty`: a literal builds its field types from
@@ -5524,101 +5441,6 @@ impl Footprint for Resolution {
     }
 }
 
-/// The trait names the prelude provides without a declaration: an `impl` of one
-/// names a trait this crate does not declare, and this build carries the methods
-/// without a bound it could check.
-pub fn builtin_trait(name: &str) -> bool {
-    matches!(
-        name,
-        "From"
-            | "Into"
-            | "TryFrom"
-            | "TryInto"
-            | "Default"
-            | "Clone"
-            | "Copy"
-            | "PartialEq"
-            | "Eq"
-            | "PartialOrd"
-            | "Ord"
-            | "Hash"
-            | "Display"
-            | "Debug"
-            | "AsRef"
-            | "AsMut"
-    )
-}
-
-/// Whether a bound written `name` may materialise its trait row on the spot:
-/// the prelude traits this build synthesises (`Clone`, `Into`, `AsRef`, …),
-/// bare or through the module rustc declares them at. A bound is resolved
-/// before any `impl` has materialised the row, so without this the same trait
-/// a user declares dispatches through a generic receiver while the prelude's
-/// own is "cannot find trait" — the split that gated generic derives and
-/// `T: Into<U>`/`T: AsRef<U>` in real crates.
-fn materialisable_builtin_bound(name: &str) -> bool {
-    let (qualifier, bare) = match name.rsplit_once("::") {
-        Some((qualifier, bare)) => (Some(qualifier), bare),
-        None => (None, name),
-    };
-    matches!(
-        bare,
-        "Clone"
-            | "Debug"
-            | "Display"
-            | "PartialEq"
-            | "Eq"
-            | "PartialOrd"
-            | "Ord"
-            | "Hash"
-            | "Default"
-            | "From"
-            | "Into"
-            | "AsRef"
-            | "AsMut"
-    ) && qualifier.is_none_or(builtin_trait_module)
-}
-
-/// The traits rustc's prelude names, whose methods are therefore callable with no
-/// `use`. It is the 2021 prelude's traits plus `ToString`, which `std::string`
-/// provides: `Hash`, `Hasher`, `Display`, `Debug` and `Write` are *not* here, and a
-/// crate reaches their methods only by importing them.
-fn prelude_trait_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Clone"
-            | "Copy"
-            | "PartialEq"
-            | "Eq"
-            | "PartialOrd"
-            | "Ord"
-            | "From"
-            | "Into"
-            | "TryFrom"
-            | "TryInto"
-            | "Default"
-            | "ToString"
-            | "ToOwned"
-            | "FromIterator"
-            | "Iterator"
-            | "IntoIterator"
-            | "Extend"
-            | "AsRef"
-            | "AsMut"
-    )
-}
-
-/// The modules a prelude trait is reachable through: naming one anywhere else
-/// (`std::nonexistent::From`) is a path that does not exist.
-pub fn builtin_trait_module(qualifier: &str) -> bool {
-    matches!(
-        qualifier,
-        "core" | "std" | "core::fmt" | "std::fmt" | "core::convert" | "std::convert" | "core::default"
-            | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp" | "core::hash"
-            | "std::hash" | "std::marker" | "core::marker"
-    )
-}
-
 /// The `Option` a written payload type names: the tag-and-payload shape
 /// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
 /// payload is an address — `&T`, and the `__ptr<T>` the prelude spells an
@@ -5659,48 +5481,6 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),
         },
-    }
-}
-
-/// The sets of names an impl of a builtin trait may satisfy: it is complete when
-/// it writes every name in *one* of these. Only `PartialOrd` has more than one
-/// set, and for rustc's reason: the library requires `partial_cmp` and *provides*
-/// `lt`/`le`/`gt`/`ge` from it, while this build's own `#[derive(PartialOrd)]` and
-/// the impls already in the corpus write the four comparisons and nothing else.
-/// Accepting only rustc's set would refuse every existing impl, and accepting only
-/// the four refuses `semver`'s hand-written `fn partial_cmp(..) -> Option<Ordering>`
-/// with four E0046s.
-pub fn builtin_trait_alternatives(name: &str) -> Option<&'static [&'static [&'static str]]> {
-    match name {
-        "PartialOrd" => Some(&[&["partial_cmp"], &["lt", "le", "gt", "ge"]]),
-        _ => None,
-    }
-}
-
-/// The methods a builtin trait requires of an impl. An `impl` missing one is
-/// rustc's E0046, which is what keeps `impl From<u8> for S {}` from compiling.
-pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
-    match name {
-        "From" => &["from"],
-        "Into" => &["into"],
-        "TryFrom" => &["try_from"],
-        "TryInto" => &["try_into"],
-        "Default" => &["default"],
-        "Clone" => &["clone"],
-        "PartialEq" => &["eq"],
-        // `Ord` is one method. `PartialOrd` is four here and not rustc's
-        // `partial_cmp`: this build has no `Option<Ordering>` to answer in (an
-        // `Option` payload is a scalar, a reference or a `bool`), so the derived
-        // impl writes the four comparisons that do not need one.
-        "Ord" => &["cmp"],
-        "PartialOrd" => &["lt", "le", "gt", "ge"],
-        "Hash" => &["hash"],
-        "Eq" | "Copy" => &[],
-        "Display" | "Debug" => &["fmt"],
-        "FromStr" => &["from_str"],
-        "FromIterator" => &["from_iter"],
-        "IntoIterator" => &["into_iter"],
-        _ => &[],
     }
 }
 
@@ -5775,118 +5555,6 @@ fn receiver_word(kind: ReceiverKind) -> &'static str {
         ReceiverKind::Value => "self",
         ReceiverKind::Ref => "&self",
         ReceiverKind::MutRef => "&mut self",
-    }
-}
-
-/// The signature an impl of `decl` must give `method`: its receiver shape, its
-/// parameters (the receiver's own excluded, as [`TraitMethod`] carries them) and
-/// its return, in the trait's scope.
-///
-/// A required member's shape is the declaration's own, so nothing is guessed. A
-/// provided member's is rustc's, written out here for the ones whose types this
-/// build has — the rest answer `None`: an adapter whose return is `Map<Self, F>`,
-/// `hash_one`'s generic argument, `clone_into`'s `Self::Owned`, and the comparator
-/// shapes that take a closure are members whose signature this build cannot name,
-/// and comparing an override against a guess would refuse code rustc accepts.
-fn trait_member_signature(
-    store: &mut Store,
-    res: &mut Resolution,
-    decl: &TraitDef,
-    method: &str,
-) -> Option<(Option<ReceiverKind>, Vec<Ty>, Ty)> {
-    if let Some(declared) = decl.methods.iter().find(|declared| declared.name == method) {
-        return Some((declared.receiver, declared.params.clone(), declared.ret));
-    }
-    // `&self`/`&mut self`/`self` in the trait's own scope: parameter 0 is `Self`.
-    let self_ref = |mutable: bool| Ty::ParamRef { index: 0, mutable };
-    let self_ty = Ty::Param(0);
-    let shape = match (decl.name.as_str(), method) {
-        ("Clone", "clone_from") => (Some(ReceiverKind::MutRef), vec![self_ref(false)], Ty::Unit),
-        ("PartialEq", "ne") => (Some(ReceiverKind::Ref), vec![self_ref(false)], Ty::Bool),
-        ("Ord", "max" | "min") => (Some(ReceiverKind::Value), vec![self_ty], self_ty),
-        ("Ord", "clamp") => (Some(ReceiverKind::Value), vec![self_ty, self_ty], self_ty),
-        ("ToString", "to_string") => (Some(ReceiverKind::Ref), Vec::new(), Ty::String),
-        ("Iterator", "count") => (Some(ReceiverKind::Value), Vec::new(), Ty::Int(IntTy::Usize)),
-        ("Iterator", "size_hint") => {
-            let count = Ty::Int(IntTy::Usize);
-            let upper = Ty::Option { elem: ElemTy::Int(IntTy::Usize) };
-            let bounds = store.intern_tuple(&[count, upper]);
-            (Some(ReceiverKind::Ref), Vec::new(), Ty::Tuple(bounds))
-        }
-        ("Hasher", "write_u128") => (Some(ReceiverKind::MutRef), vec![Ty::Int(IntTy::U128)], Ty::Unit),
-        ("Hasher", "write_i128") => (Some(ReceiverKind::MutRef), vec![Ty::Int(IntTy::I128)], Ty::Unit),
-        ("PartialOrd", "partial_cmp") => {
-            let ordering = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
-            let def = res.item_path(store, CRATE_ROOT, &ordering, false, Namespace::Type, Span::DUMMY).ok()?;
-            (Some(ReceiverKind::Ref), vec![self_ref(false)], Ty::Option { elem: ElemTy::Adt(def) })
-        }
-        _ => return None,
-    };
-    Some(shape)
-}
-
-/// Every name rustc accepts inside an `impl` of `name` that this build's own
-/// declaration of the trait does not list.
-///
-/// A trait's provided methods carry a body in rustc, and an `impl` may override
-/// one: it is a member of the trait even though this build declares only what an
-/// impl must write (it refuses a default body, so its spliced `Iterator` names
-/// `next` and nothing else). Without these names an override of `size_hint`, or
-/// `PartialEq`'s `ne`, reads as a method the trait does not have — which is
-/// rustc's `E0407` for a name that trait does not name at all.
-///
-/// The sets are rustc 1.99.0's member list for each trait, less the required
-/// members the declarations already carry, and each name was probed against
-/// rustc: an `impl` writing it is not `E0407` there. `Write` is both `core::fmt`
-/// and `std::io`'s trait, whose names are unioned here — a name either one
-/// declares is allowed rather than refusing a member rustc has.
-///
-/// Keyed by the trait's name, as the other builtin tables are, so a crate's own
-/// trait that happens to carry one of these names allows a little more than
-/// rustc would. The alternative — keying on the crate that declared the trait —
-/// would refuse a member rustc has, which is the failure worth avoiding.
-pub fn trait_provided_members(name: &str) -> &'static [&'static str] {
-    match name {
-        // `Clone::clone_from`, `PartialEq::ne`, `Ord`'s three, `PartialOrd`'s
-        // `partial_cmp`: rustc provides each from the required member.
-        "Clone" => &["clone_from"],
-        "PartialEq" => &["ne"],
-        "PartialOrd" => &["partial_cmp", "lt", "le", "gt", "ge"],
-        "Ord" => &["cmp", "max", "min", "clamp"],
-        "ToString" => &["to_string"],
-        "ToOwned" => &["to_owned", "clone_into"],
-        "Hash" => &["hash_slice"],
-        "BuildHasher" => &["hash_one"],
-        "Iterator" => &[
-            "advance_by", "all", "any", "array_chunks", "by_ref", "chain", "cloned", "cmp", "cmp_by",
-            "collect", "collect_into", "copied", "count", "cycle", "enumerate", "eq", "eq_by", "filter",
-            "filter_map", "find", "find_map", "flat_map", "flatten", "fold", "for_each", "fuse", "ge", "gt",
-            "inspect", "intersperse", "intersperse_with", "is_partitioned", "is_sorted", "is_sorted_by",
-            "is_sorted_by_key", "last", "le", "lt", "map", "map_while", "map_windows", "max", "max_by",
-            "max_by_key", "min", "min_by", "min_by_key", "ne", "next_chunk", "nth", "partial_cmp",
-            "partial_cmp_by", "partition", "partition_in_place", "peekable", "position", "product", "reduce",
-            "rev", "rposition", "scan", "size_hint", "skip", "skip_while", "step_by", "sum", "take",
-            "take_while", "try_collect", "try_find", "try_fold", "try_for_each", "try_reduce", "unzip",
-            "zip",
-        ],
-        "DoubleEndedIterator" => &["advance_back_by", "next_chunk_back", "nth_back", "rfind", "rfold", "try_rfold"],
-        "Hasher" => &[
-            "write_i128", "write_i16", "write_i32", "write_i64", "write_i8", "write_isize",
-            "write_length_prefix", "write_str", "write_u128", "write_u16", "write_u32", "write_u64",
-            "write_u8", "write_usize",
-        ],
-        "RangeBounds" => &["contains", "is_empty"],
-        "Error" => &["cause", "description", "provide", "source"],
-        "Read" => &[
-            "by_ref", "bytes", "chain", "is_read_vectored", "read", "read_array", "read_be", "read_buf",
-            "read_buf_exact", "read_exact", "read_le", "read_to_end", "read_to_string", "read_vectored",
-            "take",
-        ],
-        "Seek" => &["rewind", "seek_relative", "stream_len", "stream_position"],
-        "Write" => &[
-            "by_ref", "is_write_vectored", "write_all", "write_all_vectored", "write_fmt", "write_vectored",
-        ],
-        _ => &[],
     }
 }
 
@@ -6323,229 +5991,6 @@ fn register_module(
         imported: false,
     });
     Some(id)
-}
-
-/// The modules of `core` this build ships as a floor.
-///
-/// This build resolves its own crate and reads no dependency's metadata, so a
-/// `use core::…` cannot be answered from a real crate. What it *can* answer is
-/// what the compiler itself implements, and the surface is named here one module
-/// at a time: a module in this list is a path a crate may import, and its items
-/// exist once the phase that implements them registers them (the driver's
-/// `core::fmt` floor is the first). `handoffs/std-inventory/std-inventory.md`
-/// counts what the target tree actually reaches for.
-///
-/// A crate that declares its own `core` module shadows this table, the way a
-/// crate's own `Vec` shadows the builtin.
-const CORE_FLOOR: &[&str] = &[
-    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
-    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "panic", "ptr", "result", "slice", "str",
-    "string", "sync", "task", "time", "vec", "f32", "f64", "net",
-];
-
-/// The modules of `std` this build ships. `std` re-exports every `core` module
-/// and adds the host surface, so the list is `core`'s plus the rest — but each
-/// name is still a module of its own here, because this build has no re-export of
-/// a whole module to give it.
-const STD_FLOOR: &[&str] = &[
-    "any", "alloc", "array", "ascii", "backtrace", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections",
-    "convert", "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops",
-    "os",
-    "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
-    "thread", "time", "vec", "f32", "f64",
-];
-
-/// Register the shipped `core` and `std` modules.
-///
-/// They hang off the crate root as *parents* without being entries in its
-/// children: a path whose first segment names no module in this crate falls back
-/// to them, so `mod core` in the crate being compiled still means the crate's own
-/// module, and `use core::fmt;` in that crate still means the shipped floor when
-/// there is no such module. Nothing here claims an item: a floor module with no
-/// items answers `use core::mem;` and refuses `core::mem::size_of` by name.
-fn register_floor(store: &mut Store, res: &mut Resolution) {
-    for (root_name, children) in [("core", CORE_FLOOR), ("std", STD_FLOOR)] {
-        // A crate's own module of that name (the driver splices one beside the crate
-        // root) is the one a path here means: the floor then only adds the modules
-        // it does not have, so a real `core::fmt` is never shadowed by an empty one.
-        let existing = res
-            .module(CRATE_ROOT)
-            .children
-            .iter()
-            .find(|child| res.modules.modules[child.module as usize].name == root_name)
-            .map(|child| child.module);
-        let root = match existing {
-            // The driver splices `core` and `std` beside the crate root, so the
-            // root that is already there *is* the shipped one — a crate cannot
-            // declare one of its own, because that name is taken (rustc's
-            // `E0428`). It is a floor root for the same reason a created one is:
-            // a name inside it that this build has not built is a surface it
-            // still owes the crate, not a name the crate mistyped.
-            Some(root) => root,
-            None => push_floor_module(res, CRATE_ROOT, root_name),
-        };
-        for name in children {
-            // `core::ops` is a module the spliced floor source declares and this
-            // build fills one item at a time: the ten arithmetic traits are *rows*
-            // materialised on demand rather than items, and the range surface is
-            // declared beside them. So a name inside it that is not built is a
-            // surface this build still owes the crate — `impl core::ops::Index for
-            // S` is refused by name, not reported as a trait rustc does not have.
-            // The other declared modules (`core::mem`, `core::fmt`) ship their
-            // items, and a name missing there stays the ordinary unresolved import.
-            if let Some(child) = res.child(store, root, name).map(|child| child.module) {
-                if *name == "ops" {
-                    res.floor.push(child);
-                }
-                continue;
-            }
-            if res.imports_name(root, name) {
-                continue;
-            }
-            let child = push_floor_module(res, root, name);
-            res.modules.modules[root as usize].children.push(Child {
-                name: store.intern_str(name),
-                module: child,
-                vis: Vis::Public,
-                imported: false,
-            });
-        }
-        // Every module below a shipped root is the floor, not only the ones this
-        // table creates: the prelude source beside it declares `core::cmp`,
-        // `core::num` and the rest, and a name missing from any of them is a
-        // surface this build owes rather than a name the crate mistyped. Marking
-        // only the created modules made `core::cmp::Reverse` answer `E0432
-        // unresolved import` while `core::option::Option` — in a module this table
-        // *did* create — answered with the named refusal, for the same kind of gap.
-        mark_floor(res, root);
-        res.floor_roots.push((root_name.to_owned(), root));
-    }
-}
-
-fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> ModuleId {
-    let id = res.modules.modules.len() as ModuleId;
-    res.modules.modules.push(Module {
-        def: None,
-        parent: Some(parent),
-        name: name.to_owned(),
-        values: Vec::new(),
-        types: Vec::new(),
-        children: Vec::new(),
-        imports: Vec::new(),
-        globs: Vec::new(),
-    });
-    id
-}
-
-/// Mark a shipped module and everything below it as the floor, so a name this
-/// build does not declare inside it is reported as a surface it owes rather than
-/// as a name the crate mistyped.
-fn mark_floor(res: &mut Resolution, module: ModuleId) {
-    if !res.floor.contains(&module) {
-        res.floor.push(module);
-    }
-    let children: Vec<ModuleId> = res.module(module).children.iter().map(|child| child.module).collect();
-    for child in children {
-        mark_floor(res, child);
-    }
-}
-
-/// The floor items rustc declares at one path and this build declares at the
-/// other. `Duration` is `core::time`'s in rustc and `std::time`'s here, and a
-/// crate writes either spelling of one item; both have to answer, and with the
-/// same def — a second declaration would be a second type under a second path.
-///
-/// Each row is (the path this build declares the names at, another path rustc
-/// answers them at, the names both paths answer). The names are listed rather
-/// than copied from the module whole: a name that lands in `std::str` tomorrow
-/// is not thereby a name rustc answers at `core::str`.
-const FLOOR_MIRRORS: &[(&str, &str, &[&str])] = &[
-    ("std::cell", "core::cell", &["BorrowError", "BorrowMutError", "Cell", "Ref", "RefCell", "RefMut"]),
-    ("std::time", "core::time", &["Duration"]),
-    ("std::panic", "core::panic", &["Location"]),
-    ("std::str", "core::str", &["Split", "from_utf8"]),
-    // `Utf8Error` is *declared* in `std::io` here and re-exported at `std::str`,
-    // and the re-export is one of the imports this pass runs before — so the row
-    // names the module that holds the item rather than the one that will.
-    ("std::io", "core::str", &["Utf8Error"]),
-    ("core::str", "alloc::str", &["CharIndices", "Chars", "FromStr"]),
-    ("std::str", "alloc::str", &["Split", "from_utf8", "from_utf8_unchecked"]),
-    ("std::io", "alloc::str", &["Utf8Error"]),
-    ("std::ffi", "alloc::ffi", &["NulError"]),
-    // `Display`, `Formatter` and `Result` are the three `alloc::fmt` names the
-    // floor's own text re-exports from `core::fmt`; these five are the rest of what
-    // rustc's `alloc::fmt` carries.
-    ("core::fmt", "alloc::fmt", &["Alignment", "Arguments", "Debug", "Error", "Write"]),
-];
-
-/// Bind [`FLOOR_MIRRORS`]' names at the second path, so one item answers to both
-/// spellings rustc gives it.
-///
-/// A binding, not a declaration: the name resolves to the def the first path
-/// holds, which is what makes `core::time::Duration` and `std::time::Duration`
-/// one type. The module is created when the floor table stands none up
-/// (`alloc::str`), so the path answers even before its item does; and a row is
-/// skipped when the module holding the item is one this crate's splice left out —
-/// there is no `Cell` for `core::cell` to name in a surface without `std::cell`.
-fn mirror_floor_items(store: &mut Store, res: &mut Resolution) {
-    let segments =
-        |path: &str| -> Vec<String> { path.split("::").map(str::to_owned).collect::<Vec<String>>() };
-    for (declared, spelled, names) in FLOOR_MIRRORS {
-        let Ok(source) = res.module_path(store, CRATE_ROOT, &segments(declared), false, Span::DUMMY) else {
-            continue;
-        };
-        if res.is_unspliced(source) {
-            continue;
-        }
-        let Some(target) = floor_module_or_create(store, res, &segments(spelled)) else { continue };
-        if res.is_unspliced(target) {
-            continue;
-        }
-        for name in *names {
-            for ns in [Namespace::Type, Namespace::Value] {
-                let Some((def, vis)) = res.binding(store, source, name, ns).map(|entry| (entry.def, entry.vis.clone())) else {
-                    continue;
-                };
-                if res.binding(store, target, name, ns).is_some() {
-                    break;
-                }
-                let bound = Name { name: store.intern_str(name), def, vis, imported: true, owner: None };
-                if ns == Namespace::Type {
-                    res.modules.modules[target as usize].types.push(bound);
-                } else {
-                    res.modules.modules[target as usize].values.push(bound);
-                }
-                break;
-            }
-        }
-    }
-}
-
-/// The module a floor path names, created below its shipped root when the floor
-/// table has no node for it (`alloc::str`). `None` when the root itself is not
-/// bound — an `alloc::` path in a crate with no `extern crate alloc;` is not a
-/// module this crate has, and standing one up would answer a path the crate
-/// cannot write.
-fn floor_module_or_create(store: &mut Store, res: &mut Resolution, segments: &[String]) -> Option<ModuleId> {
-    let (root_name, rest) = segments.split_first()?;
-    let mut module = res.floor_roots.iter().find(|(name, _)| name == root_name).map(|(_, id)| *id)?;
-    for name in rest {
-        module = match res.child(store, module, name) {
-            Some(child) => child.module,
-            None => {
-                let child = push_floor_module(res, module, name);
-                res.modules.modules[module as usize].children.push(Child {
-                    name: store.intern_str(name),
-                    module: child,
-                    vis: Vis::Public,
-                    imported: false,
-                });
-                mark_floor(res, child);
-                child
-            }
-        };
-    }
-    Some(module)
 }
 
 /// Bind the name an `extern crate` item introduces.
@@ -8387,119 +7832,6 @@ pub fn resolve_leaf(
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
 
-/// The names the shipped surface does not build whose *cause* this build can state,
-/// as `(path, why)`.
-///
-/// A refusal is only useful if it says what would have to land for the name to
-/// exist: "`core::borrow` ships as a module and `Borrow` is not built in it yet"
-/// names the module, and the clause this table appends names the construct. The
-/// entry is a wall measured by compiling it, not a guess.
-///
-/// This is not an inventory of everything the compiler does not build: nothing here
-/// decides *whether* a name is refused, the floor's own test does, so a name this
-/// build does build never reaches these sites and a row whose name lands stops
-/// being reachable at all. Each row is pinned the other way round by a conformance
-/// case whose `phrase` is that clause, so a name that is modelled later fails its
-/// own case until the row is deleted with it.
-///
-/// One row: `slice::from_raw_parts`, whose absence is a decision rather than a
-/// pending name.
-const NOT_BUILT_REASONS: &[(&str, &str)] = &[
-    (
-        "core::slice::from_raw_parts",
-        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
-    ),
-    (
-        "std::slice::from_raw_parts",
-        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
-    ),
-];
-
-/// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
-/// nothing at all for every other name.
-fn not_built_reason(path: &str) -> String {
-    match NOT_BUILT_REASONS.iter().find(|(name, _)| *name == path) {
-        Some((_, why)) => format!(" — {why}"),
-        None => String::new(),
-    }
-}
-
-/// The last segment of a `core::arch::…`/`std::arch::…` import: the vector
-/// intrinsic (or vector type) a crate asked for by name.
-fn arch_intrinsic(written: &[String]) -> Option<&str> {
-    if written.len() < 3 {
-        return None;
-    }
-    if written[0] != "core" && written[0] != "std" {
-        return None;
-    }
-    if written[1] != "arch" {
-        return None;
-    }
-    written.last().map(String::as_str)
-}
-
-/// Whether `segments` names a `core::arch` item this build does not carry: an
-/// explicit `core::arch::<arch>::…` path, or a bare name a glob over that module
-/// was supposed to bring in. The last segment has to look like one of the
-/// module's (`_mm_…`, `__m…`) before a glob is consulted, so a crate that simply
-/// forgot to import its own `_helper` is not told about a vector op it never
-/// wrote.
-pub fn arch_missing(res: &Resolution, from: ModuleId, segments: &[String]) -> bool {
-    let Some(last) = segments.last() else {
-        return false;
-    };
-    if segments.len() >= 3 && (segments[0] == "core" || segments[0] == "std") && segments[1] == "arch" {
-        return true;
-    }
-    if !(last.starts_with("_mm_") || last.starts_with("__m")) {
-        return false;
-    }
-    let mut cursor = Some(from);
-    while let Some(module) = cursor {
-        let scope = res.module(module);
-        let arch = scope.globs.iter().any(|glob| match glob.source {
-            GlobSource::Module(source) => res.module_name(source) == "core::arch::x86_64",
-            GlobSource::Enum(_) => false,
-        });
-        if arch {
-            return true;
-        }
-        cursor = scope.parent;
-    }
-    false
-}
-
-/// Why `core::arch`'s `name` is absent. A float op is absent on principle — its
-/// result at a rounding boundary is the instruction's decision — and an integer
-/// op outside the lowered set is absent because the set is closed over what an
-/// sse2 kernel calls.
-pub fn arch_intrinsic_message(name: &str) -> String {
-    if name == "asm" || name == "global_asm" {
-        return format!(
-            "`{name}!` is not implemented in this build: an `asm!` block is machine code that this backend does not emit, so the name is refused rather than treated as a no-op"
-        );
-    }
-    if name.starts_with("__m") {
-        return format!(
-            "the vector type `{name}` is not one this build declares: it carries `__m128i`, `__m256i`, `__m128` and `__m128d`, at rustc's widths and alignments"
-        );
-    }
-    let float = name.ends_with("_ps")
-        || name.ends_with("_pd")
-        || name.ends_with("_ss")
-        || name.ends_with("_sd");
-    if float {
-        format!(
-            "the vector op `{name}` is not lowered in this build: a float op's result at a rounding boundary is the instruction's decision and this backend decides nothing there, so the name is refused rather than emulated"
-        )
-    } else {
-        format!(
-            "the vector op `{name}` is not lowered in this build: the subset is `__m128i`'s sse2 loads, lane arithmetic, shifts, `cmpgt_epi8`, `movemask_epi8` and `shuffle_epi32`, and every name outside it — sse4.1 and later included — is refused by name"
-        )
-    }
-}
-
 /// Whether `use <module>::<last>;` names one of the three collection types this
 /// build provides as builtins, in the module that really carries it.
 /// The builtin a written *type path* names, when the path is the one rustc's own
@@ -10339,20 +9671,85 @@ pub fn register(
                 }
             }
         }
+        // The declaration's bounds are written in *its* parameter scope — `Self` at
+        // index 0, its own type parameters after — so the impl supplies the
+        // substitution: its self type stands for `Self` and its trait arguments for
+        // the declaration's parameters.
+        let mut decl_args: Vec<Ty> = Vec::with_capacity(1 + header.trait_args().len());
+        decl_args.push(header.self_ty);
+        decl_args.extend(header.trait_args().iter().copied());
         for (name, binding) in header.assoc() {
             let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
             for bound in &declared.bounds {
-                if !obligation_holds(store, &res, *binding, *bound, &header.params()) {
+                let Some(args) = &bound.args else { continue };
+                let args: Option<Vec<Ty>> = args.iter().map(|arg| res.subst_ty(store, *arg, &decl_args)).collect();
+                // A bound whose arguments this build cannot settle names no
+                // instantiation to ask about. It is skipped rather than failing
+                // every impl of the trait, as a supertrait bound with unread
+                // arguments already is.
+                let Some(args) = args else { continue };
+                let shown = &args[..bound.written.min(args.len())];
+                let asked = res.bound_name(bound.def, shown, &header.params());
+                // A bound written with no argument list asks the same obligation a
+                // bare bound does, and `obligation_holds` is the one that reads the
+                // promise a *declaration* makes about such a subject: serde's
+                // `where A: SeqAccess<'de>` owes `A::Error: Error` because
+                // `trait SeqAccess<'de>` puts that bound on its `Error`.
+                let holds = if args.is_empty() {
+                    obligation_holds(store, &res, *binding, bound.def, &header.params())
+                } else {
+                    obligation_holds_args(&res, *binding, bound.def, &args, &header.params())
+                };
+                if !holds {
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
                             obligation_name(store, &res, *binding, &header.params()),
-                            res.trait_name(store, *bound),
+                            asked,
                             name
                         ),
                     );
+                    continue;
+                }
+                for (assoc_name, wanted) in &bound.bindings {
+                    let wanted = res.subst_ty(store, *wanted, &decl_args);
+                    let answered = res
+                        .assoc_binding_for(store, *binding, bound.def, &args, assoc_name)
+                        .or_else(|| header_binding(&header, bound.def, &args, assoc_name));
+                    match (answered, wanted) {
+                        (Some(answer), Some(wanted)) if answer == wanted => {}
+                        (Some(_), Some(wanted)) => diags.error(
+                            Code::ASSOC_TYPE_MISMATCH,
+                            header.span,
+                            format!(
+                                "type mismatch resolving `<{} as {}>::{} == {}`",
+                                obligation_name(store, &res, *binding, &header.params()),
+                                asked,
+                                assoc_name,
+                                res.ty_name(wanted)
+                            ),
+                        ),
+                        // No impl row of the bound's trait exists in this crate: the
+                        // trait is one the build answers itself, and there is no row
+                        // to disagree with — the same tolerance the supertrait
+                        // bindings get.
+                        (None, _) if !res.impls.iter().any(|other| other.trait_def == Some(bound.def)) => {}
+                        // A bound this build cannot read is refused rather than
+                        // accepted: the obligation is an identity, and answering
+                        // part of it silently is how a wrong binding ships.
+                        _ => diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            header.span,
+                            format!(
+                                "the trait bound `{}: {}` is not satisfied: nothing binds `{}` for this instantiation",
+                                obligation_name(store, &res, *binding, &header.params()),
+                                asked,
+                                assoc_name
+                            ),
+                        ),
+                    }
                 }
             }
         }
@@ -10375,7 +9772,6 @@ pub fn register(
     //    once every field type and every signature exists, rather than emitted as a
     //    `void` member LLVM would reject.
     zero_sized_uses_are_plain(store, &res, diags);
-    res.builtins = find_builtins(store, &res);
     locate_builtins(store, &mut res);
     sort_places(&mut res);
     res
@@ -10608,6 +10004,9 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         | Ty::RefTo { mutable: true, .. } => FieldCopy::NotCopy,
         Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } | Ty::RefTo { .. } => FieldCopy::Copy,
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
+        // An owning block is never `Copy`, and `Box<str>` owns one exactly as
+        // `Box<[T]>` does.
+        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -10658,102 +10057,6 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
             _ => FieldCopy::NotCopy,
         },
     }
-}
-
-/// Find the shipped `core::fmt` floor in the registered tree. Absent when the
-/// prelude was not spliced (a test that builds a tree by hand), and every caller
-/// treats that as "no formatting surface" rather than panicking.
-fn find_builtins(store: &Store, res: &Resolution) -> Builtins {
-    let mut builtins = Builtins::default();
-    let Some(core) = res.child_module(store, res.root(), "core") else { return builtins };
-    let Some(fmt) = res.child_module(store, core, "fmt") else { return builtins };
-    builtins.fmt = Some(fmt);
-    builtins.formatter = res.lookup_type(store, fmt, "Formatter");
-    builtins.string = res.lookup_type(store, fmt, "String");
-    builtins.error = res.lookup_type(store, fmt, "Error");
-    builtins.display = res.lookup_type(store, fmt, "Display");
-    builtins.debug = res.lookup_type(store, fmt, "Debug");
-    builtins.result = res.lookup_type(store, fmt, "Result");
-    if let Some(formatter) = builtins.formatter {
-        for method in &res.methods {
-            if method.self_def != formatter {
-                continue;
-            }
-            if let Some(intrinsic) = Intrinsic::of(&method.name) {
-                builtins.methods.insert(method.def, intrinsic);
-            }
-        }
-    }
-    builtins
-}
-
-/// Find the `std::sync` items by the path they are declared at. The prelude is
-/// compiler-owned source (`busty_driver::prelude`), so a lookup that fails means a
-/// crate was built without it — a unit test — and every slot is simply absent,
-/// which reads as a plain struct rather than as a refusal.
-fn locate_builtins(store: &Store, res: &mut Resolution) {
-    let lookup = |res: &Resolution, path: &[&str]| -> Option<DefId> {
-        let segments: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
-        res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok()
-    };
-    let lookup_value = |res: &Resolution, path: &[&str]| -> Option<DefId> {
-        let segments: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
-        res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Value, Span::DUMMY).ok()
-    };
-    let ordering = lookup(res, &["std", "sync", "atomic", "Ordering"]);
-    let arc = lookup(res, &["std", "sync", "Arc"]);
-    let rc = lookup(res, &["std", "rc", "Rc"]);
-    let rc_weak = lookup(res, &["std", "rc", "Weak"]);
-    let arc_weak = lookup(res, &["std", "sync", "Weak"]);
-    let mutex = lookup(res, &["std", "sync", "Mutex"]);
-    let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
-    let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
-    let std_result = lookup(res, &["std", "result", "Result"]);
-    let option = lookup(res, &["std", "option", "Option"]);
-    let poison_error = lookup(res, &["std", "sync", "PoisonError"]);
-    let hashmap = lookup(res, &["std", "collections", "HashMap"]);
-    let map_entry = lookup(res, &["std", "collections", "Entry"]);
-    let btreemap = lookup(res, &["std", "collections", "BTreeMap"]);
-    let btreeset = lookup(res, &["std", "collections", "BTreeSet"]);
-    let hashset = lookup(res, &["std", "collections", "HashSet"]);
-    let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
-    let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
-    let manually_drop = lookup(res, &["core", "mem", "ManuallyDrop"]);
-    let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
-    let char_indices = lookup(res, &["core", "str", "CharIndices"]);
-    let chars = lookup(res, &["core", "str", "Chars"]);
-    let bytes = lookup(res, &["core", "str", "Bytes"]);
-    let char_case = lookup(res, &["core", "fmt", "CaseMap"]);
-    let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
-    let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
-    let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
-    res.builtins.ordering = ordering;
-    res.builtins.arc = arc;
-    res.builtins.rc = rc;
-    res.builtins.rc_weak = rc_weak;
-    res.builtins.arc_weak = arc_weak;
-    res.builtins.mutex = mutex;
-    res.builtins.mutex_guard = mutex_guard;
-    res.builtins.once_lock = once_lock;
-    res.builtins.std_result = std_result;
-    res.builtins.option = option;
-    res.builtins.poison_error = poison_error;
-    res.builtins.hashmap = hashmap;
-    res.builtins.map_entry = map_entry;
-    res.builtins.btreemap = btreemap;
-    res.builtins.btreeset = btreeset;
-    res.builtins.hashset = hashset;
-    res.builtins.linkedlist = linkedlist;
-    res.builtins.vecdeque = vecdeque;
-    res.builtins.manually_drop = manually_drop;
-    res.builtins.cow = cow;
-    res.builtins.char_indices = char_indices;
-    res.builtins.chars = chars;
-    res.builtins.bytes = bytes;
-    res.builtins.char_case = char_case;
-    res.builtins.char_is_lower = char_is_lower;
-    res.builtins.char_is_upper = char_is_upper;
-    res.builtins.char_is_alphanumeric = char_is_alphanumeric;
 }
 
 /// One item's shape before its field types are resolved.
@@ -13445,6 +12748,13 @@ fn ty_of(
                     return None;
                 }
             }
+            // `Box<str>`: rustc's boxed string, the block's address beside its
+            // length in bytes. `str` is unsized and never a value of its own, so it
+            // is read here rather than through `ty_of`, which refuses a bare `str`
+            // wherever a value would have to sit — a `Box` is the one place it may.
+            if matches!(args[0], TySrc::Str) {
+                return Some(Ty::BoxStr);
+            }
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
@@ -15170,6 +14480,10 @@ fn register_trait(
     // `Self` in a declaration is the trait's own `Self`, so `Self::Buffer` in a
     // method's signature is this trait's associated type. The bindings are empty:
     // a declaration gives none.
+    // The declaration's own parameter scope, with `Self` at index 0, so a bound
+    // written after a colon can name both: `type Seq: SerializeSeq<Ok = Self::Ok>`
+    // and `type Deserializer: Deserializer<'de, Error = E>`.
+    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
     let mut assoc_types = Vec::with_capacity(tree.assoc_types.len());
     let mut seen_assoc: Vec<&str> = Vec::new();
     for assoc in &tree.assoc_types {
@@ -15192,39 +14506,91 @@ fn register_trait(
             match bound {
                 BoundTree::Static => static_bound = true,
                 BoundTree::Lifetime(_) | BoundTree::Maybe(_) => {}
-                // `type Buffer: Encode<Item = u8>`: a binding inside the bound on an
-                // associated type is one level further than a call settles, and is
-                // refused by name rather than accepted as the bare trait.
-                BoundTree::Assoc { .. } => {
-                    refusal(diags, assoc.span, "an associated-type binding in a bound on an associated type (`Trait<Item = T>`)");
-                    return;
-                }
-                BoundTree::Applied { .. } => {
-                    refusal(diags, assoc.span, "a bound on an associated type that names type arguments (`Carrier<K>`)");
-                    return;
-                }
-                // `type Buffer: for<'a> Tr<'a>`: the binder is erased with the
-                // lifetime it binds, and the trait is the promise that is left.
-                BoundTree::Trait(name) | BoundTree::HigherRanked { name, .. } => match bound_trait(store, res, module, name) {
-                    Some(def) => {
-                        // `type Buffer: Show;` under `trait Show<T>` names a trait
-                        // without the argument its declaration requires: rustc's
-                        // E0107, and the declaration keeps its row without the
-                        // bound so the mistake is reported once.
-                        if trait_arity(res, def, 0, assoc.span, diags).is_some() {
-                            bounds.push(def);
+                // `type Buffer: Encode<Item = u8>`, `type Out: Carrier<u8>` and
+                // `type Seq: SerializeSeq<Ok = Self::Ok>`: the trait, the arguments
+                // it was written at, and what it asks of the instantiation's own
+                // associated types. All of it is carried, in the declaration's
+                // scope where `Self` is a parameter, because a bound read without
+                // its arguments accepts a binding rustc rejects.
+                BoundTree::Trait(name)
+                | BoundTree::HigherRanked { name, .. }
+                | BoundTree::Assoc { name, .. }
+                | BoundTree::Applied { name, .. } => {
+                    let (written_args, written_bindings): (&[TySrc], &[(String, TySrc)]) = match bound {
+                        BoundTree::HigherRanked { args, bindings, .. } | BoundTree::Applied { args, bindings, .. } => {
+                            (args, bindings)
+                        }
+                        BoundTree::Assoc { bindings, .. } => (&[], bindings),
+                        _ => (&[], &[]),
+                    };
+                    let found = match bound_trait(store, res, module, name) {
+                        Some(def) => def,
+                        None if marker_bound(name) => continue,
+                        None => {
+                            diags.error(
+                                Code::TRAIT_NOT_FOUND,
+                                assoc.span,
+                                format!("cannot find trait `{name}` in this scope"),
+                            );
+                            return;
+                        }
+                    };
+                    // `type Buffer: Show;` under `trait Show<T>` names a trait
+                    // without the argument its declaration requires: rustc's
+                    // E0107, and the declaration keeps its row without the bound so
+                    // the mistake is reported once.
+                    if trait_arity(res, found, written_args.len(), assoc.span, diags).is_none() {
+                        continue;
+                    }
+                    let mut concrete: Vec<Ty> = Vec::with_capacity(written_args.len());
+                    let mut read = true;
+                    for arg in written_args {
+                        // A bare `str` as a type argument is the `&str` view this
+                        // build spells `Ty::Str`, exactly as in a supertrait.
+                        let resolved = if matches!(arg, TySrc::Str) {
+                            Some(Ty::Str)
+                        } else {
+                            ty_of(store, res, module, arg, &scope, "a type argument of a bound on an associated type", assoc.span, diags)
+                        };
+                        match resolved {
+                            Some(ty) => concrete.push(ty),
+                            None => read = false,
                         }
                     }
-                    None if marker_bound(name) => {}
-                    None => {
-                        diags.error(
-                            Code::TRAIT_NOT_FOUND,
-                            assoc.span,
-                            format!("cannot find trait `{name}` in this scope"),
-                        );
+                    // An argument this build cannot read has already been reported
+                    // by `ty_of`; the declaration is not read past it.
+                    if !read {
                         return;
                     }
-                },
+                    let Some(args) = fill_trait_args(res, store, found, concrete, self_ty) else {
+                        diags.error(
+                            Code::GENERIC_ARGS,
+                            assoc.span,
+                            format!("the default for a parameter of the trait `{name}` names no type this build can fill"),
+                        );
+                        return;
+                    };
+                    let mut bindings = Vec::new();
+                    for (assoc_name, src) in written_bindings {
+                        let resolved = if matches!(src, TySrc::Str) {
+                            Some(Ty::Str)
+                        } else {
+                            ty_of(
+                                store,
+                                res,
+                                module,
+                                src,
+                                &scope,
+                                "an associated-type binding in a bound on an associated type",
+                                assoc.span,
+                                diags,
+                            )
+                        };
+                        let Some(ty) = resolved else { return };
+                        bindings.push((assoc_name.clone(), ty));
+                    }
+                    bounds.push(SuperTrait { def: found, args: Some(args), bindings, written: written_args.len() });
+                }
                 BoundTree::Call { .. } => {
                     refusal(diags, assoc.span, "a call-trait bound on an associated type");
                     return;
@@ -15268,7 +14634,6 @@ fn register_trait(
         }),
     }
 
-    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
     // The constants, before the methods: a method's signature may name one as an
     // array length (`fn f(&self) -> [u8; Self::N]`), and the row a name lookup
     // reads has to carry it. They are attached before the methods are resolved and
@@ -16963,7 +16328,7 @@ fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: De
     let Some(decl) = res.trait_of(trait_def) else { return false };
     let Some(written) = store.get_str(name) else { return false };
     let Some(assoc) = decl.assoc_types.iter().find(|assoc| assoc.name == written) else { return false };
-    assoc.bounds.iter().any(|declared| res.implies(*declared, wanted))
+    assoc.bounds.iter().any(|bound| res.implies(bound.def, wanted))
 }
 
 fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {

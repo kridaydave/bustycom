@@ -51,11 +51,13 @@ fn codes(stderr: &str) -> Vec<String> {
         .collect()
 }
 
-/// The bound on an associated type that names arguments stops the declaration
-/// before its methods are read, and the impl that follows names a method the
-/// declaration does write.
+/// A bound on an associated type that names an argument is read rather than
+/// refused, and it is asked *with* the argument: the impl that binds a type
+/// implementing `Carrier` at another argument gets one `E0277` naming `Carrier<u8>`,
+/// and no `E0407` stands over the method the declaration does write — which is what
+/// a declaration refused at its first bound used to produce.
 #[test]
-fn an_unread_bound_on_an_associated_type_refuses_once() {
+fn an_applied_bound_on_an_associated_type_is_asked_with_its_argument() {
     let stderr = refuse(
         r#"
 trait Carrier<K> {
@@ -84,12 +86,12 @@ fn main() {
     );
     assert_eq!(
         codes(&stderr),
-        vec!["error[BUSTY002]"],
-        "the declaration's one refusal is the whole list: {stderr}"
+        vec!["error[E0277]"],
+        "the one unmet bound is the whole list: {stderr}"
     );
     assert!(
-        stderr.contains("a bound on an associated type that names type arguments"),
-        "the refused bound is named: {stderr}"
+        stderr.contains("the trait bound `(): Carrier<u8>` is not satisfied"),
+        "the bound is named at the argument it was written at: {stderr}"
     );
 }
 
