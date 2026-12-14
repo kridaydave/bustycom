@@ -4660,11 +4660,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         let mut wants = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
-                let small = crate::prelude::small_modules(texts.clone(), "");
                 Floor {
-                    mem: small.mem,
-                    cmp: small.cmp,
-                    ops: small.ops,
+                    // Set below from the demand set, which needs a floor to read.
+                    mem: false,
+                    cmp: false,
+                    ops: false,
                     alloc_rc: crate::prelude::names_rc(texts.clone()),
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
@@ -4691,6 +4691,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // answer is taken against a floor without `core::str` and carried into both.
         let crate_files_now = s.crate_files.clone();
         let named = crate::prelude::demand(&s.sources, &crate_files_now, &core_prelude(wants));
+        // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
+        // re-exports are, and only after it is computed: a fragment this crate keeps
+        // can name one (`ffi`'s `OsString::cmp` answers `core::cmp::Ordering`), and a
+        // module elided while its re-export stands is an import no program wrote.
+        // The probe floor above was assembled with all three out, which is what
+        // makes this a question about the crate and not about itself.
+        wants.mem = named.contains(&"mem");
+        wants.cmp = named.contains(&"cmp");
+        wants.ops = named.contains(&"ops");
         let text = match crate_texts(s) {
             Some(texts) => crate::prelude::names_text(texts.into_iter()),
             None => true,

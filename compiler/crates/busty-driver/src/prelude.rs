@@ -4182,17 +4182,6 @@ const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
     ("ops", crate::pipeline::CORE_OPS),
 ];
 
-/// Which of the three small `core` modules this crate reaches, decided by
-/// [`demanded_by`] over the crate's own words.
-pub fn small_modules<'a>(texts: impl Iterator<Item = &'a str>, floor: &str) -> SmallModules {
-    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
-    for text in texts {
-        collect_words(text, &mut words);
-    }
-    let kept = demanded_by(&words, floor);
-    SmallModules { mem: kept.contains(&"mem"), cmp: kept.contains(&"cmp"), ops: kept.contains(&"ops") }
-}
-
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
