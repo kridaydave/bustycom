@@ -3736,12 +3736,55 @@ fn declared_module(body: &'static str) -> Option<&'static str> {
 
 /// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
 /// `std::sync::Once`, `path::Path`.
+///
+/// The path is read out of the text's code, not its prose. A comment that explains
+/// a divergence by spelling the path it is about — ``// `std::process::exit` is
+/// this build's `__busty_exit` `` — names nothing a compile has to resolve, and
+/// counting it as a reference kept `process` (and, through the import that
+/// `process` itself writes, `ffi`) spliced into every crate whose floor mentioned
+/// them in a sentence: 551 lines of surface that a `fn main()` paid for on every
+/// compile because a doc comment talked about them.
 fn names_module(body: &str, module: &str) -> bool {
-    body.match_indices(module).any(|(at, _)| {
-        let before = &body[..at];
-        let after = &body[at + module.len()..];
-        before.ends_with("::") && after.starts_with("::")
-    })
+    body.lines().any(|line| line_names_module(line, module))
+}
+
+/// Whether one line's code names `module`, skipping comments and the inside of a
+/// literal: neither is something a compile resolves.
+fn line_names_module(line: &str, module: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    let mut quote = 0u8;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quote != 0 {
+            if byte == b'\\' {
+                index += 1;
+            } else if byte == quote {
+                quote = 0;
+            }
+            index += 1;
+            continue;
+        }
+        let lifetime = byte == b'\''
+            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+            && bytes.get(index + 2) != Some(&b'\'');
+        if byte == b'"' || (byte == b'\'' && !lifetime) {
+            quote = byte;
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            return false;
+        }
+        if line[index..].starts_with(module) {
+            let after = index + module.len();
+            if line[..index].ends_with("::") && line[after..].starts_with("::") {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Which of the `alloc` crate's re-exported modules this crate names something from.
@@ -3794,6 +3837,37 @@ pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
         collect_words(text, &mut words);
     }
     words.contains("Rc") || words.contains("Weak")
+}
+
+/// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
+/// module words, or the mention alone.
+///
+/// `core::sync::atomic` is the floor's own re-export of `std::sync::atomic`, and an
+/// always-spliced floor may not name a module the demand rule can elide — the same
+/// rule `alloc::rc` follows (see [`core_prelude`]). So the re-export and the `sync`
+/// fragment are one decision taken by this scan: a crate that names no atomic pays
+/// for neither, and a `fn main()` stops carrying 963 lines of atomics, `Mutex`,
+/// `RwLock` and their kernel stubs into every compile.
+pub fn names_atomic<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    atomic_names().iter().any(|name| words.contains(name)) || words.contains("atomic") || words.contains("sync")
+}
+
+/// The names the atomics answer to: every `Atomic*` type the `sync` fragment
+/// declares, read out of the text it describes so a width added there is demanded
+/// without a second list to keep in step. `Ordering` is not one of them:
+/// `std::cmp::Ordering` is a different type with the same name, and a crate that
+/// writes that one alone needs no atomic.
+fn atomic_names() -> Vec<&'static str> {
+    FRAGMENTS
+        .iter()
+        .filter(|(module, _)| *module == "sync")
+        .flat_map(|(_, body)| declared_names(body))
+        .filter(|name| name.starts_with("Atomic"))
+        .collect()
 }
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
@@ -4799,6 +4873,26 @@ mod tests {
         // A crate is every file it pulled in, not only its root.
         assert!(names_rc(["fn main() {}", "fn g() -> Weak<u8> { todo!() }"].into_iter()));
         assert!(!names_rc(Vec::new().into_iter()));
+    }
+
+    /// A path written in prose is not a reference. The floor explains its
+    /// divergences by naming the path they are about — ``// `std::process::exit` is
+    /// this build's `__busty_exit` `` — and a scan that read those sentences as
+    /// references kept `process` (and the `ffi` import `process` itself writes)
+    /// spliced into every crate: 551 lines of surface that a three-line `fn main()`
+    /// parsed and laid out on every compile because a comment talked about them.
+    #[test]
+    fn a_path_in_a_comment_keeps_no_module() {
+        assert!(!names_module("// `std::process::exit` is a sentence\n", "process"));
+        assert!(!names_module("/// `crate::std::ffi::OsString`, in a doc comment\n", "ffi"));
+        // The same path in code is the reference the rule is about.
+        assert!(names_module("pub use crate::std::process::Command;\n", "process"));
+        // A path inside a literal is prose too, and so is the rest of the line after
+        // a `//` that the literal opened: neither keeps a module.
+        assert!(!names_module("let p = \"crate::std::path::Path\";\n", "path"));
+        // A `'` that opens a lifetime is not a character literal, so the code after
+        // it is still read: over-keeping costs bytes, under-keeping refuses a program.
+        assert!(names_module("pub fn f<'a>(x: &'a str) -> crate::std::os::unix::X;\n", "os"));
     }
 
     /// The demand scan's input is the crate's own files, taken by id. A root read
