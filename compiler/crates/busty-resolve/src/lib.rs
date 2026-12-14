@@ -194,6 +194,10 @@ pub struct Target {
     /// Every item of that name the path reached, in the type and value namespaces:
     /// `struct x` beside `fn x` is two declarations, and one `use` binds both.
     pub defs: Vec<DefId>,
+    /// The enum and variant index, when the path named a variant. A variant is
+    /// not an item and has no def of its own, so a `use` of one binds here rather
+    /// than in `defs`.
+    pub variants: Vec<(DefId, u32)>,
 }
 
 /// The namespace a final path segment is looked up in.
@@ -1491,6 +1495,11 @@ pub struct Resolution {
     /// The enum variants a glob brought into a module, by the name it brought
     /// them under: `use a::E::*;` makes a bare `V` a value of `a::E`.
     glob_variants: Vec<(ModuleId, String, DefId, u32)>,
+    /// The enum variants a `use` named one at a time: `use a::E::V;` binds the
+    /// same bare name a glob would, and an explicit import wins over a glob
+    /// wherever the two name the same thing. Kept apart from the table above for
+    /// that reason alone — one accessor answers both.
+    variant_imports: Vec<(ModuleId, String, DefId, u32)>,
 }
 
 impl Resolution {
@@ -1921,12 +1930,20 @@ impl Resolution {
         self.ambiguous.iter().any(|(at, seen, namespace)| *at == module && *namespace == ns && seen == name)
     }
 
-    /// The enum and variant index a glob brought into `module` under `name`.
-    pub fn glob_variant(&self, module: ModuleId, name: &str) -> Option<(DefId, u32)> {
-        self.glob_variants
+    /// The enum and variant index a bare name in `module` means, brought there by
+    /// an explicit `use a::E::V;` or by a glob: both bind the variant, and the
+    /// explicit import is the one that wins, as it does over any glob.
+    pub fn variant_binding(&self, module: ModuleId, name: &str) -> Option<(DefId, u32)> {
+        self.variant_imports
             .iter()
+            .chain(self.glob_variants.iter())
             .find(|(at, seen, _, _)| *at == module && seen == name)
             .map(|(_, _, def, index)| (*def, *index))
+    }
+
+    /// Whether an explicit `use a::E::V;` bound `name` in `module`.
+    fn variant_imported(&self, module: ModuleId, name: &str) -> bool {
+        self.variant_imports.iter().any(|(at, seen, _, _)| *at == module && seen == name)
     }
 
     /// One function's signature, or `None` for a def that is not a function.
@@ -7495,11 +7512,33 @@ pub fn resolve_leaf(
     if segments.is_empty() {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
     }
-    if enum_variant_import(res, store, from, segments, leaf.leading_colon) {
-        return Err(PathError {
-            code: Code::UNSUPPORTED,
-            message: "importing an enum variant is not implemented in this build".to_owned(),
-        });
+    // A `use` whose last segment names an enum's variant binds the variant, not
+    // the type: `use core::result::Result::Err;` makes a bare `Err` a value, a
+    // constructor and a pattern of `Result` — the same binding `use
+    // core::result::Result::*;` makes, made by one name instead of a set. rustc
+    // decides the path through the type's own visibility, and a re-export may not
+    // reach wider than the type it reaches through.
+    if let Some(found) = variant_leaf(res, store, from, segments, leaf.leading_colon) {
+        let VariantLeaf { at, ty_name, def, index, vis: ty_vis } = found;
+        if !res.visible(&ty_vis, at, from) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("enum `{ty_name}` is private") });
+        }
+        if wider_than(res, vis, from, &ty_vis, at) {
+            let name = leaf.alias.clone().unwrap_or_else(|| segments[segments.len() - 1].clone());
+            if name_held_here(res, store, from, &name) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{name}` is defined multiple times"),
+                });
+            }
+            return Err(widening_error(store, def, &ty_name));
+        }
+        let scope = export_scope(res, from, vis)?;
+        if !res.visible(&ty_vis, at, scope) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("enum `{ty_name}` is private") });
+        }
+        let name = leaf.alias.clone().unwrap_or_else(|| segments[segments.len() - 1].clone());
+        return Ok((Target { module: None, defs: Vec::new(), variants: vec![(def, index)] }, name));
     }
     // `use crate as r;`: the leaf names a module and the alias names it. A keyword
     // is not a name a `use` may bind, so the alias is required — rustc answers
@@ -7512,7 +7551,7 @@ pub fn resolve_leaf(
             });
         };
         let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
-        return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+        return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
     }
     // `use crate::a::{self}` imports the module itself, under its own name.
     if segments.last().is_some_and(|last| last == "self") {
@@ -7540,7 +7579,7 @@ pub fn resolve_leaf(
                     message: format!("the name `{alias}` is defined multiple times"),
                 });
             }
-            return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+            return Ok((Target { module: Some(module), defs: Vec::new(), variants: Vec::new() }, alias.clone()));
         }
         let parent = leaf_modules(res, store, from, &path[..path.len() - 1], leaf.leading_colon)?;
         let child = res.child(store, parent, module_name).ok_or_else(|| PathError {
@@ -7583,7 +7622,7 @@ pub fn resolve_leaf(
         // `{self}` names the module and nothing else: where a function shares the
         // module's name, rustc still binds only the module, and `b()` is then
         // "expected function, found module `b`".
-        return Ok((Target { module: Some(child.module), defs: Vec::new() }, name));
+        return Ok((Target { module: Some(child.module), defs: Vec::new(), variants: Vec::new() }, name));
     }
     let Some((last, path)) = segments.split_last() else {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
@@ -7624,7 +7663,7 @@ pub fn resolve_leaf(
         // The twins carry their *own* visibility — rustc neither widens nor refuses
         // them here, it binds them as they are declared.
         let defs = holders(res, store, module, last);
-        return Ok((Target { module: Some(child.module), defs }, name));
+        return Ok((Target { module: Some(child.module), defs, variants: Vec::new() }, name));
     }
     let defs = holders(res, store, module, last);
     if !defs.is_empty() {
@@ -7655,7 +7694,7 @@ pub fn resolve_leaf(
                 });
             }
         }
-        return Ok((Target { module: None, defs }, name));
+        return Ok((Target { module: None, defs, variants: Vec::new() }, name));
     }
     // `use alloc::vec::Vec;` and its `String`/`Box` siblings: the three are
     // builtins of this build rather than declarations, so the import binds nothing
@@ -7663,7 +7702,7 @@ pub fn resolve_leaf(
     // uses. Restricting it to the module that really carries the name keeps
     // `use crate::vec::Vec;` on a crate's own empty module an error.
     if builtin_type_import(res, module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `use alloc::format;`, `use core::{concat, stringify};`: a `use` whose last
     // segment names a macro this build expands. A macro is a name in a namespace of
@@ -7672,7 +7711,7 @@ pub fn resolve_leaf(
     // module may answer this: a name missing from a crate's own module is the
     // crate's own mistake, and rustc's `E0432` is the truth about it.
     if res.is_floor(module) && busty_syntax::is_builtin_macro(last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `use dep::name;` for a `#[macro_export]` macro `dep`'s image carried the arms
     // of. A macro is a name in a namespace of its own — there is no item row to
@@ -7680,7 +7719,7 @@ pub fn resolve_leaf(
     // import binds nothing here and expansion has already registered the arms under
     // the bound name, which is where an invocation of it is answered.
     if res.extern_macro_with_arms(module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `pub use anyhow as format_err;` — an import of a macro *this* crate wrote.
     // A `#[macro_export]` definition is a name at the crate root's macro
@@ -7690,7 +7729,7 @@ pub fn resolve_leaf(
     // item row, so nothing is bound here and expansion has already put the arms
     // under the bound name.
     if res.macro_named(module, last) {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
@@ -7703,7 +7742,7 @@ pub fn resolve_leaf(
         && written[1] == "arch"
         && written[2] == "asm"
     {
-        return Ok((Target { module: None, defs: Vec::new() }, name));
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
     // `core::arch` is different from the rest of the floor: its content is a
     // *declared* subset, so a name missing from it is one this build chose not
@@ -7988,21 +8027,31 @@ fn leaf_modules(
     Ok(module)
 }
 
-fn enum_variant_import(
+/// One `use` path whose last segment names a variant of the enum its parent
+/// segments name, and everything binding it needs: the module the type was found
+/// in, that type's own visibility, the def and the variant's index.
+struct VariantLeaf {
+    at: ModuleId,
+    ty_name: String,
+    def: DefId,
+    index: u32,
+    vis: Vis,
+}
+
+fn variant_leaf(
     res: &Resolution,
     store: &Store,
     from: ModuleId,
     segments: &[String],
     leading: bool,
-) -> bool {
-    let Some((last, path)) = segments.split_last() else { return false };
-    let Some((type_name, modules)) = path.split_last() else { return false };
-    let Ok(module) = leaf_modules(res, store, from, modules, leading) else { return false };
-    let Some(def) = res.lookup_type(store, module, type_name) else { return false };
-    res.enum_variants
-        .iter()
-        .find(|(def_id, _)| *def_id == def)
-        .is_some_and(|(_, variants)| variants.iter().any(|variant| variant == last))
+) -> Option<VariantLeaf> {
+    let (last, path) = segments.split_last()?;
+    let (ty_name, modules) = path.split_last()?;
+    let at = leaf_modules(res, store, from, modules, leading).ok()?;
+    let entry = res.binding(store, at, ty_name, Namespace::Type)?;
+    let (_, variants) = res.enum_variants.iter().find(|(seen, _)| *seen == entry.def)?;
+    let index = variants.iter().position(|variant| variant == last)?;
+    Some(VariantLeaf { at, ty_name: ty_name.clone(), def: entry.def, index: index as u32, vis: entry.vis.clone() })
 }
 
 fn bind(
@@ -8077,6 +8126,38 @@ fn bind(
     for def in target.defs {
         bind_item(store, res, module, name, name_id, def, vis, span, diags);
     }
+    for (def, index) in target.variants {
+        bind_variant(store, res, module, name, def, index, span, diags);
+    }
+}
+
+/// Bind one enum variant an explicit `use` named, in the value namespace.
+///
+/// A variant has no def of its own, so it is held in the variant table rather
+/// than in a `Name` row, and a reader of a bare name asks
+/// [`Resolution::variant_binding`] for it and for a glob's alike. The name is
+/// already the leaf's own: the enum's visibility was decided where the leaf
+/// resolved, and an alias was applied there.
+fn bind_variant(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    name: &str,
+    def: DefId,
+    index: u32,
+    span: Span,
+    diags: &mut Diags,
+) {
+    if let Some(existing) = res.binding(store, module, name, Namespace::Value) {
+        let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+        diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+        return;
+    }
+    if res.variant_imported(module, name) {
+        diags.error(Code::DUPLICATE_IMPORT, span, format!("the name `{name}` is defined multiple times"));
+        return;
+    }
+    res.variant_imports.push((module, name.to_owned(), def, index));
 }
 
 fn holders(res: &Resolution, store: &Store, module: ModuleId, name: &str) -> Vec<DefId> {
@@ -8825,6 +8906,7 @@ pub fn register(
         foreign_methods: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
+        variant_imports: Vec::new(),
     };
     // Lowering creates one def per item, in item order, before this pass runs. The
     // two lists are walked together so a signature is always attached to the def
