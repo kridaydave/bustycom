@@ -12618,6 +12618,23 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `p.is_null()`, `p.addr()`, `p.cast_const()`, `p.cast_mut()`: the one
+        // word a raw pointer is, read four ways — compared with zero, taken as
+        // the `usize` it is, and renamed to the other mutability. No trait
+        // declares them, so they are read here beside `add`/`offset`.
+        if matches!(name, "is_null" | "addr" | "cast_const" | "cast_mut") && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.raw_ptr_word_call(receiver, name, span, expected)? {
+                return Ok(call);
+            }
+        }
+        // `p.read()` / `p.write(v)`: the read a deref is and the write a
+        // store is, spelled as methods on the pointer. anyhow's `Mut::read`
+        // reaches the read this way (`self.ptr.as_ptr().read()`).
+        if ((name == "read" && args.is_empty()) || (name == "write" && args.len() == 1)) && type_args.is_empty() {
+            if let Some(call) = self.raw_ptr_access_call(receiver, name, &args, span)? {
+                return Ok(call);
+            }
+        }
         // `slice.try_into()` and the `try_into().unwrap()` chain: the array
         // length is read off the type the position wants, which no signature
         // here declares — `Unsigned::fmt`'s `&mut Self::Buffer` parameter is
@@ -17512,11 +17529,103 @@ self.is_place(base)
         }))
     }
 
+    /// `p.is_null()` / `p.addr()` / `p.cast_const()` / `p.cast_mut()`: the
+    /// pointer word compared with zero, handed back as a `usize`, or renamed to
+    /// the other mutability. Each is one word and no memory is read, so nothing
+    /// here is `unsafe` in rustc and nothing here asks the caller for a block.
+    /// A receiver that is not a raw pointer is not this call, and its move marks
+    /// are put back — `marker.add(1)` on a struct is an ordinary method call.
+    fn raw_ptr_word_call(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let saved = self.move_flags();
+        let value = self.check_expr(receiver, None)?;
+        let (mutable, elem) = match self.representative(value.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => {
+                self.restore_move_flags(&saved);
+                return Ok(None);
+            }
+        };
+        let (ty, kind) = match name {
+            "is_null" => {
+                let address = TExpr {
+                    ty: Ty::Int(IntTy::Usize),
+                    span,
+                    kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::Usize) },
+                };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                (Ty::Bool, TExprKind::Binary(BinOp::Eq, Box::new(address), Box::new(zero)))
+            }
+            "addr" => (
+                Ty::Int(IntTy::Usize),
+                TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::Usize) },
+            ),
+            // `cast_const` is rustc's spelling of the rename to `*const T` and
+            // `cast_mut` the one to `*mut T`; the element is the receiver's own,
+            // because neither may change what the pointer points at.
+            _ => {
+                let _ = mutable;
+                let to = Ty::RawPtr { elem, mutable: name == "cast_mut" };
+                (to, TExprKind::Cast { value: Box::new(value), to })
+            }
+        };
+        let ty = self.expect(span, ty, expected)?;
+        Ok(Some(TExpr { ty, span, kind }))
+    }
+
+    /// `p.read()` / `p.write(v)`: the read `*p` is and the write `*p = v` is,
+    /// spelled as methods. Both admit memory the compiler cannot vouch for, so
+    /// both ask for the caller's `unsafe` block exactly as the free functions
+    /// `ptr::read`/`ptr::write` do. Anything that is not a raw pointer is not
+    /// this call, and its move marks are put back.
+    fn raw_ptr_access_call(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        arguments: &[ExprTree],
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let saved = self.move_flags();
+        let value = self.check_expr(receiver, None)?;
+        let (mutable, elem) = match self.representative(value.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => {
+                self.restore_move_flags(&saved);
+                return Ok(None);
+            }
+        };
+        let elem_ty = elem.ty(self.store);
+        if name == "read" {
+            self.require_unsafe(span, "a call to `ptr::read`")?;
+            return Ok(Some(TExpr { ty: elem_ty, span, kind: TExprKind::Deref(Box::new(value)) }));
+        }
+        self.require_unsafe(span, "a call to `ptr::write`")?;
+        if !mutable {
+            self.diags.error(
+                Code::ASSIGN_TO_FROZEN,
+                span,
+                "cannot assign through a shared reference or a `*const` pointer".to_owned(),
+            );
+            return Err(());
+        }
+        let written = self.check_expr(&arguments[0], Some(elem_ty))?;
+        let written = self.coerce(span, elem_ty, written)?;
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::DerefAssign { ptr: Box::new(value), value: Box::new(written) },
+        }))
+    }
+
     /// `ptr.cast::<T>()`: the pointer value renamed to `T`'s — mutability kept,
     /// the word moved nothing. A fat target (`*const [u8]`) is the slice pair
     /// the pointer already is when the receiver is fat.
-    fn raw_ptr_cast_call(
-        &mut self,
+    fn raw_ptr_cast_call(        &mut self,
         receiver: &ExprTree,
         target_src: &TySrc,
         span: Span,
