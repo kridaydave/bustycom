@@ -23,6 +23,51 @@ use busty_store::{DefId, Ty};
 use super::lower::{Block, Declare, Define, Instr, Module, Operand, Ty as IrTy};
 use crate::{elem_ty, irwrite, moves_bytes, symbol_of_with, CodegenItem};
 
+/// The module text a body's run-time checks are emitted as — the panic helpers and
+/// the unwind walker — parsed once and cloned into every module that carries them.
+///
+/// The text is the writer's own bytes, so there is one spelling of each helper in
+/// the tree, and the parse is the only cost: `tier:10k` carries the same walker in
+/// 1,872 modules, and parsing it once per process is what makes splicing it free.
+mod prelude {
+    use crate::native::lower::{Module, parse_module};
+
+    /// The modules this process has parsed already: the text a family item can
+    /// ask for is one of a handful, and the walker's twenty instructions are the
+    /// same twenty every time.
+    fn cache() -> &'static std::sync::Mutex<Vec<(String, Module)>> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, Module)>>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+    }
+
+    pub(super) fn for_item(item: &crate::CodegenItem<'_>) -> Option<Module> {
+        let kinds = crate::panic_kinds(item);
+        if kinds.is_empty() {
+            return None;
+        }
+        let mut text = String::from("declare void @abort()\ndeclare void @exit(i32)\n@stderr = external global ptr\ndeclare i32 @fprintf(ptr, ...)\n");
+        // The wide clamp panic writes its pieces with `fputs`, which the writer
+        // declares here for the same reason: a second declaration of it in one
+        // module is a redefinition `clang` refuses.
+        if kinds.iter().any(|kind| *kind == "clamp_wide") {
+            text.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
+        }
+        for kind in &kinds {
+            text.push_str(&crate::panic_helper(kind));
+        }
+        text.push('\n');
+        text.push_str(crate::UNWIND_RUNTIME);
+        text.push('\n');
+        let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some((_, module)) = cache.iter().find(|(known, _)| *known == text) {
+            return Some(module.clone());
+        }
+        let module = parse_module(&text).ok()?;
+        cache.push((text, module.clone()));
+        Some(module)
+    }
+}
+
 /// The Builder's temporary names, per module.
 struct Temps {
     next: u32,
@@ -41,7 +86,7 @@ impl Temps {
 /// The module for `item`, or `None` when it names a construct this builder does
 /// not carry — the caller then writes and parses the text as it always did.
 pub(crate) fn module_for_item(item: &CodegenItem<'_>) -> Option<Module> {
-    let builder = Builder { item, module: Module { named: Default::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() }, temps: Temps { next: 0 } };
+    let builder = Builder { item, module: Module { named: Default::default(), globals: Vec::new(), declares: Vec::new(), defines: Vec::new() }, temps: Temps { next: 0 }, blocks: Vec::new(), label: String::new(), cur: Vec::new(), scratch: Vec::new() };
     builder.build()
 }
 
@@ -49,6 +94,18 @@ struct Builder<'a, 'b> {
     item: &'a CodegenItem<'b>,
     module: Module,
     temps: Temps,
+    /// The blocks of the define being built, in order. A statement can split the
+    /// block it is in — a bounds check ends it with a branch and opens a panic
+    /// block and a resumed one — so the block list is held here rather than
+    /// passed down as one instruction vector.
+    blocks: Vec<Block>,
+    /// The label of the block `cur` belongs to.
+    label: String,
+    /// The instructions of the block being filled.
+    cur: Vec<Instr>,
+    /// Slot names a statement needed allocated: spliced into the entry block
+    /// after the locals, before the branch into `b0`.
+    scratch: Vec<(String, IrTy)>,
 }
 
 impl Builder<'_, '_> {
@@ -58,8 +115,19 @@ impl Builder<'_, '_> {
         }
         self.named_types();
         let define = self.define().ok()?;
-        self.module.defines.push(define);
-        Some(self.module)
+        let mut module = self.module;
+        // The runtime checks the body can reach, spliced in ahead of it in the
+        // order the text writer emits them: the panic helper's own constants and
+        // definition, and the walker its `unwind` call needs.
+        if let Some(prelude) = prelude::for_item(self.item) {
+            module.globals.splice(0..0, prelude.globals.iter().cloned());
+            let mut declares = prelude.declares.clone();
+            declares.append(&mut module.declares);
+            module.declares = declares;
+            module.defines.splice(0..0, prelude.defines.iter().cloned());
+        }
+        module.defines.push(define);
+        Some(module)
     }
 
     /// Whether every construct this item names is one the builder carries.
@@ -80,7 +148,19 @@ impl Builder<'_, '_> {
         if !item.mir.literals.is_empty() {
             return Err("a string literal");
         }
-        if !item.mir.unwind.is_empty() {
+        // The record a panic finds this frame by. An entry the writer filters out
+        // — a local that owns nothing, or a zero-sized one — contributes no slot
+        // and no cleanup, so a body whose every entry is filtered carries no
+        // record at all and is this builder's. One that keeps an entry needs the
+        // record, the cleanup function and the walker, and stays on the text path.
+        if item.mir.unwind.iter().any(|entry| {
+            let ty = item.mir.locals[entry.local.0 as usize];
+            item.llvm(ty) != "void"
+                && match entry.flag {
+                    Some(_) => crate::needs_glue(item, ty),
+                    None => matches!(ty, Ty::Vec { .. }),
+                }
+        }) {
             return Err("an unwind record");
         }
         // A value that owns something is released through a glue function the
@@ -136,6 +216,8 @@ impl Builder<'_, '_> {
                                 | Rvalue::IntMethod { .. }
                                 | Rvalue::Call { callee: Callee::Func(_), .. }
                                 | Rvalue::Aggregate { variant: None, .. }
+                                | Rvalue::ArrayRepeat { .. }
+                                | Rvalue::Index { .. }
                         );
                         if !carried {
                             return Err("an rvalue outside the family");
@@ -163,6 +245,27 @@ impl Builder<'_, '_> {
                         }
                     }
                     Statement::Inert(_) => {}
+                    // A write through an index is the check a read makes and then
+                    // the store; the element's own glue is a define beside the
+                    // item, which is the family boundary the rvalues share.
+                    Statement::StoreIndex { base, .. } => {
+                        let ty = self.item.mir.locals.get(base.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                        let element = match ty {
+                            Ty::Array { elem, .. } => elem_ty(self.item, elem),
+                            _ => return Err("a write through an index of a non-array"),
+                        };
+                        if crate::sequence_element_glue(self.item, element) {
+                            return Err("an element that needs glue");
+                        }
+                    }
+                    // The release of a value that owns nothing is no instruction at
+                    // all, which is the only kind this builder carries.
+                    Statement::Drop(place) => {
+                        let ty = self.item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                        if crate::needs_glue(self.item, ty) {
+                            return Err("a dropped value that needs glue");
+                        }
+                    }
                     _ => return Err("a statement outside the family"),
                 }
             }
@@ -221,10 +324,10 @@ impl Builder<'_, '_> {
             })
             .collect();
         let ret = self.ty(item.mir.ret);
-        let mut blocks: Vec<Block> = Vec::with_capacity(item.mir.blocks.len() + 1);
 
         // The entry block: one `alloca` per local that has bytes, one spill per
-        // parameter, then the branch into the first MIR block.
+        // parameter, then — after the statements have been built, because a
+        // statement's own slots are spliced in here — the branch into `b0`.
         let mut entry: Vec<Instr> = Vec::with_capacity(item.mir.locals.len() + item.mir.params as usize + 1);
         for index in 0..item.mir.locals.len() {
             let ty = item.mir.locals[index];
@@ -246,23 +349,64 @@ impl Builder<'_, '_> {
             irwrite::dec(&mut name, index as u64);
             entry.push(Instr::Store { ty: self.ty(ty), val: Operand::Var(name), dst: Operand::Var(slot), atomic: false });
         }
-        entry.push(Instr::Br { cond: None, t: "b0".to_string(), f: None });
-        blocks.push(Block { label: "entry".to_string(), instrs: entry });
+        for index in self.flags() {
+            entry.push(Instr::Store { ty: IrTy::I1, val: Operand::Bool(false), dst: Operand::Var(format!("l{index}")), atomic: false });
+        }
 
         for (index, block) in item.mir.blocks.iter().enumerate() {
-            let mut instrs: Vec<Instr> = Vec::new();
-            for statement in &block.statements {
-                self.statement(statement, &mut instrs)?;
-            }
-            self.terminator(block.terminator, &mut instrs)?;
             let mut label = String::from("b");
             irwrite::dec(&mut label, index as u64);
-            blocks.push(Block { label, instrs });
+            self.label = label;
+            self.cur.clear();
+            for statement in &block.statements {
+                self.statement(statement)?;
+            }
+            self.terminator(block.terminator)?;
+            let label = std::mem::take(&mut self.label);
+            let instrs = std::mem::take(&mut self.cur);
+            self.blocks.push(Block { label, instrs });
         }
+        for (dest, ty) in std::mem::take(&mut self.scratch) {
+            entry.push(Instr::Alloca { dest, ty });
+        }
+        entry.push(Instr::Br { cond: None, t: "b0".to_string(), f: None });
+        let mut blocks = vec![Block { label: "entry".to_string(), instrs: entry }];
+        blocks.append(&mut self.blocks);
         Ok(Define { linkage: String::new(), ret, name: item.symbol.to_string(), params, blocks })
     }
 
-    fn statement(&mut self, statement: &Statement, out: &mut Vec<Instr>) -> Result<(), String> {
+    /// The locals a panic's cleanup reads as "still this frame's": the flag of
+    /// every unwind entry the writer keeps, which starts false — a binding whose
+    /// `let` the panic never reached holds nothing to release.
+    fn flags(&self) -> std::collections::BTreeSet<u32> {
+        self.item.mir.unwind.iter().filter_map(|entry| entry.flag).map(|flag| flag.0).filter(|index| {
+            self.item.mir.locals.get(*index as usize).is_some_and(|ty| matches!(*ty, Ty::Bool))
+        }).collect()
+    }
+
+    /// One instruction of the block being filled.
+    fn emit(&mut self, instr: Instr) {
+        self.cur.push(instr);
+    }
+
+    /// A stack slot a statement needs for the whole call: allocated in the entry
+    /// block, named from the same counter the temporaries use.
+    fn slot(&mut self, ty: IrTy) -> String {
+        let name = self.temps.new();
+        self.scratch.push((name.clone(), ty));
+        name
+    }
+
+    /// End the block being filled and continue in `label`: the shape a bounds
+    /// check writes when its failure path and its resumed path are blocks of
+    /// their own inside one MIR block.
+    fn split(&mut self, label: String) {
+        let closed = std::mem::replace(&mut self.label, label);
+        let instrs = std::mem::take(&mut self.cur);
+        self.blocks.push(Block { label: closed, instrs });
+    }
+
+    fn statement(&mut self, statement: &Statement) -> Result<(), String> {
         let (dest, rvalue) = match statement {
             Statement::Assign(dest, rvalue) => (dest, rvalue),
             Statement::Inert(place) => {
@@ -270,8 +414,36 @@ impl Builder<'_, '_> {
                 if irwrite::is_void(self.item, dest_ty) {
                     return Ok(());
                 }
-                let (pointer, _) = self.place(place, out)?;
-                out.push(Instr::Store { ty: self.ty(dest_ty), val: Operand::ZeroInit, dst: pointer, atomic: false });
+                let (pointer, _) = self.place(place)?;
+                self.emit(Instr::Store { ty: self.ty(dest_ty), val: Operand::ZeroInit, dst: pointer, atomic: false });
+                return Ok(());
+            }
+            // A value that owns nothing has no glue to run. The address of the
+            // place is still formed, because a projected place's `getelementptr`
+            // is what the text path writes before it asks the same question.
+            Statement::Drop(place) => {
+                let root = self.item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                if irwrite::is_void(self.item, root) {
+                    return Ok(());
+                }
+                let (_, ty) = self.place(place)?;
+                if crate::needs_glue(self.item, ty) {
+                    return Err("a dropped value that needs glue".into());
+                }
+                return Ok(());
+            }
+            // The element the store overwrites is released first by the text
+            // path; this family holds only elements that own nothing, so the
+            // check and the store are the whole statement.
+            Statement::StoreIndex { base, index, value } => {
+                let (pointer, element) = self.checked_element(base, index)?;
+                if crate::sequence_element_glue(self.item, element) {
+                    return Err("an element that needs glue".into());
+                }
+                let (written, ty) = self.value(value)?;
+                if !irwrite::is_void(self.item, ty) {
+                    self.emit(Instr::Store { ty: self.ty(ty), val: written, dst: pointer, atomic: false });
+                }
                 return Ok(());
             }
             _ => return Err("a statement outside the family".into()),
@@ -281,70 +453,70 @@ impl Builder<'_, '_> {
         irwrite::dec(&mut slot, dest.0 as u64);
         match rvalue {
             Rvalue::Use(operand) => {
-                let (value, _) = self.value(operand, out)?;
+                let (value, _) = self.value(operand)?;
                 if !irwrite::is_void(self.item, dest_ty) {
-                    out.push(Instr::Store { ty: self.ty(dest_ty), val: value, dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(dest_ty), val: value, dst: Operand::Var(slot), atomic: false });
                 }
             }
             Rvalue::Read(place) => {
-                let (pointer, ty) = self.place(place, out)?;
+                let (pointer, ty) = self.place(place)?;
                 if !irwrite::is_void(self.item, ty) {
                     let temp = self.temps.new();
-                    out.push(Instr::Load { dest: temp.clone(), ty: self.ty(ty), src: pointer, atomic: false });
-                    out.push(Instr::Store { ty: self.ty(ty), val: Operand::Var(temp), dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Load { dest: temp.clone(), ty: self.ty(ty), src: pointer, atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(ty), val: Operand::Var(temp), dst: Operand::Var(slot), atomic: false });
                 }
             }
             Rvalue::Borrow(place) => {
-                let (pointer, _) = self.place(place, out)?;
-                out.push(Instr::Store { ty: IrTy::Ptr, val: pointer, dst: Operand::Var(slot), atomic: false });
+                let (pointer, _) = self.place(place)?;
+                self.emit(Instr::Store { ty: IrTy::Ptr, val: pointer, dst: Operand::Var(slot), atomic: false });
             }
             Rvalue::Binary(op, left, right) => {
-                let value = self.binary(*op, *left, *right, out)?;
+                let value = self.binary(*op, *left, *right)?;
                 if !irwrite::is_void(self.item, dest_ty) {
-                    out.push(Instr::Store { ty: self.ty(dest_ty), val: value, dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(dest_ty), val: value, dst: Operand::Var(slot), atomic: false });
                 }
             }
             Rvalue::Unary(op, operand) => {
-                let (value, ty) = self.value(operand, out)?;
+                let (value, ty) = self.value(operand)?;
                 if irwrite::is_void(self.item, ty) {
                     return Err("a unary operator on a value with no bytes".into());
                 }
                 let temp = self.temps.new();
                 let ir_ty = self.ty(ty);
                 match op {
-                    busty_syntax::UnOp::Neg => out.push(Instr::BinOp { dest: temp.clone(), op: "sub".into(), ty: ir_ty, a: Operand::Int(0), b: value }),
+                    busty_syntax::UnOp::Neg => self.emit(Instr::BinOp { dest: temp.clone(), op: "sub".into(), ty: ir_ty, a: Operand::Int(0), b: value }),
                     busty_syntax::UnOp::Not => {
                         let (op, other) = match ty {
                             Ty::Bool => ("xor", Operand::Bool(true)),
                             _ => ("xor", Operand::Int(-1)),
                         };
-                        out.push(Instr::BinOp { dest: temp.clone(), op: op.into(), ty: ir_ty, a: value, b: other })
+                        self.emit(Instr::BinOp { dest: temp.clone(), op: op.into(), ty: ir_ty, a: value, b: other })
                     }
                     busty_syntax::UnOp::Deref => return Err("a dereference lowered as an operator".into()),
                 }
                 if !irwrite::is_void(self.item, dest_ty) {
-                    out.push(Instr::Store { ty: self.ty(dest_ty), val: Operand::Var(temp), dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(dest_ty), val: Operand::Var(temp), dst: Operand::Var(slot), atomic: false });
                 }
             }
             Rvalue::Deref(pointer) => {
-                let (address, _) = self.value(pointer, out)?;
+                let (address, _) = self.value(pointer)?;
                 if !irwrite::is_void(self.item, dest_ty) {
                     let temp = self.temps.new();
-                    out.push(Instr::Load { dest: temp.clone(), ty: self.ty(dest_ty), src: address, atomic: false });
-                    out.push(Instr::Store { ty: self.ty(dest_ty), val: Operand::Var(temp), dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Load { dest: temp.clone(), ty: self.ty(dest_ty), src: address, atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(dest_ty), val: Operand::Var(temp), dst: Operand::Var(slot), atomic: false });
                 }
             }
             Rvalue::IntMethod { op, value, arg, .. } => {
-                let produced = self.int_method(*op, *value, arg.as_ref(), dest_ty, out)?;
+                let produced = self.int_method(*op, *value, arg.as_ref(), dest_ty)?;
                 if !irwrite::is_void(self.item, dest_ty) {
-                    out.push(Instr::Store { ty: self.ty(dest_ty), val: produced, dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(dest_ty), val: produced, dst: Operand::Var(slot), atomic: false });
                 }
             }
             Rvalue::Cast { value, to } => {
-                let (text, from) = self.value(value, out)?;
-                let converted = self.cast(text, from, *to, out)?;
+                let (text, from) = self.value(value)?;
+                let converted = self.cast(text, from, *to)?;
                 if !irwrite::is_void(self.item, dest_ty) {
-                    out.push(Instr::Store { ty: self.ty(dest_ty), val: converted, dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(dest_ty), val: converted, dst: Operand::Var(slot), atomic: false });
                 }
             }
             Rvalue::Call { callee: Callee::Func(def), args } => {
@@ -355,20 +527,20 @@ impl Builder<'_, '_> {
                     if !moves_bytes(self.item, param_ty) {
                         continue;
                     }
-                    let (value, _) = self.value(arg, out)?;
+                    let (value, _) = self.value(arg)?;
                     rendered.push((self.ty(param_ty), value));
                 }
                 let symbol = symbol_of_with(self.item.prefix, self.item.externs, *def);
                 let ret = self.ty(sig.ret);
                 let void = irwrite::is_void(self.item, sig.ret);
                 let temp = (!void).then(|| self.temps.new());
-                out.push(Instr::Call { dest: temp.clone(), ret, callee: super::lower::Callee::Sym(symbol.clone()), args: rendered, variadic: false });
+                self.emit(Instr::Call { dest: temp.clone(), ret, callee: super::lower::Callee::Sym(symbol.clone()), args: rendered, variadic: false });
                 if !irwrite::is_void(self.item, dest_ty) {
                     let value = match temp {
                         Some(temp) => Operand::Var(temp),
                         None => return Err("a call with a result that has no bytes".into()),
                     };
-                    out.push(Instr::Store { ty: self.ty(dest_ty), val: value, dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Store { ty: self.ty(dest_ty), val: value, dst: Operand::Var(slot), atomic: false });
                 }
                 self.declare(*def, &symbol);
             }
@@ -384,13 +556,13 @@ impl Builder<'_, '_> {
                     if layout.variants.first().and_then(|v| v.fields.get(index)).is_some_and(|ty| *ty == Ty::Unit) {
                         continue;
                     }
-                    let (value, ty) = self.value(field, out)?;
+                    let (value, ty) = self.value(field)?;
                     if irwrite::is_void(self.item, ty) {
                         continue;
                     }
                     let Some(slot_index) = layout.llvm_index(0, index as u32) else { return Err("no slot for an aggregate field".into()) };
                     let temp = self.temps.new();
-                    out.push(Instr::Insert {
+                    self.emit(Instr::Insert {
                         dest: temp.clone(),
                         ty: adt_ty.clone(),
                         val: current.unwrap_or(Operand::Undef),
@@ -401,7 +573,60 @@ impl Builder<'_, '_> {
                     current = Some(Operand::Var(temp));
                 }
                 if let Some(current) = current {
-                    out.push(Instr::Store { ty: adt_ty, val: current, dst: Operand::Var(slot), atomic: false });
+                    self.emit(Instr::Store { ty: adt_ty, val: current, dst: Operand::Var(slot), atomic: false });
+                }
+            }
+            // `[v; n]`: one store per element in a loop, because the value is the
+            // same one every turn and the length is the type's. The counter is a
+            // stack slot rather than a `phi`: a statement before this one may have
+            // left the block in the middle of a bounds check, so this block's own
+            // label is not its predecessor.
+            Rvalue::ArrayRepeat { value, len } => {
+                let Ty::Array { elem, .. } = dest_ty else { return Err("a repeat into a value that is not an array".into()) };
+                let elem_ir = self.ty(elem_ty(self.item, elem));
+                let (value, _) = self.value(value)?;
+                let base = self.temps.new();
+                self.emit(Instr::Gep {
+                    dest: base.clone(),
+                    ty: self.ty(dest_ty),
+                    base: Operand::Var(slot.clone()),
+                    indices: vec![(IrTy::I64, Operand::Int(0)), (IrTy::I64, Operand::Int(0))],
+                });
+                let counter = self.slot(IrTy::I64);
+                self.emit(Instr::Store { ty: IrTy::I64, val: Operand::Int(0), dst: Operand::Var(counter.clone()), atomic: false });
+                let head = self.temps.new();
+                let at = self.temps.new();
+                let more = self.temps.new();
+                let body = self.temps.new();
+                let next = self.temps.new();
+                let done = self.temps.new();
+                self.emit(Instr::Br { cond: None, t: head.clone(), f: None });
+                self.split(head.clone());
+                self.emit(Instr::Load { dest: at.clone(), ty: IrTy::I64, src: Operand::Var(counter.clone()), atomic: false });
+                self.emit(Instr::ICmp { dest: more.clone(), pred: "ult".into(), ty: IrTy::I64, a: Operand::Var(at.clone()), b: Operand::Int(*len as i128) });
+                self.emit(Instr::Br { cond: Some(Operand::Var(more)), t: body.clone(), f: Some(done.clone()) });
+                self.split(body);
+                let address = self.temps.new();
+                self.emit(Instr::Gep {
+                    dest: address.clone(),
+                    ty: elem_ir.clone(),
+                    base: Operand::Var(base),
+                    indices: vec![(IrTy::I64, Operand::Var(at.clone()))],
+                });
+                self.emit(Instr::Store { ty: elem_ir, val: value, dst: Operand::Var(address), atomic: false });
+                self.emit(Instr::BinOp { dest: next.clone(), op: "add".into(), ty: IrTy::I64, a: Operand::Var(at), b: Operand::Int(1) });
+                self.emit(Instr::Store { ty: IrTy::I64, val: Operand::Var(next), dst: Operand::Var(counter), atomic: false });
+                self.emit(Instr::Br { cond: None, t: head, f: None });
+                self.split(done);
+            }
+            // `base[index]`: the bounds check, then the load.
+            Rvalue::Index { base, index } => {
+                let (element, elem) = self.checked_element(base, index)?;
+                if !irwrite::is_void(self.item, elem) {
+                    let loaded = self.temps.new();
+                    let ty = self.ty(elem);
+                    self.emit(Instr::Load { dest: loaded.clone(), ty: ty.clone(), src: element, atomic: false });
+                    self.emit(Instr::Store { ty: ty, val: Operand::Var(loaded), dst: Operand::Var(slot), atomic: false });
                 }
             }
             _ => return Err("an rvalue outside the family".into()),
@@ -409,13 +634,72 @@ impl Builder<'_, '_> {
         Ok(())
     }
 
-    fn terminator(&mut self, terminator: Option<Terminator>, out: &mut Vec<Instr>) -> Result<(), String> {
+    /// One bounds-checked element address: `base[index]` after the check that the
+    /// index is inside the length. The failure path is a block of its own inside
+    /// the MIR block that reads or writes: the check branches to it, it panics and
+    /// does not come back, and the resumed path is the block that follows.
+    fn checked_element(&mut self, base: &Place, index: &MirOperand) -> Result<(Operand, Ty), String> {
+        let (index_value, _) = self.value(index)?;
+        let (data, len, elem) = self.sequence_parts(base)?;
+        let ok = self.temps.new();
+        self.emit(Instr::ICmp {
+            dest: ok.clone(),
+            pred: "ult".into(),
+            ty: IrTy::I64,
+            a: index_value.clone(),
+            b: len.clone(),
+        });
+        self.emit(Instr::Br {
+            cond: Some(Operand::Var(ok.clone())),
+            t: format!("{ok}.in"),
+            f: Some(format!("{ok}.out")),
+        });
+        self.split(format!("{ok}.out"));
+        self.emit(Instr::Call {
+            dest: None,
+            ret: IrTy::Void,
+            callee: super::lower::Callee::Sym("busty_panic_index".to_string()),
+            args: vec![(IrTy::I64, len), (IrTy::I64, index_value.clone())],
+            variadic: false,
+        });
+        self.emit(Instr::Unreachable);
+        self.split(format!("{ok}.in"));
+        let element = self.temps.new();
+        self.emit(Instr::Gep {
+            dest: element.clone(),
+            ty: self.ty(elem),
+            base: data,
+            indices: vec![(IrTy::I64, index_value)],
+        });
+        Ok((Operand::Var(element), elem))
+    }
+
+    /// A place holding an array, as the pointer to its first element and its
+    /// length: the length is the constant its type fixed.
+    fn sequence_parts(&mut self, place: &Place) -> Result<(Operand, Operand, Ty), String> {
+        let (pointer, ty) = self.place(place)?;
+        match ty {
+            Ty::Array { elem, len } => {
+                let data = self.temps.new();
+                self.emit(Instr::Gep {
+                    dest: data.clone(),
+                    ty: self.ty(ty),
+                    base: pointer,
+                    indices: vec![(IrTy::I64, Operand::Int(0)), (IrTy::I64, Operand::Int(0))],
+                });
+                Ok((Operand::Var(data), Operand::Int(len as i128), elem_ty(self.item, elem)))
+            }
+            other => Err(format!("an index into a `{}`", other.name())),
+        }
+    }
+
+    fn terminator(&mut self, terminator: Option<Terminator>) -> Result<(), String> {
         match terminator {
             Some(Terminator::Return(value)) => {
                 let (ty, val) = match value {
                     None => (IrTy::Void, None),
                     Some(operand) => {
-                        let (val, ty) = self.value(&operand, out)?;
+                        let (val, ty) = self.value(&operand)?;
                         match irwrite::is_void(self.item, ty) {
                             true => (IrTy::Void, None),
                             false => (self.ty(ty), Some(val)),
@@ -424,32 +708,32 @@ impl Builder<'_, '_> {
                 };
                 let ret_void = matches!(self.ty(self.item.mir.ret), IrTy::Void);
                 if !ret_void && val.is_none() {
-                    out.push(Instr::Unreachable);
+                    self.emit(Instr::Unreachable);
                 } else {
-                    out.push(Instr::Ret { ty: ty, val });
+                    self.emit(Instr::Ret { ty: ty, val });
                 }
             }
             Some(Terminator::Goto(target)) => {
                 let mut label = String::from("b");
                 irwrite::dec(&mut label, target as u64);
-                out.push(Instr::Br { cond: None, t: label, f: None });
+                self.emit(Instr::Br { cond: None, t: label, f: None });
             }
             Some(Terminator::Switch { cond, then_bb, else_bb }) => {
-                let (value, _) = self.value(&cond, out)?;
+                let (value, _) = self.value(&cond)?;
                 let mut t = String::from("b");
                 irwrite::dec(&mut t, then_bb as u64);
                 let mut f = String::from("b");
                 irwrite::dec(&mut f, else_bb as u64);
-                out.push(Instr::Br { cond: Some(value), t, f: Some(f) });
+                self.emit(Instr::Br { cond: Some(value), t, f: Some(f) });
             }
-            Some(Terminator::Unreachable) | None => out.push(Instr::Unreachable),
+            Some(Terminator::Unreachable) | None => self.emit(Instr::Unreachable),
         }
         Ok(())
     }
 
     /// One operand as an SSA value: a constant, or the load of the local it
     /// names.
-    fn value(&mut self, operand: &MirOperand, out: &mut Vec<Instr>) -> Result<(Operand, Ty), String> {
+    fn value(&mut self, operand: &MirOperand) -> Result<(Operand, Ty), String> {
         match operand {
             MirOperand::Int(value, ty) => Ok((Operand::Int(*value), *ty)),
             MirOperand::Bool(value) => Ok((Operand::Int(i128::from(*value)), Ty::Bool)),
@@ -462,7 +746,7 @@ impl Builder<'_, '_> {
                 let temp = self.temps.new();
                 let mut src = String::from("l");
                 irwrite::dec(&mut src, *index as u64);
-                out.push(Instr::Load { dest: temp.clone(), ty: self.ty(ty), src: Operand::Var(src), atomic: false });
+                self.emit(Instr::Load { dest: temp.clone(), ty: self.ty(ty), src: Operand::Var(src), atomic: false });
                 Ok((Operand::Var(temp), ty))
             }
             _ => Err("an operand outside the family".into()),
@@ -472,7 +756,7 @@ impl Builder<'_, '_> {
     /// The address of a place, and the type it holds, as the projections the
     /// text path walks: `Deref` loads the address, `Field` is one
     /// `getelementptr` into the struct.
-    fn place(&mut self, place: &Place, out: &mut Vec<Instr>) -> Result<(Operand, Ty), String> {
+    fn place(&mut self, place: &Place) -> Result<(Operand, Ty), String> {
         let mut ty = self.item.mir.locals.get(place.local.0 as usize).copied().ok_or_else(|| "a place naming an undeclared local".to_string())?;
         if irwrite::is_void(self.item, ty) {
             return Err("a place of a type with no storage".into());
@@ -492,14 +776,14 @@ impl Builder<'_, '_> {
                     };
                     let Some(target) = target else { return Err("a dereference of this local".into()) };
                     let temp = self.temps.new();
-                    out.push(Instr::Load { dest: temp.clone(), ty: IrTy::Ptr, src: pointer, atomic: false });
+                    self.emit(Instr::Load { dest: temp.clone(), ty: IrTy::Ptr, src: pointer, atomic: false });
                     pointer = Operand::Var(temp);
                     ty = target;
                 }
                 Projection::Field(index) => {
                     if let Ty::PrimRef { elem, .. } = ty {
                         let temp = self.temps.new();
-                        out.push(Instr::Load { dest: temp.clone(), ty: IrTy::Ptr, src: pointer, atomic: false });
+                        self.emit(Instr::Load { dest: temp.clone(), ty: IrTy::Ptr, src: pointer, atomic: false });
                         pointer = Operand::Var(temp);
                         ty = elem_ty(self.item, elem);
                     }
@@ -507,7 +791,7 @@ impl Builder<'_, '_> {
                         Ty::Tuple(row) => {
                             let elements = self.item.tuples.get(row as usize).cloned().unwrap_or_default();
                             let temp = self.temps.new();
-                            out.push(Instr::Gep {
+                            self.emit(Instr::Gep {
                                 dest: temp.clone(),
                                 ty: self.ty(ty),
                                 base: pointer,
@@ -521,7 +805,7 @@ impl Builder<'_, '_> {
                             let Some(layout) = self.item.layout(def) else { return Err("no layout for a field's struct".into()) };
                             let field_ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
                             let temp = self.temps.new();
-                            out.push(Instr::Gep {
+                            self.emit(Instr::Gep {
                                 dest: temp.clone(),
                                 ty: self.ty(ty),
                                 base: pointer,
@@ -538,10 +822,10 @@ impl Builder<'_, '_> {
         Ok((pointer, ty))
     }
 
-    fn binary(&mut self, op: busty_syntax::BinOp, left: MirOperand, right: MirOperand, out: &mut Vec<Instr>) -> Result<Operand, String> {
+    fn binary(&mut self, op: busty_syntax::BinOp, left: MirOperand, right: MirOperand) -> Result<Operand, String> {
         use busty_syntax::BinOp;
-        let (lhs, lhs_ty) = self.value(&left, out)?;
-        let (rhs, rhs_ty) = self.value(&right, out)?;
+        let (lhs, lhs_ty) = self.value(&left)?;
+        let (rhs, rhs_ty) = self.value(&right)?;
         if lhs_ty == Ty::Unit || rhs_ty == Ty::Unit {
             return Err("an operator on a unit value".into());
         }
@@ -580,14 +864,14 @@ impl Builder<'_, '_> {
                             true => ("trunc", self.ty(rhs_ty)),
                             false => (match int.signed() { true => "sext", false => "zext" }, self.ty(rhs_ty)),
                         };
-                        out.push(Instr::Cast { dest: temp.clone(), op: op.into(), from, val: rhs, to: ir_ty.clone() });
+                        self.emit(Instr::Cast { dest: temp.clone(), op: op.into(), from, val: rhs, to: ir_ty.clone() });
                         Operand::Var(temp)
                     }
                     Ty::Int(_) => rhs,
                     other => return Err(format!("a shift by a `{}`", other.name())),
                 };
                 let masked = self.temps.new();
-                out.push(Instr::BinOp { dest: masked.clone(), op: "and".into(), ty: ir_ty.clone(), a: count, b: Operand::Int(i128::from(lhs_bits - 1)) });
+                self.emit(Instr::BinOp { dest: masked.clone(), op: "and".into(), ty: ir_ty.clone(), a: count, b: Operand::Int(i128::from(lhs_bits - 1)) });
                 let count = Operand::Var(masked);
                 let step = match (op, signed) {
                     (BinOp::Shr, true) => "ashr",
@@ -595,7 +879,7 @@ impl Builder<'_, '_> {
                     _ => "shl",
                 };
                 let temp = self.temps.new();
-                out.push(Instr::BinOp { dest: temp.clone(), op: step.into(), ty: ir_ty, a: lhs, b: count });
+                self.emit(Instr::BinOp { dest: temp.clone(), op: step.into(), ty: ir_ty, a: lhs, b: count });
                 return Ok(Operand::Var(temp));
             }
             comparison => {
@@ -623,12 +907,12 @@ impl Builder<'_, '_> {
                     true => Instr::FCmp { dest: temp.clone(), pred: predicate.into(), ty: ir_ty, a: lhs, b: rhs },
                     false => Instr::ICmp { dest: temp.clone(), pred: predicate.into(), ty: ir_ty, a: lhs, b: rhs },
                 };
-                out.push(instr);
+                self.emit(instr);
                 return Ok(Operand::Var(temp));
             }
         };
         let temp = self.temps.new();
-        out.push(Instr::BinOp { dest: temp.clone(), op: instruction.into(), ty: ir_ty, a: lhs, b: rhs });
+        self.emit(Instr::BinOp { dest: temp.clone(), op: instruction.into(), ty: ir_ty, a: lhs, b: rhs });
         Ok(Operand::Var(temp))
     }
 
@@ -636,9 +920,9 @@ impl Builder<'_, '_> {
     /// the shapes a body of counters uses. The arms an answer needs a pair or an
     /// option for are outside the family, and the caller's item keeps the text
     /// path.
-    fn int_method(&mut self, op: busty_mir::IntMethod, value: MirOperand, arg: Option<&MirOperand>, dest_ty: Ty, out: &mut Vec<Instr>) -> Result<Operand, String> {
+    fn int_method(&mut self, op: busty_mir::IntMethod, value: MirOperand, arg: Option<&MirOperand>, dest_ty: Ty) -> Result<Operand, String> {
         use busty_mir::IntMethod;
-        let (value, ty) = self.value(&value, out)?;
+        let (value, ty) = self.value(&value)?;
         let int = match ty {
             Ty::Int(int) => int,
             _ => return Err("an integer method on a non-integer".into()),
@@ -646,20 +930,20 @@ impl Builder<'_, '_> {
         let ir_ty = self.ty(Ty::Int(int));
         let bits = int.bits();
         let arg = match arg {
-            Some(arg) => Some(self.value(arg, out)?.0),
+            Some(arg) => Some(self.value(arg)?.0),
             None => None,
         };
-        let widen = |builder: &mut Self, out: &mut Vec<Instr>, count: Operand| -> Operand {
+        let widen = |builder: &mut Self, count: Operand| -> Operand {
             match bits.cmp(&32) {
                 std::cmp::Ordering::Equal => count,
                 std::cmp::Ordering::Less => {
                     let narrowed = builder.temps.new();
-                    out.push(Instr::Cast { dest: narrowed.clone(), op: "trunc".into(), from: IrTy::I32, val: count, to: ir_ty.clone() });
+                    builder.emit(Instr::Cast { dest: narrowed.clone(), op: "trunc".into(), from: IrTy::I32, val: count, to: ir_ty.clone() });
                     Operand::Var(narrowed)
                 }
                 std::cmp::Ordering::Greater => {
                     let widened = builder.temps.new();
-                    out.push(Instr::Cast { dest: widened.clone(), op: "zext".into(), from: IrTy::I32, val: count, to: ir_ty.clone() });
+                    builder.emit(Instr::Cast { dest: widened.clone(), op: "zext".into(), from: IrTy::I32, val: count, to: ir_ty.clone() });
                     Operand::Var(widened)
                 }
             }
@@ -673,48 +957,48 @@ impl Builder<'_, '_> {
                     _ => "mul",
                 };
                 let arg = arg.ok_or_else(|| "a binary integer method with no argument".to_string())?;
-                out.push(Instr::BinOp { dest: temp.clone(), op: step.into(), ty: ir_ty, a: value, b: arg });
+                self.emit(Instr::BinOp { dest: temp.clone(), op: step.into(), ty: ir_ty, a: value, b: arg });
             }
             IntMethod::WrappingNeg => {
-                out.push(Instr::BinOp { dest: temp.clone(), op: "sub".into(), ty: ir_ty, a: Operand::Int(0), b: value });
+                self.emit(Instr::BinOp { dest: temp.clone(), op: "sub".into(), ty: ir_ty, a: Operand::Int(0), b: value });
             }
             IntMethod::WrappingShl | IntMethod::WrappingShr => {
                 let count = arg.ok_or_else(|| "a shift with no count".to_string())?;
-                let count = widen(self, out, count);
+                let count = widen(self, count);
                 let masked = self.temps.new();
-                out.push(Instr::BinOp { dest: masked.clone(), op: "and".into(), ty: ir_ty.clone(), a: count, b: Operand::Int(i128::from(bits - 1)) });
+                self.emit(Instr::BinOp { dest: masked.clone(), op: "and".into(), ty: ir_ty.clone(), a: count, b: Operand::Int(i128::from(bits - 1)) });
                 let step = match (op, int.signed()) {
                     (IntMethod::WrappingShl, _) => "shl",
                     (_, true) => "ashr",
                     (_, false) => "lshr",
                 };
-                out.push(Instr::BinOp { dest: temp.clone(), op: step.into(), ty: ir_ty, a: value, b: Operand::Var(masked) });
+                self.emit(Instr::BinOp { dest: temp.clone(), op: step.into(), ty: ir_ty, a: value, b: Operand::Var(masked) });
             }
             IntMethod::RotateLeft | IntMethod::RotateRight => {
                 let count = arg.ok_or_else(|| "a rotation with no count".to_string())?;
-                let count = widen(self, out, count);
+                let count = widen(self, count);
                 let masked = self.temps.new();
-                out.push(Instr::BinOp { dest: masked.clone(), op: "and".into(), ty: ir_ty.clone(), a: count, b: Operand::Int(i128::from(bits - 1)) });
+                self.emit(Instr::BinOp { dest: masked.clone(), op: "and".into(), ty: ir_ty.clone(), a: count, b: Operand::Int(i128::from(bits - 1)) });
                 let complement = self.temps.new();
-                out.push(Instr::BinOp { dest: complement.clone(), op: "sub".into(), ty: ir_ty.clone(), a: Operand::Int(i128::from(bits)), b: Operand::Var(masked.clone()) });
+                self.emit(Instr::BinOp { dest: complement.clone(), op: "sub".into(), ty: ir_ty.clone(), a: Operand::Int(i128::from(bits)), b: Operand::Var(masked.clone()) });
                 let wrapped = self.temps.new();
-                out.push(Instr::BinOp { dest: wrapped.clone(), op: "and".into(), ty: ir_ty.clone(), a: Operand::Var(complement), b: Operand::Int(i128::from(bits - 1)) });
+                self.emit(Instr::BinOp { dest: wrapped.clone(), op: "and".into(), ty: ir_ty.clone(), a: Operand::Var(complement), b: Operand::Int(i128::from(bits - 1)) });
                 let (out_count, in_count) = match op {
                     IntMethod::RotateLeft => (Operand::Var(masked), Operand::Var(wrapped)),
                     _ => (Operand::Var(wrapped), Operand::Var(masked)),
                 };
                 let left = self.temps.new();
-                out.push(Instr::BinOp { dest: left.clone(), op: "shl".into(), ty: ir_ty.clone(), a: value.clone(), b: out_count });
+                self.emit(Instr::BinOp { dest: left.clone(), op: "shl".into(), ty: ir_ty.clone(), a: value.clone(), b: out_count });
                 let right = self.temps.new();
-                out.push(Instr::BinOp { dest: right.clone(), op: "lshr".into(), ty: ir_ty.clone(), a: value, b: in_count });
-                out.push(Instr::BinOp { dest: temp.clone(), op: "or".into(), ty: ir_ty, a: Operand::Var(left), b: Operand::Var(right) });
+                self.emit(Instr::BinOp { dest: right.clone(), op: "lshr".into(), ty: ir_ty.clone(), a: value, b: in_count });
+                self.emit(Instr::BinOp { dest: temp.clone(), op: "or".into(), ty: ir_ty, a: Operand::Var(left), b: Operand::Var(right) });
             }
             IntMethod::Abs | IntMethod::UnsignedAbs => {
                 let negated = self.temps.new();
-                out.push(Instr::BinOp { dest: negated.clone(), op: "sub".into(), ty: ir_ty.clone(), a: Operand::Int(0), b: value.clone() });
+                self.emit(Instr::BinOp { dest: negated.clone(), op: "sub".into(), ty: ir_ty.clone(), a: Operand::Int(0), b: value.clone() });
                 let negative = self.temps.new();
-                out.push(Instr::ICmp { dest: negative.clone(), pred: "slt".into(), ty: ir_ty.clone(), a: value.clone(), b: Operand::Int(0) });
-                out.push(Instr::Select { dest: temp.clone(), cond: Operand::Var(negative), ty: ir_ty, a: Operand::Var(negated), b: value });
+                self.emit(Instr::ICmp { dest: negative.clone(), pred: "slt".into(), ty: ir_ty.clone(), a: value.clone(), b: Operand::Int(0) });
+                self.emit(Instr::Select { dest: temp.clone(), cond: Operand::Var(negative), ty: ir_ty, a: Operand::Var(negated), b: value });
             }
             _ => {
                 let _ = dest_ty;
@@ -724,7 +1008,7 @@ impl Builder<'_, '_> {
         Ok(Operand::Var(temp))
     }
 
-    fn cast(&mut self, value: Operand, from: Ty, to: Ty, out: &mut Vec<Instr>) -> Result<Operand, String> {
+    fn cast(&mut self, value: Operand, from: Ty, to: Ty) -> Result<Operand, String> {
         let settle = |ty: Ty| match ty {
             Ty::IntVar(_) => Ty::Int(busty_store::IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
@@ -751,7 +1035,7 @@ impl Builder<'_, '_> {
             _ => return Err("a cast outside the family".into()),
         };
         let temp = self.temps.new();
-        out.push(Instr::Cast { dest: temp.clone(), op: op.into(), from: from_ty, val: value, to: to_ty });
+        self.emit(Instr::Cast { dest: temp.clone(), op: op.into(), from: from_ty, val: value, to: to_ty });
         Ok(Operand::Var(temp))
     }
 
@@ -785,7 +1069,7 @@ impl Builder<'_, '_> {
             Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => IrTy::Void,
             Ty::Ref { .. } | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) | Ty::RefTo { .. } | Ty::RawPtr { .. } | Ty::PrimRef { .. } => IrTy::Ptr,
             Ty::Array { elem, len } => IrTy::Array(len, Box::new(self.ty(elem_ty(self.item, elem)))),
-            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
+            Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64]),
             Ty::Vec { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
             Ty::Option { elem } => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
             Ty::OptRef { .. } => IrTy::Struct(vec![IrTy::I1, IrTy::Ptr]),

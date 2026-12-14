@@ -80,7 +80,7 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             self::ty(out, item, elem_ty(item, elem));
             out.push(']');
         }
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => out.push_str("{ ptr, i64 }"),
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
         // `str` and `dyn Trait` are unsized: they are never values, so no LLVM
         // type describes either, and a body that reaches here is a refusal the
         // checker should have made.
@@ -196,6 +196,28 @@ pub(crate) fn joined(out: &mut String, parts: &[String]) {
         first = false;
         out.push_str(part);
     }
+}
+
+/// `  %<temp> = load ptr, ptr <pointer>`: an address read out of the place that
+/// holds it, which is the line every dereference emits.
+pub(crate) fn load_ptr(out: &mut String, temp: &str, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = load ptr, ptr ");
+    out.push_str(pointer);
+    out.push('\n');
+}
+
+/// The head of `  %<temp> = getelementptr inbounds <ty>, ptr <pointer>`: the
+/// indices and the newline are the caller's, because the shape of an address
+/// depends on what is being indexed.
+pub(crate) fn gep(out: &mut String, temp: &str, item: &CodegenItem<'_>, ty: Ty, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = getelementptr inbounds ");
+    self::ty(out, item, ty);
+    out.push_str(", ptr ");
+    out.push_str(pointer);
 }
 
 /// The name a temporary is referred to by: `%` and its stem, built without the
