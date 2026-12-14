@@ -552,6 +552,18 @@ pub struct TraitDef {
     /// methods it lists are names only, because the impl a call would run lives in
     /// the crate that wrote it, and its symbol is not in this image.
     pub foreign: Option<String>,
+    /// Whether this row's `methods` are the declaration's whole list.
+    ///
+    /// A crate-declared trait gets a row before its methods are read — a field
+    /// written between the two passes may name the trait, and a signature may name
+    /// its associated types — and `register_trait` fills the methods in last. When
+    /// it stops early on a member it cannot read, that placeholder row is what the
+    /// trait keeps for the rest of the compile: no methods, every associated type.
+    /// An `impl` of it is then compared against a list that was never read, so the
+    /// member check would report every method the impl declares as `E0407`. A
+    /// declaration this build could not read whole cannot judge its impls'
+    /// members, and it has already reported the member that stopped it.
+    pub methods_read: bool,
 }
 
 /// The four lists an `impl` header carries, together.
@@ -6028,6 +6040,7 @@ fn register_items<'a>(
                         auto: false,
                         on_unimplemented: on_unimplemented_of(&t.attrs),
                         foreign: None,
+                        methods_read: false,
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -6764,6 +6777,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 auto: false,
                 on_unimplemented: None,
                 foreign: Some(krate.name.clone()),
+                methods_read: true,
             });
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
@@ -7459,6 +7473,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -14346,6 +14361,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -14437,6 +14453,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         auto: false,
         on_unimplemented: None,
         foreign: None,
+        methods_read: true,
     });
     res.push_params(def, Vec::new());
     Some(def)
@@ -14558,6 +14575,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: false,
         }),
     }
 
@@ -14715,7 +14733,10 @@ fn register_trait(
     // The row was written before the methods were resolved, assoc types and
     // supertraits and all (a signature may name one); here it takes the bodies.
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => declared.methods = methods,
+        Some(declared) => {
+            declared.methods = methods;
+            declared.methods_read = true;
+        }
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
@@ -14728,6 +14749,7 @@ fn register_trait(
             auto: false,
             on_unimplemented: on_unimplemented_of(&tree.attrs),
             foreign: None,
+            methods_read: true,
         }),
     }
 }
@@ -15131,8 +15153,16 @@ fn register_impl(
     // method of that name here is a clash between two items rather than a name the
     // trait never had: rustc reads `type A` and `fn A` in one block as E0201, so
     // this check leaves it alone rather than claiming the member does not exist.
+    //
+    // A declaration this build stopped reading part way carries no methods at all
+    // ([`TraitDef::methods_read`]), and every method the impl wrote would look like
+    // a name the trait never had: `serde_core`'s `Serializer` loses its member list
+    // to one associated-type bound it cannot read, and 31 impls then report 31
+    // `E0407`s between them for methods the declaration does name. The declaration
+    // has already reported what stopped it, so nothing is judged here against a
+    // list that was never read.
     if let Some(trait_def) = trait_def {
-        if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
+        if let Some(trait_decl) = res.trait_of(trait_def).cloned().filter(|declared| declared.methods_read) {
             let mut seen: Vec<&str> = Vec::new();
             for method in &tree.methods {
                 if seen.contains(&method.name.as_str()) {
