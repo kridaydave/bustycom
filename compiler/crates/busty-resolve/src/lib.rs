@@ -13903,6 +13903,27 @@ fn settle_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
             }
             res.assoc_unique(store, row.self_ty, row.trait_def, &name).unwrap_or(ty)
         }
+        // An *instantiation* of a declared type — `Result<u16, <S as Tr<u8>>::Out>`
+        // is one — is a def of its own, keyed by the arguments it was made with, so a
+        // settled argument is a different instantiation rather than an edit of this
+        // one: `Result<u16, u16>` is the row a body names, and leaving the clone keyed
+        // by the projection is the two-rows mismatch that reads `expected Result,
+        // found Result`.
+        Ty::Adt(def) => {
+            let Some(row) = res.instance(def) else { return ty };
+            let (template, args) = (row.template, row.args.clone());
+            let mut settled = Vec::with_capacity(args.len());
+            let mut changed = false;
+            for arg in args.iter() {
+                let new = settle_ty(store, res, *arg);
+                changed |= new != *arg;
+                settled.push(new);
+            }
+            match changed {
+                true => res.instantiate(store, template, &settled).map(Ty::Adt).unwrap_or(ty),
+                false => ty,
+            }
+        }
         // The arguments of an applied type are where `<T as Tr<U>>::Out` sits in
         // `Result<u8, <T as Tr<U>>::Out>`, and a settled argument is a new row.
         Ty::App(app) => {
