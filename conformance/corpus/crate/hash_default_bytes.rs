@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "16156531084128653017\n16156531084128653017\n15340756661910226257\n4952851536318644461\n2206609067086327257\n7816243547633586376\n3176801644189385908\n11885526660542485940\n17769338264016674405\n17716260058262654081\n8880661182590738257\n"
+// stdout = "16156531084128653017\n16156531084128653017\n15340756661910226257\n4952851536318644461\n2206609067086327257\n7816243547633586376\n3176801644189385908\n11885526660542485940\n17769338264016674405\n12316080486082378083\n3869482056826819348\n2568688906359260860\n13646096770106105413\n17716260058262654081\n8880661182590738257\n"
 // exit = 0
 //
 // `DefaultHasher` is rustc's own hasher — SipHash-1-3 keyed with nothing — so the
@@ -23,9 +23,15 @@
 //      contributes one byte and a `char` four — rustc's widths, not a widened
 //      `write_u64` for every field
 //   9  an enum hashes its discriminant and then its payload, as rustc's derive does
-//  10  a container mixes its length and then its elements, so a `Vec<u8>` is
+//  10  a `Vec<u8>` mixes its length and then its items, with no tag, so it is
 //      eight length bytes and one byte per item — not a widened word per item
-//  11  and the writer's own `write_u64` is the same eight bytes rustc writes
+//  11  a `&[u16]` slice mixes the same way and keeps each item's own width;
+//      rustc reaches an integer slice through one `write` of its raw bytes where
+//      this build walks the items — the same byte stream, a different call shape
+//  12  `Some` mixes `write_isize(1)` and then its payload, not a `u8` tag
+//  13  and `None` is `write_isize(0)` and nothing else
+//  14  a derived struct's container fields follow the same two conventions
+//  15  the writer's own `write_u64` is the same eight bytes rustc writes
 // ---
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -91,6 +97,26 @@ fn main() {
     let mut tagged = DefaultHasher::new();
     tag.hash(&mut tagged);
     println!("{}", tagged.finish());
+
+    let items: Vec<u8> = vec![1, 2];
+    let mut sequence = DefaultHasher::new();
+    items.hash(&mut sequence);
+    println!("{}", sequence.finish());
+
+    let borrowed: &[u16] = &[4, 5];
+    let mut view_hash = DefaultHasher::new();
+    borrowed.hash(&mut view_hash);
+    println!("{}", view_hash.finish());
+
+    let some: Option<u8> = Some(3);
+    let mut present = DefaultHasher::new();
+    some.hash(&mut present);
+    println!("{}", present.finish());
+
+    let absent: Option<u8> = None;
+    let mut empty = DefaultHasher::new();
+    absent.hash(&mut empty);
+    println!("{}", empty.finish());
 
     let batch = Batch { bytes: vec![1, 2, 3], maybe: Some(4), nums: vec![7, 8] };
     let mut containers = DefaultHasher::new();

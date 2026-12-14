@@ -13108,7 +13108,13 @@ self.is_place(base)
         // receiver on `String` is not a reference this build can declare an impl
         // with. `hash_into` states why the view is the shape, and a tuple goes
         // through it because no impl of a trait over a tuple exists here.
-        if name == "hash" && args.len() == 1 && matches!(base_ty, Ty::String | Ty::Tuple(_)) {
+        if name == "hash"
+            && args.len() == 1
+            && matches!(
+                base_ty,
+                Ty::String | Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
+            )
+        {
             let value = receiver_expr.clone();
             let state = self.check_expr(&args[0], None)?;
             return self.hash_into(value, state, span);
@@ -15377,6 +15383,16 @@ self.is_place(base)
         })
     }
 
+    /// Whether a `hash` call borrows its receiver: `None` when the value is
+    /// already a reference (the impl's `&self`/`&mut self` is that reference),
+    /// `Some(true)` when it is a value that has to be borrowed for the call.
+    fn hash_autoref(ty: Ty) -> Option<bool> {
+        match ty {
+            Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } => None,
+            _ => Some(true),
+        }
+    }
+
     /// One value mixed into a hasher: the call rustc's `Hash` impl for its type
     /// makes, in the bytes that impl writes.
     ///
@@ -15446,6 +15462,66 @@ self.is_place(base)
                 kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Unit, diverges: false }),
             });
         }
+        // A sequence mixes its length and then its elements — rustc's `Hash for
+        // [T]` writes `write_length_prefix`, whose default body is `write_usize`.
+        // The elements are walked, not enumerated, so a vector of any length is
+        // one loop and the same two statements.
+        if matches!(base, Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. })
+            && self.representative(value.ty) == base
+        {
+            let elem = match base {
+                Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => elem,
+                _ => unreachable!("guarded above"),
+            };
+            let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value.clone())) };
+            let count = self.hash_write(state.clone(), "write_usize", len, span)?;
+            let var = self.open_loop_binding(&None, elem.ty(self.store), span, false);
+            let element = TExpr { ty: elem.ty(self.store), span, kind: TExprKind::Local(var) };
+            let one = self.hash_into(element, state, span)?;
+            let body = TBlock { stmts: vec![TStmt::Expr(one)], tail: None, ty: Ty::Unit, diverges: false };
+            let walk = TExpr {
+                ty: Ty::Unit,
+                span,
+                kind: match base {
+                    Ty::Vec { .. } => TExprKind::ForVec { var, vec: Box::new(value), body },
+                    _ => TExprKind::ForSlice { var, slice: Box::new(value), by_ref: false, body },
+                },
+            };
+            let tail = TExpr { ty: Ty::Unit, span, kind: TExprKind::Unit };
+            return Ok(TExpr {
+                ty: Ty::Unit,
+                span,
+                kind: TExprKind::Block(TBlock {
+                    stmts: vec![TStmt::Expr(count), TStmt::Expr(walk)],
+                    tail: Some(Box::new(tail)),
+                    ty: Ty::Unit,
+                    diverges: false,
+                }),
+            });
+        }
+        // An `Option` mixes `write_isize` of its tag — one for `Some`, zero for
+        // `None` — and then the payload. Not a `u8`: rustc's impl writes the
+        // discriminant at `isize` width, which is eight bytes on this host.
+        if let Ty::Option { elem } = base {
+            if self.representative(value.ty) == base {
+                let present = TExpr { ty: Ty::Bool, span, kind: TExprKind::OptionTag { value: Box::new(value.clone()), negated: false } };
+                let one = TExpr { ty: Ty::Int(IntTy::Isize), span, kind: TExprKind::Int(1) };
+                let absent = TExpr { ty: Ty::Int(IntTy::Isize), span, kind: TExprKind::Int(0) };
+                let tagged = self.hash_write(state.clone(), "write_isize", one, span)?;
+                let empty = self.hash_write(state.clone(), "write_isize", absent, span)?;
+                let payload = TExpr { ty: elem.ty(self.store), span, kind: TExprKind::OptionUnwrap { value: Box::new(value) } };
+                let mixed = self.hash_into(payload, state, span)?;
+                return Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::If {
+                        cond: Box::new(present),
+                        then: TBlock { stmts: vec![TStmt::Expr(tagged)], tail: Some(Box::new(mixed)), ty: Ty::Unit, diverges: false },
+                        otherwise: Some(Box::new(empty)),
+                    },
+                });
+            }
+        }
         let Lookup::Found(method, inst) = self.applicable_method(base, "hash", span, true) else {
             refusal(self.diags, span, &format!("hashing a `{}`, which has no `Hash` impl in this build", self.shown(base)));
             return Err(());
@@ -15468,8 +15544,39 @@ self.is_place(base)
             kind: TExprKind::MethodCall {
                 callee: method.def,
                 inst,
-                receiver: Box::new(value),
-                autoref: Some(true),
+                receiver: Box::new(value.clone()),
+                autoref: Self::hash_autoref(value.ty),
+                args: vec![checked],
+            },
+        })
+    }
+
+    /// One `Hasher` method a `Hash` impl calls on the sink — `write_usize` for a
+    /// sequence's length, `write_isize` for an `Option`'s tag. Both are required
+    /// members of the trait, so every crate's own hasher answers them.
+    fn hash_write(&mut self, state: TExpr, name: &str, arg: TExpr, span: Span) -> Result<TExpr, ()> {
+        let state_ty = state.ty;
+        let base = self.hash_base(self.representative(state_ty));
+        let Lookup::Found(method, inst) = self.applicable_method(base, name, span, true) else {
+            refusal(self.diags, span, &format!("a call to `Hasher::{name}` on a `{}`", self.shown(base)));
+            return Err(());
+        };
+        let shape = self.shape_of_sig(&method.sig, &inst);
+        let want = shape.params.get(1).copied().unwrap_or(arg.ty);
+        let checked = self.coerce(span, want, arg)?;
+        Ok(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::MethodCall {
+                callee: method.def,
+                inst,
+                receiver: Box::new(state),
+                // The state a `Hash` impl is handed is already the `&mut H` the
+                // method wants: borrowing it a second time would hand the callee a
+                // `&mut &mut H`, which lowers to a write into a copy. This is the
+                // same pass-through the general call path applies to a reference
+                // receiver.
+                autoref: Self::hash_autoref(state_ty),
                 args: vec![checked],
             },
         })
