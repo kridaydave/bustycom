@@ -806,6 +806,8 @@ pub struct Builtins {
     pub linkedlist: Option<DefId>,
     /// `std::collections::VecDeque`.
     pub vecdeque: Option<DefId>,
+    /// `core::mem::ManuallyDrop`: the wrapper whose end of scope releases nothing.
+    pub manually_drop: Option<DefId>,
     /// `std::alloc::borrow::Cow`.
     pub cow: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
@@ -835,7 +837,7 @@ pub struct Builtins {
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 17] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 18] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -854,6 +856,7 @@ impl Builtins {
             (self.hashset, BuiltinKind::HashSet),
             (self.linkedlist, BuiltinKind::LinkedList),
             (self.vecdeque, BuiltinKind::VecDeque),
+            (self.manually_drop, BuiltinKind::ManuallyDrop),
         ]
     }
 }
@@ -10384,6 +10387,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let hashset = lookup(res, &["std", "collections", "HashSet"]);
     let linkedlist = lookup(res, &["std", "collections", "LinkedList"]);
     let vecdeque = lookup(res, &["std", "collections", "VecDeque"]);
+    let manually_drop = lookup(res, &["core", "mem", "ManuallyDrop"]);
     let cow = lookup(res, &["std", "alloc", "borrow", "Cow"]);
     let char_indices = lookup(res, &["core", "str", "CharIndices"]);
     let chars = lookup(res, &["core", "str", "Chars"]);
@@ -10410,6 +10414,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.hashset = hashset;
     res.builtins.linkedlist = linkedlist;
     res.builtins.vecdeque = vecdeque;
+    res.builtins.manually_drop = manually_drop;
     res.builtins.cow = cow;
     res.builtins.char_indices = char_indices;
     res.builtins.chars = chars;
