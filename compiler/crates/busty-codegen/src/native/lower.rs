@@ -2671,7 +2671,11 @@ fn lower_fptosi(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
     ctx.load_val(val, from);
     if matches!(from,Ty::Float) { ctx.asm.cvttss2si(RAX,0); } else { ctx.asm.cvttsd2si(RAX,0); }
     mask_int(ctx,to,RAX);
-    // for narrow targets cvtt..si gives 64-bit then trunc below (undefined-on-overflow parity with llc: llc saturates? cvtt gives INT_MIN on overflow, mask truncates -- documented divergence risk, corpus has no such case observed)
+    // Only a value inside the target's range reaches here: the guards that
+    // saturate it and the NaN that becomes zero are in the IR
+    // (`cast_value`'s float-to-int arm), which is the one description both
+    // encoders read. `cvtt..si` truncates toward zero, which is what rustc's
+    // `as` does inside the range, and the mask is then a no-op.
     ctx.store_rax_to_slot(dest,to); Ok(())
 }
 fn lower_fptoui(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) -> Result<(),String> {
@@ -2709,7 +2713,9 @@ fn lower_fptoui(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
         ctx.asm.label(&ldone);
         ctx.store_rax_to_slot(dest,to); return Ok(());
     }
-    // narrow unsigned: compute in 64-bit then mask (neg -> 0 via above small path? negative cvtt gives negative i64, mask gives huge -- wrong vs saturate 0, but LLVM poison anyway; llc saturates to 0 for fptoui neg? Accept parity risk, corpus-clean per probes: casts.ll had (-3.7 as u32)=4294967293 from llc?? run showed 4294967293 = -3 mod 2^32. That's cvtt trunc+mask! So masking matches llc observed. Good: do cvtt+mask.)
+    // A narrow unsigned target: the value is in `0..2^w` by the IR's guards, so
+    // the 64-bit conversion is exact for it and the mask only clears the register
+    // above the type's width.
     ctx.load_val(val, from);
     if matches!(from,Ty::Float){ctx.asm.cvttss2si(RAX,0);}else{ctx.asm.cvttsd2si(RAX,0);}
     mask_int(ctx,to,RAX);

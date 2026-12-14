@@ -2169,9 +2169,10 @@ Three more differences are semantic rather than a refusal:
   not `E0046`: a derived impl writes the four comparisons, and rustc's shape —
   `fn partial_cmp(&self, other: &Self) -> Option<Ordering>` and nothing else — is
   accepted too, which is what a hand-written impl in a real crate looks like. What
-  an `Option<Ordering>` supports is `Some(..)`/`None` construction and
-  `is_some`/`is_none`; a pattern that destructures its payload is a nested pattern
-  and is refused. `<`, `<=`, `>`, `>=` lower to the four, so an impl that writes
+  an `Option<Ordering>` supports is `Some(..)`/`None` construction,
+  `is_some`/`is_none`, and a pattern that destructures its payload —
+  `Some(Ordering::Less)` matches, and so does `Some(Some(x))` one level in. `<`,
+  `<=`, `>`, `>=` lower to the four, so an impl that writes
   only `partial_cmp` compiles and an operator on that type is refused with
   `E0277` until that lowering goes through `partial_cmp` — its own ticket. A
   `#[derive(PartialOrd)]` with a field this build has no order for (an `f64`,
