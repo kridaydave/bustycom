@@ -725,13 +725,13 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
         /// says how many are left, so `println!("{}", 'ß'.to_uppercase())`
         /// prints `SS` and `'ß'.to_uppercase().count()` is 2.
         ///
-        /// Both directions answer out of one table each — every scalar rustc
-        /// maps to something other than itself, single- and multi-scalar
-        /// entries alike — so a scalar in neither table is one rustc maps to
-        /// itself. The single-scalar part used to be four hand-written offset
-        /// blocks, and every other scripts' letters (Latin Extended-A and -B,
-        /// Armenian, Georgian, Cherokee, the fullwidth forms and 2,600 more)
-        /// came back unchanged where rustc maps them.
+        /// Both directions answer out of a pair table and a row table of their
+        /// own — every scalar rustc maps to something other than itself, one
+        /// scalar in a pair and a sequence in a row — so a scalar in no table
+        /// is one rustc maps to itself. The single-scalar part used to be four
+        /// hand-written offset blocks, and every other scripts' letters (Latin
+        /// Extended-A and -B, Armenian, Georgian, Cherokee, the fullwidth forms
+        /// and 2,600 more) came back unchanged where rustc maps them.
         pub struct CaseMap {
             c0: char,
             c1: char,
