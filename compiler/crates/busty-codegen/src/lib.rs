@@ -1666,6 +1666,24 @@ impl LlvmBackend {
         for declaration in intrinsics {
             declares.push_str(&declaration);
         }
+        // The one float method emitted as an LLVM intrinsic: `fabs`, at the
+        // width of the value it is called on. A module that uses it declares it,
+        // the same way the integer methods above do.
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                let Statement::Assign(_, Rvalue::FloatMethod { op: busty_mir::FloatMethod::Abs, value }) = statement
+                else {
+                    continue;
+                };
+                let declaration = match operand_ty(item, value) {
+                    Some(Ty::Float(FloatTy::F32)) => "declare float @llvm.fabs.f32(float)\n",
+                    _ => "declare double @llvm.fabs.f64(double)\n",
+                };
+                if !declares.contains(declaration) {
+                    declares.push_str(declaration);
+                }
+            }
+        }
         if needs_panic_message {
             // A byte writer that does not read a `%` in the message as a
             // specifier. `@stderr` and `@exit` are declared once, below, for the
