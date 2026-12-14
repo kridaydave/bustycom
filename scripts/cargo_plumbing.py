@@ -149,7 +149,25 @@ def scenario_dependency(work):
         # An inherent method that declares type parameters of its own is left
         # out and said out loud: the image carries no generics.
         "pub struct Opaque {\n    seed: i64,\n}\n\n"
-        "impl Opaque {\n    pub fn seed(&self) -> i64 {\n        self.seed\n    }\n}\n",
+        "impl Opaque {\n    pub fn seed(&self) -> i64 {\n        self.seed\n    }\n}\n\n"
+        # A **private** field whose type the image cannot name: `MaybeUninit<u8>`
+        # is a shipped generic, and `ryu::Buffer` and `itoa::Buffer` are both
+        # this shape. The struct must still cross — a dependent that only ever
+        # calls `Slot::new()` needs its size, not its field's name — so the field
+        # is carried as the layout it has. 24 bytes at align 1.
+        "use core::mem::MaybeUninit;\n\n"
+        "pub struct Slot {\n    bytes: [MaybeUninit<u8>; 24],\n}\n\n"
+        "impl Slot {\n"
+        "    pub fn new() -> Slot {\n        Slot { bytes: [MaybeUninit::uninit(); 24] }\n    }\n\n"
+        "    pub fn stamp(&mut self, at: usize, value: u8) -> u8 {\n"
+        "        self.bytes[at].write(value);\n"
+        "        unsafe { self.bytes[at].assume_init() }\n    }\n}\n\n"
+        # A **zero-sized** private field: the layout carried for it has to say
+        # zero, not one. A `PhantomData`-shaped field is the commonest private
+        # field a crate hands out, and a placeholder that costs a byte lays the
+        # struct out one byte (or one alignment step) too wide — silently, since
+        # the image is still honest. rustc: 4 bytes at align 4.
+        "pub struct Tagged {\n    pub a: u32,\n    tag: [MaybeUninit<u8>; 0],\n}\n",
     )
     write(
         os.path.join(work, "app", "Cargo.toml"),
@@ -157,7 +175,7 @@ def scenario_dependency(work):
     )
     write(
         os.path.join(work, "app", "src", "main.rs"),
-        "use dep::Pair;\nuse dep::Point;\nuse std::mem::size_of;\n\n"
+        "use dep::Pair;\nuse dep::Point;\nuse std::mem::{align_of, size_of};\n\n"
         "fn main() {\n"
         "    println!(\"{}\", dep::add(2, 3));\n"
         "    let p = dep::origin();\n"
@@ -174,6 +192,10 @@ def scenario_dependency(work):
         "    let q = m.into_pair();\n"
         "    println!(\"{} {}\", q.a, q.b);\n"
         "    println!(\"{}\", size_of::<Point>());\n"
+        "    let mut slot = dep::Slot::new();\n"
+        "    println!(\"{}\", size_of::<dep::Slot>());\n"
+        "    println!(\"{}\", slot.stamp(7, 42));\n"
+        "    println!(\"{} {}\", size_of::<dep::Tagged>(), align_of::<dep::Tagged>());\n"
         "}\n",
     )
     return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
@@ -530,7 +552,7 @@ def refuses(stdout, stderr, marker):
     return marker in stdout or marker in stderr
 SCENARIOS = [
     # name, builder, portable (comparable under rustc), expected marker in stdout
-    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n3\n10 20\n8\n2\n2 6\n2 6\n16\n"),
+    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n3\n10 20\n8\n2\n2 6\n2 6\n16\n24\n42\n4 4\n"),
     # Cargo hands a *library* target its dependency's `.rmeta`, not the `.rlib`;
     # only a graph this deep shows whether the link line follows that shape.
     ("transitive", scenario_transitive, True, "12\n"),
