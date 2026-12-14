@@ -5037,6 +5037,12 @@ impl<'a> Checker<'a> {
         }
         let partially_moved = !self.locals[local as usize].moved_paths.is_empty();
         let ty = self.representative(self.locals[local as usize].ty);
+        // An instantiation interned before its argument was known is `G<?0>`, and
+        // a trait question asked of that row answers "nothing decidable" — which
+        // lands on the move side of this match and moves a value whose type is
+        // `G<u64>`. The question is asked at the argument the body settled, which
+        // is the same row the binding's type settles to.
+        let settled_ty = self.settled(ty);
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
             // moves the wrapper exactly as a plain struct's method does. An array
@@ -5050,7 +5056,7 @@ impl<'a> Checker<'a> {
             // A struct or an enum that implements `Copy` is read rather than
             // moved: `#[derive(Copy)]` is exactly what makes the second use of a
             // value legal, and this build honours it here.
-            Ty::Adt(_) | Ty::App(_) if self.res.is_copy(ty) => false,
+            Ty::Adt(_) | Ty::App(_) if self.res.is_copy(settled_ty) => false,
             Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
