@@ -1591,7 +1591,7 @@ pub mod std {
     /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
     /// are one type rather than two that happen to share a shape.
     pub mod num {
-        pub use crate::core::num::{NonZeroU64, NonZeroUsize, Saturating, Wrapping};
+        pub use crate::core::num::{FpCategory, NonZeroU64, NonZeroUsize, Saturating, Wrapping};
     }
 
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
@@ -4445,6 +4445,13 @@ pub fn classify(
         .and_then(|core| module(core, "mem"))
         .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
         .unwrap_or(0);
+    // `core::num::FpCategory`: declared under `core::num` and re-exported at
+    // `std::num`, so the two spellings are one enum. `classify` answers it, which
+    // is why the checker needs the def and not just the name.
+    let fp_category = module(0, "core")
+        .and_then(|core| module(core, "num"))
+        .map(|num_mod| item(Some(num_mod), "FpCategory", true))
+        .unwrap_or(0);
     // `core::cell`'s two operations are the backend's: a load and a store through a
     // shared reference. The other two names in that module are declared and left
     // unbound on purpose, so calling one refuses by name.
@@ -4707,6 +4714,7 @@ pub fn classify(
         some: some_variant as u32,
         ref_cell_ref,
         ref_cell_ref_mut,
+        fp_category,
     });
     store.intrinsics = intrinsics;
     store.not_built = not_built;

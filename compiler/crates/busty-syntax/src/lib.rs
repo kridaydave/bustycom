@@ -6419,12 +6419,21 @@ fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, c
             }
             // `type Target = Point;`: an associated type binding. Registration
             // reads it for the traits whose item it knows (`Deref`'s `Target`) and
-            // refuses the rest by name.
-            syn::ImplItem::Type(item) => read.assoc_types.push(AssocTypeTree {
-                name: item.ident.to_string(),
-                ty: ty_src(&item.ty),
-                span: lines.span_of(item.span(), file),
-            }),
+            // refuses the rest by name. Its `#[cfg]` is decided here like every
+            // other item kind's: `zmij` writes one binding per target and names a
+            // SIMD type in the arm this build is not for, so keeping the dropped
+            // arm registers a binding whose type does not exist — and two
+            // bindings of one name, which rustc never sees.
+            syn::ImplItem::Type(item) => {
+                if attrs_of(&item.attrs, cfg).is_none() {
+                    continue;
+                }
+                read.assoc_types.push(AssocTypeTree {
+                    name: item.ident.to_string(),
+                    ty: ty_src(&item.ty),
+                    span: lines.span_of(item.span(), file),
+                })
+            }
             // `m!(…)` at item position: an associated item a macro writes. Its
             // `#[cfg]` is decided here like any other item's, and the tokens are
             // kept for the expansion pass, which splices what they write into
@@ -8641,6 +8650,11 @@ pub struct BuiltinExpansion {
     /// module below — reaches it: `#[macro_export]` puts the name in the crate
     /// root's macro namespace, which is not textual scope.
     root_exports: Vec<macro_rules::Definition>,
+    /// The macro aliases this crate's `use` declarations wrote: the name each one
+    /// binds, the macro it names, and the scope the import stands in. The target's
+    /// arms are looked up when the name is *invoked*, because a `#[macro_export]`
+    /// target may be written in a file the walk has not reached yet.
+    macro_aliases: Vec<(String, String, MacroScope)>,
     /// Set while the walk is inside the output of a macro that came from another
     /// crate: that crate's name. A macro invocation the output writes by bare name
     /// is resolved in the defining crate's macro namespace, which is what rustc's
@@ -8679,6 +8693,35 @@ const EXPANDED_TOKENS_LIMIT: usize = 250_000;
 #[cfg(feature = "syn-frontend")]
 const INCLUDE_LIMIT: usize = 256;
 
+/// The macro aliases one `use` declaration's leaves write in this crate: each as
+/// the name the leaf binds and the macro name it points at.
+///
+/// Only a path that can name a macro this crate wrote counts. A `macro_rules!`
+/// macro lives in the macro namespace of its own module, and a `#[macro_export]`
+/// one in the crate root's, so the shapes are a bare name and a `self::`/`super::`
+/// or `crate::` name with nothing after it — `use crate::a::b;` can only name a
+/// module's item, which resolution owns. A dependency's macro is
+/// [`BuiltinExpansion::imported_leaves`]' business, and a glob binds no single
+/// name.
+fn local_alias_leaves(leaves: &[UseLeaf], aliases: &mut Vec<(String, String)>) {
+    for leaf in leaves {
+        if leaf.glob || leaf.leading_colon {
+            continue;
+        }
+        let segments: Vec<&str> = leaf.segments.iter().map(String::as_str).collect();
+        let target = match segments.as_slice() {
+            [name] => *name,
+            ["self" | "super" | "crate", name] => *name,
+            _ => continue,
+        };
+        if matches!(target, "self" | "super" | "crate" | "") {
+            continue;
+        }
+        let bound_as = leaf.alias.clone().unwrap_or_else(|| target.to_owned());
+        aliases.push((bound_as, target.to_owned()));
+    }
+}
+
 #[cfg(feature = "syn-frontend")]
 impl BuiltinExpansion {
     /// An engine that judges the `#[cfg]`s an expansion writes against this crate.
@@ -8694,6 +8737,13 @@ impl BuiltinExpansion {
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
     /// name written before it in the same file.
     fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
+        self.definition_within(name, at, 0)
+    }
+
+    /// [`BuiltinExpansion::definition`], following a macro alias a `use` bound:
+    /// `depth` bounds that walk so a program whose aliases point at each other
+    /// answers "no such macro" instead of recursing for ever.
+    fn definition_within(&self, name: &str, at: Span, depth: usize) -> Option<&macro_rules::Definition> {
         let written = self
             .definitions
             .iter()
@@ -8721,7 +8771,39 @@ impl BuiltinExpansion {
                 Some(krate) => self.foreign.iter().find(|(name, _)| name == krate)?.1.iter().find(|def| def.name == name),
                 None => None,
             })
+            // `pub use own_macro as second_name;` — the call is the alias, and the
+            // arms are the macro the import named.
+            .or_else(|| self.alias_definition(name, at, depth))
     }
+
+    /// The macro a `use` alias in scope at this point names, as its own arms.
+    ///
+    /// The scope is the module the import was written in, exactly: an import is
+    /// not textual scope, so it reaches every call in that module whatever order
+    /// the file writes them in, and reaches a module *below* it not at all —
+    /// rustc's `cannot find macro` for a call in a child module that the parent
+    /// aliased.
+    fn alias_definition(&self, name: &str, at: Span, depth: usize) -> Option<&macro_rules::Definition> {
+        if depth >= 8 {
+            return None;
+        }
+        let (_, target, _) = self
+            .macro_aliases
+            .iter()
+            .rev()
+            .find(|(bound, _, scope)| {
+                bound == name
+                    && match &self.context {
+                        Some(caller) => scope.modules == caller.modules,
+                        None => true,
+                    }
+            })?;
+        if target == name {
+            return None;
+        }
+        self.definition_within(target, at, depth + 1)
+    }
+
 
     /// The macro named `name` that `#[macro_export]` put in the crate root, for a
     /// `crate::name!` path: a definition whose scope is the crate root (`modules`
@@ -8787,15 +8869,15 @@ impl BuiltinExpansion {
     /// `use` is written. A glob (`use dep::*;`) brings in every macro `dep`
     /// exports, which is the reading rustc gives it.
     fn bind_imports(&mut self, items: &[ItemTree]) {
-        if self.foreign.is_empty() {
-            return;
-        }
         let mut bound = Vec::new();
+        let mut aliases = Vec::new();
         for item in items {
             let ItemData::Use(tree) = &item.data else { continue };
             self.imported_leaves(&tree.leaves, &mut bound);
+            local_alias_leaves(&tree.leaves, &mut aliases);
         }
         self.bind_at_module_scope(bound);
+        self.bind_aliases(aliases);
     }
 
     /// The macros one `use` declaration's leaves ask a dependency for: each as the
@@ -8833,6 +8915,25 @@ impl BuiltinExpansion {
                 }
                 None => {}
             }
+        }
+    }
+
+    /// Bind the macro aliases a module's `use` declarations wrote, each under the
+    /// scope the walk is in.
+    ///
+    /// A `use` naming a `macro_rules!` this crate wrote binds the macro under a
+    /// second name — `pub use anyhow as format_err;` is how a crate re-exports its
+    /// own macro — and the arms are looked up when the name is *invoked* rather
+    /// than here: the target may be a `#[macro_export]` definition in a file the
+    /// walk has not reached yet, and an import is not textual scope.
+    fn bind_aliases(&mut self, aliases: Vec<(String, String)>) {
+        if aliases.is_empty() {
+            return;
+        }
+        let modules = self.module_path();
+        let seq = self.position;
+        for (bound_as, target) in aliases {
+            self.macro_aliases.push((bound_as, target, MacroScope { modules: std::sync::Arc::clone(&modules), seq }));
         }
     }
 
@@ -11580,12 +11681,29 @@ fn is_inline_arg(name: &str) -> bool {
 /// still the macro in scope, so a same-named definition in another file or
 /// module must not turn the builtin's call sites into refusals.
 fn is_std_prelude_macro(name: &str) -> bool {
+    PRELUDE_MACROS.contains(&name) || FMT_MACROS.contains(&name)
+}
+
+/// Every name this build expands as a builtin macro, whether or not it is also in
+/// the prelude: the two lists above, plus the compile-time ones `expand_macro`
+/// folds before any expression exists.
+///
+/// Resolution reads this to accept a `use` that names one — `use alloc::format;`,
+/// `use core::{concat, stringify};` — because expansion answers the invocation by
+/// its one-segment name and the import binds no item. One list, read by both
+/// sides, is what keeps such an import from promising a macro this build does not
+/// expand; a name outside it stays the floor's `ships as a module` refusal.
+pub fn is_builtin_macro(name: &str) -> bool {
     PRELUDE_MACROS.contains(&name)
+        || FMT_MACROS.contains(&name)
         || matches!(
             name,
-            "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln"
+            "stringify" | "concat" | "env" | "option_env" | "include" | "include_str" | "include_bytes" | "cfg"
         )
 }
+
+const FMT_MACROS: &[&str] =
+    &["print", "println", "eprint", "eprintln", "format", "format_args", "write", "writeln"];
 
 const PRELUDE_MACROS: &[&str] = &[
     "assert",

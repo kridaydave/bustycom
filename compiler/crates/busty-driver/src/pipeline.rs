@@ -1085,7 +1085,7 @@ pub mod core {
         }
     }
 
-    /// `core::num`: the non-zero integer wrappers and `Wrapping`.
+    /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
     ///
     /// `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
     /// build of them is an ordinary value with a field, `get` reads it back, and
@@ -1094,6 +1094,19 @@ pub mod core {
     pub mod num {
         pub struct Wrapping<T> {
             pub value: T,
+        }
+
+        /// `core::num::FpCategory`: the five kinds `f32`/`f64` values fall into,
+        /// in rustc's declaration order because the tag `classify` answers is an
+        /// index into it. A program only ever matches one of these variants; the
+        /// discriminant is written by the backend rather than by a `discriminant`
+        /// attribute this build does not read.
+        pub enum FpCategory {
+            Nan,
+            Infinite,
+            Zero,
+            Subnormal,
+            Normal,
         }
 
         /// rustc's `Saturating<T>` is a tuple struct over its integer: a crate
