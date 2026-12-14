@@ -10773,8 +10773,10 @@ mod tests {
     /// (`HashMap` written, so `collections` came with the surface), declared and left
     /// out (the same module in a crate that never names it), never declared at all
     /// (`std::nosuchmod`, whose answer is the ordinary `E0433`), and a shipped name
-    /// no fragment declares (`std::net`, which the floor answers as the surface this
-    /// build owes so a crate is told the truth about a typo).
+    /// no fragment declares (`std::thread`, which the floor answers as the surface
+    /// this build owes so a crate is told the truth about a typo). `std::net` was
+    /// this row's example until the surface landed; the example moved so the rule it
+    /// pins stays a refusal.
     #[test]
     fn a_module_the_splice_left_out_does_not_resolve() {
         let inv = inv_for(&write_crate("fn main() {}\n"), "--emit=metadata");
@@ -10795,8 +10797,8 @@ mod tests {
         assert_eq!(missing.message, "could not find `nosuchmod` in `std`");
         // A shipped name no fragment declares is still walkable: naming it is how a
         // crate asks what this build has, and the answer is the surface it owes.
-        let owed = path(&s.store, &res, &["std", "net"]).expect("`net` is a surface this build owes");
-        assert_eq!(res.module_name(owed), "std::net");
+        let owed = path(&s.store, &res, &["std", "thread"]).expect("`thread` is a surface this build owes");
+        assert_eq!(res.module_name(owed), "std::thread");
 
         // The same module in a crate that names it: one module, spliced, and the
         // question above answers with it.
