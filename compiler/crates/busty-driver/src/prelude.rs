@@ -6067,13 +6067,12 @@ pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     for text in texts {
         collect_words(text, &mut words);
     }
-    // A spliced fragment may not name a row another gated block carries: the `cell`
-    // fragment's own `Cell::take` body is `self.replace(T::default())`, so a crate
-    // that reaches `core::cell` needs the scalar `Default` rows whether or not it
-    // writes the name itself.
+    // A spliced *fragment* can carry a body that calls a row this scan cannot see,
+    // because the call is in text the crate never wrote: `Cell::take` is
+    // `self.replace(T::default())`. That is a closure over what is spliced, not a
+    // word this list can hold — it lives in `fragment_bodies_reach_scalar_rows`, and
+    // naming `Cell` here was the special case it replaced.
     keys.iter().any(|key| words.contains(key))
-        || words.contains("Cell")
-        || words.contains("cell")
 }
 
 /// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
@@ -7552,11 +7551,13 @@ mod tests {
         assert!(!names_scalar_rows(std::iter::once("fn main() { println!(\"hello\"); }\n")));
         // Eager the safe way: a local that happens to be called `hash` keeps them.
         assert!(names_scalar_rows(std::iter::once("fn main() { let hash = 1; println!(\"{}\", hash); }\n")));
-        // A crate that reaches `core::cell` keeps them: the `cell` fragment's own
-        // `Cell::take` body calls `T::default()`, and a program that only writes
-        // `c.get()` / `c.take()` never spells the name the rows answer.
-        assert!(names_scalar_rows(std::iter::once("use std::cell::Cell;\nfn main() { let c = Cell::new(1u8); }\n")));
-        assert!(names_scalar_rows(std::iter::once("fn f(c: &core::cell::Cell<u8>) { c.take(); }\n")));
+        // A crate that reaches `core::cell` does *not* keep them by this scan: the
+        // name the rows answer is in the fragment's own `Cell::take` body, which the
+        // crate never writes. That demand is the closure's — see
+        // `fragment_bodies_reach_scalar_rows` and its test — so naming `Cell` here
+        // would be the special case the closure replaced.
+        assert!(!names_scalar_rows(std::iter::once("use std::cell::Cell;\nfn main() { let c = Cell::new(1u8); }\n")));
+        assert!(!names_scalar_rows(std::iter::once("fn f(c: &core::cell::Cell<u8>) { c.take(); }\n")));
         assert!(!names_scalar_rows(Vec::new().into_iter()));
     }
 
