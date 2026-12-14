@@ -15201,7 +15201,7 @@ self.is_place(base)
         // probe list starts at the receiver's own type. Reading the pointee first
         // hid every impl a crate wrote for a reference, so `(&bag).into_iter()`
         // was E0599 for an impl that registered.
-        let mut walked_reference = false;
+        let mut walked_reference: Option<Ty> = None;
         // What this lookup asks about. It starts as the receiver written and moves
         // to the pointee one step in; the receiver itself stays what the call's
         // own borrow machinery reads below.
@@ -15209,7 +15209,7 @@ self.is_place(base)
         let (method, inst, base_ty) = 'lookup: loop {
             let base_ty = match probe_ty {
                 // The reference itself: the head its own impls are filed under.
-                Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } if !walked_reference => probe_ty,
+                Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } if walked_reference != Some(probe_ty) => probe_ty,
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 Ty::AppRef { app, .. } => Ty::App(app),
                 // `&u64` is looked up as `u64`, the same rule the first `base_ty`
@@ -15314,7 +15314,7 @@ self.is_place(base)
                     // The step after the reference as written: its pointee, which
                     // is where a method the reference itself does not implement is
                     // declared. Every other receiver starts on its own type.
-                    if !walked_reference {
+                    if walked_reference != Some(receiver_ty) {
                         let pointee = match probe_ty {
                             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
                             Ty::AppRef { app, .. } => Some(Ty::App(app)),
@@ -15322,7 +15322,7 @@ self.is_place(base)
                             _ => None,
                         };
                         if let Some(pointee) = pointee {
-                            walked_reference = true;
+                            walked_reference = Some(receiver_ty);
                             probe_ty = pointee;
                             continue 'lookup;
                         }
@@ -15387,6 +15387,7 @@ self.is_place(base)
                                 deref_subject = Some(Ty::String);
                             }
                             receiver_ty = view.ty;
+                            probe_ty = view.ty;
                             receiver_expr = view;
                             receiver_local = None;
                             continue 'lookup;
@@ -15447,6 +15448,7 @@ self.is_place(base)
                             // is the surface this build names instead.
                             walked_user_deref |= self.smart_pointer_argument(base_ty).is_none();
                             receiver_ty = call.ty;
+                            probe_ty = call.ty;
                             receiver_expr = call;
                             receiver_local = None;
                             through_user_deref = true;
