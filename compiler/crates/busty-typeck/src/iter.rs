@@ -539,7 +539,7 @@ match name.as_str() {
             // cannot do is make a value out of an element the sequence still owns:
             // `iter()` over a `Vec<String>` here reads a copy of the header, and
             // two owners of one buffer is a release too many.
-            if self.layout_holds_a_string(item, 0) {
+            if self.copy_is_a_second_owner(item, 0) {
                 refusal(
                     self.diags,
                     span,
@@ -626,7 +626,7 @@ match name.as_str() {
                 // releases nothing: an element that owns its buffer would be
                 // copied out of a slot it still owns. rustc's `zip` pairs by
                 // reference for the same reason, and the item here is a value.
-                if self.layout_holds_a_string(elem.ty(self.store), 0) {
+                if self.copy_is_a_second_owner(elem.ty(self.store), 0) {
                     refusal(
                         self.diags,
                         span,
@@ -968,7 +968,7 @@ match name.as_str() {
         // rather than lowered into a second owner.
         if let Source::Slice { elem, .. } = &chain.source {
             let elem = *elem;
-            if self.layout_holds_a_string(elem.ty(self.store), 0) {
+            if self.copy_is_a_second_owner(elem.ty(self.store), 0) {
                 refusal(
                     self.diags,
                     span,
