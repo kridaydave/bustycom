@@ -1,0 +1,34 @@
+// kind = "pass"
+// stdout = "1\n1\n2\n3\n9\n"
+// exit = 0
+// ---
+// ryu's `decimal_length9` is one descending `if`/`else if` chain whose value is
+// the function's: each comparison answers a digit count, the tail is the single
+// digit case, and the whole is what ryu sizes its digit buffer with. The chain's
+// value, not a `return` per arm, is what the fast path is written around.
+fn decimal_length9(v: u32) -> u32 {
+    debug_assert!(v < 1000000000);
+    if v >= 100000000 {
+        9
+    } else if v >= 10000000 {
+        8
+    } else if v >= 1000000 {
+        7
+    } else if v >= 1000 {
+        4
+    } else if v >= 100 {
+        3
+    } else if v >= 10 {
+        2
+    } else {
+        1
+    }
+}
+
+fn main() {
+    println!("{}", decimal_length9(0));
+    println!("{}", decimal_length9(9));
+    println!("{}", decimal_length9(10));
+    println!("{}", decimal_length9(250));
+    println!("{}", decimal_length9(123456789));
+}
