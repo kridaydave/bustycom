@@ -6969,13 +6969,22 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
             kind: AdtKind::Struct,
             variants: vec![VariantDef {
                 name: String::new(),
-                fields: vec![FieldDef {
-                    name: None,
-                    ty: Ty::Array { elem: ElemTy::Int(IntTy::U8), len: size.max(1) },
-                    span: Span::DUMMY,
-                    vis: FieldVis::Private,
-                }],
-                tuple: true,
+                // A zero-sized layout is a struct with **no field at all**, not a
+                // field of `[u8; 0]` or `()`: either one gives the placeholder a
+                // byte in this build's layout, and a struct holding it then comes
+                // out one byte (or one alignment step) too wide. A private
+                // `PhantomData`-shaped ZST is the commonest private field a crate
+                // hands out, so the representation has to be able to *say* zero.
+                fields: match size {
+                    0 => Vec::new(),
+                    size => vec![FieldDef {
+                        name: None,
+                        ty: Ty::Array { elem: ElemTy::Int(IntTy::U8), len: size },
+                        span: Span::DUMMY,
+                        vis: FieldVis::Private,
+                    }],
+                },
+                tuple: size != 0,
                 named: false,
             }],
             transparent: false,

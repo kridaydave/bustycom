@@ -542,8 +542,9 @@ fn a_struct_with_a_private_field_type_does_not_poison_the_image() {
     std::fs::create_dir_all(&out).expect("an output directory");
     std::fs::write(
         dir.join("dep.rs"),
-        "struct Helper { x: i64 }\n\
-         pub struct Pub { helper: Helper, pub x: i64 }\n\
+        "use core::mem::MaybeUninit;\n\
+         struct Helper { x: i64 }\n\
+         pub struct Pub { helper: Helper, pub x: i64, zero: [MaybeUninit<u8>; 0] }\n\
          pub fn ok() -> i64 { 5 }\n",
     )
     .expect("the dependency");
