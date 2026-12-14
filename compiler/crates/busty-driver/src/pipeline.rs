@@ -1203,6 +1203,67 @@ pub mod core {
                 self.value.trailing_zeros()
             }
         }
+
+        /// The rest of the family, which is one shape written nine times: a
+        /// private field of the integer, `new_unchecked`, `new` answering `None`
+        /// for zero, and `get`. `serde_core` names all twelve
+        /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
+        /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), so
+        /// a member declared with a method another lacks is a wall for a crate
+        /// that reads that member's value rather than a cheap one.
+        ///
+        /// One transcription writes the nine because the members are one shape:
+        /// hand-copying the block is how `NonZeroU16` and `NonZeroI16` drift a
+        /// width or a zero check apart. The body builds `Self { value }` rather
+        /// than `$name { value }`, so no struct literal in the transcription has a
+        /// metavariable for its head — a brace after one is read by position
+        /// (`compiler/corpus/README.md`, the macro section) rather than by grammar.
+        macro_rules! nonzero_integers {
+            ($($name:ident($int:ty)),* $(,)?) => {
+                $(
+                    #[derive(Copy, Clone)]
+                    pub struct $name {
+                        value: $int,
+                    }
+
+                    impl $name {
+                        /// The value is promised non-zero by the caller; there is
+                        /// no check in rustc's version either.
+                        pub fn new_unchecked(value: $int) -> $name {
+                            $name::build(value)
+                        }
+
+                        pub fn new(value: $int) -> Option<$name> {
+                            if value == 0 {
+                                None
+                            } else {
+                                Some($name::build(value))
+                            }
+                        }
+
+                        pub fn get(&self) -> $int {
+                            self.value
+                        }
+
+                        fn build(value: $int) -> $name {
+                            Self { value }
+                        }
+                    }
+                )*
+            };
+        }
+
+        nonzero_integers! {
+            NonZeroU16(u16),
+            NonZeroU32(u32),
+            NonZeroU128(u128),
+            NonZeroI8(i8),
+            NonZeroI16(i16),
+            NonZeroI32(i32),
+            NonZeroI64(i64),
+            NonZeroI128(i128),
+            NonZeroIsize(isize),
+        }
     }
 
     /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
