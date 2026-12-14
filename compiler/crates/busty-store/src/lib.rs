@@ -295,14 +295,16 @@ pub enum Intrinsic {
     DirEntryFileName,
     /// The `for` loop's own step: one `readdir`, wrapped as `Option<Result<DirEntry, Error>>`.
     ReadDirNext,
-    /// `str::from_utf8(bytes) -> Result<&str, Utf8Error>`.
+    /// `str::from_utf8(bytes) -> Result<&str, Utf8Error>`: `0` for text, and
+    /// otherwise the error's own word, `((valid_up_to + 1) << 3) | error_len`.
     StrFromUtf8,
     /// The kind of the last failed kernel call, from `errno`: the code an
     /// `io::Error` carries.
     OsErrorKind,
     /// `io::Error::kind(&self) -> ErrorKind`: the kind code as the enum's tag.
     ErrorKindOf,
-    /// `io::Utf8Error::valid_up_to(&self) -> usize`: its one field.
+    /// `io::Utf8Error::valid_up_to(&self) -> usize`: the offset unpacked from
+    /// the check's word.
     Utf8ValidUpTo,
 
     // The `core::fmt` floor's leaves, appended after the kernel surface so no
