@@ -7063,6 +7063,12 @@ fn resolve_meta_ty(
         MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts, opaques)?, len: *len }),
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
         MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
+        // A raw pointer is one type in this build's store (there is no const/mut
+        // distinction in `Ty::Ptr`), so the mood is carried for the reader that
+        // would need it and does not change the type it rebuilds.
+        MetaTy::Ptr { pointee, mutable } => {
+            Some(Ty::RawPtr { elem: resolve_elem_ty(store, pointee, adts, opaques)?, mutable: *mutable })
+        }
         // A type the image could not name, carried as its layout: a private field's
         // shape. The def made here is a placeholder nobody writes — its name is not
         // a path, and it never appears in a signature — but it has the size and
