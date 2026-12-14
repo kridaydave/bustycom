@@ -635,7 +635,7 @@ def _arm_summary(runs):
         # Both the child's own peak and the parent-inclusive `ru_maxrss`, so a
         # reader can see which one the row is and how big the harness was.
         "process_rss_kb": [r.get("process_rss_kb") for r in kept],
-        **_observed_band([r.get("process_rss_kb") for r in kept]),
+        **_page_reps([r.get("process_rss_kb") for r in kept]),
         "process_rss_median_kb": _median([r.get("process_rss_kb") for r in kept]),
         # The class split of the rep whose page peak is the median one, so the classes
         # describe the same rep the median does rather than a different one.
@@ -994,8 +994,10 @@ def _peaks(arms, basis):
 
     `page` is `smaps_rollup`'s Rss, the pages the process has resident -- the basis
     the bar is judged on. `process` is `VmHWM`, the kernel's water mark, published
-    beside it. An artifact measured before `page` existed has no series for it, and
-    falls back rather than publishing a ratio over an absence.
+    beside it. The page series is every rep that produced a reading, all of them: a rep
+    that read a few MB under the peak is a sample, and `gate` refuses a run in which one
+    produced no reading at all. An artifact measured before `page` existed has no series
+    for it, and falls back rather than publishing a ratio over an absence.
     """
     key = {"tree": "tree_peak_kb", "process": "process_peak_kb", "page": "process_rss_observed"}[basis]
     if basis == "page" and not any(arms[arm].get(key) for arm in ("rustc", "bustc")):
@@ -1067,33 +1069,37 @@ def _measured_rungs(rows):
     return sorted(kept, key=lambda r: r["lines"])
 
 
-def _observed_band(peaks):
-    """The reps that saw the peak, and the ones that did not, against that arm's own spread.
+def _page_reps(peaks):
+    """Every rep's page reading, the reps that produced none, and how far the rest sat from the peak.
 
-    A sampler cannot promise it landed on the top of a trajectory. Testing a rep against
-    the kernel's water mark asks a question whose answer differs by host -- on a CI
-    runner the reference's page peak sits 2-3 MB under its own `VmHWM`, which dropped 6
-    reps in 10, while a quiet host drops 2 -- and a threshold that drops different
-    fractions on different hosts is an instrument choosing the sample. So a rep counts
-    when its page peak is within **two scaled MADs of that arm's best rep**, measured
-    against that arm's own spread; the rest are reported, in kB, rather than deleted.
+    The ratio this feeds is paired rep i to rep i, so **every** rep that produced a
+    reading belongs in it. It used to keep only the reps within two scaled MADs of the
+    arm's best and hand the survivors to `ratio_of`, and on a 2-vCPU box that band threw
+    away 4 of 5 `rustc` reps at `tier:10k` (222,996 / 223,116 / 221,604 / 227,708 /
+    217,632 kB against a 4,128 kB band), leaving `own_ratio` refusing for "fewer than two
+    paired reps" while a whole sweep's memory row read `unmeasured`. That is the sampler
+    choosing the sample: the run-to-run spread the band screened for is exactly the noise
+    the paired ratio is built to absorb, and the peer arm is measured in the same rounds.
+
+    A rep with **no** reading is a different thing and is not a sample at all: `missing`
+    counts those, and `gate` fails the run on one rather than taking the ratio over the
+    reps that happened to land. `low` is a description of the spread -- reps more than a
+    band under the best -- and is never subtracted from the series.
     """
-    peaks = [v for v in peaks if v]
-    if not peaks:
-        return {"process_rss_observed": [], "process_rss_excluded": [],
-                "process_rss_observed_reps": 0, "process_rss_dropped_reps": 0}
-    best = max(peaks)
+    readonly = [v for v in peaks if v]
+    missing = len(peaks) - len(readonly)
+    if not readonly:
+        return {"process_rss_observed": [], "process_rss_missing_reps": missing,
+                "process_rss_peak_kb": None, "process_rss_low_reps": [],
+                "process_rss_band_kb": None}
+    best = max(readonly)
     # A floor under the band, because two scaled MADs of a tightly clustered arm is
-    # smaller than the between-rep difference: on CI that made a 1.6 MB near-tie look
-    # like a miss and excluded 4 reps of 10. The band is for reps that missed the peak,
-    # not for reps that read a little under the best, so it never goes below half a
-    # megabyte -- a reader who sees "6 of 10" will assume the worst without one.
-    band = max(512.0, 2 * _mad_scaled(peaks))
-    observed = [p for p in peaks if p >= best - band]
-    return {"process_rss_observed": observed,
-            "process_rss_excluded": [p for p in peaks if p < best - band],
-            "process_rss_observed_reps": len(observed),
-            "process_rss_dropped_reps": len(peaks) - len(observed),
+    # smaller than the between-rep difference: a 1.6 MB near-tie is not a miss.
+    band = max(512.0, 2 * _mad_scaled(readonly))
+    return {"process_rss_observed": readonly,
+            "process_rss_missing_reps": missing,
+            "process_rss_peak_kb": best,
+            "process_rss_low_reps": [v for v in readonly if v < best - band],
             "process_rss_band_kb": round(band, 1)}
 
 
@@ -1293,6 +1299,23 @@ def gate(rows):
                                     "floor: a rep that small was read before it finished "
                                     "starting, so the row has no clean measurement"
                                     % (tag, name, own, MIN_PEAK_KB))
+                # The bar is judged on the page-table peak, and that reading is the one a
+                # rep can lose: it is taken from a frozen `smaps_rollup` on a rising
+                # water mark, and a rep whose read never landed contributes nothing. A
+                # ratio over the reps that did land is a ratio over a narrower sample
+                # than the run -- and a narrower sample is how a row reads `unmeasured`
+                # (or worse, misses) without anyone noticing -- so a lost reading fails
+                # the run instead of shrinking it.
+                missing = int(arm.get("process_rss_missing_reps") or 0)
+                if missing:
+                    problems.append("%s/%s: %d of %d reps produced no page reading (the "
+                                    "frozen `smaps_rollup` never landed), so the own-basis "
+                                    "ratio would be paired over a narrower sample than the "
+                                    "run: a rep that was not read is a failed measurement, "
+                                    "not a smaller one (page readings %r kB)"
+                                    % (tag, name, missing,
+                                       arm.get("reps") or len(arm.get("process_rss_observed") or [])
+                                       + missing, arm.get("process_rss_observed")))
     return problems
 
 
