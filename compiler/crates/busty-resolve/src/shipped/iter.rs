@@ -1,0 +1,46 @@
+//! `core::iter`: the trait a `for` loop calls and the adapters an impl may
+//! override.
+
+use busty_store::{ElemTy, IntTy, Store, Ty};
+use busty_syntax::ReceiverKind;
+
+use super::{Area, TraitRow};
+use crate::Resolution;
+
+pub(super) const AREA: Area = Area {
+    qualifiers: &[],
+    traits: &[
+        TraitRow::prelude_only("Iterator").provides(&[
+            "advance_by", "all", "any", "array_chunks", "by_ref", "chain", "cloned", "cmp", "cmp_by",
+            "collect", "collect_into", "copied", "count", "cycle", "enumerate", "eq", "eq_by", "filter",
+            "filter_map", "find", "find_map", "flat_map", "flatten", "fold", "for_each", "fuse", "ge", "gt",
+            "inspect", "intersperse", "intersperse_with", "is_partitioned", "is_sorted", "is_sorted_by",
+            "is_sorted_by_key", "last", "le", "lt", "map", "map_while", "map_windows", "max", "max_by",
+            "max_by_key", "min", "min_by", "min_by_key", "ne", "next_chunk", "nth", "partial_cmp",
+            "partial_cmp_by", "partition", "partition_in_place", "peekable", "position", "product", "reduce",
+            "rev", "rposition", "scan", "size_hint", "skip", "skip_while", "step_by", "sum", "take",
+            "take_while", "try_collect", "try_find", "try_fold", "try_for_each", "try_reduce", "unzip",
+            "zip",
+        ]),
+        TraitRow::prelude_only("IntoIterator").requires(&["into_iter"]),
+        TraitRow::prelude_only("FromIterator").requires(&["from_iter"]),
+        TraitRow::prelude_only("Extend"),
+        TraitRow::members("DoubleEndedIterator")
+            .provides(&["advance_back_by", "next_chunk_back", "nth_back", "rfind", "rfold", "try_rfold"]),
+    ],
+    locate: None,
+    signature: Some(signature),
+};
+
+fn signature(store: &mut Store, _res: &mut Resolution, trait_name: &str, method: &str) -> Option<(Option<ReceiverKind>, Vec<Ty>, Ty)> {
+    match (trait_name, method) {
+        ("Iterator", "count") => Some((Some(ReceiverKind::Value), Vec::new(), Ty::Int(IntTy::Usize))),
+        ("Iterator", "size_hint") => {
+            let count = Ty::Int(IntTy::Usize);
+            let upper = Ty::Option { elem: ElemTy::Int(IntTy::Usize) };
+            let bounds = store.intern_tuple(&[count, upper]);
+            Some((Some(ReceiverKind::Ref), Vec::new(), Ty::Tuple(bounds)))
+        }
+        _ => None,
+    }
+}
