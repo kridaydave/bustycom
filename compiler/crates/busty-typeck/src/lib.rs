@@ -3017,6 +3017,10 @@ struct Checker<'a> {
     /// reference cannot outlive it (`unwrap_or(&0)`). Everywhere else the borrow of
     /// a temporary is refused by name, as it always was.
     temp_ref_ok: bool,
+    /// Whether a call's candidates are being tried against its arguments. A
+    /// coercion is not part of that question — rustc selects the impl by the
+    /// argument's own type — so `reborrows_shared` answers `false` here.
+    probing_candidates: bool,
     /// Whether the argument being checked fills a parameter whose rustc signature
     /// is `C: AsRef<[u8]>` — [`busty_store::Prelude::bytes_view`], which is
     /// `fs::write`'s `contents` and nothing else in this prelude. This build
@@ -3747,6 +3751,7 @@ impl<'a> Checker<'a> {
             unsafe_depth: 0,
             opaque_needed: false,
             temp_ref_ok: false,
+            probing_candidates: false,
             bytes_view_param: false,
             const_cycle: false,
             failed_consts: Vec::new(),
@@ -4560,10 +4565,8 @@ impl<'a> Checker<'a> {
             (Ty::GenRef { var, mutable }, other) | (other, Ty::GenRef { var, mutable }) => {
                 // A mutable reference may fill an open *shared* one — rustc's
                 // reborrow, and how `fn show<T>(x: &T)` called with `show(&mut v)`
-                // learns `T = u32`. The other direction is never a fit: a `&T`
-                // promises nothing about the place being writable, so an open
-                // `&mut T` refuses it and rustc's E0308 is the answer.
-                let admits = |mutability: bool| mutability == mutable || !mutable;
+                // learns `T = u32`. The other direction is never a fit.
+                let admits = |mutability: bool| mutability == mutable;
                 let pointee = match other {
                     Ty::Ref { def, mutable: mutability } if admits(mutability) => Ty::Adt(def),
                     Ty::AppRef { app, mutable: mutability } if admits(mutability) => Ty::App(app),
@@ -5207,6 +5210,15 @@ impl<'a> Checker<'a> {
     /// `Ty::GenRef` in `unify` binds it (`fn show<T>(x: &T)` at `show(&mut v)`
     /// learns `u32` there), in one direction only.
     fn reborrows_shared(&mut self, want: Ty, have: Ty) -> bool {
+        // Not while a call's candidates are being tried: a coercion is not part of
+        // method or impl resolution, and admitting one there makes two trait impls
+        // equally applicable — `NonNull::from(&mut v)` matches `From<&T>` and
+        // `From<&mut T>` at once (E0034) although rustc picks the second. rustc's
+        // own rule is that the argument's *type* selects the impl and the coercion
+        // happens afterwards, which is what this flag restores.
+        if self.probing_candidates {
+            return false;
+        }
         match (self.representative(want), self.representative(have)) {
             (Ty::Str, Ty::StrMut) => true,
             (Ty::Slice { elem: want, mutable: false }, Ty::Slice { elem: got, mutable: true }) => want == got,
@@ -5221,7 +5233,43 @@ impl<'a> Checker<'a> {
                     _ => false,
                 }
             }
+            // An open shared parameter meeting a mutable reference: the value being
+            // lent says what the parameter is, which is the inference
+            // `fn identity<T>(x: &T)` needs at `identity(&mut e)`. Answered here, at
+            // the position, and not in `unify`'s fit test: a fit that admits `&mut`
+            // into `&` makes two trait impls equally applicable, and
+            // `NonNull::from(&mut v)` then reads `E0034` where rustc picks
+            // `From<&mut T>`.
+            (Ty::GenRef { var, mutable: false }, other) => match self.lent_pointee(other) {
+                Some(pointee) => {
+                    let settled = self.settled(pointee);
+                    match self.generic.get(var as usize).and_then(|cell| cell.0) {
+                        Some(bound) => self.unify(bound, settled).is_some(),
+                        None => {
+                            if let Some(cell) = self.generic.get_mut(var as usize) {
+                                cell.0 = Some(settled);
+                            }
+                            true
+                        }
+                    }
+                }
+                None => false,
+            },
             _ => false,
+        }
+    }
+
+    /// What a mutable reference lends: the pointee of `&mut T` in every spelling
+    /// this build names it.
+    fn lent_pointee(&mut self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::PrimRef { elem, mutable: true } => Some(elem.ty(self.store)),
+            Ty::Ref { def, mutable: true } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, mutable: true } => Some(Ty::App(app)),
+            Ty::RefTo { pointee, mutable: true } => self.store.pointee_of(pointee),
+            Ty::Slice { elem, mutable: true } => Some(Ty::Slice { elem, mutable: false }),
+            Ty::StrMut => Some(Ty::StrPointee),
+            _ => None,
         }
     }
 
@@ -12585,6 +12633,8 @@ self.is_place(base)
             // call wrote are the ones after it.
             let params = if needs_receiver { shape.params.get(1..).unwrap_or(&[]) } else { shape.params.as_slice() };
             let mut ok = params.len() == args.len();
+            let saved_probing = self.probing_candidates;
+            self.probing_candidates = true;
             if ok {
                 for (arg, param) in args.iter().zip(params.iter()) {
                     if self.check_expr(arg, Some(*param)).is_err() {
@@ -12593,6 +12643,7 @@ self.is_place(base)
                     }
                 }
             }
+            self.probing_candidates = saved_probing;
             self.diags.rewind(mark);
             self.generic = saved_generic;
             self.vars = saved_vars;
@@ -22341,6 +22392,7 @@ self.is_place(base)
             unsafe_depth: self.unsafe_depth,
             opaque_needed: false,
             temp_ref_ok: false,
+            probing_candidates: false,
             bytes_view_param: false,
             deferred_none: Vec::new(),
         };
@@ -31605,6 +31657,14 @@ impl Finalize<'_> {
             }
             Ty::GenRef { var, mutable } => match self.resolve(Ty::GenVar(var)) {
                 Ty::Adt(def) => Ty::Ref { def, mutable },
+                // A variable that settled on a value the reference machinery names
+                // for itself — a number, a `str`, a slice — is that reference. The
+                // reborrow at a position (`fn identity<T>(x: &T)` at `identity(&mut
+                // v)`) binds `T` to the pointee, and the shape it produced was a
+                // `GenRef`; without this arm the settled instantiation had no type.
+                other if busty_resolve::referenced(self.store, other, mutable).is_some() => {
+                    busty_resolve::referenced(self.store, other, mutable).unwrap()
+                }
                 // The parameter settled on an instantiation that is still an
                 // application: build it, and the reference is to the clone.
                 Ty::App(id) => {
