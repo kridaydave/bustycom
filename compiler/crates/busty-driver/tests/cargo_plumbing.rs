@@ -1256,31 +1256,41 @@ fn a_generic_trait_impl_of_a_dependency_is_refused_by_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The gap beside the last one, pinned rather than assumed: an `impl` of a
-/// **shipped** trait (`Clone`, and a `#[derive(Clone)]` that writes one) is not in
-/// the image, because the writer has no path to spell `core::clone::Clone`. So the
-/// call answers rustc's bare `E0599` — no trait, no crate, no cause — where rustc
-/// compiles and prints. This test exists so the gap is measured and fails the day a
-/// shipped-trait path lands, which is the signal to promote it.
+/// An `impl` of a **shipped** trait crosses: the derive's own body and symbol are in
+/// the dependency, the image carries it as a `trait-method` row under the name a
+/// program writes (`Clone`), and a dependent's `s.clone()` runs it. Both shapes —
+/// a `#[derive(Clone)]` and a hand-written `impl Clone` — print what rustc prints.
 #[test]
-fn a_derived_impl_of_a_shipped_trait_answers_e0599() {
+fn a_derived_impl_of_a_shipped_trait_crosses() {
     let dir = scratch("shipped-trait");
     compile_dependency(&dir, "#[derive(Clone)]\npub struct S { pub x: i64 }\npub struct H { pub y: i64 }\nimpl Clone for H { fn clone(&self) -> Self { H { y: self.y } } }\n");
-    for (what, source) in [
-        ("a `#[derive(Clone)]` impl", "use dep::S;\nfn main() { let s = S { x: 1 }; let t = s.clone(); println!(\"{}\", t.x); }\n"),
-        ("a hand-written `impl Clone`", "use dep::H;\nfn main() { let h = H { y: 2 }; let g = h.clone(); println!(\"{}\", g.y); }\n"),
+    for (what, source, expected) in [
+        ("a `#[derive(Clone)]` impl", "use dep::S;\nfn main() { let s = S { x: 1 }; let t = s.clone(); println!(\"{}\", t.x); }\n", "1\n"),
+        ("a hand-written `impl Clone`", "use dep::H;\nfn main() { let h = H { y: 2 }; let g = h.clone(); println!(\"{}\", g.y); }\n", "2\n"),
     ] {
         let (code, stderr) = compile_dependent(&dir, source);
-        assert_ne!(code, Some(0), "{what} is not in the image yet:\n{stderr}");
-        assert!(
-            stderr.contains("no method named `clone`"),
-            "the call answers rustc's E0599 for {what}, with no cause named:\n{stderr}"
-        );
-        assert!(
-            !stderr.contains("declares and implements"),
-            "and it does not name the trait, which no record carries for {what}:\n{stderr}"
-        );
+        assert_eq!(code, Some(0), "{what} crosses the image:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{what} runs the dependency's body");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The gap beside it, pinned rather than assumed: `Debug`'s method takes a
+/// `&mut Formatter<'_>` and returns a `Result`, shipped shapes no `MetaTy` spells,
+/// so no record is carried and a `#[derive(Debug)]` in a dependency still refuses at
+/// the formatting site. This test fails the day a shipped-type spelling lands, which
+/// is the signal to promote it.
+#[test]
+fn a_derived_debug_of_a_dependency_still_answers_e0277() {
+    let dir = scratch("shipped-debug");
+    compile_dependency(&dir, "#[derive(Debug)]\npub struct S { pub x: i64 }\n");
+    let (code, stderr) = compile_dependent(&dir, "use dep::S;\nfn main() { let s = S { x: 1 }; println!(\"{:?}\", s); }\n");
+    assert_ne!(code, Some(0), "a `fmt` parameter is not in the image yet:\n{stderr}");
+    assert!(
+        stderr.contains("doesn't implement `Debug`"),
+        "the refusal is at the formatting site, naming the trait:\n{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

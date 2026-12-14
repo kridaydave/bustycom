@@ -5384,14 +5384,37 @@ fn metadata_image(
     // Read before the rows are spelled: naming a trait and reading a method's
     // signature borrow the resolver one way, and normalising a projection borrows
     // it another.
+    // A trait the compiler ships is a path a dependent already has — `Clone`,
+    // `PartialEq`, `Debug` — so an impl of one is carried under that path, spelled
+    // the way a program spells it (`core::clone::Clone`). This is what makes a
+    // `#[derive]` in a dependency answerable: the derive wrote an impl in that
+    // crate, and its method's symbol is in that crate's object.
+    // A builtin trait — `Clone`, `Into`, `AsRef` — is synthesised rather than
+    // declared in a module, so it has no module path to spell and the name a
+    // program writes is the one in the prelude. Everything else the floor declares
+    // keeps the path its own module gives it.
+    let shipped_trait_path = |trait_def: busty_store::DefId| -> Option<String> {
+        let name = store.get_str(store.defs[trait_def as usize].name)?;
+        let module = res.module_of(trait_def);
+        match res.module_name(module).as_str() {
+            "the crate root" => Some(name.to_owned()),
+            path => Some(format!("{path}::{name}")),
+        }
+    };
     let spelled_traits: Vec<(busty_store::DefId, busty_store::DefId, Ty, String, String)> = res
         .impls
         .iter()
         .filter(|header| res.params(header.def).is_empty())
-        .filter(|header| header.trait_def.is_some_and(|trait_def| !shipped_def(store, preludes, trait_def)))
+        // The floor's own impls — `Clone for i8`, `ToOwned for String` — are the
+        // dependent's already, and their symbols are not this crate's.
+        .filter(|header| !shipped_def(store, preludes, header.def))
         .filter_map(|header| {
             let trait_def = header.trait_def?;
-            Some((header.def, trait_def, header.self_ty, public_path(trait_def)?, self_token(header.self_ty)?))
+            let path = match shipped_def(store, preludes, trait_def) {
+                true => shipped_trait_path(trait_def)?,
+                false => public_path(trait_def)?,
+            };
+            Some((header.def, trait_def, header.self_ty, path, self_token(header.self_ty)?))
         })
         .collect();
     for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {

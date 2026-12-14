@@ -6958,12 +6958,30 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 continue;
             };
             let trait_module = ensure_extern_modules(store, res, root, &trait_module_path);
-            let trait_def = res.modules.modules[trait_module as usize]
+            let mut trait_def = res.modules.modules[trait_module as usize]
                 .types
                 .iter()
                 .find(|entry| entry.name == store.intern_str(trait_name))
                 .map(|entry| entry.def)
                 .filter(|def| res.trait_of(*def).is_some());
+            // A trait the compiler ships — `core::clone::Clone`, the trait a
+            // `#[derive]` in a dependency implements — is not in the dependency's
+            // image: it is in the floor, and the path is the one a program writes.
+            if trait_def.is_none() && builtin_trait(trait_name) {
+                // A builtin trait this build synthesises — `Clone`, `Into`,
+                // `AsRef` — is no module's member and has no def until a crate
+                // mentions it, so the row is materialised here under the name a
+                // program writes.
+                trait_def = Some(ensure_builtin_trait(store, res, trait_name));
+            }
+            if trait_def.is_none() {
+                let mut segments = trait_module_path.clone();
+                segments.push(trait_name.to_owned());
+                trait_def = res
+                    .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+                    .ok()
+                    .filter(|def| res.trait_of(*def).is_some());
+            }
             let Some(trait_def) = trait_def else {
                 diags.error(
                     Code::UNSUPPORTED,
