@@ -223,6 +223,48 @@ pub mod core {
         }
     }
 
+    /// `core::any`: the one name in this module a crate reaches for, which is
+    /// `TypeId`.
+    ///
+    /// The type is a number, not a name: it answers "is this the same type" for
+    /// two instantiations that may sit in different crates, which is what
+    /// `anyhow`'s `downcast` family asks before it reads a payload through a raw
+    /// pointer. The identity the number carries is the mangled symbol the def
+    /// already has — `busty_<crate>_<def>` here, the dependency's own spelling
+    /// for a type read out of another crate's metadata — so two crates that name
+    /// one type compute one number for it. A unit struct, or one constant for
+    /// every `T`, would make `Error::is::<A>()` answer `true` for every `A`: a
+    /// silent wrong value in the one crate whose job is telling error types
+    /// apart, so the value is a real function of the type's identity.
+    ///
+    /// `of` is declared `T: 'static` as rustc's is. The bound is recorded and
+    /// nothing checks it — this build enforces no lifetime — so
+    /// `TypeId::of::<&'a str>()` is accepted where rustc refuses it; that is the
+    /// same lifetime divergence every reference in this build carries, stated
+    /// rather than hidden.
+    pub mod any {
+        /// `core::any::TypeId`: one type's identity, as a number.
+        ///
+        /// `PartialEq`/`Eq`/`Hash` are what a crate compares and keys one by; the
+        /// derived impls read the one field. `Debug` is rustc's field name and
+        /// shape; the number it prints is this build's hash and not rustc's, so a
+        /// program that prints one reads a different value here.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub struct TypeId {
+            t: u64,
+        }
+
+        impl TypeId {
+            pub fn of<T: 'static>() -> TypeId {
+                TypeId { t: __busty_type_id::<T>() }
+            }
+        }
+
+        fn __busty_type_id<T>() -> u64 {
+            loop {}
+        }
+    }
+
     /// `core::arch`: the target's intrinsics, one module per architecture.
     ///
     /// The module and the vector types are here so an import of one resolves: a
@@ -1721,7 +1763,38 @@ pub mod core {
                 }
             }
         }
+
+    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
+    /// is rustc's own — the second one is answered when it is strictly less
+    /// than the first, so two equal values give back the *first* — because a
+    /// caller can observe which of two equal-but-not-identical values it got
+    /// (`min(&a, &b)` on two equal strings hands back `a`).
+    ///
+    /// The comparison is a borrow, which is what makes this body expressible
+    /// at all: both parameters are read and one of them is returned, and `T`
+    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
+    /// not here — each takes a closure through a `FnMut` bound whose shape
+    /// this build has no row for, and a name it cannot answer is refused
+    /// rather than approximated.
+    pub fn min<T: Ord>(v1: T, v2: T) -> T {
+        if v2 < v1 {
+            v2
+        } else {
+            v1
+        }
     }
+
+    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
+    /// is answered unless it is strictly less than the second, so two equal
+    /// values give back the *first* here too.
+    pub fn max<T: Ord>(v1: T, v2: T) -> T {
+        if v1 < v2 {
+            v2
+        } else {
+            v1
+        }
+    }
+}
 
     // `core::ops`: the range types and the bound that describes them.
     //
