@@ -3181,6 +3181,26 @@ impl Floor {
 /// program wrote them — so each re-export and the module it reaches have to be
 /// decided together, by the same word scan that decides the fragment. A crate that
 /// never names `Rc`, `Weak` or an atomic pays for none of them.
+/// Each part of the floor with its text and whether `wants` splices it, in the order
+/// [`core_prelude`] writes them: the report a floor landing reads its own cost from.
+fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
+    vec![
+        ("core", CORE_PRELUDE, true),
+        ("arch", CORE_ARCH, wants.arch),
+        ("casemap", CORE_CASEMAP, wants.casemap),
+        ("builders", CORE_FMT_BUILDERS, wants.builders),
+        ("str", CORE_STR, wants.text),
+        ("hashers", CORE_HASHERS, wants.hash),
+        ("atomic", CORE_ATOMIC, wants.atomic),
+        ("alloc_rc", ALLOC_CRATE_RC, wants.alloc_rc),
+        ("alloc_sync", ALLOC_CRATE_SYNC, wants.alloc.sync),
+        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, wants.alloc.collections),
+        ("alloc_ffi", ALLOC_CRATE_FFI, wants.alloc.ffi),
+        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+        ("tail", CORE_PRELUDE_TAIL, true),
+    ]
+}
+
 pub(crate) fn core_prelude(wants: Floor) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
@@ -4683,6 +4703,14 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     floor.lines().count(),
                     t_floor.elapsed()
                 );
+                // Per fragment, because the floor is the sum of its parts and a landing
+                // adds to one of them: a reader pricing a change needs the part that
+                // grew, not the total it was already paying.
+                for (name, body, spliced) in floor_parts(wants) {
+                    if spliced {
+                        eprintln!("busty-prelude: part {name} {} lines", body.lines().count());
+                    }
+                }
             }
             busty_syntax::census::resume();
             s.account_parse(before_prelude);

@@ -4893,18 +4893,20 @@ pub fn splice(
     let Some(held) = sources.get_mut(file) else { return None };
     splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
+    let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
+        Some(parsed) => parsed,
+        None => return None,
+    };
     if report {
+        // Assembled and parsed, not one of them: the clock starts before `splice_text`,
+        // and a number that measured only the assembly read 11 µs for 256 lines.
         eprintln!(
-            "busty-prelude: surface {} bytes {} lines parse {:?}",
+            "busty-prelude: surface {} bytes {} lines assemble+parse {:?}",
             text.len(),
             text.lines().count(),
             t_splice.elapsed()
         );
     }
-    let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
-        Some(parsed) => parsed,
-        None => return None,
-    };
     declared.append(items);
     *items = declared;
     // The demand set travels back with the file: the driver records the modules it
