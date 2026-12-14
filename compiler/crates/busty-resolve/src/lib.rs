@@ -13906,11 +13906,9 @@ fn settle_projections(store: &mut Store, res: &mut Resolution) {
             });
         }
         if variants.iter().zip(&adt.variants).any(|(now, was)| now.fields.iter().zip(&was.fields).any(|(a, b)| a.ty != b.ty)) {
-            let settled = AdtDef { variants, ..adt.clone() };
             if let Some(row) = res.adts.get_mut(def) {
-                *row = settled.clone();
+                *row = AdtDef { variants, ..adt.clone() };
             }
-            res.layouts.set(def, layout_from_adt(&settled));
         }
     }
 }
