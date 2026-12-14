@@ -1275,6 +1275,17 @@ pub struct Resolution {
     /// implementing type.
     pub provided_bodies: HashMap<DefId, DefId>,
     pub impls: Vec<ImplHeader>,
+    /// The trait arguments an `impl` header wrote that this build could not name,
+    /// rendered in the order written, by the impl's def.
+    ///
+    /// Only an impl of a trait this build materialises (`AsRef`, `From`, …) can
+    /// land here: those arguments are read without a diagnostic of their own and
+    /// the header is left argument-less, so what was written is the only record
+    /// of which type the impl means. Coherence reads it, because two such impls
+    /// otherwise look like one impl of one type — `anyhow`'s `AsRef<dyn Error>`
+    /// beside `AsRef<dyn Error + Send + Sync>` was `E0119`. Empty for every crate
+    /// that writes no such argument.
+    pub open_impl_args: Vec<(DefId, Vec<String>)>,
     /// Where each impl sits in `impls`, by the trait it implements: the query
     /// `ty: Trait` reads only the impls of that trait, where it used to match
     /// its way down every impl in the crate.
@@ -4672,6 +4683,12 @@ impl Resolution {
         self.overlaps_with(one, &[], other, &[])
     }
 
+    /// The trait arguments an `impl` header wrote that this build could not name,
+    /// rendered in the order written: `None` when every argument was read.
+    pub fn written_open_args(&self, def: DefId) -> Option<&[String]> {
+        self.open_impl_args.iter().find(|(impl_def, _)| *impl_def == def).map(|(_, args)| args.as_slice())
+    }
+
     /// Whether two impls of one trait can name the same type arguments. A
     /// parameter on either side is whatever its own bounds admit; two closed
     /// arguments meet only when they are the same type.
@@ -5527,6 +5544,12 @@ impl Footprint for Resolution {
                 .map(|positions| busty_span::vec_capacity_bytes(positions) + 16)
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.inherent_impls)
+            + busty_span::vec_capacity_bytes(&self.open_impl_args)
+            + self
+                .open_impl_args
+                .iter()
+                .map(|(_, args)| args.iter().map(|arg| arg.len() as u64).sum::<u64>())
+                .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.consts)
             + busty_span::vec_capacity_bytes(&self.statics)
             + self.generics.capacity_bytes()
@@ -8946,6 +8969,7 @@ pub fn register(
         instances: Instances::new(),
         instance_params: HashMap::new(),
         instantiated_from: HashMap::new(),
+        open_impl_args: Vec::new(),
         apps: Vec::new(),
         app_by_def: HashMap::new(),
         clones: HashMap::new(),
@@ -15280,7 +15304,10 @@ fn register_impl(
         // `From<AnsiColor> for Color` and `From<RgbColor> for Color` (and
         // answering `T: Into<U>` through them) is impossible without them. A
         // written argument that does not resolve leaves the header argument-
-        // less, as before, rather than adding a diagnostic of its own here.
+        // less, as before, rather than adding a diagnostic of its own here — but
+        // what it wrote is kept in [`Resolution::open_impl_args`], because the
+        // header being argument-less is exactly the state coherence has to tell
+        // apart from an impl that wrote none.
         let materialised = res.trait_of(def).is_some_and(|decl| decl.builtin);
         if materialised {
             let mut scratch = Diags::new();
@@ -15298,6 +15325,10 @@ fn register_impl(
                     Some(ty) => resolved.push(ty),
                     None => complete = false,
                 }
+            }
+            if !complete {
+                let written: Vec<String> = tree.trait_args.iter().map(|arg| arg.describe()).collect();
+                res.open_impl_args.push((impl_def, written));
             }
             if complete {
                 // An operator trait declares its own parameters — `Self`, and
@@ -16869,6 +16900,19 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
         }
         for other_index in partners {
             let other = &headers[other_index];
+            // An `impl` whose written trait argument this build could not name is
+            // not an impl that wrote none: what it wrote is the only record of the
+            // type it means, and it is all coherence has. Two such impls conflict
+            // exactly when they wrote the same arguments — `AsRef<dyn Error>` twice
+            // is one impl of one type, rustc's E0119 — and a pair that wrote
+            // different ones is two types rustc tells apart, so the header being
+            // argument-less on both sides is not a conflict. `anyhow` writes
+            // `AsRef<dyn Error>` beside `AsRef<dyn Error + Send + Sync>`.
+            let written_one = res.written_open_args(one.def);
+            let written_other = res.written_open_args(other.def);
+            if (written_one.is_some() || written_other.is_some()) && written_one != written_other {
+                continue;
+            }
             // Two impls of one trait on one type conflict only where their trait
             // *arguments* can be one type too: `impl Extend<u8> for S` and
             // `impl Extend<i64> for S` are two legal impls in rustc.
