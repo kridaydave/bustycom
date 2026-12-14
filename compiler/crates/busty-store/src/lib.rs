@@ -887,6 +887,11 @@ pub struct Prelude {
     /// checker needs the type because the method's answer is this one enum, and
     /// the backend needs the variant order the declaration gave it.
     pub fp_category: DefId,
+    /// The twelve `core::num` radix parsers, one per width, indexed by
+    /// [`IntTy::radix_slot`]: the body `u8::from_str_radix(…)` is rewritten into.
+    /// A width's zero is a body the prelude did not register, which the checker
+    /// refuses by name rather than calling address `0`.
+    pub from_str_radix: [DefId; 12],
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -1001,6 +1006,26 @@ impl IntTy {
 
     pub fn signed(self) -> bool {
         matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Isize)
+    }
+
+    /// This width's index in [`Prelude::from_str_radix`]. The order is the
+    /// declaration's, unsigned first, so the driver's registration and the
+    /// checker's lookup cannot drift apart.
+    pub fn radix_slot(self) -> usize {
+        match self {
+            IntTy::U8 => 0,
+            IntTy::U16 => 1,
+            IntTy::U32 => 2,
+            IntTy::U64 => 3,
+            IntTy::U128 => 4,
+            IntTy::Usize => 5,
+            IntTy::I8 => 6,
+            IntTy::I16 => 7,
+            IntTy::I32 => 8,
+            IntTy::I64 => 9,
+            IntTy::I128 => 10,
+            IntTy::Isize => 11,
+        }
     }
 
     /// The unsigned type of the same width: `i32`'s is `u32`, `isize`'s is

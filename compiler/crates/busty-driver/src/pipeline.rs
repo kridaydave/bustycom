@@ -1708,19 +1708,52 @@ pub mod core {
         }
     }
 
-    /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
+    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
+    /// the float kinds.
     ///
-    /// `NonZeroU8`, `NonZeroU64` and `NonZeroUsize` are plain structs over their integer: a
-    /// build of them is an ordinary value with a field, `get` reads it back, and
-    /// `new` answers `None` for zero. rustc's versions carry a niche optimisation
-    /// this build's layouts do not; `compiler/corpus/README.md` names that.
-    /// `NonZeroU8` is the one `proc-macro2`'s literal escaper reaches
-    /// (`src/rustc_literal_escaper.rs`: the byte half of an escape comes back as
-    /// `NonZeroU8::new(byte)` and is read with `get()`).
+    /// `NonZero*` is one shape written twelve times: a private field of the
+    /// integer, `new_unchecked`, `new` answering `None` for zero, `get`, and the
+    /// bit reads the crates call on a wrapper as they call them on the integer.
+    /// rustc's versions carry a niche optimisation this build's layouts do not;
+    /// `compiler/corpus/README.md` names that. `serde_core` names all twelve
+    /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
+    /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), and
+    /// `proc-macro2`'s literal escaper keeps the byte half of an escape in a
+    /// `NonZeroU8` (`src/rustc_literal_escaper.rs`), so a member declared with a
+    /// method another lacks is a wall for the crate that reads it.
+    ///
+    /// `Wrapping` and `Saturating` are rustc's tuple structs over the integer —
+    /// `Wrapping(v)`, `Saturating(v)`, and `self.0` — and their operators are
+    /// **not** the same answer as each other, which is why both are here: a crate
+    /// that writes `Saturating(250u8) + Saturating(10u8)` means `255` and one that
+    /// writes `Wrapping(250u8) + Wrapping(10u8)` means `4`. Each operator is the
+    /// integer's own method of that meaning (`saturating_add`, `wrapping_add`), so
+    /// neither wrapper can answer with the other's arithmetic and the two cannot
+    /// drift apart. The operators are written once per width rather than once over
+    /// `T: Add`, because `wrapping_add` and `saturating_add` are on the widths and a
+    /// bound cannot name them; the width is the transcription's only parameter.
+    ///
+    /// The twelve `radix_*` functions are what `<int>::from_str_radix` is rewritten
+    /// into: one digit loop over a `u128` magnitude, and one judgement per width of
+    /// what that width can hold — `csv`'s `deserialize_int` is the demander, at
+    /// `<$inttype>::from_str_radix(digits, 16)`. They are declared here rather than
+    /// lowered as an intrinsic because a parse is a loop over digits and the
+    /// front end reads Rust.
     pub mod num {
-        pub struct Wrapping<T> {
-            pub value: T,
-        }
+
+        /// `core::num::Wrapping<T>`: rustc's tuple struct over its integer. A
+        /// crate writes `Wrapping(v)` and reads the value back through `.0`
+        /// (`serde_core`'s `Serialize for Wrapping<T>` is `self.0.serialize(..)`),
+        /// and `clap_builder` writes the type as `std::num::Wrapping<T>` in an
+        /// impl header.
+        #[derive(Copy, Clone)]
+        pub struct Wrapping<T>(pub T);
+
+        /// `core::num::Saturating<T>`: rustc's tuple struct over its integer.
+        /// `serde_core` builds one from a visit (`Ok(Saturating(v))`) and reads
+        /// `self.0` back, and `clap_builder` writes the type in an impl header.
+        #[derive(Copy, Clone)]
+        pub struct Saturating<T>(pub T);
 
         /// `core::num::FpCategory`: the five kinds `f32`/`f64` values fall into,
         /// in rustc's declaration order because the tag `classify` answers is an
@@ -1735,125 +1768,25 @@ pub mod core {
             Normal,
         }
 
-        /// rustc's `Saturating<T>` is a tuple struct over its integer: a crate
-        /// constructs it as `Saturating(v)` and reads the value back through `.0`,
-        /// which is the whole surface `serde_core` reaches (`impl<T: Serialize>
-        /// Serialize for Saturating<T>` reads `self.0`). The arithmetic that
-        /// saturates — `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Not`, the bitwise ops —
-        /// is **not** declared: a crate that writes `a + b` meets the ordinary
-        /// `E0277 no implementation for Saturating<u8>: Add` rather than a
-        /// wrapping add that quietly answers the wrong number.
-        pub struct Saturating<T>(pub T);
+        /// The wrapper operators — `Add`, `Sub`, `Mul`, `Div`, `Rem` and a signed
+        /// `Neg` for `Wrapping` and `Saturating`, per width — live in the
+        /// `core_num_ops` fragment (`prelude.rs`) rather than here: an impl set is
+        /// 84 rows and ~90 methods, and the always-spliced floor is paid for by
+        /// every program, `fn main() {}` included. The fragment is kept when a crate
+        /// names `Wrapping` or `Saturating`, which is the only way to reach one.
+        /// `core::num::ParseIntError` is rustc's path for the error an integer
+        /// parse answers, and this build declares it beside `str`'s parsers, so the
+        /// name is re-exported here: a crate that writes the path `csv` writes
+        /// (`Result<$inttype, ParseIntError>`) finds the one type, not a second.
+        pub use std::str::ParseIntError;
 
-        #[derive(Copy, Clone)]
-        pub struct NonZeroU8 {
-            value: u8,
-        }
-
-        impl NonZeroU8 {
-            pub fn new_unchecked(value: u8) -> NonZeroU8 {
-                NonZeroU8 { value }
-            }
-
-            pub fn new(value: u8) -> Option<NonZeroU8> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroU8 { value })
-                }
-            }
-
-            pub fn get(&self) -> u8 {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        #[derive(Copy, Clone)]
-        pub struct NonZeroU64 {
-            value: u64,
-        }
-
-        impl NonZeroU64 {
-            /// The value is promised non-zero by the caller; there is no check in
-            /// rustc's version either.
-            pub fn new_unchecked(value: u64) -> NonZeroU64 {
-                NonZeroU64 { value }
-            }
-
-            pub fn new(value: u64) -> Option<NonZeroU64> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroU64 { value })
-                }
-            }
-
-            pub fn get(&self) -> u64 {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        #[derive(Copy, Clone)]
-        pub struct NonZeroUsize {
-            value: usize,
-        }
-
-        impl NonZeroUsize {
-            pub fn new_unchecked(value: usize) -> NonZeroUsize {
-                NonZeroUsize { value }
-            }
-
-            pub fn new(value: usize) -> Option<NonZeroUsize> {
-                if value == 0 {
-                    None
-                } else {
-                    Some(NonZeroUsize { value })
-                }
-            }
-
-            pub fn get(&self) -> usize {
-                self.value
-            }
-
-            pub fn leading_zeros(&self) -> u32 {
-                self.value.leading_zeros()
-            }
-
-            pub fn trailing_zeros(&self) -> u32 {
-                self.value.trailing_zeros()
-            }
-        }
-
-        /// The rest of the family, which is one shape written nine times: a
-        /// private field of the integer, `new_unchecked`, `new` answering `None`
-        /// for zero, and `get`. `serde_core` names all twelve
-        /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
-        /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), so
-        /// a member declared with a method another lacks is a wall for a crate
-        /// that reads that member's value rather than a cheap one.
-        ///
-        /// One transcription writes the nine because the members are one shape:
-        /// hand-copying the block is how `NonZeroU16` and `NonZeroI16` drift a
-        /// width or a zero check apart. The body builds `Self { value }` rather
-        /// than `$name { value }`, so no struct literal in the transcription has a
-        /// metavariable for its head — a brace after one is read by position
-        /// (`compiler/corpus/README.md`, the macro section) rather than by grammar.
+        /// The twelve members of the `NonZero*` family, one transcription: the
+        /// members are one shape, and hand-copying the block is how `NonZeroU16`
+        /// and `NonZeroI16` drift a width or a zero check apart. The body builds
+        /// `Self { value }` rather than `$name { value }`, so no struct literal in
+        /// the transcription has a metavariable for its head — a brace after one is
+        /// read by position (`compiler/corpus/README.md`, the macro section) rather
+        /// than by grammar.
         macro_rules! nonzero_integers {
             ($($name:ident($int:ty)),* $(,)?) => {
                 $(
@@ -1881,6 +1814,18 @@ pub mod core {
                             self.value
                         }
 
+                        pub fn leading_zeros(&self) -> u32 {
+                            self.value.leading_zeros()
+                        }
+
+                        pub fn trailing_zeros(&self) -> u32 {
+                            self.value.trailing_zeros()
+                        }
+
+                        pub fn count_ones(&self) -> u32 {
+                            self.value.count_ones()
+                        }
+
                         fn build(value: $int) -> $name {
                             Self { value }
                         }
@@ -1890,9 +1835,12 @@ pub mod core {
         }
 
         nonzero_integers! {
+            NonZeroU8(u8),
             NonZeroU16(u16),
             NonZeroU32(u32),
+            NonZeroU64(u64),
             NonZeroU128(u128),
+            NonZeroUsize(usize),
             NonZeroI8(i8),
             NonZeroI16(i16),
             NonZeroI32(i32),
@@ -1901,6 +1849,104 @@ pub mod core {
             NonZeroIsize(isize),
         }
 
+        /// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
+        /// byte that is not a digit of `radix`, an empty digit string, or a value
+        /// past `limit`.
+        ///
+        /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
+        /// below the radix, the accumulator is a `u128` because the widest value a
+        /// parse can read is one, and the width's own limits are the caller's
+        /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
+        /// error, which is what a caller that wrote one meant.
+        fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
+            if radix < 2 || radix > 36 {
+                return None;
+            }
+            let mut acc: u128 = 0;
+            let mut i: usize = from;
+            while i < bytes.len() {
+                let b = bytes[i];
+                let d: u32 = if b >= 48 && b <= 57 {
+                    (b - 48) as u32
+                } else if b >= 65 && b <= 90 {
+                    (b - 65) as u32 + 10
+                } else if b >= 97 && b <= 122 {
+                    (b - 97) as u32 + 10
+                } else {
+                    return None;
+                };
+                if d >= radix {
+                    return None;
+                }
+                let Some(scaled) = acc.checked_mul(radix as u128) else {
+                    return None;
+                };
+                let Some(summed) = scaled.checked_add(d as u128) else {
+                    return None;
+                };
+                if summed > limit {
+                    return None;
+                }
+                acc = summed;
+                i += 1;
+            }
+            if i == from {
+                return None;
+            }
+            Some(acc)
+        }
+
+        /// The twelve `from_str_radix` bodies: one per width, because the limit a
+        /// magnitude is judged against is the width's own, and a negative value's
+        /// magnitude limit is one larger than a positive one's. `$signed` is
+        /// whether the width carries a sign — a `-` read by an unsigned width is
+        /// the error rustc answers.
+        macro_rules! radix_parsers {
+            ($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
+                $(
+                    pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
+                        let bytes = text.as_bytes();
+                        let mut from: usize = 0;
+                        let mut negative = false;
+                        if bytes.len() > 0 {
+                            if bytes[0] == 45 {
+                                negative = true;
+                                from = 1;
+                            } else if bytes[0] == 43 {
+                                from = 1;
+                            }
+                        }
+                        if negative && !$signed {
+                            return Err(ParseIntError::radix_error());
+                        }
+                        let limit: u128 = if negative { $max_neg } else { $max_pos };
+                        let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
+                            return Err(ParseIntError::radix_error());
+                        };
+                        if negative {
+                            Ok((mag as $int).wrapping_neg())
+                        } else {
+                            Ok(mag as $int)
+                        }
+                    }
+                )*
+            };
+        }
+
+        radix_parsers! {
+            radix_u8(u8, false, 255u128, 255u128),
+            radix_u16(u16, false, 65535u128, 65535u128),
+            radix_u32(u32, false, 4294967295u128, 4294967295u128),
+            radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
+            radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_i8(i8, true, 127u128, 128u128),
+            radix_i16(i16, true, 32767u128, 32768u128),
+            radix_i32(i32, true, 2147483647u128, 2147483648u128),
+            radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
+            radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
+            radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
+        }
         /// `core::num::TryFromIntError`: the `Err` payload of every integer
         /// conversion that can lose a value, so `u8::try_from(300i32)` answers
         /// `Result<u8, TryFromIntError>` and a crate may name that type in an

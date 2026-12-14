@@ -3787,6 +3787,21 @@ impl Resolution {
     /// whose binding names its own parameter — every blanket and wrapper impl, which
     /// is the shape operator traits are written for.
     pub fn assoc_binding_for(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
+        // A primitive answers its own type for every operator trait's `Output`:
+        // `u32: Add<Output = u32>` is an impl rustc ships and no crate writes, so
+        // there is no row here to read. [`Self::assoc_bindings_at`] answers the same
+        // rule, and this is the reader an `impl` header's supertrait obligation
+        // uses — the two must agree, or a crate whose prelude carries one
+        // `impl Add` (which makes the header check consult this reader at all)
+        // is told a primitive binds nothing.
+        if name == "Output" {
+            if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin && is_operator_trait(&decl.name)) {
+                let stem = decl.name.strip_suffix("Assign").unwrap_or(&decl.name).to_owned();
+                if primitive_operator(&stem, self_ty) {
+                    return Some(self_ty);
+                }
+            }
+        }
         // The row that answers is the one whose subject *and* arguments match, so
         // a row that matches the trait but not the instantiation is passed over
         // rather than ending the search.
