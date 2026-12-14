@@ -13625,10 +13625,9 @@ fn ty_of(
                     refusal(diags, span, "a `Box` of `()`");
                     return None;
                 }
-                Ty::Adt(def) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                    refusal(diags, span, "a `Box` of a zero-sized type");
-                    return None;
-                }
+                // A zero-sized struct is not `()`: its box is an aligned address
+                // with nothing behind it, which the codegen emits without an
+                // allocation (see `Rvalue::Heap`'s zero-sized arm).
                 other => other,
             };
             Some(store.intern_box(pointee))
