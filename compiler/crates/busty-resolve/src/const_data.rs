@@ -193,6 +193,12 @@ fn expr(
             Ok(match adt.kind {
                 AdtKind::Struct => ConstData::Agg(payload),
                 AdtKind::Enum => ConstData::Variant(variant, payload),
+                // A union's fields live at one offset and only some are written;
+                // the value tree has no way to say which, so it is refused here
+                // rather than emitted as its first field.
+                AdtKind::Union => {
+                    return Err(LenMiss::Refused(format!("a `{}` union literal", literal.path.join("::"))))
+                }
             })
         }
         ExprKind::Call(call) => call_value(store, res, module, call, env, seen, depth),
@@ -239,7 +245,11 @@ fn call_value(
         let expects = res.adt(def).and_then(|adt| adt.variants.get(variant as usize)).map(|row| row.fields.len());
         return match (kind, expects) {
             (Some(AdtKind::Struct), Some(fields)) if args.len() == fields => Ok(ConstData::Agg(args)),
-            (_, Some(fields)) if args.len() == fields => Ok(ConstData::Variant(variant, args)),
+            (Some(AdtKind::Enum), Some(fields)) if args.len() == fields => Ok(ConstData::Variant(variant, args)),
+            (Some(AdtKind::Union), _) => Err(LenMiss::Refused(format!(
+                "the union constructor `{}`",
+                call.callee.join("::")
+            ))),
             _ => Err(LenMiss::Refused(format!(
                 "the constructor `{}` with {} argument(s)",
                 call.callee.join("::"),
@@ -389,6 +399,7 @@ fn path_value(
         // A unit struct read as a value is a struct, not a tagged variant.
         return Ok(match res.adt(def).map(|adt| adt.kind) {
             Some(AdtKind::Struct) => ConstData::Agg(Vec::new()),
+            Some(AdtKind::Union) => return Err(LenMiss::Refused(format!("the union `{}`", segments.join("::")))),
             _ => ConstData::Variant(tag, Vec::new()),
         });
     }
