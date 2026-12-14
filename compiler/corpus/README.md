@@ -1252,7 +1252,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     writes the `_` arm anyway builds under both.
   - **`&str` has three methods of its own.** `len`, `split(char)` and `parse`
     are built in; `is_empty`, `starts_with`, `trim` and `to_string` are not, so
-    those are `E0599` where rustc has them. There is still no `PartialEq` for
+    those are `E0599` where rustc has them. A `char` pattern is the pattern its
+    own encoding spells, one byte or four: `text.starts_with('é')`,
+    `text.contains('€')`, `text.find('😀')` and `text.strip_prefix('é')` compare
+    that byte sequence, and a lead byte never appears inside another scalar. There is still no `PartialEq` for
     `&str`, so two `&str`s cannot be compared with `==` — `Option<&str>` can,
     because the `Option` comparison is the one shape this build lowers.
   - **`fs::write` takes `&[u8]`.** rustc's parameter is `impl AsRef<[u8]>`, so a

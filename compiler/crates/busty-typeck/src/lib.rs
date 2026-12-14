@@ -5586,21 +5586,18 @@ impl<'a> Checker<'a> {
 
     /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
     /// the byte kernels below compare: rustc's `strip_prefix`, `strip_suffix`,
-    /// `starts_with`, `ends_with` and `contains` take a `char` as well as a
-    /// `&str`, and a `char` below 0x80 is one byte, which is the same pattern a
-    /// one-byte `&str` is. A wider `char` would need a comparison over several
-    /// bytes this build does not lower, so it is refused by name — the bound
-    /// `split`'s own separator already has.
+    /// `starts_with`, `ends_with`, `contains` and `find` take a `char` as well as
+    /// a `&str`, and a `char` is the pattern its own encoding spells — one byte
+    /// below 0x80, two to four above it, and the kernels compare however many
+    /// bytes the pattern has. A lead byte never appears inside another scalar in
+    /// well-formed text, so a multi-byte pattern cannot match in the middle of
+    /// one.
     fn pattern_arg(&mut self, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
         if let ExprKind::Char(value) = &arg.kind {
             let Some(ch) = char::from_u32(*value) else {
                 refusal(self.diags, span, "a `char` pattern whose value is not a scalar");
                 return Err(());
             };
-            if !ch.is_ascii() {
-                refusal(self.diags, span, "a `char` pattern that is not an ASCII character literal");
-                return Err(());
-            }
             return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
         }
         let pat = self.check_expr(arg, Some(Ty::Str))?;
