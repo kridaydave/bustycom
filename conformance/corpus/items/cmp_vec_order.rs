@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "true true true\ntrue true true\ntrue true true\ntrue true\nfalse true\nfalse true\ntrue true\ntrue true\ntrue false\ntrue true false\nfalse false true\ntrue false\n"
+// stdout = "true true true\ntrue true true\ntrue true true\ntrue true\nfalse true\nfalse true\ntrue true\ntrue true\ntrue true\ntrue false\ntrue true false\nfalse false true\ntrue false\n"
 // exit = 0
 //
 // A vector's order is rustc's lexicographic `Ord for [T]`: the elements are
@@ -30,6 +30,7 @@ fn main() {
     println!("{} {}", vec![1u8, 2u8] < vec![1u8, 2u8, 3u8], vec![1u8, 2u8, 3u8] > vec![1u8, 2u8]);
     println!("{} {}", vec![1u8, 3u8] < vec![1u8, 2u8, 3u8], vec![1u8, 3u8] > vec![1u8, 2u8, 3u8]);
     println!("{} {}", vec![9u8] < vec![1u8, 0u8], vec![9u8] > vec![1u8, 0u8]);
+    println!("{} {}", vec![1u8] < vec![1u8, 0u8], vec![1u8, 0u8] > vec![1u8]);
     println!("{} {}", vec![1i32, 2i32] < vec![1i32, 3i32], vec![2i32] > vec![1i32, 9i32]);
     println!("{} {}", vec!["ab"] < vec!["abc"], vec!["b"] > vec!["abc"]);
     let owned = vec![String::from("ab")];
