@@ -30,6 +30,106 @@ use busty_syntax::{Frontend, ItemTree, ParsedFile};
 /// it cannot be mistaken for a defect in the program being compiled.
 pub const FILE_NAME: &str = "<std>";
 
+/// Append `text` to `into` with its comment-only lines dropped.
+///
+/// The spliced floor is 122 kB of text and a quarter of its lines are prose that
+/// documents this compiler to itself; a crate parses every one of them on every
+/// compile, and the page peak a compile pays is about 0.45 kB per spliced line.
+/// Comments stay in the source, where they are read by people; the copy a compile
+/// reads leaves them behind.
+///
+/// A line goes only when its first non-whitespace characters are `//` **and** it
+/// starts outside a string literal: `"//"` and a raw string whose body holds a
+/// comment are text the parser needs. The scan tracks raw strings (`r#"…"#` with any
+/// number of hashes) and ordinary strings with escapes, so a line inside either is
+/// kept whole.
+pub fn push_without_comment_lines(into: &mut String, text: &str) {
+    if keep_comment_lines() {
+        into.push_str(text);
+        return;
+    }
+    for_each_kept_line(text, |line| into.push_str(line));
+}
+
+/// The instrument's switch: `BUSTY_KEEP_FLOOR_COMMENTS=1` splices the text as
+/// written, so one binary can measure both arms of this change on one host.
+pub fn keep_comment_lines() -> bool {
+    std::env::var_os("BUSTY_KEEP_FLOOR_COMMENTS").is_some()
+}
+
+/// The length [`push_without_comment_lines`] will write, without writing it: the
+/// splice reserves exactly the text it is about to append, and a reservation taken
+/// from the unstripped length holds a block a quarter larger than the copy.
+pub fn without_comment_lines_len(text: &str) -> usize {
+    if keep_comment_lines() {
+        return text.len();
+    }
+    let mut len = 0usize;
+    for_each_kept_line(text, |line| len += line.len());
+    len
+}
+
+/// Every line of `text` that is not a comment line, in order.
+fn for_each_kept_line(text: &str, mut keep: impl FnMut(&str)) {
+    let mut raw_hashes: Option<usize> = None;
+    let mut in_string = false;
+    for line in text.split_inclusive('\n') {
+        let bytes = line.as_bytes();
+        let mut comment = false;
+        let mut first_code = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(hashes) = raw_hashes {
+                if bytes[i] == b'"' && (1..=hashes).all(|k| bytes.get(i + k) == Some(&b'#')) {
+                    raw_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_string {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        in_string = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            if first_code && !bytes[i].is_ascii_whitespace() {
+                first_code = false;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    comment = true;
+                    break;
+                }
+            }
+            if bytes[i] == b'r' {
+                let mut hashes = 0;
+                let mut k = i + 1;
+                while bytes.get(k) == Some(&b'#') {
+                    hashes += 1;
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'"') {
+                    raw_hashes = Some(hashes);
+                    i = k + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+            }
+            i += 1;
+        }
+        if !comment {
+            keep(line);
+        }
+    }
+}
+
 /// The prelude's source. Every item is `pub`: a program reaches them through
 /// `use std::…`, exactly as it reaches the real library's.
 /// The standard-library surface this build declares, as fragments the splice can
@@ -3837,20 +3937,23 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
     // reservation 82 bytes short costs a doubling that stays resident for the
     // whole compile — 70 kB of the peak for a refactor that was meant to change
     // nothing.
+    // The reservation is the text that is actually written: a splice that reserved
+    // the unstripped length would hold a block a quarter larger than the copy it
+    // fills, and that slack is resident for the whole compile.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum::<usize>()
-        + if with_arch { STD_ARCH.len() } else { 0 }
-        + STD_CLOSE.len();
+    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
+        + if with_arch { without_comment_lines_len(STD_ARCH) } else { 0 }
+        + without_comment_lines_len(STD_CLOSE);
     into.reserve(total);
     for (name, body) in FRAGMENTS {
         if wanted(name) {
-            into.push_str(body);
+            push_without_comment_lines(into, body);
         }
     }
     if with_arch {
-        into.push_str(STD_ARCH);
+        push_without_comment_lines(into, STD_ARCH);
     }
-    into.push_str(STD_CLOSE);
+    push_without_comment_lines(into, STD_CLOSE);
 }
 
 /// The same text as a value, for a caller that has no map to write into.
@@ -5278,6 +5381,31 @@ mod tests {
     /// A name in the demand list that no fragment answers would silently splice
     /// nothing; a fragment that is neither always-on nor demandable would splice
     /// always while looking optional.
+    /// The floor's comment strip keeps every line that is code, including a line
+    /// that *looks* like a comment because it sits inside a string.
+    #[test]
+    fn a_comment_strip_keeps_strings_and_drops_prose() {
+        let text = concat!(
+            "// a comment\n",
+            "    /// doc prose\n",
+            "let url = \"http://example.invalid/a//b\"; // trailing\n",
+            "let raw = r#\"line one\n",
+            "// not a comment: it is inside the raw string\n",
+            "line three\"#;\n",
+            "let escaped = \"a quote: \\\" then // still text\";\n",
+            "// last comment\n",
+        );
+        let mut out = String::new();
+        push_without_comment_lines(&mut out, text);
+        assert!(!out.contains("doc prose"), "a doc-comment line survived: {out:?}");
+        assert!(!out.contains("a comment\n"), "a comment line survived: {out:?}");
+        assert!(out.contains("\"http://example.invalid/a//b\""), "a string was cut: {out:?}");
+        assert!(out.contains("// not a comment: it is inside the raw string"), "a raw string line was cut: {out:?}");
+        assert!(out.contains("then // still text"), "an escaped quote broke the scan: {out:?}");
+        assert!(!out.contains("last comment"), "a trailing comment survived: {out:?}");
+        assert_eq!(without_comment_lines_len(text), out.len(), "the length and the append disagree");
+    }
+
     #[test]
     fn every_demand_name_is_a_fragment_and_every_fragment_says_whether_it_is_demanded() {
         for name in DEMANDED {
