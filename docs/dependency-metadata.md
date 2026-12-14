@@ -217,13 +217,25 @@ output, not merely that the call compiles.
 One seam is worth stating because it is where a carried impl is *not* an impl. A
 dependency's impl is carried as **method rows**, and the block itself is in the other
 crate; so the dispatch that answers "which body runs for `ty: Trait`" reads the rows
-when no local `impl` header answers — which is the path `{:?}` and `{}` take. An
-**operator** selects on the header instead (`impl PartialEq<B> for A` picks by the
-right operand), so an operator whose impl lives in a dependency is a false refusal
-and not a wrong answer. A signature naming a *container* of a shipped type is still
-withheld, for the same reason a container of a type-parameter is: the path spelling
-answers an `Adt` and a `Ref`, and a `Vec<TypeId>` is an element table this writer
-does not hold.
+when no local `impl` header answers — which is the path `{:?}` and `{}` take.
+
+An **operator** selects its impl by the *right operand* (`impl PartialEq<B> for A`
+answers `a == b` only for `B = b`), and a carried row wrote no trait argument. So a
+row is carried only when the argument its impl wrote is its own self type — which is
+the common case, because a trait's declared argument defaults to `Self`: `impl Add for
+Q` is `Add<Q>`, and the rule the row then obeys is "both sides are the same type",
+exactly rustc's rule for that impl. An impl that wrote another argument
+(`impl PartialEq<i64> for F`) is **not** carried, and a comparison through it is a
+false refusal — never a wrong answer, which is what a row that lost the argument would
+give by running a different body than rustc.
+
+Carrying those is a **trait-argument field on the record**: the writer would spell the
+argument with `MetaTy`, the reader would resolve it, and the operand rule would compare
+heads against it instead of against the self type. It is priced and not done, because
+what it buys is `PartialEq<Other>`-shaped impls only.
+
+A signature naming a *container* of a shipped type is still withheld, for the same
+reason a container of a type-parameter is.
 
 **A type's own symbol crosses with its record.** Nothing links a struct, so the
 image never needed its symbol before `TypeId` did. `TypeId::of::<T>()` folds a
