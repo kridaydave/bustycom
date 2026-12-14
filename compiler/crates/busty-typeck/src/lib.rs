@@ -17366,7 +17366,12 @@ self.is_place(base)
     /// a byte-for-byte copy would be two owners of one buffer.
     fn copied_sequence(&mut self, elem: ElemTy, view: TExpr, span: Span) -> Result<TExpr, ()> {
         let held = self.representative(elem.ty(self.store));
-        if elem.owns_a_block() || elem.is_open() || self.owns_a_read_value(held) {
+        // The one predicate that asks whether a value's bytes are the whole value:
+        // `owns_a_read_value` is what a box's deref-move asks of its pointee and
+        // what `Box::from(&[T])` asks of its element, recursed through the
+        // containers a value holds. An element the checker has not settled is
+        // refused too — its bytes are not known to be enough either.
+        if self.owns_a_read_value(held) || elem.is_open() {
             refusal(
                 self.diags,
                 span,
