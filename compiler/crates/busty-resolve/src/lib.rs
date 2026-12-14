@@ -7602,6 +7602,15 @@ pub fn resolve_leaf(
     if builtin_type_import(res, module, last) {
         return Ok((Target { module: None, defs: Vec::new() }, name));
     }
+    // `use alloc::format;`, `use core::{concat, stringify};`: a `use` whose last
+    // segment names a macro this build expands. A macro is a name in a namespace of
+    // its own, and expansion answers the invocation by that name, so the import
+    // binds nothing — the shape [`builtin_type_import`] gives `Vec`. Only a floor
+    // module may answer this: a name missing from a crate's own module is the
+    // crate's own mistake, and rustc's `E0432` is the truth about it.
+    if res.is_floor(module) && busty_syntax::is_builtin_macro(last) {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
     // `use dep::name;` for a `#[macro_export]` macro `dep`'s image carried the arms
     // of. A macro is a name in a namespace of its own — there is no item row to
     // bind, and no def the rest of this crate could reach it through — so the
