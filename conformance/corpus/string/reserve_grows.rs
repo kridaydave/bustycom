@@ -11,6 +11,7 @@
 // mechanism, so a change that special-cased strings by breaking the vector shows here.
 // The text after both reservations is printed, because a reservation that lost the
 // buffer's contents or its length prints a shorter string rather than a wrong capacity.
+// ---
 fn main() {
     let mut acc = String::new();
     acc.reserve(32);

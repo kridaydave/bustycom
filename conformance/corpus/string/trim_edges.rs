@@ -11,6 +11,7 @@
 // newline in it to strip. `[]0` is the all-whitespace string: two edges that meet
 // must not run past each other. The last line is a `String` receiver, which reaches
 // these through the view `Deref` hands out, and it keeps the tab inside the text.
+// ---
 fn main() {
     let s = "  pad  ";
     println!("[{}][{}][{}]", s.trim_start(), s.trim_end(), s.trim());
