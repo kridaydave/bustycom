@@ -8335,8 +8335,13 @@ self.is_place(base)
     if let Some((pointee_ty, _)) = derefed {
         // A borrow of a text value formats as the view it derefs to. Reading the
         // pointee as the owned string instead formatted a value the reference does
-        // not own — and dropped it, so `println!("{}", &s)` freed `s` twice.
-        if matches!(self.representative(ty), Ty::RefTo { .. }) {
+        // not own — and dropped it, so `println!("{}", &s)` freed `s` twice. A
+        // `&OsStr` is the same shape: `v[0]` where the vector holds borrows is a
+        // pointer, and dereferencing it into an owned `OsStr` is a second owner of
+        // the text the vector's element still names.
+        if self.is_text_ref(ty)
+            || matches!(self.representative(ty), Ty::Ref { def, mutable: false } if self.is_text_def(def))
+        {
             if let Some(view) = self.text_view(span, arg.clone()) {
                 out.push(match debug {
                     true => TFmtPart::StrDebug(Box::new(view)),
@@ -11289,7 +11294,18 @@ self.is_place(base)
                             projections
                         },
                     },
-                    _ => return None,
+                    // A borrow with no place of its own — `v[0]` where the vector
+                    // holds `&OsStr`, `it.next().unwrap()` — is the pointer the view
+                    // steps through: the value is an address, so its words are the
+                    // pointee's and nothing is copied out of a sequence that still
+                    // owns it.
+                    _ => {
+                        return Some(TExpr {
+                            ty: Ty::Str,
+                            span,
+                            kind: TExprKind::StrViewOf { value: Box::new(found), field: Some(0) },
+                        });
+                    }
                 };
                 place.projections.push(TProjection::Field(0));
                 Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } })

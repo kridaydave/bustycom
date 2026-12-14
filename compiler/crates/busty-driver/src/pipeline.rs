@@ -7484,6 +7484,7 @@ fn ty_to_meta(
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
+            ElemTy::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
             ElemTy::Str => Some(MetaTy::Str),
             ElemTy::String => Some(MetaTy::String),
             // A byte-slice payload is written as the slice it is, so a cross-crate

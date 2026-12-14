@@ -1714,6 +1714,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `u8` where rustc hands `&u8`, so a closure written for rustc as `|c| *c == b' '`
     is `|c| c == b' '` here and `*x` on an item is `E0614`. The corpus writes only
     closures valid in both — `x * 2` over an item is an operator both define.
+    The exception is an element that owns a buffer: `v.iter()` over a
+    `Vec<OsString>` (or a `Vec<String>`) cannot hand on a copy without making a
+    second owner of the vector's allocation, so the item there is rustc's `&T` —
+    the address of the slot, `ElemTy::Ref` — and `|s| s.as_os_str()` collects into
+    a `Vec<&OsStr>` as it does in rustc. `iter_mut` and an element read that
+    *moves* are still refused by name.
   - **Three things are materialised: a binding, a `rev`, and anything after one.**
     `let it = v.iter().map(f);` runs `f` over the whole sequence there, so a later
     `take` (or a `break` out of a `for` over it) has already run the closures on
