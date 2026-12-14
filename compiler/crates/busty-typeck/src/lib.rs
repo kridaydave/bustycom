@@ -5919,12 +5919,18 @@ self.is_place(base)
         probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
     ) -> Result<Option<T>, ()> {
         let saved = self.move_flags();
+        // A generic parameter's value is move-only without being `moved`: the read
+        // is recorded as the parameter's first use instead, and a probe's read is
+        // not a use — `v.write(buf)` at `T: Sealed` was refused as a second read
+        // of `v` when a probe ahead of the trait lookup had read it.
+        let saved_reads = self.param_reads.clone();
         let answer = probe(self);
         // A probe that answers "not this call" or fails never took the value, so
         // the marks go back before either leaves this function: a `?` here would
         // return with them set and make the trap a rule.
         if !matches!(answer, Ok(Some(_))) {
             self.restore_move_flags(&saved);
+            self.param_reads = saved_reads;
         }
         answer
     }
@@ -5937,8 +5943,10 @@ self.is_place(base)
         probe: impl FnOnce(&mut Self) -> Result<Option<T>, ()>,
     ) -> Result<Option<T>, ()> {
         let saved = self.move_flags();
+        let saved_reads = self.param_reads.clone();
         let answer = probe(self);
         self.restore_move_flags(&saved);
+        self.param_reads = saved_reads;
         answer
     }
 
@@ -12614,7 +12622,7 @@ self.is_place(base)
         // pointer arithmetic, no trait declares it. `add` takes a `usize`,
         // `offset` an `isize`; both answer the pointer `n` elements on.
         if matches!(name, "add" | "offset" | "wrapping_add" | "wrapping_offset" | "sub" | "wrapping_sub") && args.len() == 1 && type_args.is_empty() {
-            if let Some(call) = self.raw_ptr_offset_call(receiver, name, &args[0], span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_offset_call(receiver, name, &args[0], span, expected))? {
                 return Ok(call);
             }
         }
@@ -12623,7 +12631,7 @@ self.is_place(base)
         // the `usize` it is, and renamed to the other mutability. No trait
         // declares them, so they are read here beside `add`/`offset`.
         if matches!(name, "is_null" | "addr" | "cast_const" | "cast_mut") && args.is_empty() && type_args.is_empty() {
-            if let Some(call) = self.raw_ptr_word_call(receiver, name, span, expected)? {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_word_call(receiver, name, span, expected))? {
                 return Ok(call);
             }
         }
@@ -12631,7 +12639,7 @@ self.is_place(base)
         // store is, spelled as methods on the pointer. anyhow's `Mut::read`
         // reaches the read this way (`self.ptr.as_ptr().read()`).
         if ((name == "read" && args.is_empty()) || (name == "write" && args.len() == 1)) && type_args.is_empty() {
-            if let Some(call) = self.raw_ptr_access_call(receiver, name, &args, span)? {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_access_call(receiver, name, &args, span))? {
                 return Ok(call);
             }
         }
@@ -17489,15 +17497,12 @@ self.is_place(base)
         // an ordinary method call with an argument, and the read here would mark
         // `p` moved on the way to discovering it is not a pointer at all — which the
         // ordinary lookup then reported as E0382 on a program rustc compiles. The
-        // move marks are put back when this is not a pointer call.
-        let saved = self.move_flags();
+        // caller puts the marks back, because whether this is the call is only known
+        // once the receiver's type is read here.
         let value = self.check_expr(receiver, None)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
-            _ => {
-                self.restore_move_flags(&saved);
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
         let _ = mutable;
         let count_ty = match name {
@@ -17533,8 +17538,8 @@ self.is_place(base)
     /// pointer word compared with zero, handed back as a `usize`, or renamed to
     /// the other mutability. Each is one word and no memory is read, so nothing
     /// here is `unsafe` in rustc and nothing here asks the caller for a block.
-    /// A receiver that is not a raw pointer is not this call, and its move marks
-    /// are put back — `marker.add(1)` on a struct is an ordinary method call.
+    /// A receiver that is not a raw pointer is not this call, and the caller puts
+    /// the marks back — `marker.add(1)` on a struct is an ordinary method call.
     fn raw_ptr_word_call(
         &mut self,
         receiver: &ExprTree,
@@ -17542,14 +17547,10 @@ self.is_place(base)
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let saved = self.move_flags();
         let value = self.check_expr(receiver, None)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
-            _ => {
-                self.restore_move_flags(&saved);
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
         let (ty, kind) = match name {
             "is_null" => {
@@ -17582,7 +17583,7 @@ self.is_place(base)
     /// spelled as methods. Both admit memory the compiler cannot vouch for, so
     /// both ask for the caller's `unsafe` block exactly as the free functions
     /// `ptr::read`/`ptr::write` do. Anything that is not a raw pointer is not
-    /// this call, and its move marks are put back.
+    /// this call, and the caller puts the marks back.
     fn raw_ptr_access_call(
         &mut self,
         receiver: &ExprTree,
@@ -17590,14 +17591,10 @@ self.is_place(base)
         arguments: &[ExprTree],
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let saved = self.move_flags();
         let value = self.check_expr(receiver, None)?;
         let (mutable, elem) = match self.representative(value.ty) {
             Ty::RawPtr { mutable, elem } => (mutable, elem),
-            _ => {
-                self.restore_move_flags(&saved);
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
         let elem_ty = elem.ty(self.store);
         if name == "read" {
