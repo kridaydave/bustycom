@@ -15,7 +15,16 @@ fn bustc() -> PathBuf {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bustc-cargo-{}-{name}", std::process::id()));
+    // A directory of this *invocation's* own. The process id alone is not unique: CI
+    // runs this binary in more than one container at once, each with pid 1-shaped
+    // numbering and a shared `/tmp`, so two lanes computed the same path and the
+    // second's `remove_dir_all` took the first's archive away mid-build — the failure
+    // was `cannot find <scratch>/lib/libdep.rlib` in a test that passes on its own.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("bustc-cargo-{}-{name}-{nanos}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
