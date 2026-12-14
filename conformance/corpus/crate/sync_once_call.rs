@@ -9,9 +9,10 @@
 // `notify_all` with no thread waiting are no-ops in rustc too, so they are built
 // rather than refused, and the last line is the program reaching them.
 //
-// What is *not* here is the form a crate actually writes: `static INIT: Once =
-// Once::new();`. That is refused earlier than this module — `sync_once_static_
-// refused.rs` beside this case is the program that proves it.
+// What is *not* here is the form a crate actually writes, the one that puts a
+// `Once` in a `static`. That is refused earlier than this module, at the static's
+// initialiser: `sync_once_static_refused.rs` beside this case is the program that
+// proves it.
 // ---
 use std::sync::{Condvar, Once};
 
