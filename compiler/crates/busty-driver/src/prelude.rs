@@ -3227,6 +3227,18 @@ pub mod std {
         pub struct ParseIntError {
             kind: u8,
         }
+
+        impl ParseIntError {
+            /// The error a radix parse answers: the same kind byte an integer
+            /// `parse` writes, because the field is this module's and the twelve
+            /// `core::num` radix parsers are not. rustc builds these inside
+            /// `core::num::from_str_radix`, whose signature this build cannot
+            /// spell — a `Result<T, ParseIntError>` over a type parameter — so the
+            /// constructor is here and those bodies call it.
+            pub fn radix_error() -> ParseIntError {
+                ParseIntError { kind: 1 }
+            }
+        }
     }
 
 "#),
@@ -4703,6 +4715,23 @@ pub fn classify(
         .and_then(|core| module(core, "num"))
         .map(|num_mod| item(Some(num_mod), "FpCategory", true))
         .unwrap_or(0);
+    // `core::num`'s twelve radix parsers, in `IntTy::radix_slot`'s order. The
+    // checker rewrites `<int>::from_str_radix(digits, radix)` into a call of the
+    // one the receiver's width names, so each is looked up by name once here
+    // rather than by path at every call site.
+    let from_str_radix = {
+        let names = [
+            "radix_u8", "radix_u16", "radix_u32", "radix_u64", "radix_u128", "radix_usize",
+            "radix_i8", "radix_i16", "radix_i32", "radix_i64", "radix_i128", "radix_isize",
+        ];
+        let mut slots = [0u32; 12];
+        if let Some(num_mod) = module(0, "core").and_then(|core| module(core, "num")) {
+            for (slot, name) in names.iter().enumerate() {
+                slots[slot] = item(Some(num_mod), name, false);
+            }
+        }
+        slots
+    };
     // `core::cell`'s two operations are the backend's: a load and a store through a
     // shared reference. The other two names in that module are declared and left
     // unbound on purpose, so calling one refuses by name.
@@ -4971,6 +5000,7 @@ pub fn classify(
         ref_cell_ref,
         ref_cell_ref_mut,
         fp_category,
+        from_str_radix,
     });
     store.intrinsics = intrinsics;
     store.not_built = not_built;
