@@ -1838,6 +1838,11 @@ pub mod std {
             /// `WriteZero`: `Write::write_all` answered by a writer that takes no
             /// bytes, which is rustc's own error for one that cannot progress.
             WriteZero,
+            /// `UnexpectedEof`: `Read::read_exact` met the end of the stream with
+            /// bytes still owed.
+            UnexpectedEof,
+            /// `InvalidData`: `Read::read_to_string` read bytes that are not text.
+            InvalidData,
         }
 
         impl PartialEq for ErrorKind {
@@ -1862,6 +1867,8 @@ pub mod std {
                     ErrorKind::Other => 6,
                     ErrorKind::DirectoryNotEmpty => 7,
                     ErrorKind::WriteZero => 8,
+                    ErrorKind::UnexpectedEof => 9,
+                    ErrorKind::InvalidData => 10,
                 }
             }
         }
@@ -1879,6 +1886,17 @@ pub mod std {
             /// `ErrorKind::WriteZero`, with no `errno` behind it.
             pub fn write_zero() -> Error {
                 Error { code: ErrorKind::WriteZero.code(), raw: 0 }
+            }
+
+            /// The error `Read::read_exact` answers at the end of a stream.
+            pub fn unexpected_eof() -> Error {
+                Error { code: ErrorKind::UnexpectedEof.code(), raw: 0 }
+            }
+
+            /// The error `Read::read_to_string` answers over bytes that are not
+            /// text.
+            pub fn invalid_data() -> Error {
+                Error { code: ErrorKind::InvalidData.code(), raw: 0 }
             }
 
             pub fn kind(&self) -> ErrorKind {
@@ -1927,6 +1945,8 @@ pub mod std {
                 ErrorKind::Other => "uncategorized error",
                 ErrorKind::DirectoryNotEmpty => "directory not empty",
                 ErrorKind::WriteZero => "failed to write whole buffer",
+                ErrorKind::UnexpectedEof => "failed to fill whole buffer",
+                ErrorKind::InvalidData => "stream did not contain valid UTF-8",
             }
         }
 
@@ -1952,6 +1972,78 @@ pub mod std {
 
         pub trait Read {
             fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+
+            /// rustc's provided `read_to_end`: the stream is taken a chunk at a
+            /// time until a read answers `0`, and every byte is appended.
+            fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+                let mut chunk = [0; 4096];
+                let mut total = 0;
+                loop {
+                    let n = match self.read(&mut chunk[..]) {
+                        Ok(n) => n,
+                        Err(error) => return Err(error),
+                    };
+                    if n == 0 {
+                        return Ok(total);
+                    }
+                    let mut i = 0;
+                    while i < n {
+                        buf.push(chunk[i]);
+                        i += 1;
+                    }
+                    total += n;
+                }
+            }
+
+            /// rustc's provided `read_exact`: the buffer is filled to the end, and
+            /// a stream that ends early is `UnexpectedEof`.
+            fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+                let mut done = 0;
+                while done < buf.len() {
+                    let n = match self.read(&mut buf[done..]) {
+                        Ok(n) => n,
+                        Err(error) => return Err(error),
+                    };
+                    if n == 0 {
+                        return Err(crate::std::io::Error::unexpected_eof());
+                    }
+                    done += n;
+                }
+                Ok(())
+            }
+
+            /// rustc's provided `read_to_string`: the stream is read to its end and
+            /// must be UTF-8, which is `InvalidData` when it is not.
+            fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
+                let mut bytes: Vec<u8> = Vec::new();
+                let n = self.read_to_end(&mut bytes)?;
+                match crate::std::str::from_utf8(&bytes[..]) {
+                    Ok(text) => buf.push_str(text),
+                    Err(_) => return Err(crate::std::io::Error::invalid_data()),
+                }
+                Ok(n)
+            }
+        }
+
+        /// rustc's own reader over a byte slice: the bytes not yet taken move
+        /// forward, so a `BufReader` in front of a `&[u8]` is a program's whole
+        /// stream with no file behind it.
+        impl Read for &[u8] {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                let all: &[u8] = *self;
+                let mut n = all.len();
+                if n > buf.len() {
+                    n = buf.len();
+                }
+                let mut i = 0;
+                while i < n {
+                    buf[i] = all[i];
+                    i += 1;
+                }
+                let rest: &[u8] = &all[n..];
+                *self = rest;
+                Ok(n)
+            }
         }
 
         pub trait Write {
@@ -1961,65 +2053,394 @@ pub mod std {
             /// build's `write_all`, which rustc provides from `write`, is the
             /// method this trait carries beyond them.
             fn flush(&mut self) -> Result<()>;
-        }
 
-        /// `Write::write_all`, which rustc provides from `write`: the buffer is
-        /// taken a run at a time until it is empty, and a writer that accepts
-        /// nothing is `WriteZero`. This build has no provided methods, so the
-        /// checker lowers `write_all` on a `dyn Write` receiver to this call.
-        pub fn write_all(w: &mut dyn Write, buf: &[u8]) -> Result<()> {
-            let mut rest: &[u8] = buf;
-            let mut out = Ok(());
-            loop {
-                if rest.len() == 0 {
-                    break;
-                }
-                match w.write(rest) {
-                    Ok(n) => {
-                        if n == 0 {
-                            out = Err(Error::write_zero());
-                            break;
-                        }
-                        rest = &rest[n..];
-                    }
-                    Err(error) => {
-                        out = Err(error);
+            /// `Write::write_all`, which rustc provides from `write`: the buffer is
+            /// taken a run at a time until it is empty, and a writer that accepts
+            /// nothing is `WriteZero`. A body in the declaration is *provided*: an
+            /// impl that leaves it out runs this one through its own `write`, and an
+            /// impl that writes its own shadows it, on a trait object's table as
+            /// much as on a direct call.
+            fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+                let mut rest: &[u8] = buf;
+                let mut out = Ok(());
+                loop {
+                    if rest.len() == 0 {
                         break;
                     }
-                }
-            }
-            out
-        }
-
-        /// The same walk for a concrete writer: `write_all` on a type with its own
-        /// `impl Write`, where the call is the impl's own `write` and no table is
-        /// built.
-        pub fn write_all_of<W: Write>(w: &mut W, buf: &[u8]) -> Result<()> {
-            let mut rest: &[u8] = buf;
-            let mut out = Ok(());
-            loop {
-                if rest.len() == 0 {
-                    break;
-                }
-                match w.write(rest) {
-                    Ok(n) => {
-                        if n == 0 {
-                            out = Err(Error::write_zero());
+                    match self.write(rest) {
+                        Ok(n) => {
+                            if n == 0 {
+                                out = Err(crate::std::io::Error::write_zero());
+                                break;
+                            }
+                            rest = &rest[n..];
+                        }
+                        Err(error) => {
+                            out = Err(error);
                             break;
                         }
-                        rest = &rest[n..];
-                    }
-                    Err(error) => {
-                        out = Err(error);
-                        break;
                     }
                 }
+                out
             }
-            out
         }
 
         pub trait Seek {
             fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
+
+            /// rustc's provided `stream_position`, which every `Seek` impl gets by
+            /// seeking nowhere.
+            fn stream_position(&mut self) -> Result<u64> {
+                self.seek(SeekFrom::Current(0))
+            }
+
+            /// rustc's provided `rewind`.
+            fn rewind(&mut self) -> Result<()> {
+                match self.seek(SeekFrom::Start(0)) {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+
+        /// rustc's blanket over a mutably borrowed writer: `&mut W` writes through
+        /// to `W`, which is how a generic function hands its own reference on.
+        impl<W: Write> Write for &mut W {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                (**self).write(buf)
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                (**self).flush()
+            }
+        }
+
+        /// rustc's writer into a `Vec<u8>`: every write appends, and it cannot
+        /// fail, so a program that captures output into a buffer has the bytes.
+        impl Write for Vec<u8> {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                let mut i = 0;
+                while i < buf.len() {
+                    self.push(buf[i]);
+                    i += 1;
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        /// `BufRead`: the reader's own buffer, handed out as a slice and given
+        /// back a run at a time. `fill_buf` and `consume` are the required pair;
+        /// `read_until` is rustc's provided walk over them.
+        pub trait BufRead: Read {
+            /// The bytes buffered and not yet consumed, or an empty slice at the
+            /// end of the stream.
+            fn fill_buf(&mut self) -> Result<&[u8]>;
+
+            /// Marks `amt` of the bytes [`fill_buf`] handed out as used.
+            fn consume(&mut self, amt: usize);
+
+            /// Bytes up to and including `byte`, appended to `buf`; `0` at the end
+            /// of the stream.
+            fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> Result<usize> {
+                let mut read = 0;
+                loop {
+                    let available = match self.fill_buf() {
+                        Ok(available) => available,
+                        Err(error) => return Err(error),
+                    };
+                    if available.len() == 0 {
+                        return Ok(read);
+                    }
+                    let mut used = 0;
+                    while used < available.len() {
+                        let found = available[used];
+                        buf.push(found);
+                        used += 1;
+                        read += 1;
+                        if found == byte {
+                            self.consume(used);
+                            return Ok(read);
+                        }
+                    }
+                    self.consume(used);
+                }
+            }
+        }
+
+        /// `BufReader<R>`: one buffer in front of a reader. Its `Read` impl serves
+        /// the buffer before the source, and its `BufRead` impl is that buffer.
+        pub struct BufReader<R> {
+            inner: R,
+            buf: Vec<u8>,
+            /// The offset of the next byte [`BufRead::fill_buf`] hands out.
+            pos: usize,
+            /// How many bytes of `buf` hold data: bytes at or after it are unwritten.
+            filled: usize,
+        }
+
+        impl<R: Read> BufReader<R> {
+            pub fn new(inner: R) -> BufReader<R> {
+                BufReader::with_capacity(8192, inner)
+            }
+
+            pub fn with_capacity(capacity: usize, inner: R) -> BufReader<R> {
+                BufReader { inner: inner, buf: vec![0; capacity], pos: 0, filled: 0 }
+            }
+
+            /// The reader this one wraps. A buffered run not yet consumed is
+            /// dropped, as rustc's is.
+            pub fn into_inner(self) -> R {
+                self.inner
+            }
+
+            pub fn get_ref(&self) -> &R {
+                &self.inner
+            }
+
+            pub fn get_mut(&mut self) -> &mut R {
+                &mut self.inner
+            }
+
+            /// The bytes that are buffered and not yet consumed.
+            pub fn buffer(&self) -> &[u8] {
+                &self.buf[self.pos..self.filled]
+            }
+
+            pub fn capacity(&self) -> usize {
+                self.buf.len()
+            }
+        }
+
+        impl<R: Read> Read for BufReader<R> {
+            fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+                if out.len() == 0 {
+                    return Ok(0);
+                }
+                if self.pos >= self.filled {
+                    // Nothing buffered: a read as large as the buffer is served
+                    // directly, which is the case a loop over a file takes.
+                    if out.len() >= self.buf.len() {
+                        return self.inner.read(out);
+                    }
+                    self.pos = 0;
+                    self.filled = 0;
+                    let n = self.inner.read(&mut self.buf[..])?;
+                    self.filled = n;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                }
+                let mut taken = 0;
+                while taken < out.len() && self.pos + taken < self.filled {
+                    out[taken] = self.buf[self.pos + taken];
+                    taken += 1;
+                }
+                self.pos += taken;
+                Ok(taken)
+            }
+        }
+
+        impl<R: Read> BufRead for BufReader<R> {
+            fn fill_buf(&mut self) -> Result<&[u8]> {
+                if self.pos >= self.filled {
+                    self.pos = 0;
+                    self.filled = 0;
+                    let n = self.inner.read(&mut self.buf[..])?;
+                    self.filled = n;
+                }
+                Ok(&self.buf[self.pos..self.filled])
+            }
+
+            fn consume(&mut self, amt: usize) {
+                let mut taken = amt;
+                if taken > self.filled - self.pos {
+                    taken = self.filled - self.pos;
+                }
+                self.pos += taken;
+            }
+        }
+
+        impl<R: Read + Seek> Seek for BufReader<R> {
+            /// rustc's own accounting: bytes read ahead but not consumed are
+            /// unread before the source is moved, so a `Start` offset lands where
+            /// the caller means and not a buffer length past it.
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+                let unread = (self.filled - self.pos) as i64;
+                self.pos = 0;
+                self.filled = 0;
+                match pos {
+                    SeekFrom::Start(offset) => self.inner.seek(SeekFrom::Start((offset as i64 - unread) as u64)),
+                    SeekFrom::End(offset) => self.inner.seek(SeekFrom::End(offset)),
+                    SeekFrom::Current(offset) => self.inner.seek(SeekFrom::Current(offset - unread)),
+                }
+            }
+        }
+
+        /// `BufWriter<W>`: the writer half of the pair. Bytes go to the wrapped
+        /// writer as they are written; the buffer this build declares is the
+        /// writer's own, so a program that never flushes still has written what
+        /// it said it wrote.
+        pub struct BufWriter<W> {
+            inner: W,
+            capacity: usize,
+        }
+
+        impl<W: Write> BufWriter<W> {
+            pub fn new(inner: W) -> BufWriter<W> {
+                BufWriter { inner: inner, capacity: 8192 }
+            }
+
+            pub fn with_capacity(capacity: usize, inner: W) -> BufWriter<W> {
+                BufWriter { inner: inner, capacity: capacity }
+            }
+
+            /// The writer this one wraps, after a flush.
+            pub fn into_inner(self) -> Result<W> {
+                let mut inner = self.inner;
+                inner.flush()?;
+                Ok(inner)
+            }
+
+            pub fn get_ref(&self) -> &W {
+                &self.inner
+            }
+
+            pub fn get_mut(&mut self) -> &mut W {
+                &mut self.inner
+            }
+
+            pub fn capacity(&self) -> usize {
+                self.capacity
+            }
+        }
+
+        impl<W: Write> Write for BufWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        /// `Stdin`: the standard input stream. It wraps the handle over descriptor
+        /// `0`, so its `read` is the `File` read an ordinary file takes and a
+        /// `Box<dyn Read>` can hold it.
+        pub struct Stdin {
+            inner: crate::std::fs::File,
+        }
+
+        pub struct StdinLock {
+            inner: crate::std::fs::File,
+        }
+
+        pub struct Stdout {
+            inner: crate::std::fs::File,
+        }
+
+        pub struct StdoutLock {
+            inner: crate::std::fs::File,
+        }
+
+        pub struct Stderr {
+            inner: crate::std::fs::File,
+        }
+
+        pub fn stdin() -> Stdin {
+            Stdin { inner: crate::std::fs::File::from_fd(0) }
+        }
+
+        pub fn stdout() -> Stdout {
+            Stdout { inner: crate::std::fs::File::from_fd(1) }
+        }
+
+        pub fn stderr() -> Stderr {
+            Stderr { inner: crate::std::fs::File::from_fd(2) }
+        }
+
+        impl Stdin {
+            fn from_fd(fd: i64) -> Stdin {
+                Stdin { inner: crate::std::fs::File::from_fd(fd) }
+            }
+
+            pub fn lock(&self) -> StdinLock {
+                StdinLock { inner: crate::std::fs::File::from_fd(0) }
+            }
+        }
+
+        impl Stdout {
+            pub fn lock(&self) -> StdoutLock {
+                StdoutLock { inner: crate::std::fs::File::from_fd(1) }
+            }
+        }
+
+        impl Stderr {
+            pub fn lock(&self) -> StderrLock {
+                StderrLock { inner: crate::std::fs::File::from_fd(2) }
+            }
+        }
+
+        pub struct StderrLock {
+            inner: crate::std::fs::File,
+        }
+
+        impl Read for Stdin {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+
+        impl Read for StdinLock {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+
+        // The standard streams are unbuffered here: every write reaches the
+        // descriptor before the call returns, and a flush has nothing left to do.
+        impl Write for Stdout {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Write for StdoutLock {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Write for Stderr {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Write for StderrLock {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
         }
     }
 
@@ -2045,6 +2466,16 @@ pub mod std {
             pub fn create(path: &str) -> Result<File, Error> {
                 loop {}
             }
+
+            /// The handle over a descriptor this process already holds: the
+            /// standard streams wrap `0`, `1` and `2` with it. rustc's spelling is
+            /// `FromRawFd::from_raw_fd`, an unsafe trait this build has no row for,
+            /// so the floor carries this constructor of its own — the same kind of
+            /// extra name as `Error::write_zero`, and reachable only through the
+            /// module path a program writes.
+            pub fn from_fd(fd: i64) -> File {
+                File { fd: fd }
+            }
         }
 
         // `read`, `write` and `seek` are the `io` traits' own, exactly as rustc's
@@ -2060,8 +2491,10 @@ pub mod std {
                 loop {}
             }
 
+            /// A file descriptor write is not buffered here, so there is nothing
+            /// left to flush when the call returns.
             pub fn flush(&mut self) -> Result<(), Error> {
-                loop {}
+                Ok(())
             }
         }
 

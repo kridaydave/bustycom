@@ -1,17 +1,12 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "0\n"
 // exit = 0
-// code = "BUSTY002"
-// phrase = "an `impl` of `std::io::Write` that declares `write_all`"
+// notes = "An `impl` that declares `write_all` now owns the slot: the direct call runs the override and writes nothing."
 //
 // rustc lets an `impl` replace the provided `Write::write_all`, and this override
-// accepts nothing, so on a real toolchain the counter reads `0`. This build lowers
-// `write_all` from `write` as a body beside the trait rather than as a member an
-// `impl` may replace, so the declaration was accepted and then ignored: the same
-// program printed `3` here — the three bytes the override said not to write — and
-// nothing in the lane results could see it. Refused at the declaration, which is the
-// only place that knows an override exists; a wrong answer is worse than a refusal,
-// and the provided-method mechanism removes the refusal when it lands.
+// accepts nothing, so the counter reads `0`. The trait's declaration carries the walk
+// as a provided body, so an impl that writes its own shadows it — that is what the
+// refusal here was waiting for, and the provided-method mechanism now removes it.
 // ---
 use std::io::Write;
 

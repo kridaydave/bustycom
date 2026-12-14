@@ -15079,24 +15079,10 @@ fn register_impl(
                     continue;
                 }
                 seen.push(&method.name);
-                // An override this build cannot honour is worse than a refusal: the
-                // modelled `std::io::Write` provides `write_all` as a body beside the
-                // trait — the `io::write_all` walk over `write` — not as a member an
-                // `impl` may replace, so a declared one would be accepted and then
-                // ignored, and the bytes the override says not to write would be
-                // written. Refused where it is declared, which is the only place that
-                // sees it: a call through `&mut dyn Write` names no concrete type, so
-                // the object path is covered by the declaration being refused rather
-                // than by a check at each call. Dispatching through an override is the
-                // provided-method mechanism's job; until it lands this stays a false
-                // refusal rather than a wrong answer.
-                if method.name == "write_all"
-                    && trait_decl.name == "Write"
-                    && trait_decl.methods.iter().any(|declared| declared.name == "write")
-                {
-                    refusal(diags, method.name_span, "an `impl` of `std::io::Write` that declares `write_all`");
-                    return;
-                }
+                // `write_all` is a member of `Write` by its declaration's *body*,
+                // not by a row in the table below: the trait now carries the walk
+                // as a provided method, so an impl that writes one shadows it on
+                // the impl and in the object's table alike.
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
                     || trait_decl.consts.iter().any(|declared| &declared.name == method.name.as_str())
                     || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)

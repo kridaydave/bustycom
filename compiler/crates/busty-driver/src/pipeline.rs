@@ -5151,6 +5151,18 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         for (_, closure_mir) in closure_bodies.iter() {
             reached.extend(busty_mir::callees(closure_mir));
         }
+        // A trait object's table is a reference to its methods: the table holds
+        // each one's address, so a method no call names — a floor body the crate
+        // reaches only as `&mut dyn Write` — still needs a symbol. Without this the
+        // table was emitted with an entry naming nothing and the link failed on it.
+        let tables: Vec<u32> = mir_tables(&mir)
+            .into_iter()
+            .chain(closure_bodies.iter().flat_map(|(_, closure_mir)| mir_tables(closure_mir)))
+            .collect();
+        for table in tables {
+            let Some(row) = s.store.vtables.get(table as usize) else { continue };
+            reached.extend(row.methods.iter().copied());
+        }
         for callee in reached {
             if scheduled.contains(&callee) {
                 continue;
@@ -8767,6 +8779,20 @@ fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
 
 /// One item's object, written under a name that carries the crate's artifact stem.
 ///
+/// Every trait-object table a body builds: the rows its `MakeDyn` values name.
+fn mir_tables(mir: &busty_mir::MirBody) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            let busty_mir::Statement::Assign(_, busty_mir::Rvalue::MakeDyn { vtable, .. }) = statement else { continue };
+            if !out.contains(vtable) {
+                out.push(*vtable);
+            }
+        }
+    }
+    out
+}
+
 /// The backend names it after the item's symbol, which is `main` for every binary
 /// crate: two bins built into one `--out-dir` (cargo builds a workspace's bins
 /// there, in parallel) would then write the same file, and a build could link one

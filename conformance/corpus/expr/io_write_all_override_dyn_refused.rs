@@ -1,16 +1,13 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "0\n"
 // exit = 0
-// code = "BUSTY002"
-// phrase = "an `impl` of `std::io::Write` that declares `write_all`"
+// notes = "`write_all` is a provided method of `Write` now: the `impl`'s own body is the slot a `&mut dyn Write` dispatch runs."
 //
-// The same override reached through a trait object, which is the path an adapter like
+// The override reached through a trait object, which is the path an adapter like
 // anstyle walks: rustc dispatches `write_all` through the object's table, finds the
-// `impl`'s own body, and the counter reads `0`. A call through `&mut dyn Write` names
-// no concrete type, so no check at the call site could see the override — the
-// declaration is where this build refuses it, and that covers the object path
-// wherever the object came from. Without the refusal this program wrote the three
-// bytes the override refused.
+// `impl`'s own body, and the counter reads `0`. The trait's declaration carries the
+// walk as a provided body, so an impl that writes its own shadows it on the impl and
+// in the table alike, and the bytes the override refused are never written.
 // ---
 use std::io::Write;
 
