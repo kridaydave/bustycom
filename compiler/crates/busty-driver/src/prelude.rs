@@ -40,7 +40,7 @@ pub const FILE_NAME: &str = "<std>";
 /// text is the same text one string used to hold: joined in this order it is the
 /// surface this build shipped before the split, so a fragment boundary is a place
 /// the splice may cut, never a change of what a crate sees.
-const FRAGMENTS: &[(&str, &str)] = &[
+pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     // always
     ("", r#"
 pub mod std {
@@ -3242,8 +3242,13 @@ pub mod std {
     }
 
 "#),
-    // always
-    ("", r#"    pub mod str {
+    // text
+    //
+    // Not always-spliced: `std::str` is the surface's copy of what `core::str` holds, and
+    // both are spliced together or not at all, so the demand name is one flag rather than
+    // the word `str` — every crate writes `&str`, which is why a word scan cannot decide it
+    // and [`names_text`] reads a crate's own names instead.
+    ("text", r#"    pub mod str {
         // The trait `str::FromStr` is the floor's; `String` implements it, and a
         // crate that imports the trait by name is how it reaches `parse`.
         pub use crate::core::str::{Bytes, CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
@@ -3841,8 +3846,9 @@ const STD_ARCH: &str = r#"    pub use crate::core::arch;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 13] =
-    ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace"];
+pub const DEMANDED: [&str; 14] = [
+    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace", "text",
+];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -3894,7 +3900,7 @@ pub fn every_fragment() -> impl Iterator<Item = &'static str> {
 /// What a fragment offers a crate: the types and free functions its own text
 /// declares `pub`. Scanned from the text it describes, so a module cannot gain a
 /// public type without the demand rule learning its name.
-fn declared_names(body: &'static str) -> Vec<&'static str> {
+pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     let mut push = |name: &'static str, out: &mut Vec<&'static str>| {
         if !name.is_empty() && !out.contains(&name) {
@@ -3977,7 +3983,14 @@ fn re_exported_names(line: &'static str) -> Vec<&'static str> {
 pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<&'static str> {
     let mut kept: Vec<&'static str> = FRAGMENTS
         .iter()
-        .filter(|(name, body)| !name.is_empty() && declared_names(body).iter().any(|declared| words.contains(declared)))
+        // `text` is not decided by a word: the module it holds declares `pub mod str`, and
+        // every crate writes `&str`, so a word scan would keep it always. The criterion is a
+        // crate's own names ([`names_text`]), and `splice` carries the answer in.
+        .filter(|(name, body)| {
+            !name.is_empty()
+                && *name != "text"
+                && declared_names(body).iter().any(|declared| words.contains(declared))
+        })
         .map(|(name, _)| *name)
         .collect();
     // A fragment that will be spliced keeps the modules its own text names. The
@@ -4339,6 +4352,58 @@ fn code_names(text: &str, word: &str) -> bool {
 /// is `E0433` there and must be here — and a crate cannot write that item without
 /// naming the crate. The word in a file is therefore the whole test, as it is for
 /// `Rc` in [`names_rc`].
+/// The names the text surface answers to: the floor's `core::str` module and the
+/// surface's `std::str` copy of it, which are spliced together or not at all.
+///
+/// A word scan cannot use the module's own name — every crate writes `&str` — so the
+/// criterion is a name a crate would have to *spell* to reach one of these items: the
+/// trait, the error, the scalar iterators, their constructors' entries, and the method
+/// words the checker rewrites into them (`chars`, `char_indices`, `bytes`, `parse`,
+/// `split`). `TEXT_DEPENDENTS` adds the fragments that name `std::str` themselves, so a
+/// crate that keeps `path` keeps the text surface it borrows from.
+pub fn names_text<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    TEXT_NAMES.iter().any(|name| words.contains(name))
+}
+
+/// The names a crate spells to reach the text surface. A name added to `core::str` or to
+/// the `std::str` fragment without being added here is a refusal — the crate reaches an
+/// item the splice left out — and `the_text_names_cover_every_item_the_module_declares`
+/// in the pipeline fails on it.
+pub const TEXT_NAMES: &[&str] = &[
+    "FromStr",
+    "ParseError",
+    "ParseIntError",
+    "Utf8Error",
+    "Chars",
+    "CharIndices",
+    "PeekableChars",
+    "PeekableCharIndices",
+    "Bytes",
+    "Split",
+    "SplitBy",
+    "CharsCount",
+    "from_str",
+    "from_utf8",
+    "from_utf8_unchecked",
+    "chars",
+    "char_indices",
+    "bytes",
+    "parse",
+    "split",
+    "is_char_boundary",
+    "char_len_utf8",
+    "len_utf8",
+];
+
+/// The fragments whose own text names `std::str`, and which therefore cannot be spliced
+/// without it. `path` reads `crate::std::str::from_utf8` to answer a component's text
+/// without copying it; a test holds this list to the fragments' text.
+pub const TEXT_DEPENDENTS: &[&str] = &["path"];
+
 pub fn names_proc_macro<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
@@ -4815,6 +4880,47 @@ pub fn crate_words<'a>(
 }
 
 
+/// The surface modules this crate's own text names, before anything is spliced.
+///
+/// Computed ahead of the floor because one decision spans both: the floor's `core::str`
+/// and the surface's `std::str` are spliced together or not at all, so the caller needs
+/// the surface's answer to build the floor. A file whose text is no longer held keeps
+/// every fragment — a superset never refuses a program the crate's own words would have
+/// kept, and nothing drops a crate file's text before this point.
+pub fn demand(
+    sources: &busty_span::SourceMap,
+    crate_files: &[busty_span::FileId],
+    floor: &str,
+) -> Vec<&'static str> {
+    match crate_words(sources, crate_files) {
+        None => DEMANDED.to_vec(),
+        // The floor is spliced whether or not a module is demanded, so the modules its
+        // own text names are demanded by it: `crate::std::sync::atomic::{..}` is a
+        // re-export the floor cannot do without, and a closure that ignored the floor
+        // dropped `sync` and failed every case's resolution.
+        Some(words) => demanded_by(&words, floor),
+    }
+}
+
+/// Reconcile the text surface with the rest of the demand set.
+///
+/// `std::str`'s fragment and the floor's `core::str` module are one decision, and the
+/// two fragments around them are implied by what their own text names: `path` reads
+/// `crate::std::str::from_utf8`, so it goes nowhere without the surface's copy, and
+/// that copy re-exports `crate::std::io::Utf8Error`, so it goes nowhere without `io`.
+/// The caller passes the one answer it also used to decide the floor, so a crate never
+/// gets the surface's copy of a module whose floor module was left out.
+pub fn close_text(mut demanded: Vec<&'static str>, with_text: bool) -> Vec<&'static str> {
+    let implied = with_text || demanded.iter().any(|module| TEXT_DEPENDENTS.contains(module));
+    if implied && !demanded.contains(&"text") {
+        demanded.push("text");
+    }
+    if demanded.contains(&"text") && !demanded.contains(&"io") {
+        demanded.push("io");
+    }
+    demanded
+}
+
 /// Parse the prelude and put it in front of the crate root's items.
 ///
 /// In front, because registration walks items in order and a module's items are
@@ -4822,45 +4928,15 @@ pub fn crate_words<'a>(
 /// to shadow would be a crate whose meaning depended on where it was written.
 pub fn splice(
     sources: &mut busty_span::SourceMap,
-    crate_files: &[busty_span::FileId],
     frontend: &dyn Frontend,
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
-    floor: &str,
+    demanded: Vec<&'static str>,
     with_arch: bool,
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
-    // Every module, for now: the demand set is the next landing's job, and this one
-    // changes only where the text comes from. The assembled copy is dropped as soon
-    // as the source map holds it, so a crate's peak is the map's text and not two
-    // copies of the surface.
-    // What the crate reaches, read from the crate's own text before the surface
-    // joins the map: a module the program never names is text this compile does
-    // not have to parse, and the parse is where the peak is.
-    //
-    // The files are named by id and not by a filter over the map's names. The map
-    // holds files no crate wrote — the floor's own fragments, the test harness —
-    // and a crate's root has no name to be recognised by: one read from stdin is
-    // `<stdin>`, so a scan that skipped names starting with `<` read nothing at all
-    // for it, kept only the modules the floor names, and refused a program that
-    // wrote `std::path` or `std::rc` however the same bytes from a file compiled.
-    // `crate_files` is the walk's own answer to "which files are the crate", so the
-    // decision cannot depend on a path existing.
-    let demanded = match crate_words(sources, crate_files) {
-        // A file whose text is no longer held cannot be scanned, and a fragment it
-        // named would be left out of a crate that reaches it. Splicing every
-        // fragment is a superset: it costs the text back and never refuses a
-        // program the crate's own words would have kept. Nothing drops a crate
-        // file's text before this point, so the arm is the invariant, not a path.
-        None => DEMANDED.to_vec(),
-        Some(words) => {
-            // The floor is spliced whether or not a module is demanded, so the
-            // modules its own text names are demanded by it:
-            // `crate::std::sync::atomic::{..}` is a re-export the floor cannot do
-            // without, and a closure that ignored the floor dropped `sync` and
-            // failed every case's resolution.
-            demanded_by(&words, floor)
-        }
-    };
+    // The demand set arrives from the caller: it is computed before the floor is built,
+    // because the floor's `core::str` and the surface's `std::str` are one decision and the
+    // floor is the text parsed first.
     let Some(file) = sources.add(FILE_NAME, "") else {
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
@@ -5133,10 +5209,13 @@ pub fn classify(
     // The `core` crate's own `from_utf8_unchecked`, looked up after `item` is
     // dropped so the miss can be reported in one place below. Same pattern as
     // the `alloc` leaves above: absent in a hand-written prelude (a unit test).
-    let core_from_utf8_unchecked = module(0, "core")
-        .and_then(|core| module(core, "str"))
-        .and_then(|core_str| res.lookup_value(store, core_str, "from_utf8_unchecked"));
-    if core_from_utf8_unchecked.is_none() {
+    // `core::str` is spliced only into a crate that reaches it, so a missing module is the
+    // demand rule's answer. A module that *is* there without the item is this compiler's own
+    // fault, which is what this reports.
+    let core_str_module = module(0, "core").and_then(|core| module(core, "str"));
+    let core_from_utf8_unchecked =
+        core_str_module.and_then(|core_str| res.lookup_value(store, core_str, "from_utf8_unchecked"));
+    if core_str_module.is_some() && core_from_utf8_unchecked.is_none() {
         missing.push("from_utf8_unchecked in `core::str`".to_owned());
     }
     if !missing.is_empty() {
@@ -5470,6 +5549,13 @@ mod tests {
         // the module it left out.
         for name in DEMANDED {
             let body = FRAGMENTS.iter().find(|(fragment, _)| *fragment == name).expect("checked above").1;
+            if name == "text" {
+                // The one fragment whose demand name is not its module's: `str` is a word every
+                // crate writes, so the flag is `text` and [`names_text`] decides it. `omitted`
+                // still records the module the text declares, which is the resolver's question.
+                assert_eq!(declared_module(body), Some("str"), "the `text` fragment's module");
+                continue;
+            }
             assert_eq!(declared_module(body), Some(name), "the `{name}` fragment's module");
         }
     }
