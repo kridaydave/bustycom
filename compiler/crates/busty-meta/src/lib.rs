@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn an_unknown_withheld_shape_is_refused() {
         assert!(matches!(
-            read_meta(b"BUSTYMETA5\nwithheld\tid\thigher-ranked\n"),
+            read_meta(format!("{MAGIC}\nwithheld\tid\thigher-ranked\n").as_bytes()),
             Err(MetaError::Record(_))
         ));
     }
@@ -1295,7 +1295,10 @@ mod tests {
         assert_eq!(read_meta(b"junk").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"rust\x00\x01\x02").err(), Some(MetaError::NotBuilt));
-        assert!(matches!(read_meta(b"BUSTYMETA5\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
+        assert!(matches!(
+            read_meta(format!("{MAGIC}\nfn\tonly-a-path\n").as_bytes()),
+            Err(MetaError::Record(_))
+        ));
         // A previous image of ours is refused by the version it names.
         assert_eq!(
             read_meta(b"BUSTYMETA4\ncrate\tdep\n").err(),
