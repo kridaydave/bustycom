@@ -25,3 +25,4 @@ compiler/corpus/refusals/ref_mut_str.rs	compiler/corpus/src/bin/p_ref_mut_str.rs
 compiler/corpus/refusals/vec_of_vec.rs	compiler/corpus/src/bin/p_vec_of_vec.rs
 compiler/corpus/refusals/vec_unimplemented_method.rs	compiler/corpus/src/bin/p_vec_len_temporary.rs
 compiler/corpus/refusals/iterator_fold_not_a_place.rs	compiler/corpus/src/bin/p_iter_fold_temporary.rs
+compiler/corpus/refusals/split_wide_separator.rs	compiler/corpus/src/bin/p_str_split_wider_separator.rs

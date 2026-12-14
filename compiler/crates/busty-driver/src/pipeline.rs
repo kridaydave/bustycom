@@ -1383,6 +1383,38 @@ pub mod core {
                 Bytes { text, index: 0 }
             }
         }
+
+        /// `str::is_char_boundary`'s rule: a byte offset is a boundary when it is
+        /// zero, when it is the length — the one past the end — or when the byte
+        /// there is not a continuation. Any further offset is no boundary and not a
+        /// panic, which is rustc's own answer (`index >= self.len()` is asked
+        /// before the read). The checker lowers `text.is_char_boundary(i)` to this
+        /// call: an inherent `impl str` is not a shape registration accepts.
+        pub fn is_char_boundary(text: &str, index: usize) -> bool {
+            if index == 0 {
+                return true;
+            }
+            if index >= text.len() {
+                return index == text.len();
+            }
+            (text.as_bytes()[index] & 0xC0) != 0x80
+        }
+
+        /// `char::len_utf8`: how many bytes the scalar's own encoding takes, which
+        /// is the width the ranges pick out — rustc's table as four comparisons.
+        /// The checker lowers `c.len_utf8()` to this call, `chars()`'s shape.
+        pub fn char_len_utf8(c: char) -> usize {
+            let value = c as u32;
+            if value < 0x80 {
+                1
+            } else if value < 0x800 {
+                2
+            } else if value < 0x10000 {
+                3
+            } else {
+                4
+            }
+        }
     }
 
     /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.

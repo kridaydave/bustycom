@@ -832,6 +832,12 @@ pub struct Builtins {
     pub char_is_lower: Option<DefId>,
     pub char_is_upper: Option<DefId>,
     pub char_is_alphanumeric: Option<DefId>,
+    /// `core::str::{is_char_boundary, char_len_utf8}`: the floor's byte-boundary
+    /// functions, called by the checker for `text.is_char_boundary(i)` and
+    /// `c.len_utf8()` — no inherent `impl str` can declare them here, the same
+    /// reason `chars()` goes through `Chars::from_text`.
+    pub str_is_char_boundary: Option<DefId>,
+    pub char_len_utf8: Option<DefId>,
 }
 
 impl Builtins {
@@ -10551,6 +10557,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let char_is_lower = lookup_value(res, &["core", "fmt", "is_lowercase_char"]);
     let char_is_upper = lookup_value(res, &["core", "fmt", "is_uppercase_char"]);
     let char_is_alphanumeric = lookup_value(res, &["core", "fmt", "is_alphanumeric_char"]);
+    let str_is_char_boundary = lookup_value(res, &["core", "str", "is_char_boundary"]);
+    let char_len_utf8 = lookup_value(res, &["core", "str", "char_len_utf8"]);
     res.builtins.ordering = ordering;
     res.builtins.arc = arc;
     res.builtins.rc = rc;
@@ -10577,6 +10585,8 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.char_is_lower = char_is_lower;
     res.builtins.char_is_upper = char_is_upper;
     res.builtins.char_is_alphanumeric = char_is_alphanumeric;
+    res.builtins.str_is_char_boundary = str_is_char_boundary;
+    res.builtins.char_len_utf8 = char_len_utf8;
 }
 
 /// One item's shape before its field types are resolved.

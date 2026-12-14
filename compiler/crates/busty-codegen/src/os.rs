@@ -992,13 +992,18 @@ pub fn emit(
             let sep_at = field_pointer(item, reference, 2, &base, temps, ir)?;
             let sep = temps.next();
             ir.push_str(&format!("  %{sep} = load i32, ptr {sep_at}\n"));
-            let sep8 = temps.next();
-            ir.push_str(&format!("  %{sep8} = trunc i32 %{sep} to i8\n"));
+            let (separator, separator_len) = utf8_separator(&sep, temps, ir);
             // The walk's own cursor, in a slot rather than a phi: the loop has
             // three entries into its head and one of them is a jump back.
             let cursor = temps.slot("i64");
             ir.push_str(&format!("  store i64 %{at}, ptr %{cursor}\n"));
-            let (none, head, tail, probe, step, found, join) = (
+            let matched = temps.slot("i64");
+            let (none, head, tail, probe, first, more, reached, compare, matched_step, found, step, join) = (
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
                 temps.label(),
                 temps.label(),
                 temps.label(),
@@ -1021,30 +1026,73 @@ pub fn emit(
             let past = temps.next();
             ir.push_str(&format!("  %{past} = icmp uge i64 %{here}, {text_len}\n"));
             ir.push_str(&format!("  br i1 %{past}, label %{tail}, label %{probe}\n"));
+            // A separator is a `char`'s own bytes — one to four of them — so the
+            // probe first asks whether the whole sequence fits and then compares
+            // it. A `&str` here is always well-formed text, so a lead byte never
+            // appears inside another scalar and a sequence match can only start on
+            // a boundary.
             ir.push_str(&format!("{probe}:\n"));
-            let byte_at = temps.next();
-            ir.push_str(&format!("  %{byte_at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
-            let byte = temps.next();
-            ir.push_str(&format!("  %{byte} = load i8, ptr %{byte_at}\n"));
-            let hit = temps.next();
-            ir.push_str(&format!("  %{hit} = icmp eq i8 %{byte}, %{sep8}\n"));
-            ir.push_str(&format!("  br i1 %{hit}, label %{found}, label %{step}\n"));
-            ir.push_str(&format!("{step}:\n"));
+            let ends = temps.next();
+            ir.push_str(&format!("  %{ends} = add i64 %{here}, {separator_len}\n"));
+            let fits = temps.next();
+            ir.push_str(&format!("  %{fits} = icmp ule i64 %{ends}, {text_len}\n"));
+            ir.push_str(&format!("  br i1 %{fits}, label %{first}, label %{step}\n"));
+            ir.push_str(&format!("{first}:\n"));
+            let first_at = temps.next();
+            ir.push_str(&format!("  %{first_at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
+            let first_byte = temps.next();
+            ir.push_str(&format!("  %{first_byte} = load i8, ptr %{first_at}\n"));
+            let first_want = temps.next();
+            ir.push_str(&format!("  %{first_want} = load i8, ptr {separator}\n"));
+            let first_hit = temps.next();
+            ir.push_str(&format!("  %{first_hit} = icmp eq i8 %{first_byte}, %{first_want}\n"));
+            ir.push_str(&format!("  br i1 %{first_hit}, label %{more}, label %{step}\n"));
+            ir.push_str(&format!("{more}:\n"));
+            ir.push_str(&format!("  store i64 1, ptr %{matched}\n"));
+            ir.push_str(&format!("  br label %{reached}\n"));
+            // Every byte of the sequence, from the second on, compared at its own
+            // offset — a one-byte separator skips the loop entirely.
+            ir.push_str(&format!("{reached}:\n"));
+            let index = temps.next();
+            ir.push_str(&format!("  %{index} = load i64, ptr %{matched}\n"));
+            let done = temps.next();
+            ir.push_str(&format!("  %{done} = icmp uge i64 %{index}, {separator_len}\n"));
+            ir.push_str(&format!("  br i1 %{done}, label %{found}, label %{compare}\n"));
+            ir.push_str(&format!("{compare}:\n"));
+            let text_here = temps.next();
+            ir.push_str(&format!("  %{text_here} = add i64 %{here}, %{index}\n"));
+            let text_at_here = temps.next();
+            ir.push_str(&format!("  %{text_at_here} = getelementptr i8, ptr {text}, i64 %{text_here}\n"));
+            let have = temps.next();
+            ir.push_str(&format!("  %{have} = load i8, ptr %{text_at_here}\n"));
+            let want_at = temps.next();
+            ir.push_str(&format!("  %{want_at} = getelementptr i8, ptr {separator}, i64 %{index}\n"));
+            let want = temps.next();
+            ir.push_str(&format!("  %{want} = load i8, ptr %{want_at}\n"));
+            let same = temps.next();
+            ir.push_str(&format!("  %{same} = icmp eq i8 %{have}, %{want}\n"));
             let further = temps.next();
-            ir.push_str(&format!("  %{further} = add i64 %{here}, 1\n"));
-            ir.push_str(&format!("  store i64 %{further}, ptr %{cursor}\n"));
-            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("  %{further} = add i64 %{index}, 1\n"));
+            ir.push_str(&format!("  br i1 %{same}, label %{matched_step}, label %{step}\n"));
+            ir.push_str(&format!("{matched_step}:\n"));
+            ir.push_str(&format!("  store i64 %{further}, ptr %{matched}\n"));
+            ir.push_str(&format!("  br label %{reached}\n"));
             ir.push_str(&format!("{found}:\n"));
             let size = temps.next();
             ir.push_str(&format!("  %{size} = sub i64 %{here}, %{at}\n"));
             let after = temps.next();
-            ir.push_str(&format!("  %{after} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  %{after} = add i64 %{here}, {separator_len}\n"));
             ir.push_str(&format!("  store i64 %{after}, ptr {at_at}\n"));
             let start = temps.next();
             ir.push_str(&format!("  %{start} = getelementptr i8, ptr {text}, i64 %{at}\n"));
             let built = option_of_str(ir, temps, &opt, &format!("%{start}"), &format!("%{size}"));
             ir.push_str(&format!("  store {opt} {built}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{step}:\n"));
+            let forward = temps.next();
+            ir.push_str(&format!("  %{forward} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{forward}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
             // No separator left: the rest of the string is the last segment, and
             // the cursor is left one past the end. An input that ends in its
             // separator therefore answers one more, empty, segment — rustc's
