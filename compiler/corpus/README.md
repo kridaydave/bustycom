@@ -272,7 +272,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   `Layout` is a `(size, align)` pair, `alloc`/`dealloc` are one `malloc`/`free`,
   and `handle_alloc_error` ends the process at 101 where rustc aborts.
   `core::fmt::Alignment` is an ordinary three-variant enum and `core::fmt::Write`
-  declares `write_str`/`write_char`, with `String` implementing it; `write!` still
+  declares `write_str`, with `write_char` and `write_fmt` provided beside it —
+  an impl owes `write_str` alone, which is what `anyhow`'s three sinks write —
+  and `String` implementing it; `write!` still
   lowers to a `&mut Formatter`, so `write!` on a crate's own `Write` impl is
   refused where rustc accepts it, and `p43_alloc_surface` sinks through the
   trait's methods directly.
@@ -738,7 +740,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   its text before handing it on. `writeln!(&mut s, …)` is still refused, for the
   macro's reason rather than the trait's — `write!` lowers to a `&mut Formatter`,
   and this build has no reference to a `String` to make that borrow. The trait
-  also carries rustc's provided `write_fmt`, which appends the `Arguments`' own
+  carries rustc's provided `write_char`, which encodes one scalar as UTF-8 and
+  hands it to `write_str`, so a sink that writes `write_str` alone answers a
+  `write_char` call (`conformance/corpus/fmt/write_char_provided.rs`), and its
+  provided `write_fmt`, which appends the `Arguments`' own
   text, so a sink's `w.write_fmt(format_args!(…))` runs
   (`conformance/corpus/fmt/write_fmt_methods.rs`); a fully-qualified
   `Write::write_fmt(&mut w, args)` — serde_core's spelling inside a trait default
