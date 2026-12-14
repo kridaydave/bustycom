@@ -53,6 +53,10 @@ pub mod std {
     // with nothing in it while `core::ops::Range` worked, which is a wall no
     // crate can see the shape of (`serde_core` asks for `Bound` through it).
     pub use crate::core::ops;
+    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
+    // `core::any::TypeId` are one type at two spellings. The module is declared in
+    // `core`'s own source; re-exporting it keeps the two paths one def.
+    pub use crate::core::any;
     pub use crate::core::hash;
     pub use crate::core::marker;
     pub use crate::core::iter;

@@ -3473,7 +3473,21 @@ impl Resolution {
     /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
     /// the trait matches the type.
     pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
-        self.impl_method_where(ty, trait_def, name, |_| true)
+        if let Some(found) = self.impl_method_where(ty, trait_def, name, |_| true) {
+            return Some(found);
+        }
+        // An impl that came from a dependency's image is a **method row** and not
+        // an `impl` header: the block is in the other crate. So the lookup that
+        // answers "which body runs for `ty: Trait`" reads the rows as well, with no
+        // instantiation — the row is one body for one concrete self type. This is
+        // what lets `println!("{:?}", s)` reach a dependency's derived `Debug`.
+        let head = self.head(ty);
+        self.methods
+            .with_head(head)
+            .find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && self.head(method.self_ty) == head
+            })
+            .map(|method| (method.def, Vec::new()))
     }
 
     /// The method an operator names: the impl whose written trait arguments are the
@@ -6915,6 +6929,23 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
             }
         }
+        // A signature inside a carried trait impl may name a type the **compiler
+        // ships** (`Debug`'s `&mut Formatter<'_>` and its `Result`), spelled by the
+        // path a program writes. Those resolve through this crate's own floor, so
+        // the type table gets them before any row is read — which is what lets a
+        // `MetaTy::Ref` to `core::fmt::Formatter` decode with no new record kind.
+        for method in &krate.trait_methods {
+            let paths = method.params.iter().chain([&method.ret]).flat_map(shipped_paths_in);
+            for path in paths {
+                if adts.contains_key(&path) {
+                    continue;
+                }
+                let Some(segments) = path_segments(&path) else { continue };
+                if let Ok(def) = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY) {
+                    adts.insert(path, def);
+                }
+            }
+        }
         // A carried trait impl's methods: `impl ToKebabCase for str` in a
         // dependency is the body `"FooBar".to_kebab_case()` runs, and the image
         // carries no impls at all. Each row is bound as a method of the trait the
@@ -7215,6 +7246,17 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
+/// The paths a [`busty_meta::MetaTy`] may need resolved through the floor: a type by
+/// value and the target of a reference. Every other spelling already resolves
+/// through the published surface the image carries.
+fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
+    match ty {
+        busty_meta::MetaTy::Adt(path) => vec![path.clone()],
+        busty_meta::MetaTy::Ref { path, .. } => vec![path.clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn resolve_meta_ty(
     store: &mut Store,
     ty: &busty_meta::MetaTy,
@@ -9453,7 +9495,7 @@ pub fn register(
     //    header written below can name one.
     for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, false, diags) {
+            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, &[], false, diags) {
                 // A clause this build cannot fold has already been refused by name;
                 // the parameters stay registered so the signature below names the
                 // one mistake rather than adding a second complaint about them.
@@ -9475,7 +9517,7 @@ pub fn register(
             // already been refused by name; `Self` alone still goes in, so the
             // signatures below name one mistake rather than a second one about a
             // type the source did declare.
-            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), true, diags) {
+            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), &[], true, diags) {
                 Some(mut params) => {
                     params.insert(
                         0,
@@ -9526,7 +9568,7 @@ pub fn register(
             // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
             // 1 as written. A default on a trailing parameter is folded here, so
             // a use that omits it (`Result<T>`) takes it at the same pass.
-            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, false, diags) {
+            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, &[], false, diags) {
                 Some(mut params) => {
                     param_defaults(store, &mut res, *module, &a.generics, &mut params, DefaultSite::Alias, diags);
                     Some(params)
@@ -10108,7 +10150,7 @@ pub fn register(
                     header.span,
                     format!(
                         "the trait bound `{}: {}` is not satisfied: `{}` requires it",
-                        obligation_name(&res, header.self_ty, &header.params()),
+                        obligation_name(store, &res, header.self_ty, &header.params()),
                         bound,
                         decl.name
                     ),
@@ -10137,7 +10179,7 @@ pub fn register(
                         header.span,
                         format!(
                             "type mismatch resolving `<{} as {}>::{} == {}`",
-                            obligation_name(&res, header.self_ty, &header.params()),
+                            obligation_name(store, &res, header.self_ty, &header.params()),
                             bound,
                             name,
                             res.ty_name(*wanted)
@@ -10156,7 +10198,7 @@ pub fn register(
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: nothing binds `{}` for this instantiation",
-                            obligation_name(&res, header.self_ty, &header.params()),
+                            obligation_name(store, &res, header.self_ty, &header.params()),
                             bound,
                             name
                         ),
@@ -10167,13 +10209,13 @@ pub fn register(
         for (name, binding) in header.assoc() {
             let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
             for bound in &declared.bounds {
-                if !obligation_holds(&res, *binding, *bound, &header.params()) {
+                if !obligation_holds(store, &res, *binding, *bound, &header.params()) {
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
-                            obligation_name(&res, *binding, &header.params()),
+                            obligation_name(store, &res, *binding, &header.params()),
                             res.trait_name(store, *bound),
                             name
                         ),
@@ -11041,6 +11083,13 @@ fn generic_params(
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     self_ty: Option<Ty>,
+    // The parameters of the item this list is nested in, in their final order —
+    // a method's are its trait's or its `impl` block's. A method-generic's bound
+    // may name one (`fn extend<T: IntoIterator<Item = A>>` under `trait
+    // Extend<A>`), and it resolves to the position that parameter holds in the
+    // *call's* list, which is this prefix followed by the written ones. Empty for
+    // a top-level item.
+    outer: &[GenericParam],
     // Whether the finished list begins with `Self`: a trait's does, and every
     // parameter's position — and so every `Ty::Param` a bound resolves to — is
     // the one it holds there, not the one it holds in the written list alone.
@@ -11055,7 +11104,8 @@ fn generic_params(
     // Every parameter is in scope in every bound, the way rustc has it: `fn
     // run<F: FnOnce() -> T, T>` names `T` before `T` is written, and resolving the
     // bounds in the order they appear refused it with `cannot find type T`.
-    let mut all: Vec<GenericParam> = Vec::with_capacity(generics.params.len() + 1);
+    let mut all: Vec<GenericParam> = Vec::with_capacity(outer.len() + generics.params.len() + 1);
+    all.extend_from_slice(outer);
     if self_first {
         all.push(GenericParam {
             name: "Self".to_owned(),
@@ -11088,8 +11138,9 @@ fn generic_params(
     }));
     // `Self` holds position 0 of a trait's list, so the n-th written parameter
     // holds position n+1 there: a bound written on it names that position, and the
-    // registered row has to agree or the argument shifts onto `Self`.
-    let offset = u32::from(self_first);
+    // registered row has to agree or the argument shifts onto `Self`. A nested
+    // item's list starts after the enclosing parameters for the same reason.
+    let offset = (outer.len() + usize::from(self_first)) as u32;
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for (index, param) in generics.params.iter().enumerate() {
         let mut bounds = Vec::new();
@@ -11742,7 +11793,7 @@ fn adt_params(
     generics: &busty_syntax::GenericsTree,
     diags: &mut Diags,
 ) -> Option<Vec<GenericParam>> {
-    let mut params = generic_params(store, res, module, generics, None, false, diags)?;
+    let mut params = generic_params(store, res, module, generics, None, &[], false, diags)?;
     where_bounds(store, res, module, generics, &mut params, None, None, &[], diags);
     // `struct Set<T, S = Mark>`: the default is a type the declaration names, read
     // in the parameter scope the list just built. A default that names an *earlier*
@@ -15093,7 +15144,12 @@ fn register_trait(
         let mut method_params = res.params(def).to_vec();
         let own_start = method_params.len();
         if !method.f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), false, diags) else { return };
+            // The trait's own parameters are in scope in a method-generic's bound:
+            // `trait Extend<A> { fn extend<T: IntoIterator<Item = A>>(…) }` names
+            // `A` from inside the method's list, at the position it holds in the
+            // call's list.
+            let enclosing = method_params.clone();
+            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), &enclosing, false, diags) else { return };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the
@@ -15249,7 +15305,7 @@ fn register_impl(
         refusal(diags, span, "a macro item inside an `impl` block this build did not expand");
         return;
     }
-    let mut params = match generic_params(store, res, module, &tree.generics, None, false, diags) {
+    let mut params = match generic_params(store, res, module, &tree.generics, None, &[], false, diags) {
         Some(params) => params,
         None => return,
     };
@@ -16041,7 +16097,11 @@ fn register_impl(
         // parameters keep the positions `self_ty` already refers to.
         let mut method_params = res.params(impl_def).to_vec();
         if !f.generics.params.is_empty() {
-            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), false, diags) else { continue };
+            // The block's parameters are in scope in a method-generic's bound, at
+            // the positions they hold in the call's list: `impl<T> Rc<T> { fn
+            // extend<I: IntoIterator<Item = T>>(…) }` names `T`.
+            let enclosing = method_params.clone();
+            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), &enclosing, false, diags) else { continue };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the impl's
@@ -16682,12 +16742,54 @@ fn implies_unargued(res: &Resolution, declared: DefId, wanted: DefId) -> bool {
     false
 }
 
-fn obligation_holds(res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
+/// Whether a trait's own declaration answers a bound on one of its associated
+/// types: serde's delegation impls bind `type Error = A::Error` under
+/// `where A: SeqAccess<'de>`, which owes `A::Error: Error`, and no impl of `Error`
+/// keeps that promise — `trait SeqAccess<'de> { type Error: Error; }` is the
+/// sentence that does. The subject has to be a projection over a parameter that
+/// names the declaring trait, directly or through a supertrait, and the
+/// declaration has to put the asked bound, or one implying it, on that same name:
+/// `type Raw;` with no bound answers nothing, and a bound on a different name is
+/// about a different projection.
+fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: DefId, own: &[GenericParam]) -> bool {
+    let (self_ty, trait_def, name) = match subject {
+        Ty::Assoc(id) => match res.projection_row(id) {
+            Some(row) => (row.self_ty, row.trait_def, row.name),
+            None => return false,
+        },
+        Ty::AssocRef { assoc, .. } => match res.projection_row(assoc) {
+            Some(row) => (row.self_ty, row.trait_def, row.name),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let index = match self_ty {
+        Ty::Param(index) => index,
+        Ty::ParamRef { index, .. } => index,
+        _ => return false,
+    };
+    let Some(mine) = own.get(index as usize) else { return false };
+    let carries = Resolution::bounds_written(&mine.bounds, &mine.applied)
+        .iter()
+        .any(|(declared, _)| *declared == trait_def || res.implies(*declared, trait_def));
+    if !carries {
+        return false;
+    }
+    let Some(decl) = res.trait_of(trait_def) else { return false };
+    let Some(written) = store.get_str(name) else { return false };
+    let Some(assoc) = decl.assoc_types.iter().find(|assoc| assoc.name == written) else { return false };
+    assoc.bounds.iter().any(|declared| res.implies(*declared, wanted))
+}
+
+fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
     // Only a subject that *is* the impl's parameter is discharged by its header:
     // `impl<T: Sealed> Encode for T` says so itself. `impl<T: Sealed> Encode for
     // Wrap<T>` owes `Wrap<T>: Sealed`, which is a claim about the wrapper and only
     // an impl of `Sealed` for `Wrap` can answer it. A bound that names a supertrait
     // of the obligation discharges it too (`T: Sub`, `Sub: Sealed`).
+    if assoc_bound_declared(store, res, subject, bound, own) {
+        return true;
+    }
     if let Ty::Param(index) = subject {
         if let Some(mine) = own.get(index as usize) {
             if mine.bounds.iter().any(|declared| res.implies(*declared, bound)) {
@@ -16714,7 +16816,23 @@ fn first_param(res: &Resolution, ty: Ty) -> Option<u32> {
 
 /// How an obligation names its subject: a parameter by the name the impl gave it,
 /// anything else by the type's own spelling.
-fn obligation_name(res: &Resolution, subject: Ty, own: &[GenericParam]) -> String {
+fn obligation_name(store: &Store, res: &Resolution, subject: Ty, own: &[GenericParam]) -> String {
+    // rustc names a projection instead of its shape: `A::Error` is the binding
+    // that failed, and `{associated type}` names no type the program wrote.
+    let (projection, suffix) = match subject {
+        Ty::Assoc(id) => (Some(id), ""),
+        Ty::AssocRef { assoc, mutable: false } => (Some(assoc), "&"),
+        Ty::AssocRef { assoc, mutable: true } => (Some(assoc), "&mut "),
+        _ => (None, ""),
+    };
+    if let Some(row) = projection.and_then(|id| res.projection_row(id)) {
+        let name = store.get_str(row.name).unwrap_or_default();
+        let head = match row.self_ty {
+            Ty::Param(_) | Ty::ParamRef { .. } => obligation_name(store, res, row.self_ty, own),
+            other => format!("<{} as {}>", res.ty_name(other), res.trait_name(store, row.trait_def)),
+        };
+        return format!("{suffix}{head}::{name}");
+    }
     match first_param(res, subject) {
         Some(index) if matches!(subject, Ty::Param(_)) => own
             .get(index as usize)
