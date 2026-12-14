@@ -6050,7 +6050,32 @@ impl Builder<'_> {
                 }
                 self.switch_to(matched);
                 self.bind_pattern(pattern, place)?;
-                self.terminate(Terminator::Goto(on_match));
+                // `Ok((a, b))`: each field whose pattern has structure is read into
+                // its local and matched against it, one block per field, so a
+                // pattern is a tree at every depth rather than one level deep.
+                let nested: &[busty_typeck::VariantField] = match pattern {
+                    TPat::Variant { nested, .. } => nested,
+                    _ => &[],
+                };
+                if nested.is_empty() {
+                    self.terminate(Terminator::Goto(on_match));
+                    self.switch_to(on_fail);
+                    return Ok(());
+                }
+                for (index, field) in nested.iter().enumerate() {
+                    let next = if index + 1 == nested.len() { on_match } else { self.new_block() };
+                    let mut projections = place.projections.clone();
+                    projections.push(Projection::Field(field.slot));
+                    let field_place = Place { local: place.local, projections };
+                    let ty = self.mir.locals.get(field.local as usize).copied().unwrap_or(Ty::Unit);
+                    self.assign(Local(field.local), Rvalue::Read(field_place.clone()));
+                    self.empty_moved_place(&field_place, ty);
+                    let inner_place = Place { local: Local(field.local), projections: Vec::new() };
+                    self.lower_pattern(&field.inner, &inner_place, next, on_fail)?;
+                    if index + 1 < nested.len() {
+                        self.switch_to(next);
+                    }
+                }
                 self.switch_to(on_fail);
                 Ok(())
             }

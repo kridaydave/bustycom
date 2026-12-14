@@ -1255,7 +1255,11 @@ impl ElemTy {
     /// The type an element is, for every element whose type is carried inline.
     /// `None` is a container, whose type is the store's row — the one element an
     /// element cannot hold as itself.
-    fn inline(self) -> Option<Ty> {
+    /// The type this element row stands for, when one type does: a scalar, a
+    /// struct or an enum. `None` for a container, which an element row carries
+    /// without indirection. Public because the exhaustiveness walk asks it about a
+    /// payload it has no `Store` to intern through.
+    pub fn inline(self) -> Option<Ty> {
         Some(match self {
             ElemTy::Vec(_) => return None,
             ElemTy::Bool => Ty::Bool,
