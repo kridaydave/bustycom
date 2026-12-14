@@ -1343,11 +1343,16 @@ pub struct ClosureInit {
     pub by_ref: bool,
 }
 
-/// One checked `match` arm: a pattern whose bindings are already locals, and the
-/// body they are visible in.
+/// One checked `match` arm: a pattern whose bindings are already locals, the
+/// guard that decides whether the arm runs at all, and the body those bindings
+/// are visible in.
 #[derive(Clone, Debug)]
 pub struct TArm {
     pub pattern: TPat,
+    /// `p if cond => …`: checked in the arm's own scope, after the pattern has
+    /// bound its names, and `bool`. A false answer moves on to the next arm
+    /// exactly as a pattern that did not match does.
+    pub guard: Option<TExpr>,
     pub body: TExpr,
 }
 
@@ -1363,7 +1368,11 @@ pub enum TPat {
     /// An enum variant or a struct, with the projection each bound field was read
     /// from. `tagged` is whether the shape has more than one variant to tell
     /// apart: a struct and a one-variant enum need no tag test.
-    Variant { variant: u32, bindings: Vec<(u32, LocalId, bool)>, tagged: bool },
+    /// A variant whose every field is a binding or a wild. A field whose own
+    /// pattern is structure — `Ok((a, b))`, `Ok(Some(x))`, `Ok(Point { .. })` —
+    /// lives in `nested`, which is what makes a pattern a tree rather than one
+    /// level deep under `Option`.
+    Variant { variant: u32, bindings: Vec<(u32, LocalId, bool)>, nested: Vec<VariantField>, tagged: bool },
     /// `[a, b, ..]`: a length test, and the elements it binds by their index from
     /// the start of the slice.
     Slice { test: SliceTest, bindings: Vec<(u64, LocalId)> },
@@ -1401,6 +1410,23 @@ pub enum TPat {
     OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool },
 }
 
+/// One field of a variant matched by a pattern rather than by a binding: the
+/// field at `slot` is read into `local`, and `inner` is matched against it. The
+/// general edge of the pattern tree — `OptionTuple` and `OptionNested` are this
+/// same idea written out for one parent, and this is the shape that replaces them.
+///
+/// `covers_all` is whether `inner` covers every value of the field's type, which is
+/// the only case in which the whole pattern covers the variant: without it a
+/// `match` naming `Ok((a, b))` would be read as covering `Ok(_)` and would fall
+/// through a payload it never tested — a crash, not a diagnostic.
+#[derive(Clone, Debug)]
+pub struct VariantField {
+    pub slot: u32,
+    pub local: LocalId,
+    pub inner: Box<TPat>,
+    pub covers_all: bool,
+}
+
 /// What a slice pattern tests before it binds: rustc's length check.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SliceTest {
@@ -1428,7 +1454,7 @@ pub fn pattern_always(pattern: &TPat) -> bool {
         TPat::Slice { test: SliceTest::AtLeast(0), .. } => true,
         // A struct's fields are bindings or wilds — a nested pattern is refused —
         // and the shape has one variant, so it matches every value of its type.
-        TPat::Variant { tagged: false, .. } => true,
+        TPat::Variant { tagged: false, nested, .. } => nested.iter().all(|field| field.covers_all),
         _ => false,
     }
 }
@@ -1482,7 +1508,27 @@ fn uncovered_value(
                     continue;
                 }
                 let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
-                if !hit {
+                if hit {
+                    continue;
+                }
+                // Every arm naming this variant with a pattern inside it, unioned:
+                // `Ok((a, _))` and `Ok((_, 0))` together cover `Ok(_)` only if the
+                // union of their inner covers leaves nothing uncovered in the
+                // payload's own type.
+                let mut inner: Vec<Cover> = Vec::new();
+                for cover in covered.iter() {
+                    if let Cover::Nested { variant: at, inner: covers } = cover {
+                        if *at == index as u32 {
+                            inner.extend(covers.iter().map(clone_cover));
+                        }
+                    }
+                }
+                let payload = variant.fields.first().map(|field| field.ty);
+                let covered_by_union = match (inner.is_empty(), payload) {
+                    (false, Some(payload)) => uncovered_value(res, &inner, payload, &[]).is_none(),
+                    _ => false,
+                };
+                if !covered_by_union {
                     return Some(format!("{}::{}", adt.name, variant.name));
                 }
             }
@@ -1491,8 +1537,21 @@ fn uncovered_value(
             None
         }
         // An `Option` is two tags and has no `adt` row to enumerate.
-        Ty::Option { .. } => {
-            let some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
+        Ty::Option { elem, .. } => {
+            let mut some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
+            if !some {
+                // `Some(Ok(v))` beside `Some(Err(()))`: the tag is covered when the
+                // arms' inner patterns between them cover the payload.
+                let mut inner: Vec<Cover> = Vec::new();
+                for cover in covered.iter() {
+                    if let Cover::Nested { variant: 0, inner: covers } = cover {
+                        inner.extend(covers.iter().map(clone_cover));
+                    }
+                }
+                if let (false, Some(payload)) = (inner.is_empty(), elem.inline()) {
+                    some = uncovered_value(res, &inner, payload, &[]).is_none();
+                }
+            }
             let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
             match (some, none) {
                 (true, true) => None,
@@ -1521,9 +1580,35 @@ fn uncovered_value(
 fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
     match pattern {
         TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
-        TPat::Variant { tagged: false, .. } => covered.push(Cover::All),
-        TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
+        // A variant whose field carries a pattern covers it only when that pattern
+        // covers the field's whole type: `Ok((a, b))` does not cover `Ok(_)` on its
+        // own. The arm still contributes what its fields do cover, so a run of arms
+        // that between them cover the payload covers the variant.
+        TPat::Variant { tagged: false, nested, .. } if nested.iter().all(|field| field.covers_all) => {
+            covered.push(Cover::All)
+        }
+        TPat::Variant { variant, nested, .. } if nested.iter().all(|field| field.covers_all) => {
+            covered.push(Cover::Variant(*variant))
+        }
+        TPat::Variant { variant, nested, .. } => {
+            let mut inner = Vec::new();
+            for field in nested.iter() {
+                note_cover(&mut inner, &field.inner);
+            }
+            covered.push(Cover::Nested { variant: *variant, inner });
+        }
         TPat::OptionSome { .. } | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
+        // `Some(Ok(v))`: the `Some` tag is covered by the inner pattern's own
+        // covers, unioned with every other arm naming `Some` — never by this arm
+        // alone unless the inner pattern is irrefutable.
+        TPat::OptionNested { inner, covers_all, .. } => match covers_all {
+            true => covered.push(Cover::Variant(0)),
+            false => {
+                let mut inner_covers = Vec::new();
+                note_cover(&mut inner_covers, inner);
+                covered.push(Cover::Nested { variant: 0, inner: inner_covers });
+            }
+        },
         TPat::OptionNone => covered.push(Cover::Variant(1)),
         // A slice pattern covers everything only when its type fixes the
         // length and the pattern names every element possible — an array with
@@ -1763,6 +1848,9 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(scrutinee);
             for arm in arms.iter_mut() {
                 shift_pat(&mut arm.pattern);
+                if let Some(guard) = arm.guard.as_mut() {
+                    shift_expr(guard);
+                }
                 shift_expr(&mut arm.body);
             }
         }
@@ -2190,9 +2278,13 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_pat(alternative);
             }
         }
-        TPat::Variant { bindings, .. } => {
+        TPat::Variant { bindings, nested, .. } => {
             for (_, local, _) in bindings.iter_mut() {
                 shift_local(local);
+            }
+            for field in nested.iter_mut() {
+                shift_local(&mut field.local);
+                shift_pat(&mut field.inner);
             }
         }
         TPat::OptionSome { local, .. } => shift_local(local),
@@ -2264,9 +2356,13 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
                 retarget(local);
             }
         }
-        TPat::Variant { bindings, .. } => {
+        TPat::Variant { bindings, nested, .. } => {
             for (_, local, _) in bindings.iter_mut() {
                 retarget(local);
+            }
+            for field in nested.iter_mut() {
+                retarget(&mut field.local);
+                retarget_locals(&mut field.inner, map);
             }
         }
         TPat::Slice { bindings, .. } => {
@@ -2308,7 +2404,13 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
             out.push(*payload);
             out.extend(elements.iter().map(|(local, _)| *local));
         }
-        TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local, _)| *local)),
+        TPat::Variant { bindings, nested, .. } => {
+            out.extend(bindings.iter().map(|(_, local, _)| *local));
+            for field in nested {
+                out.push(field.local);
+                out.extend(pattern_locals(&field.inner));
+            }
+        }
         TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
         TPat::OptionNested { payload, inner, .. } => {
             out.push(*payload);
@@ -2534,11 +2636,26 @@ fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
     }
 }
 
+/// One cover, copied out of an arm's list so the variants' covers can be unioned.
+fn clone_cover(cover: &Cover) -> Cover {
+    match cover {
+        Cover::All => Cover::All,
+        Cover::Variant(variant) => Cover::Variant(*variant),
+        Cover::Bool(value) => Cover::Bool(*value),
+        Cover::Nested { variant, inner } => Cover::Nested { variant: *variant, inner: inner.iter().map(clone_cover).collect() },
+    }
+}
+
 /// What one arm covers, for the exhaustiveness check.
 enum Cover {
     All,
     Variant(u32),
     Bool(bool),
+    /// One arm naming a variant with a pattern inside it: the variant is covered
+    /// only when the arms taken together cover the field's own type — `Ok((a, b))`
+    /// beside `Ok((c, 0))` covers `Ok(_)` when the two union to it. This is the
+    /// `Some(Ok(v))`/`Some(Err(()))` shape, where per-arm covers cannot answer.
+    Nested { variant: u32, inner: Vec<Cover> },
 }
 
 
@@ -5704,7 +5821,12 @@ impl<'a> Checker<'a> {
             };
             return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
         }
-        let pat = self.check_expr(arg, Some(Ty::Str))?;
+        // A `char` variable as the pattern (see `pattern_arg`): carried as the
+        // scalar it is, and the runtime encodes it at the test.
+        let pat = self.check_expr(arg, None)?;
+        if matches!(self.representative(pat.ty), Ty::Char) {
+            return Ok(pat);
+        }
         self.coerce(span, Ty::Str, pat)
     }
 
@@ -14439,6 +14561,18 @@ self.is_place(base)
                         kind: TExprKind::StrParse { value: Box::new(receiver_expr), width },
                     });
                 }
+            }
+            // `u8::is_ascii`: rustc's one integer `is_ascii`, and the predicate
+            // `proc-macro2`'s lexer writes (`b if b.is_ascii()`). It is the same
+            // value test the `char` arm below is, over a width that cannot hold
+            // more than the limit.
+            Ty::Int(busty_store::IntTy::U8) if name == "is_ascii" && args.is_empty() => {
+                let limit = TExpr { ty: Ty::Int(busty_store::IntTy::U8), span, kind: TExprKind::Int(0x7f) };
+                return Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Le, Box::new(receiver_expr), Box::new(limit)),
+                });
             }
             // `char::is_ascii`: a Unicode scalar value below 0x80 is ASCII.
             Ty::Char if name == "is_ascii" && args.is_empty() => {
@@ -23716,7 +23850,24 @@ self.is_place(base)
                 self.scopes.pop();
                 return Err(());
             }
-            note_cover(&mut covered, &pattern);
+            // `p if cond`: the guard is asked after the pattern has bound its
+            // names — that is the scope `b if b.is_ascii()` reads `b` in — and a
+            // false answer sends control on to the next arm, so a guarded arm
+            // covers nothing: the value it names may still reach another arm, or
+            // no arm at all, which is `E0004` rather than a wrong program.
+            let guard = match &arm.guard {
+                Some(expression) => match self.check_expr(expression, Some(Ty::Bool)) {
+                    Ok(guard) => Some(guard),
+                    Err(()) => {
+                        self.scopes.pop();
+                        return Err(());
+                    }
+                },
+                None => None,
+            };
+            if guard.is_none() {
+                note_cover(&mut covered, &pattern);
+            }
             // The arm's body sees the scrutinee whether or not this pattern moved
             // something out of it.
             if !self.pattern_moves(&pattern) {
@@ -23769,7 +23920,7 @@ self.is_place(base)
                 },
             });
             moved_by_an_arm |= self.pattern_moves(&pattern);
-            checked_arms.push(TArm { pattern, body });
+            checked_arms.push(TArm { pattern, guard, body });
             if completes {
                 arm_moves.push(self.move_flags());
                 arm_inits.push(self.init_flags());
@@ -23835,8 +23986,9 @@ self.is_place(base)
             TPat::Bool(_) | TPat::Int { .. } => false,
             // A binding written `ref` takes a borrow of the field and leaves the
             // field its owner's, so the value is still there to be dropped.
-            TPat::Variant { bindings, .. } => {
+            TPat::Variant { bindings, nested, .. } => {
                 bindings.iter().any(|(_, local, by_ref)| !*by_ref && !self.is_copy(*local))
+                    || nested.iter().any(|field| self.pattern_moves(&field.inner))
             }
             // A slice pattern's elements are scalars (anything else is refused
             // above), so binding one copies instead of moving.
@@ -24060,6 +24212,31 @@ self.is_place(base)
     /// sees — behind a reference when `deref` is set, which is rustc's default
     /// binding mode for `match self` inside an `&self` method — and `whole_ty` is
     /// the type of the value itself, which is what a whole-scrutinee binding binds.
+    /// One variant field whose pattern has structure: the field is read out of the
+    /// scrutinee into a local and the pattern is matched against that local. A field
+    /// that owns something is held by reference — the same rule `pattern_binding_ty`
+    /// applies to a binding — and the nested pattern then binds through the borrow.
+    fn nested_field(&mut self, arg: &PatTree, ty: Ty, deref: bool, slot: u32, span: Span) -> Result<VariantField, ()> {
+        let (held_ty, by_ref) = self.pattern_binding_ty(ty, deref, None, false, span).ok_or(())?;
+        self.locals.push(LocalDecl {
+            name: String::new(),
+            ty: held_ty,
+            mutable: false,
+            param: false,
+            span,
+            scope: *self.scopes.last().unwrap_or(&0),
+            moved: false,
+            moved_paths: Vec::new(),
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
+        let local = (self.locals.len() - 1) as LocalId;
+        let inner = self.check_pattern(arg, held_ty, held_ty, local, by_ref, None)?;
+        let covers_all = covers_every_value(self.res, &inner, held_ty);
+        Ok(VariantField { slot, local, inner: Box::new(inner), covers_all })
+    }
+
     fn check_pattern(
         &mut self,
         pattern: &PatTree,
@@ -24476,14 +24653,37 @@ self.is_place(base)
                                 refusal(self.diags, *path_span, "an or-pattern inside a `Some` payload read through a reference");
                                 return Err(());
                             }
-                            other => {
-                                let (what, span) = match other {
-                                    PatTree::Unsupported { what, span } => (what.clone(), *span),
-                                    _ => ("a nested pattern".to_owned(), *path_span),
-                                };
-                                refusal(self.diags, span, &what);
-                                return Err(());
-                            }
+                            // `Some(Ok(v))`, `Some(P { .. })`: a payload pattern
+                            // with structure. The payload is read into a local and
+                            // the pattern is matched against it — the same edge the
+                            // variant fields take, so a pattern nests to any depth.
+                            other => match other {
+                                PatTree::Unsupported { what, span } => {
+                                    refusal(self.diags, *span, what);
+                                    return Err(());
+                                }
+                                nested_arg => {
+                                    let held = {
+                                        self.locals.push(LocalDecl {
+                                            name: String::new(),
+                                            ty: payload,
+                                            mutable: false,
+                                            param: false,
+                                            span: *path_span,
+                                            scope: *self.scopes.last().unwrap_or(&0),
+                                            moved: false,
+                                            moved_paths: Vec::new(),
+                                            init: true,
+                                            assigned: true,
+                                            untyped: false,
+                                        });
+                                        (self.locals.len() - 1) as LocalId
+                                    };
+                                    let inner = self.check_pattern(nested_arg, payload, payload, held, deref, None)?;
+                                    let covers_all = covers_every_value(self.res, &inner, payload);
+                                    return Ok(TPat::OptionNested { payload: held, inner: Box::new(inner), covers_all });
+                                }
+                            },
                         };
                         return Ok(TPat::OptionSome { local, by_ref });
                     }
@@ -24679,6 +24879,7 @@ self.is_place(base)
                 let layout = self.res.layout(def).ok_or(())?.clone();
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
                 let mut bindings = Vec::new();
+                let mut nested: Vec<VariantField> = Vec::new();
                 for (index, (arg, ty)) in args.iter().zip(field_tys).enumerate() {
                     let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
                     let mut projections = Vec::new();
@@ -24714,17 +24915,22 @@ self.is_place(base)
                             let _ = place;
                             bindings.push((slot, local, by_ref));
                         }
-                        other => {
-                            let (what, span) = match other {
-                                PatTree::Unsupported { what, span } => (what.clone(), *span),
-                                _ => ("a nested pattern".to_owned(), *path_span),
-                            };
-                            refusal(self.diags, span, &what);
-                            return Err(());
-                        }
+                        other => match other {
+                            PatTree::Unsupported { what, span } => {
+                                refusal(self.diags, *span, what);
+                                return Err(());
+                            }
+                            // `Ok((a, b))`: the field's own pattern, matched against
+                            // a local the field is read into — the general edge of the
+                            // tree, where the arms above are written for one parent.
+                            nested_arg => {
+                                let field = self.nested_field(nested_arg, ty, deref, slot, *path_span)?;
+                                nested.push(field);
+                            }
+                        },
                     }
                 }
-                Ok(TPat::Variant { variant, bindings, tagged })
+                Ok(TPat::Variant { variant, bindings, nested, tagged })
             }
             // `P { x, y: only, .. }`: the named fields of a struct, or of an
             // enum's struct variant. A field the pattern leaves out is left alone
@@ -24780,6 +24986,7 @@ self.is_place(base)
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
                 let layout = self.res.layout(def).ok_or(())?.clone();
                 let mut bindings = Vec::with_capacity(fields.len());
+                let mut nested: Vec<VariantField> = Vec::new();
                 let mut seen = vec![false; declared.fields.len()];
                 for (written, subpattern) in fields {
                     let found =
@@ -24848,7 +25055,7 @@ self.is_place(base)
                     }
                 }
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
-                Ok(TPat::Variant { variant, bindings, tagged })
+                Ok(TPat::Variant { variant, bindings, nested, tagged })
             }
             // `(a, b)`: a tuple has one shape, so the pattern needs no test —
             // it is the struct arm's one-variant case with the tuple's own
@@ -24884,6 +25091,7 @@ self.is_place(base)
                     return Err(());
                 }
                 let mut bindings = Vec::with_capacity(elems.len());
+                let mut nested: Vec<VariantField> = Vec::new();
                 for (index, (element, ty)) in elems.iter().zip(element_tys.iter().copied()).enumerate() {
                     match element {
                         PatTree::Wild => {}
@@ -24915,7 +25123,7 @@ self.is_place(base)
                         }
                     }
                 }
-                Ok(TPat::Variant { variant: 0, bindings, tagged: false })
+                Ok(TPat::Variant { variant: 0, bindings, nested, tagged: false })
             }
             // `[a, b, ..]`: the length is the test, and each element is read out
             // of the slice at its own index. A rest binding (`rest @ ..`) is a
@@ -31951,6 +32159,9 @@ impl Finalize<'_> {
                                 self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, span, message);
                             }
                         }
+                    }
+                    if let Some(guard) = arm.guard.as_mut() {
+                        self.expr(guard, false);
                     }
                     self.expr(&mut arm.body, false);
                 }

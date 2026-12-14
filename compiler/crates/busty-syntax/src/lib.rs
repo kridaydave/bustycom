@@ -7886,18 +7886,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             let scrutinee = expr_tree(&found.expr, lines, file);
             let mut arms = Vec::with_capacity(found.arms.len());
             for arm in &found.arms {
-                if let Some((_, guard)) = &arm.guard {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!(
-                            "a `match` arm with a guard (`if {}`)",
-                            quote::quote!(#guard)
-                        )),
-                    };
-                }
                 arms.push(ArmTree {
                     pattern: pat_tree(&arm.pat, lines, file),
-                    guard: None,
+                    guard: arm.guard.as_ref().map(|(_, guard)| expr_tree(guard, lines, file)),
                     body: expr_tree(&arm.body, lines, file),
                     span: lines.span_of(arm.span(), file),
                 });

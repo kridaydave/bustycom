@@ -4941,6 +4941,19 @@ pub const PROC_MACRO_CRATE: &str = r#"
             }
         }
 
+        /// `impl FromStr for TokenStream`: rustc has it on stable, so a bound that
+        /// asks for it — `proc-macro2`'s `trait FromStr2: FromStr<Err = LexError>`
+        /// — is provable here. Calling it goes through `from_str_checked`, which
+        /// outside a procedural macro is the same panic rustc's own bridge gives:
+        /// compiling and panicking, never a fabricated stream.
+        impl core::str::FromStr for TokenStream {
+            type Err = LexError;
+
+            fn from_str(src: &str) -> core::result::Result<TokenStream, LexError> {
+                TokenStream::from_str_checked(src)
+            }
+        }
+
         #[derive(Clone)]
         pub enum TokenTree {
             Group(Group),
@@ -5138,6 +5151,17 @@ pub const PROC_MACRO_CRATE: &str = r#"
             pub fn set_span(&mut self, span: Span) {
                 let _ = span;
                 outside_a_procedural_macro::<u8>();
+            }
+        }
+
+        /// `impl FromStr for Literal`, for the same reason as the stream's: rustc
+        /// has it and `proc-macro2`'s `FromStr2` bound requires it. Reaching the
+        /// parse outside a procedural macro is the panic every bridge member gives.
+        impl core::str::FromStr for Literal {
+            type Err = LexError;
+
+            fn from_str(repr: &str) -> core::result::Result<Literal, LexError> {
+                Literal::from_str_checked(repr)
             }
         }
 
