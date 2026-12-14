@@ -1959,6 +1959,48 @@ impl Resolution {
         }
     }
 
+    /// [`Resolution::ty_name`] with the store in reach, which is the only way a
+    /// type whose members live in a table can be spelled: a tuple's elements are
+    /// [`Store::tuples`]' row, a closure's name is its own, and a `Box`, a captured
+    /// address and a function pointer are rows too. Everything else delegates, so
+    /// there is one spelling of a type and this is the store-carrying form of it.
+    ///
+    /// A caller without a store asks [`Resolution::ty_name`] and gets `{tuple}` for
+    /// a tuple rather than a wrong name; a diagnostic is the caller that can always
+    /// have one, and rustc names the members there.
+    pub fn ty_name_with(&self, store: &Store, ty: Ty) -> String {
+        match ty {
+            Ty::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => {
+                    let listed: Vec<String> = elements.iter().map(|element| self.ty_name_with(store, *element)).collect();
+                    match elements.len() {
+                        1 => format!("({},)", listed[0]),
+                        _ => format!("({})", listed.join(", ")),
+                    }
+                }
+                None => "{tuple}".to_owned(),
+            },
+            Ty::Closure(id) => store
+                .closures
+                .get(id as usize)
+                .map(|row| row.name.clone())
+                .unwrap_or_else(|| "{closure}".to_owned()),
+            Ty::Box(id) => match store.pointees.get(id as usize) {
+                Some(ty) => format!("Box<{}>", self.ty_name_with(store, *ty)),
+                None => "Box<{struct}>".to_owned(),
+            },
+            Ty::Ptr(id) => match store.pointees.get(id as usize) {
+                Some(ty) => format!("&{}", self.ty_name_with(store, *ty)),
+                None => "&{temporary}".to_owned(),
+            },
+            Ty::Array { elem, len } => match elem.inline_ty() {
+                Some(element) => format!("[{}; {len}]", self.ty_name_with(store, element)),
+                None => format!("[{}; {len}]", self.ty_name(elem.ty(store))),
+            },
+            other => self.ty_name(other),
+        }
+    }
+
     pub fn ty_name(&self, ty: Ty) -> String {
         match ty {
             Ty::Adt(def) => self.adt_name(def).unwrap_or("{struct}").to_owned(),

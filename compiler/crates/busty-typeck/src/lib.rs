@@ -5551,7 +5551,7 @@ impl<'a> Checker<'a> {
         if self.report_overflow(subject, bound, &bound_args, args, span, params) {
             return false;
         }
-        report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, args, params);
+        report_unmet_bound(self.store, self.res, self.diags, span, subject, bound, &bound_args, args, params);
         false
     }
 
@@ -5570,7 +5570,7 @@ impl<'a> Checker<'a> {
         if self.report_overflow(arg, bound, &bound_args, args, span, &params) {
             return false;
         }
-        report_unmet_bound(self.res, self.diags, span, arg, bound, &bound_args, args, &params);
+        report_unmet_bound(self.store, self.res, self.diags, span, arg, bound, &bound_args, args, &params);
         false
     }
 
@@ -31630,7 +31630,7 @@ impl Finalize<'_> {
                 if !self.res.bound_holds_in(*arg, bound, bound_args, &args)
                     && bound_really_broken(self.res, self.store, *arg, bound)
                 {
-                                report_unmet_bound(self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
+                                report_unmet_bound(self.store, self.res, self.diags, span, *arg, bound, bound_args, &args, &params);
                     self.ok = false;
                 }
             }
@@ -31639,7 +31639,7 @@ impl Finalize<'_> {
         // what the instantiation's item is: judged here, where every argument the
         // call settled is in hand, which is the same point the bounds above are.
         if let Some((subject, bound, bound_args)) = self.res.broken_subject_bounds(self.store, &params, &args).into_iter().next() {
-            report_unmet_bound(self.res, self.diags, span, subject, bound, &bound_args, &args, &params);
+            report_unmet_bound(self.store, self.res, self.diags, span, subject, bound, &bound_args, &args, &params);
             self.ok = false;
         }
         match self.res.instantiate(self.store, *callee, &args) {
@@ -33404,6 +33404,7 @@ fn bound_failure(
 }
 
 fn report_unmet_bound(
+    store: &busty_store::Store,
     res: &busty_resolve::Resolution,
     diags: &mut Diags,
     span: Span,
@@ -33413,7 +33414,7 @@ fn report_unmet_bound(
     subst: &[Ty],
     params: &[busty_resolve::GenericParam],
 ) {
-    let arg_name = res.ty_name(arg);
+    let arg_name = res.ty_name_with(store, arg);
     // A higher-ranked bound the erased obligation answers and the binder does not:
     // `T: for<'a> Tr<'a>` against a type whose only impl names one lifetime. rustc
     // refuses this with an uncoded `implementation of `Tr` is not general enough`,
