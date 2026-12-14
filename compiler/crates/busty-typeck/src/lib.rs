@@ -14877,6 +14877,10 @@ self.is_place(base)
         // lowers.
         let mut through_user_deref = false;
         let mut walked_user_deref = false;
+        // A box is asked about itself before its pointee: rustc's first probe step
+        // is the receiver as written, and `impl<T> Trait for Box<T>` — serde's
+        // `Serialize for Box<T>` — answers there. The pointee is the step after it.
+        let mut walked_box = false;
         let (method, inst, base_ty) = 'lookup: loop {
             let base_ty = match receiver_ty {
                 Ty::Ref { def, .. } => Ty::Adt(def),
@@ -14885,6 +14889,7 @@ self.is_place(base)
                 // states: a borrow of a number is the number's own method set, and
                 // `impl Step for u64 { fn bump(&mut self) }` is reached through it.
                 Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::Box(_) if !walked_box => receiver_ty,
                 Ty::Box(id) => match self.store.pointee_of(id) {
                     Some(pointee) => pointee,
                     None => Ty::Unit,
@@ -14979,6 +14984,18 @@ self.is_place(base)
                     return Err(());
                 }
                 Lookup::Missing => {
+                    // The step after the box itself: its pointee, which is where
+                    // every method the box does not implement is declared
+                    // (`(**b).m()` is the call this reaches).
+                    if !walked_box {
+                        if let Ty::Box(id) = self.representative(receiver_ty) {
+                            if let Some(pointee) = self.store.pointee_of(id) {
+                                walked_box = true;
+                                receiver_ty = pointee;
+                                continue 'lookup;
+                            }
+                        }
+                    }
                     // The impl the receiver is for declares this method and one of
                     // its bounds does not hold: rustc's E0599 says the method exists
                     // "but its trait bounds were not satisfied", and naming no

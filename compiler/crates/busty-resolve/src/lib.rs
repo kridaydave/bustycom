@@ -3332,6 +3332,19 @@ impl Resolution {
         // receiver reaches its methods here or nowhere: `impl<T> Borrow<T> for T`
         // answers `String::borrow` only because this list is asked by name.
         found.extend(self.methods.blanket_named(name).cloned());
+        // A box's own impl — `impl<T> Trait for Box<T>`, serde's `Serialize for
+        // Box<T>` — is filed under the pointee row the block wrote, and a call's
+        // receiver names another row (`Box<i64>` is not `Box<{type parameter}>`),
+        // so the head never meets it. Every box names the box as far as a call is
+        // concerned: the pointee is what `candidate_fits` asks about, and an impl
+        // whose pointee is another type is rejected there.
+        if matches!(recv, Ty::Box(_)) {
+            for method in self.methods.iter().filter(|method| method.name == name && matches!(method.self_ty, Ty::Box(_))) {
+                if !found.iter().any(|found| found.def == method.def) {
+                    found.push(method.clone());
+                }
+            }
+        }
         found
     }
 
@@ -4926,6 +4939,23 @@ impl Resolution {
             Ty::ParamRef { index, mutable } => {
                 let arg = args.get(index as usize).copied()?;
                 referenced(store, arg, mutable)
+            },
+            // A reference to a box: a method of `impl<T: Trait> Trait for Box<T>`
+            // is written `(**self).method()`, and `self` is `&Box<T>` — the
+            // one-word `RefTo` row over the box. Left unsubstituted, that row keeps
+            // the template's `T`, so the body is checked at `Box<i64>`'s
+            // instantiation with a pointee that is still a parameter and the call
+            // reports no method for it. A reference over a container's element
+            // stays open on purpose: `fn take<T>(v: &Vec<T>) -> T { v[0] }` is
+            // rustc's E0507 at the template, and settling its element at a `Copy`
+            // instantiation is exactly the read `errors/index_move_out_of_open_element`
+            // refuses.
+            Ty::RefTo { pointee, mutable } => match store.pointee_of(pointee) {
+                Some(Ty::Box(_)) => {
+                    let mapped = self.subst_ty(store, store.pointee_of(pointee)?, args)?;
+                    Some(Ty::RefTo { pointee: store.intern_pointee(mapped), mutable })
+                }
+                _ => Some(ty),
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a
@@ -10636,18 +10666,14 @@ fn reference_pointee(ty: Ty) -> bool {
 /// element is an [`ElemTy`], which holds a parameter but no instantiation slot, so
 /// such a self type cannot be keyed against a concrete receiver (see the refusal in
 /// [`register_impl`]).
+///
+/// A box is not one of them: its pointee is a `Ty` row rather than an element, so
+/// `Box<A>` is keyed by `candidate_fits` like any other pointer, and
+/// `impl<T> Serialize for Box<T>` — serde's own header — is a block a call settles.
 fn open_container_element(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Vec { elem } | Ty::Option { elem } | Ty::Slice { elem, .. } => elem.is_open(),
         Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } => elem.is_open(),
-        // A box whose pointee is still the impl's own parameter — `impl<T> Serialize
-        // for Box<T>`, serde's own header. A method is reached through the head of
-        // its self type, and an open `Box<T>` is not a row a call settles either:
-        // left unrefused, the call carried no emission this backend has and the
-        // program left with an internal error instead of a named surface.
-        Ty::Box(pointee) => store.pointee_of(pointee).is_some_and(|row| {
-            matches!(row, Ty::Param(_)) || matches!(row, Ty::App(_)) || matches!(row, Ty::GenVar(_))
-        }),
         _ => false,
     }
 }
@@ -15465,17 +15491,7 @@ fn register_impl(
     // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
     // this build cannot answer.
     if trait_def.is_some() && open_container_element(store, self_ty) {
-        // A box is named by what it points at, which needs the pointee row this
-        // module's `ty_name` cannot see: `Box<{type parameter}>` is the header serde
-        // writes, and a reader is owed the parameter rather than `{struct}`.
-        let named = match self_ty {
-            Ty::Box(pointee) => match store.pointee_of(pointee) {
-                Some(row) => format!("Box<{}>", res.ty_name(row)),
-                None => "Box<{struct}>".to_owned(),
-            },
-            other => res.ty_name(other),
-        };
-        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {named}"));
+        refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
         return;
     }
     // `impl<K> Carrier<K> for u64`: the header's own type arguments, resolved in
