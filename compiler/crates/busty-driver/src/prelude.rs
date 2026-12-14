@@ -4009,7 +4009,6 @@ pub const DEMANDED: [&str; 18] = [
     "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time",
     "rc", "backtrace", "text", "mem", "cmp", "ops",
 ];
-];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
