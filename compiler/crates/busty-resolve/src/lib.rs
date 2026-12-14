@@ -2251,8 +2251,16 @@ impl Resolution {
         }
         parts.reverse();
         let mut out = parts.join("::");
-        if let Some(rest) = out.strip_prefix("__busty_alloc_crate") {
-            out = format!("alloc{rest}");
+        // Each shipped sysroot crate is a root module under an internal name, and
+        // each is spelled here the way a program spells it. `proc_macro` is bound by
+        // `extern crate proc_macro;` and never reached by a bare path (rustc keeps it
+        // out of the extern prelude), but a member this build does not implement is
+        // still reported against the crate the program wrote.
+        for (internal, spelled) in [("__busty_alloc_crate", "alloc"), ("__busty_proc_macro_crate", "proc_macro")] {
+            if let Some(rest) = out.strip_prefix(internal) {
+                out = format!("{spelled}{rest}");
+                break;
+            }
         }
         out
     }
@@ -6309,6 +6317,12 @@ fn mark_floor(res: &mut Resolution, module: ModuleId) {
 /// sysroot crate this build ships as [`__busty_alloc_crate`]: the item binds its
 /// name to that module, and the module joins the floor roots so `alloc::…` starts
 /// a path from any module, exactly as rustc's extern prelude does.
+///
+/// `proc_macro` is the same shape with one difference that is rustc's rule and not
+/// a choice here: it is **not** in the extern prelude of a crate that is not itself
+/// a proc-macro build, so `proc_macro::TokenStream` written without the item is
+/// `E0433` under rustc and is refused here for the same reason. Only the item binds
+/// the name, and the module stays out of the floor roots.
 fn bind_extern_crates(
     store: &mut Store,
     res: &mut Resolution,
@@ -6321,6 +6335,7 @@ fn bind_extern_crates(
         }
         let target = match krate.as_str() {
             "alloc" => res.child(store, CRATE_ROOT, "__busty_alloc_crate").map(|child| child.module),
+            "proc_macro" => res.child(store, CRATE_ROOT, "__busty_proc_macro_crate").map(|child| child.module),
             _ => None,
         };
         let Some(target) = target else {
@@ -6328,7 +6343,7 @@ fn bind_extern_crates(
                 Code::RESOLVE_FAILED,
                 Span::DUMMY,
                 format!(
-                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`)"
+                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`, `proc_macro`)"
                 ),
             );
             continue;
@@ -6569,6 +6584,80 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             });
             res.sigs.push(def, FnSig { unsafety: false, params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
+        }
+        // A carried type's inherent methods: the dependency's own `impl` rows,
+        // attached here to the def the dependent made for that type so that
+        // `dep::Buffer::new()` and `buffer.format_finite(f)` resolve the way this
+        // crate's own methods do. Without them the leaf method lookup finds
+        // nothing and the call is answered `E0599`, which claims a method that
+        // exists does not — a statement about this build, not about the program.
+        for method in &krate.methods {
+            let Some(adt) = adts.get(&method.ty).copied() else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives a method to `{}`, which its own struct records do not carry",
+                        krate.name, method.ty
+                    ),
+                );
+                continue;
+            };
+            let mut params = Vec::with_capacity(method.params.len());
+            let mut failed = None;
+            for param in &method.params {
+                match resolve_meta_ty(store, param, &adts) {
+                    Some(ty) => params.push(ty),
+                    None => {
+                        failed = Some(param.encode());
+                        break;
+                    }
+                }
+            }
+            let ret = resolve_meta_ty(store, &method.ret, &adts);
+            if failed.is_some() || ret.is_none() {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
+                        krate.name,
+                        method.ty,
+                        method.name,
+                        failed.unwrap_or_else(|| method.ret.encode())
+                    ),
+                );
+                continue;
+            }
+            let Some(ret) = ret else { continue };
+            let receiver = match method.receiver {
+                busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                busty_meta::MetaReceiver::None => None,
+            };
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            // A function *item*'s registered signature is never unsafe: the def
+            // row carries that bit, which is the same rule the `fn` record above
+            // is registered under.
+            let sig = FnSig { unsafety: false, params, ret };
+            let at = res.module_of(adt);
+            res.sigs.push(def, sig.clone());
+            res.extern_symbols.push((def, method.symbol.clone()));
+            res.push_method(Method {
+                self_ty: Ty::Adt(adt),
+                impl_def: def,
+                self_def: adt,
+                vis: Vis::Public,
+                at,
+                params: None,
+                trait_def: None,
+                name: method.name.clone(),
+                def,
+                receiver,
+                sig,
+                provided: None,
+            });
         }
         // A public constant: the value its initialiser folded to, carried as a
         // literal initialiser of its own so every read — a use, a qualified
