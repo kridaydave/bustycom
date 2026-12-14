@@ -16807,6 +16807,38 @@ self.is_place(base)
                 return Ok(Some(TExpr { ty: target, span, kind: TExprKind::Cast { value: Box::new(value), to: target } }));
             }
         }
+        // `[a, b].into()` into a tuple, which rustc answers with
+        // `impl<T> From<[T; N]> for (T, …, T)`: the same elements in the same
+        // order, read out of the array. Only an element that copies is read this
+        // way — an owning element would be a move out of an array, which the index
+        // path refuses by name — and the shapes are checked to be one type
+        // repeated, because rustc's impl has one parameter and not N.
+        if let (Ty::Array { elem, len }, Ty::Tuple(shape)) = (recv_ty, target) {
+            let elem_ty = elem.ty(self.store);
+            let elements: Vec<Ty> = self.store.tuple_of(shape).map(<[Ty]>::to_vec).unwrap_or_default();
+            let same_shape = elements.len() as u64 == len
+                && elements
+                    .iter()
+                    .all(|element| self.representative(*element) == self.representative(elem_ty));
+            if same_shape && !self.owns_a_read_value(elem_ty) {
+                let fields: Vec<TExpr> = (0..len)
+                    .map(|index| TExpr {
+                        ty: elem_ty,
+                        span,
+                        kind: TExprKind::IndexTemporary {
+                            base: Box::new(receiver_expr.clone()),
+                            index: Box::new(TExpr {
+                                ty: Ty::Int(IntTy::Usize),
+                                span,
+                                kind: TExprKind::Int(index as i128),
+                            }),
+                            deref: false,
+                        },
+                    })
+                    .collect();
+                return Ok(Some(TExpr { ty: target, span, kind: TExprKind::Tuple(fields) }));
+            }
+        }
         let Some(from_def) = self.res.builtin_trait_def("From") else { return Ok(None) };
         if !self.res.implements_args(target, from_def, &[recv_ty], &[], &[]) {
             return Ok(None);
