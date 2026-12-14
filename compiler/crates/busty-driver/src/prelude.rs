@@ -1801,19 +1801,6 @@ pub mod std {
                 Owned(String),
             }
 
-            /// `Clone`: the borrowed half copies its two words, the owned half its
-            /// bytes. A kernel body, because the pattern that would write it —
-            /// `match self { Cow::Borrowed(b) => b, ... }` — is a payload bound
-            /// through a reference, which this build refuses at the binding.
-            impl<'a, B: ?Sized> Clone for Cow<'a, B> {
-                fn clone(&self) -> Cow<'a, B> {
-                    __busty_cow_clone(self)
-                }
-            }
-
-            fn __busty_cow_clone<'a, B: ?Sized>(each: &Cow<'a, B>) -> Cow<'a, B> {
-                loop {}
-            }
         }
     }
 
