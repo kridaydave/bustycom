@@ -2179,6 +2179,29 @@ impl Resolution {
         Ok(module)
     }
 
+    /// The path a program writes for `def`, for the image to spell a type or a trait
+    /// the **floor** declares: every module name on the chain, the shipped crate's own
+    /// root included (`core::ops::Add`, `core::fmt::Formatter`), then the item's name.
+    ///
+    /// [`Resolution::module_name`] stops at the first module with no parent, which
+    /// for a shipped crate's root is that crate itself — the name a dependent has to
+    /// write. This keeps it. A def at this crate's own root has no prefix.
+    pub fn item_path_of(&self, store: &Store, def: DefId) -> Option<String> {
+        let name = store.get_str(store.defs.get(def as usize)?.name)?.to_owned();
+        let mut parts: Vec<String> = Vec::new();
+        let mut cursor = Some(self.module_of(def));
+        while let Some(id) = cursor {
+            let scope = self.module(id);
+            if !scope.name.is_empty() {
+                parts.push(scope.name.clone());
+            }
+            cursor = scope.parent;
+        }
+        parts.reverse();
+        parts.push(name);
+        Some(parts.join("::"))
+    }
+
     /// How a diagnostic names a module: `crate` for the root, and the full path
     /// below it otherwise.
     ///
@@ -3435,11 +3458,29 @@ impl Resolution {
     /// a refusal.
     pub fn impl_method_for_operand(&self, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
         let rhs = self.head(rhs);
-        self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
+        if let Some(found) = self.impl_method_where(ty, trait_def, name, |header| match header.trait_args() {
             [] => self.head(ty) == rhs,
             [written] => self.head(*written) == rhs,
             _ => false,
-        })
+        }) {
+            return Some(found);
+        }
+        // An impl from a dependency's image wrote no trait arguments the image
+        // carries — a carried row is `impl PartialEq for P`, never
+        // `impl PartialEq<Mask> for Flag` — so the operand rule is the `[]` one: both
+        // sides are the same type. This is what lets `a == b` on two values of a
+        // dependency's type reach its derived `eq`.
+        let head = self.head(ty);
+        match head == rhs {
+            false => None,
+            true => self
+                .methods
+                .with_head(head)
+                .find(|method| {
+                    method.trait_def == Some(trait_def) && method.name == name && self.head(method.self_ty) == head
+                })
+                .map(|method| (method.def, Vec::new())),
+        }
     }
 
     /// How many impls of `trait_def` this crate has for `ty`.
@@ -6531,6 +6572,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 // mentions it, so the row is materialised here under the name a
                 // program writes.
                 trait_def = Some(ensure_builtin_trait(store, res, trait_name));
+            }
+            if trait_def.is_none() {
+                // An operator trait — `Add`, `Sub`, `Deref` — is the other family
+                // this build synthesises without a declaration, and its name is
+                // what an `impl std::ops::Add for Q` materialised in the crate that
+                // wrote it. `operator_trait` is the same call that impl makes.
+                trait_def = operator_trait(store, res, trait_name);
             }
             if trait_def.is_none() {
                 let mut segments = trait_module_path.clone();
