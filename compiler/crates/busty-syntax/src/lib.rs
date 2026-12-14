@@ -2651,18 +2651,22 @@ impl SynFrontend {
     /// item's at once.
     ///
     /// `None` means this source is not one to cut up: a shape the split does not
-    /// read, a macro anywhere in it (whose tokens are read back after the parse
-    /// and would carry the piece's positions rather than the file's), a piece
-    /// `syn` rejects, or an unreadable header. The caller then parses the file
-    /// whole. Nothing is reported from here, so a file that fails is diagnosed by
-    /// the whole-file path and its message cannot drift.
+    /// read, a piece `syn` rejects, or an unreadable header. The caller then
+    /// parses the file whole. Nothing is reported from here, so a file that fails
+    /// is diagnosed by the whole-file path and its message cannot drift.
+    ///
+    /// A source holding a macro is cut up like any other. It used to be the one
+    /// shape refused here, because a macro's tokens are read back after the parse
+    /// and were said to carry the piece's positions rather than the file's. Neither
+    /// half of that holds now: an invocation's stream is stamped at the call site
+    /// ([`retained`]) and an item's own stream is matched as token trees, never read
+    /// as source text. `tests/piece_parse_diff.rs` pins the tree and the spans of
+    /// every shipped source both ways, and the corpus's macro cases are where that
+    /// claim would fail first.
     fn parse_pieces(&self, file: FileId, src: &str) -> Option<ParsedFile> {
         let end = src.len() as u32;
         let (header, pieces) = {
             let lexed = fast::lex(src, file, 0).ok()?;
-            if carries_a_macro(&lexed) {
-                return None;
-            }
             let Region { header, items } = split_pieces(&lexed, end)?;
             (header, items)
         };
@@ -4491,22 +4495,6 @@ fn skip_group(tokens: &[fast::Token], mut i: usize) -> Option<usize> {
         }
         i += 1;
     }
-}
-
-/// Whether the region holds a macro invocation or a `macro_rules!` definition.
-///
-/// A macro's own token stream is read back as tokens after the parse, and those
-/// tokens' positions would be the piece's, not the file's. Nothing else in the
-/// tree carries a position that is not this front end's own, so a source with no
-/// macro in it is exactly the set the item-at-a-time parse cannot move, and a
-/// source with one is parsed whole.
-#[cfg(feature = "syn-frontend")]
-fn carries_a_macro(lexed: &fast::Lexed<'_>) -> bool {
-    lexed.tokens.windows(2).any(|pair| {
-        matches!(pair[0].kind, fast::Kind::Ident)
-            && matches!(pair[1].kind, fast::Kind::Punct)
-            && lexed.text(&pair[1]) == "!"
-    })
 }
 
 /// Where the item at token `i` stops, as far as its own keywords say.
