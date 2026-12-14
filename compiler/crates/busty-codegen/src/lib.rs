@@ -430,6 +430,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::Unary(_, operand)
                     | Rvalue::Heap(operand)
                     | Rvalue::BoxSliceFrom(operand)
+                    | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
@@ -1516,8 +1517,11 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
-                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::VecFromSlice(_)) {
+                    needs_allocator = true;
                 }
                 if matches!(rvalue, Rvalue::Remove { .. }) && !needed_libc.contains(&"llvm.memmove") {
                     needed_libc.push("llvm.memmove");
@@ -1871,7 +1875,7 @@ impl LlvmBackend {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
-                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_)) | Statement::FreeBox(_) => true,
+                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) | Statement::FreeBox(_) => true,
                 _ => false,
             })
         });
@@ -2747,6 +2751,46 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
                         ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
                         ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+                    }
+                    // `slice.to_vec()`: a block sized for the slice's elements, a
+                    // copy of their bytes into it, and the three words a `Vec<T>`
+                    // is — the block, the count, and the same count as the
+                    // capacity. An empty slice is the vector `Vec::new` makes, with
+                    // no block to free, which is why the copy is guarded rather
+                    // than sized zero.
+                    Rvalue::VecFromSlice(operand) => {
+                        let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Vec { elem } => elem,
+                            other => return Err(format!("a `to_vec` into a `{}`", other.name())),
+                        };
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = mul i64 %{len}, {}\n", elem_bytes(item, elem)));
+                        let filled = temps.label();
+                        let absent = temps.label();
+                        let done = temps.label();
+                        let none = temps.next();
+                        ir.push_str(&format!("  %{none} = icmp eq i64 %{bytes}, 0\n"));
+                        ir.push_str(&format!("  br i1 %{none}, label %{absent}, label %{filled}\n{filled}:\n"));
+                        let block = temps.next();
+                        ir.push_str(&format!("  %{block} = call ptr @malloc(i64 %{bytes})\n"));
+                        ir.push_str(&format!(
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{block}, ptr %{data}, i64 %{bytes}, i1 false)\n"
+                        ));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{block}, 0\n"));
+                        let second = temps.next();
+                        ir.push_str(&format!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{len}, 1\n"));
+                        let third = temps.next();
+                        ir.push_str(&format!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{len}, 2\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{third}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
                         ir.push_str(&format!("  br label %{done}\n{done}:\n"));
                     }
                     // `value as dyn Trait`: the value's one word beside the

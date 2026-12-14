@@ -293,6 +293,9 @@ pub enum Rvalue {
     /// The block is sized `len * size_of::<T>()` at run time, so the length being
     /// copied is a word of the value rather than a constant of the type.
     BoxSliceFrom(Operand),
+    /// `slice.to_vec()`: one block holding a copy of the slice's elements, as the
+    /// block, length and capacity a `Vec<T>` is.
+    VecFromSlice(Operand),
     /// A trait object: the value's one word — a reference's address, or the
     /// address a box holds — beside the address of `vtable`. The result is the
     /// two words a [`Ty::Dyn`] local holds.
@@ -557,7 +560,11 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::Binary(_, left, right) => vec![left, right],
         Rvalue::Call { args, .. } => args.iter().collect(),
         Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
-        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) | Rvalue::Deref(operand) | Rvalue::BoxSliceFrom(operand) => {
+        Rvalue::ClosureFnPtr(operand)
+        | Rvalue::Heap(operand)
+        | Rvalue::Deref(operand)
+        | Rvalue::BoxSliceFrom(operand)
+        | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
         Rvalue::MakeDyn { value, .. } => vec![value],
@@ -3768,6 +3775,15 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::BoxSliceFrom(value));
                 Ok(Operand::Copy(temp))
             }
+            // `slice.to_vec()`: the block, its length and that length again as
+            // the capacity — the three words a `Vec<T>` is, over a block of its
+            // own.
+            TExprKind::VecFromSlice(inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::VecFromSlice(value));
+                Ok(Operand::Copy(temp))
+            }
             // `Box::new(value)`: one allocation holding a copy of the value, and
             // the address of it is what the box is.
             TExprKind::BoxNew(inner) => {
@@ -6261,6 +6277,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::ClosureFnPtr(operand)
                         | Rvalue::Heap(operand)
                         | Rvalue::BoxSliceFrom(operand)
+                        | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
