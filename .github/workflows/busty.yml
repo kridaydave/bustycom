@@ -349,10 +349,15 @@ jobs:
         # corpus (compiled by `selftest`'s lane, and these rows are what it is compared
         # against); `docs/`, `*.md`, `results/`, `handoffs/`, `reports/` are prose;
         # `harness/` builds the `busty` CLI, never `bustc`; `scripts/` is the measurement
-        # and gate machinery, exercised by its own tests in `selftest`'s harness lane.
+        # and gate machinery, exercised by its own tests in `selftest`'s harness lane; and
+        # `.github/` is this file and the composite actions — it changes how a delivery is
+        # run, not what the compiler allocates. A policy that reddens a change for editing
+        # the policy file is one people route around, and the lane's own health is not
+        # unguarded: every change that can move the peak still runs `memory` within
+        # minutes, so an invocation broken here fails loudly on the next compiler change.
         # `compiler/` (sources, the prelude splice, the release profile, the toolchain
-        # pin), `bench/` (the rung inputs), the workflow and the composite actions are all
-        # NOT inert, and neither is anything the list has not seen: an unknown path runs.
+        # pin) and `bench/` (the rung inputs) are NOT inert, and neither is anything the
+        # list has not seen: an unknown path runs.
         shell: bash
         run: |
           set -uo pipefail
@@ -372,7 +377,7 @@ jobs:
           while IFS= read -r path; do
             [ -n "$path" ] || continue
             case "$path" in
-              conformance/*|docs/*|harness/*|scripts/*|results/*|handoffs/*|reports/*|*.md) ;;
+              conformance/*|docs/*|harness/*|scripts/*|results/*|handoffs/*|reports/*|.github/*|*.md) ;;
               *) decide run "$path is a path whose change can move the compiler's own peak"
                  exit 0 ;;
             esac

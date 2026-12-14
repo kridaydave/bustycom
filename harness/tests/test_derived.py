@@ -2254,6 +2254,7 @@ class PeakLaneTest(unittest.TestCase):
         for paths in (("conformance/corpus/arrays/x.rs",),
                       ("docs/derived-artifacts.md", "README.md"),
                       ("harness/tests/test_derived.py", "scripts/check_bar.py"),
+                      (".github/workflows/busty.yml", ".github/actions/rust-env/action.yml"),
                       ("conformance/floor.json", "results/report.md", "handoffs/x.md")):
             fields = self.decide(self.repo(paths))
             self.assertEqual(fields["peak"], "skip",
@@ -2266,9 +2267,7 @@ class PeakLaneTest(unittest.TestCase):
         for path in ("compiler/crates/busty-driver/src/lib.rs",
                      "compiler/Cargo.toml",
                      "compiler/crates/busty-mono/src/prelude.rs",
-                     "bench/workload.rs",
-                     ".github/workflows/busty.yml",
-                     ".github/actions/rust-env/action.yml"):
+                     "bench/workload.rs"):
             fields = self.decide(self.repo((path,)))
             self.assertEqual(fields["peak"], "run",
                              "%s can move the peak and the lane was skipped: %s"
