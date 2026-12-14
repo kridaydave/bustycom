@@ -406,6 +406,9 @@ pub enum Rvalue {
     /// multiply is checked in the emitter, where rustc's `capacity overflow`
     /// panic lives.
     StrRepeat { base: Operand, count: Operand },
+    /// `s.find(p)`: the byte index of the first occurrence, or none. The runtime
+    /// answers `-1` for a miss and the emitter tags the `Option`.
+    StrFind { base: Operand, pat: Operand },
     /// `v.join(sep)` over text elements: the sequence's buffer, how many
     /// elements it holds, the stride between them and the separator. The
     /// runtime reads each element's own bytes, so nothing is copied out of the
@@ -597,6 +600,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
         Rvalue::StrAsciiCase { base, .. } => vec![base],
         Rvalue::StrRepeat { base, count } => vec![base, count],
+        Rvalue::StrFind { base, pat } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -3422,6 +3426,13 @@ impl Builder<'_> {
                 let to = self.lower_expr(to)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::StrReplace { base, from, to });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrFind { base, pat } => {
+                let base = self.lower_expr(base)?;
+                let pat = self.lower_expr(pat)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrFind { base, pat });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrAsciiCase { value, upper } => {
@@ -6314,6 +6325,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::StrRepeat { base, count } => {
                             read.extend(operand_local(base));
                             read.extend(operand_local(count));
+                        }
+                        Rvalue::StrFind { base, pat } => {
+                            read.extend(operand_local(base));
+                            read.extend(operand_local(pat));
                         }
                         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
