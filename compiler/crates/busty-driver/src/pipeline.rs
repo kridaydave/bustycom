@@ -997,6 +997,23 @@ pub mod core {
             fn write_char(&mut self, c: char) -> Result;
         }
 
+        /// `impl Write for String`: rustc's sink for text built up in memory, and
+        /// the receiver a crate renders into before it hands the bytes on. Both
+        /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
+        /// after the call propagates; rustc provides `write_char` on the trait and
+        /// this build declares it required, so the impl writes it.
+        impl Write for String {
+            fn write_str(&mut self, s: &str) -> Result {
+                self.push_str(s);
+                Result::Ok(())
+            }
+
+            fn write_char(&mut self, c: char) -> Result {
+                self.push(c);
+                Result::Ok(())
+            }
+        }
+
         impl Formatter {
             pub fn open(kind: i64) -> Formatter {
                 loop {}
@@ -1842,6 +1859,17 @@ pub mod core {
             NonZeroI128(i128),
             NonZeroIsize(isize),
         }
+
+        /// `core::num::TryFromIntError`: the `Err` payload of every integer
+        /// conversion that can lose a value, so `u8::try_from(300i32)` answers
+        /// `Result<u8, TryFromIntError>` and a crate may name that type in an
+        /// annotation or bind the `Err` arm to it. rustc's is a struct with one
+        /// private field and is one byte, not zero, so `size_of` and `align_of`
+        /// answer 1 here as they do for `std::num::TryFromIntError`; nothing reads
+        /// the field and no method is declared on the type.
+        pub struct TryFromIntError {
+            _private: u8,
+        }
     }
 
     /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
@@ -2304,10 +2332,18 @@ pub mod core {
 
     // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
     // trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
-    // over it; both are declarations here, and one implementation of the sink is
-    // shipped, `Fnv`, which is 64-bit FNV-1a. rustc's `DefaultHasher` is SipHash-1-3
-    // with a seed it randomises per process, so no program can name a hash value in
-    // either compiler and the corpus compares the shape instead.
+    // over it; both are declarations here, and the sink shipped under
+    // `DefaultHasher`'s name is `SipHasher13` — rustc's own: SipHash-1-3 keyed with
+    // nothing, so `DefaultHasher::new().finish()` is a number both compilers print
+    // and a corpus case can pin. `Fnv`, 64-bit FNV-1a, stays because the table
+    // runtime's hash and the earlier cases are written against it.
+    //
+    // A hash value is not observable across a program boundary — only a program
+    // that mixes and prints one sees it — so what has to agree with rustc is the
+    // *bytes* each `Hash` impl feeds: `write_u8` mixes one byte and `write_u64`
+    // eight, `str` mixes its bytes and then `0xff`, and a 16-byte integer is two
+    // little-endian words. That is why the scalar impls below call the writer of
+    // their own width instead of spilling every value through `write_u64`.
     //
     // Every method is required rather than defaulted: this build refuses a trait
     // method with a body, so a crate implementing `Hasher` writes each of them.
@@ -2329,6 +2365,210 @@ pub mod core {
             fn write_i64(&mut self, value: i64);
             fn write_isize(&mut self, value: isize);
             fn finish(&self) -> u64;
+        }
+
+        /// `core::hash::SipHasher13`: SipHash-1-3, the function `DefaultHasher`
+        /// runs. The state is core's: four words keyed from the two 64-bit keys
+        /// (zero for `new`), an eight-byte tail, and the byte count `finish` folds
+        /// into the last block. `write` streams into it a byte at a time so any
+        /// prefix length works, which is what makes `write_u8` and `write_u64`
+        /// agree with rustc's `write(&value.to_ne_bytes())`.
+        pub struct SipHasher13 {
+            v0: u64,
+            v1: u64,
+            v2: u64,
+            v3: u64,
+            tail: u64,
+            ntail: usize,
+            length: usize,
+        }
+
+        impl SipHasher13 {
+            /// rustc's `DefaultHasher::new`: the zero-keyed SipHash-1-3, the one
+            /// hasher whose value a program can print and two compilers compare.
+            pub fn new() -> SipHasher13 {
+                SipHasher13::new_with_keys(0, 0)
+            }
+
+            pub fn new_with_keys(k0: u64, k1: u64) -> SipHasher13 {
+                SipHasher13 {
+                    v0: k0 ^ 0x736f6d6570736575,
+                    v1: k1 ^ 0x646f72616e646f6d,
+                    v2: k0 ^ 0x6c7967656e657261,
+                    v3: k1 ^ 0x7465646279746573,
+                    tail: 0,
+                    ntail: 0,
+                    length: 0,
+                }
+            }
+
+            fn round(&mut self) {
+                self.v0 = self.v0.wrapping_add(self.v1);
+                self.v1 = (self.v1 << 13) | (self.v1 >> 51);
+                self.v1 = self.v1 ^ self.v0;
+                self.v0 = (self.v0 << 32) | (self.v0 >> 32);
+                self.v2 = self.v2.wrapping_add(self.v3);
+                self.v3 = (self.v3 << 16) | (self.v3 >> 48);
+                self.v3 = self.v3 ^ self.v2;
+                self.v0 = self.v0.wrapping_add(self.v3);
+                self.v3 = (self.v3 << 21) | (self.v3 >> 43);
+                self.v3 = self.v3 ^ self.v0;
+                self.v2 = self.v2.wrapping_add(self.v1);
+                self.v1 = (self.v1 << 17) | (self.v1 >> 47);
+                self.v1 = self.v1 ^ self.v2;
+                self.v2 = (self.v2 << 32) | (self.v2 >> 32);
+            }
+
+            fn compress(&mut self, m: u64) {
+                self.v3 = self.v3 ^ m;
+                self.round();
+                self.v0 = self.v0 ^ m;
+            }
+
+            pub fn write_bytes(&mut self, bytes: &[u8]) {
+                self.length = self.length + bytes.len();
+                let mut i: usize = 0;
+                if self.ntail != 0 {
+                    while self.ntail < 8 && i < bytes.len() {
+                        self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
+                        self.ntail = self.ntail + 1;
+                        i = i + 1;
+                    }
+                    if self.ntail == 8 {
+                        let m = self.tail;
+                        self.compress(m);
+                        self.tail = 0;
+                        self.ntail = 0;
+                    }
+                }
+                while i + 8 <= bytes.len() {
+                    let mut j: usize = 0;
+                    let mut m: u64 = 0;
+                    while j < 8 {
+                        m = m | ((bytes[i + j] as u64) << (8 * j));
+                        j = j + 1;
+                    }
+                    self.compress(m);
+                    i = i + 8;
+                }
+                while i < bytes.len() {
+                    self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
+                    self.ntail = self.ntail + 1;
+                    i = i + 1;
+                }
+            }
+
+            /// One word of `value`'s little-endian bytes: the shape
+            /// `to_ne_bytes` names on a 64-bit host, written without it because
+            /// the writer is what a `Hasher` impl has to answer.
+            fn fold_word(&mut self, value: u64) {
+                let mut i: usize = 0;
+                while i < 8 {
+                    let byte = ((value >> (8 * i)) & 255) as u8;
+                    self.write_bytes(&[byte]);
+                    i = i + 1;
+                }
+            }
+
+            fn fold_bytes(&mut self, value: u64, count: usize) {
+                let mut i: usize = 0;
+                while i < count {
+                    let byte = ((value >> (8 * i)) & 255) as u8;
+                    self.write_bytes(&[byte]);
+                    i = i + 1;
+                }
+            }
+        }
+
+        impl Hasher for SipHasher13 {
+            fn write(&mut self, bytes: &[u8]) {
+                self.write_bytes(bytes);
+            }
+
+            fn write_u8(&mut self, value: u8) {
+                self.fold_bytes(value as u64, 1);
+            }
+
+            fn write_u16(&mut self, value: u16) {
+                self.fold_bytes(value as u64, 2);
+            }
+
+            fn write_u32(&mut self, value: u32) {
+                self.fold_bytes(value as u64, 4);
+            }
+
+            fn write_u64(&mut self, value: u64) {
+                self.fold_word(value);
+            }
+
+            fn write_usize(&mut self, value: usize) {
+                self.fold_word(value as u64);
+            }
+
+            fn write_i8(&mut self, value: i8) {
+                self.fold_bytes(value as u64, 1);
+            }
+
+            fn write_i16(&mut self, value: i16) {
+                self.fold_bytes(value as u64, 2);
+            }
+
+            fn write_i32(&mut self, value: i32) {
+                self.fold_bytes(value as u64, 4);
+            }
+
+            fn write_i64(&mut self, value: i64) {
+                self.fold_word(value as u64);
+            }
+
+            fn write_isize(&mut self, value: isize) {
+                self.fold_word(value as u64);
+            }
+
+            fn finish(&self) -> u64 {
+                let mut v0 = self.v0;
+                let mut v1 = self.v1;
+                let mut v2 = self.v2;
+                let mut v3 = self.v3;
+                let mut b: u64 = ((self.length as u64) & 255) << 56;
+                b = b | self.tail;
+                v3 = v3 ^ b;
+                v0 = v0.wrapping_add(v1);
+                v1 = (v1 << 13) | (v1 >> 51);
+                v1 = v1 ^ v0;
+                v0 = (v0 << 32) | (v0 >> 32);
+                v2 = v2.wrapping_add(v3);
+                v3 = (v3 << 16) | (v3 >> 48);
+                v3 = v3 ^ v2;
+                v0 = v0.wrapping_add(v3);
+                v3 = (v3 << 21) | (v3 >> 43);
+                v3 = v3 ^ v0;
+                v2 = v2.wrapping_add(v1);
+                v1 = (v1 << 17) | (v1 >> 47);
+                v1 = v1 ^ v2;
+                v2 = (v2 << 32) | (v2 >> 32);
+                v0 = v0 ^ b;
+                v2 = v2 ^ 255;
+                let mut n: usize = 0;
+                while n < 3 {
+                    v0 = v0.wrapping_add(v1);
+                    v1 = (v1 << 13) | (v1 >> 51);
+                    v1 = v1 ^ v0;
+                    v0 = (v0 << 32) | (v0 >> 32);
+                    v2 = v2.wrapping_add(v3);
+                    v3 = (v3 << 16) | (v3 >> 48);
+                    v3 = v3 ^ v2;
+                    v0 = v0.wrapping_add(v3);
+                    v3 = (v3 << 21) | (v3 >> 43);
+                    v3 = v3 ^ v0;
+                    v2 = v2.wrapping_add(v1);
+                    v1 = (v1 << 17) | (v1 >> 47);
+                    v1 = v1 ^ v2;
+                    v2 = (v2 << 32) | (v2 >> 32);
+                    n = n + 1;
+                }
+                v0 ^ v1 ^ v2 ^ v3
+            }
         }
 
         pub struct Fnv {
@@ -2390,10 +2630,10 @@ pub mod core {
         pub struct RandomState;
 
         impl BuildHasher for RandomState {
-            type Hasher = Fnv;
+            type Hasher = SipHasher13;
 
-            fn build_hasher(&self) -> Fnv {
-                Fnv::new()
+            fn build_hasher(&self) -> SipHasher13 {
+                SipHasher13::new()
             }
         }
 
@@ -2463,13 +2703,22 @@ pub mod core {
             fn hash<H: Hasher>(&self, state: &mut H);
         }
 
+        /// `std::hash::DefaultHasher`: rustc's name for the zero-keyed SipHash-1-3
+        /// that `std::collections::hash_map::DefaultHasher` also is. `RandomState`
+        /// above is already a `core::hash` type here, so `std::hash::RandomState`
+        /// resolves through the module re-export without a second declaration.
+        pub use crate::core::hash::SipHasher13 as DefaultHasher;
+
         /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
         /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
         /// here is the `&str` view this build spells as one value, so this impl is
-        /// also the `&str` one; declaring both would be one type twice.
+        /// also the `&str` one; declaring both would be one type twice. The bytes
+        /// are rustc's `Hasher::write_str` expansion: the text, then `0xff`, which
+        /// is what keeps `"a"` and `"a\0"` apart without a length prefix.
         impl Hash for str {
             fn hash<H: Hasher>(&self, state: &mut H) {
-                state.write_str(self);
+                state.write(self.as_bytes());
+                state.write_u8(0xff);
             }
         }
     }
@@ -2478,9 +2727,10 @@ pub mod core {
     // core writes one by one. They are what a generic body dispatches to when
     // its parameter settles on a number — a derived `Clone` over `T` clones
     // through `T`'s impl at the instantiation, and without these rows there is
-    // no method there to call. Hashing a wide integer mixes its low word, the
-    // same narrowing the derived `Hash` already applies to an integer field;
-    // a hash is only ever compared inside the program that mixes it.
+    // no method there to call. Each `Hash` mixes its own width — one byte for
+    // `u8`, two for `u16` — and a 128-bit integer mixes both of its words, the
+    // bytes rustc's `write_u128` writes; the value is not observable outside the
+    // program that mixes it, but the *bytes* are what a printed hash compares.
     impl Clone for i8 { fn clone(&self) -> i8 { *self } }
     impl Clone for i16 { fn clone(&self) -> i16 { *self } }
     impl Clone for i32 { fn clone(&self) -> i32 { *self } }
@@ -2524,15 +2774,15 @@ pub mod core {
     impl crate::core::hash::Hash for i16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i16(*self); } }
     impl crate::core::hash::Hash for i32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i32(*self); } }
     impl crate::core::hash::Hash for i64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self); } }
-    impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); } }
+    impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); state.write_i64((*self >> 64) as i64); } }
     impl crate::core::hash::Hash for isize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_isize(*self); } }
     impl crate::core::hash::Hash for u8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self); } }
     impl crate::core::hash::Hash for u16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u16(*self); } }
     impl crate::core::hash::Hash for u32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self); } }
     impl crate::core::hash::Hash for u64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self); } }
-    impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); } }
+    impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); state.write_u64((*self >> 64) as u64); } }
     impl crate::core::hash::Hash for usize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_usize(*self); } }
-    impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_bool(*self); } }
+    impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
     impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 
     // `core::error::Error`: the trait an error type is, and the one a program
