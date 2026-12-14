@@ -4139,6 +4139,43 @@ pub fn names_casemap<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     words.contains("to_uppercase") || words.contains("to_lowercase") || words.contains("CaseMap")
 }
 
+/// The names that splice the `core::fmt` `Debug` builders: `Debug` itself, the
+/// three builder names and `pad`, and `derive`.
+///
+/// The builder names alone would leave every deriving crate without a `Debug`
+/// output: a `#[derive(Debug)]` body calls `debug_struct(..).field(..).finish()`
+/// while the crate's own text writes none of those or `pad` — the attribute is the
+/// only place the word `Debug` appears — so the scan keys on `Debug` and `derive`
+/// as well. `pad` is a name of its own: a `Display` body reaches it (`pad_methods`)
+/// and such a crate never writes `Debug`. The match is eager, which costs bytes and
+/// never costs a resolution.
+const DEBUG_BUILDER_WORDS: [&str; 9] = [
+    "Debug",
+    "derive",
+    "pad",
+    "debug_struct",
+    "debug_tuple",
+    "debug_list",
+    "DebugStruct",
+    "DebugTuple",
+    "DebugList",
+];
+
+/// Whether the crate reaches `Formatter::pad` or the `Debug` builders.
+///
+/// The `Debug` trait, `Display` and the formatter's leaves stay in the floor: a
+/// derived or hand-written `impl Debug` writes the trait name, and `{:?}` of a
+/// scalar goes through the leaf rather than a builder. What is spliced away is the
+/// builder machinery, which a crate that formats nothing debug pays for on every
+/// compile and never reads.
+pub fn names_debug<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    DEBUG_BUILDER_WORDS.iter().any(|name| words.contains(name))
+}
+
 /// The names the concrete hashers answer to: the types `core::hash` declares, and
 /// the `DefaultHasher` alias the `collections` surface re-exports.
 const HASHER_WORDS: [&str; 5] = ["Fnv", "SipHasher13", "RandomState", "DefaultHasher", "BuildHasher"];

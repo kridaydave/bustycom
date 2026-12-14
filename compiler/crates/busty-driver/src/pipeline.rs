@@ -1174,7 +1174,18 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
                 self.append(&buf[0..len]);
                 Result::Ok(())
             }
+        }
 
+"#;
+
+/// `Formatter::pad` and the three `Debug` builders a `Debug` body fills, spliced
+/// only for a crate that writes `Debug` or one of their names: a `#[derive(Debug)]`
+/// body calls `debug_struct`/`field`/`finish` while the crate's own text names none
+/// of them, so the scan keys on `Debug` and `derive` and never on the methods alone.
+/// The cut opens its own `impl Formatter` because the head closes the one `pad`
+/// and the builders live in: the two texts must each be complete items.
+const CORE_FMT_BUILDERS: &str = r#"
+        impl Formatter {
             /// rustc's `Formatter::pad`: a value's own text, laid out at the
             /// placeholder's width. This build does not carry a placeholder's
             /// spec down to a sink (see `width`, `align`, `fill` and `alternate`
@@ -1327,6 +1338,11 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"
             }
         }
 
+"#;
+
+/// The floor after the builders: the `Debug` impls a builder's `T: Debug` field
+/// reaches, and the rest of `core::fmt`.
+const CORE_PRELUDE_AFTER_FMT: &str = r#"
         /// `impl Debug for` the scalars and the two text types, which are what a
         /// builder's `field` takes most often.
         ///
@@ -3071,6 +3087,8 @@ pub(crate) struct Floor {
     pub atomic: bool,
     pub arch: bool,
     pub casemap: bool,
+    /// The `core::fmt` builders and `Formatter::pad`.
+    pub builders: bool,
     /// The concrete hashers `core::hash` carries.
     pub hash: bool,
     pub proc_macro: bool,
@@ -3086,6 +3104,7 @@ impl Floor {
             atomic: true,
             arch: true,
             casemap: true,
+            builders: true,
             hash: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
@@ -3107,8 +3126,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         CORE_PRELUDE.len()
             + CORE_PRELUDE_AFTER_ARCH.len()
             + CORE_PRELUDE_AFTER_CASEMAP.len()
+            + CORE_PRELUDE_AFTER_FMT.len()
             + CORE_PRELUDE_AFTER_HASHES.len()
             + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
+            + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
             + if wants.hash { CORE_HASHERS.len() } else { 0 }
             + CORE_PRELUDE_AFTER_SYNC.len()
             + if wants.arch { CORE_ARCH.len() } else { 0 }
@@ -3129,6 +3150,10 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_CASEMAP);
     }
     text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    if wants.builders {
+        text.push_str(CORE_FMT_BUILDERS);
+    }
+    text.push_str(CORE_PRELUDE_AFTER_FMT);
     if wants.hash {
         text.push_str(CORE_HASHERS);
     }
@@ -4539,6 +4564,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
+                    builders: crate::prelude::names_debug(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
@@ -8276,6 +8302,8 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
     WORDS.get_or_init(|| {
         let mut words = std::collections::HashSet::new();
         let surface = std::iter::once(CORE_PRELUDE)
+            .chain(std::iter::once(CORE_FMT_BUILDERS))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT))
             .chain(std::iter::once(CORE_HASHERS))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES))
             .chain(std::iter::once(CORE_PRELUDE_TAIL))
@@ -9365,6 +9393,34 @@ mod tests {
         for elided in ["sync", "ffi", "process", "path", "fs", "env", "time", "cell", "collections", "rc", "os"] {
             assert!(!text.contains(&format!("pub mod {elided} ")), "`{elided}` is spliced into a bare `fn main()`");
         }
+    }
+
+    /// The `Debug` builders and `Formatter::pad` are spliced only for a crate that
+    /// writes `Debug`, `derive` or one of their names — never for the method names
+    /// alone: a `#[derive(Debug)]` body calls `debug_struct`/`field`/`finish` while
+    /// the crate's own text names none of them.
+    #[test]
+    fn the_debug_builders_are_spliced_only_when_a_crate_writes_debug() {
+        let with = core_prelude(Floor { builders: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert!(with.contains("pub fn debug_struct("), "the demanded floor lacks the `Debug` builders");
+        assert!(with.contains("pub struct DebugList<"), "the demanded floor lacks `DebugList`");
+        assert!(!without.contains("pub struct DebugStruct<"), "the elided floor still declares the builders");
+        assert!(!without.contains("pub fn pad(&mut self"), "the elided floor still declares `pad`");
+
+        // The traits and the scalar leaves stay: a derive writes `Debug`, and
+        // `{:?}` of a number reaches the leaf rather than a builder.
+        for kept in ["pub trait Debug {", "pub trait Display {", "macro_rules! debug_int", "impl Debug for bool {"] {
+            assert!(without.contains(kept), "the elided floor lost `{kept}`");
+        }
+
+        // The scan: the attribute and the trait are what a derive leaves behind; the
+        // crate's own text writes neither builder method.
+        assert!(crate::prelude::names_debug(std::iter::once("#[derive(Debug)]\nstruct S { a: u32 }\n")));
+        assert!(crate::prelude::names_debug(std::iter::once("impl core::fmt::Debug for S {}\n")));
+        assert!(crate::prelude::names_debug(std::iter::once("f.pad(\"abc\")\n")), "a `Display` body's `pad` is not seen");
+        assert!(!crate::prelude::names_debug(std::iter::once("fn main() { println!(\"hi\"); }\n")));
+        assert!(!crate::prelude::names_debug(std::iter::once("fn padding() {}\n")), "`padding` is a different word");
     }
 
     /// The concrete hashers are spliced only for a crate that names one — or one
