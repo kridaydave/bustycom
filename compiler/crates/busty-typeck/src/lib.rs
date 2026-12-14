@@ -8967,6 +8967,12 @@ self.is_place(base)
                 return self.check_value_call(&callee_expr, args, span);
             }
         }
+        // A path the *type* namespace answers with something that is not a
+        // constructor: a trait, a type alias, an enum. It is not the callee and it
+        // never was — rustc resolves a call in the value namespace, where a
+        // function of the same name lives — so it is remembered only to explain
+        // the call when no value answers, as rustc's E0423 does.
+        let mut type_without_adt: Option<busty_store::DefId> = None;
         if callee.len() > 1 {
             let Some((item, qualifier)) = callee.split_last() else { unreachable!("a path has a segment") };
             // `core::ptr::write(dest, value)` / `ptr::write`: the prelude's
@@ -9205,7 +9211,7 @@ self.is_place(base)
                         );
                         return Err(());
                     }
-                    None => {}
+                    None => type_without_adt = Some(def),
                 }
             }
             if let Some(def) = self.try_value_path(callee, callee_span) {
@@ -9229,6 +9235,23 @@ self.is_place(base)
                     self.diags.error(error.code, callee_span, error.message);
                     return Err(());
                 }
+            }
+            // A path whose only declaration is a type — a trait, an alias, an enum
+            // — is rustc's E0423, which names the type rather than claiming the
+            // name is unknown: `use core::fmt::Display;` then `Display()` names a
+            // trait and calls nothing.
+            if let Some(def) = type_without_adt {
+                let kind = self.res.type_kind_word(self.store, def);
+                self.diags.error(
+                    Code::NOT_A_FUNCTION,
+                    callee_span,
+                    format!(
+                        "cannot find function, tuple struct or tuple variant `{}` in this scope (a {kind} named `{}` exists in another namespace)",
+                        callee.join("::"),
+                        callee.join("::")
+                    ),
+                );
+                return Err(());
             }
             if let Err(error) = self.res.item_path(self.store, self.module, callee, false, Namespace::Value, callee_span) {
                 self.diags.error(error.code, callee_span, error.message);
@@ -9272,11 +9295,20 @@ self.is_place(base)
             ("Self", Some(self_ty)) => self.decompose(self_ty),
             _ => self.lookup_type(callee).map(|def| (def, Vec::new())),
         };
+        // Only a constructor answers the call here. A trait or a type alias of that
+        // name is no callee: rustc resolves a call in the value namespace, so
+        // `trait T` beside `fn T` — or `use core::fmt::Display;` beside
+        // `fn Display()` — is a legal pair and `T(…)` is the function's call. What
+        // the type namespace said is kept for the diagnostic below instead.
+        let callee_def = match callee_def {
+            Some((def, _)) if self.res.adt(def).is_none() => {
+                type_without_adt = Some(def);
+                None
+            }
+            other => other,
+        };
         if let Some((def, inst)) = callee_def {
-            let Some(adt) = self.res.adt(def) else {
-                refusal(self.diags, callee_span, &format!("calling `{callee}`"));
-                return Err(());
-            };
+            let adt = self.res.adt(def).expect("a checked constructor");
             // A tuple struct written with parentheses is a constructor even with
             // no fields (`struct P(); P()`), while `struct P;` is a value that
             // cannot be called.
@@ -9321,6 +9353,19 @@ self.is_place(base)
                     Code::NOT_A_FUNCTION,
                     callee_span,
                     format!("expected function, found module `{callee}`"),
+                );
+                return Err(());
+            }
+            // The name is a type of this crate and no value at all: rustc's E0423
+            // names the other namespace rather than claiming the name is unknown.
+            if let Some(def) = type_without_adt {
+                let kind = self.res.type_kind_word(self.store, def);
+                self.diags.error(
+                    Code::NOT_A_FUNCTION,
+                    callee_span,
+                    format!(
+                        "cannot find function, tuple struct or tuple variant `{callee}` in this scope (a {kind} named `{callee}` exists in another namespace)"
+                    ),
                 );
                 return Err(());
             }

@@ -1821,6 +1821,21 @@ impl Resolution {
         }
     }
 
+    /// What a type-namespace def is called in a diagnostic, in rustc's words: its
+    /// notes read "a trait named `T`", "a type alias named `A`", "a struct named
+    /// `S`". A name that is a type answers a call only when it is a constructor,
+    /// so the word is what tells a reader where the name they wrote went.
+    pub fn type_kind_word(&self, store: &Store, def: DefId) -> &'static str {
+        match store.defs.get(def as usize).map(|row| row.kind) {
+            Some(def_kind::TRAIT) => "trait",
+            Some(def_kind::ALIAS) => "type alias",
+            Some(def_kind::STRUCT) => "struct",
+            Some(def_kind::ENUM) => "enum",
+            Some(def_kind::MOD) => "module",
+            _ => "type",
+        }
+    }
+
     /// The item a *type* name names in `module`, if the module declares or
     /// imports one.
     pub fn lookup_type(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
