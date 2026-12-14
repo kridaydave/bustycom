@@ -4933,7 +4933,7 @@ impl<'a> Checker<'a> {
     /// `E0107`, and an argument that does not read as a type is its own refusal.
     fn written_type_args(&mut self, def: DefId, name: &str, type_args: &[TySrc], span: Span) -> Option<Ty> {
         let expected = self.res.params(def).len();
-        if expected != type_args.len() {
+        if type_args.len() > expected || type_args.len() + self.res.defaulted_slots(def) < expected {
             self.diags.error(
                 Code::GENERIC_ARGS,
                 span,
@@ -4945,7 +4945,7 @@ impl<'a> Checker<'a> {
         // `Cell::<Mark, 3>::filled(..)` names a type and then a value, and a slot
         // read by spelling would refuse the length it exists to carry.
         let slots = self.res.params(def).to_vec();
-        let mut concrete = Vec::with_capacity(type_args.len());
+        let mut concrete = Vec::with_capacity(expected);
         for (argument, slot) in type_args.iter().zip(&slots) {
             concrete.push(self.arg_of(argument, slot, name, span)?);
         }
@@ -6567,7 +6567,10 @@ self.is_place(base)
                     return self.option_ty(args, span);
                 }
                 let expected = self.res.params(def).len();
-                if expected != args.len() {
+                // A trailing parameter the declaration gives a default may be
+                // omitted: `Set<u8>` names the `Set<u8, Mark>` the declaration's
+                // `S = Mark` does. A position with no default is still `E0107`.
+                if args.len() > expected || args.len() + self.res.defaulted_slots(def) < expected {
                     self.diags.error(
                         Code::GENERIC_ARGS,
                         span,
@@ -6579,9 +6582,21 @@ self.is_place(base)
                     return None;
                 }
                 let slots = self.res.params(def).to_vec();
-                let mut concrete = Vec::with_capacity(args.len());
+                let mut concrete = Vec::with_capacity(expected);
                 for (arg, slot) in args.iter().zip(&slots) {
                     concrete.push(self.arg_of(arg, slot, name, span)?);
+                }
+                self.res.fill_defaults(&mut self.store, def, &mut concrete);
+                if concrete.len() != expected {
+                    self.diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!(
+                            "wrong number of type arguments for `{name}`: expected {expected}, found {}",
+                            args.len()
+                        ),
+                    );
+                    return None;
                 }
                 self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
             }

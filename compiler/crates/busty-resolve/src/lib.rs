@@ -2483,6 +2483,34 @@ impl Resolution {
         }
     }
 
+    /// How many trailing positions of `def`'s parameter list carry a default, so a
+    /// use may write fewer arguments than the list has parameters.
+    pub fn defaulted_slots(&self, def: DefId) -> usize {
+        self.params(def)
+            .iter()
+            .rev()
+            .take_while(|slot| slot.default.is_some())
+            .count()
+    }
+
+    /// The type arguments an instantiation needs, given the ones a use wrote: the
+    /// written arguments followed by each omitted position's declared default,
+    /// with the arguments already read substituted into it (`struct Pair<T, S = T>`
+    /// at `Pair<i64>` is `Pair<i64, i64>`). A position that is omitted and has no
+    /// default is left to the caller's `E0107`.
+    pub fn fill_defaults(&mut self, store: &mut Store, def: DefId, concrete: &mut Vec<Ty>) {
+        let slots = self.params(def).to_vec();
+        for slot in slots.iter().skip(concrete.len()) {
+            match slot.default {
+                Some(default) => {
+                    let filled = self.subst_shape(store, default, concrete);
+                    concrete.push(filled);
+                }
+                None => break,
+            }
+        }
+    }
+
     pub fn params(&self, def: DefId) -> &[GenericParam] {
         if let Some(params) = self.generics.get(def) {
             return params.as_slice();
@@ -10187,6 +10215,10 @@ fn declared_sized(tree: &TraitTree) -> bool {
 enum DefaultSite {
     Trait,
     Alias,
+    /// A struct's or an enum's list. Like a trait's it is read in the parameter
+    /// scope, and unlike an alias's a default that names another parameter is
+    /// allowed: the use site substitutes the arguments it did write into it.
+    Adt,
 }
 
 /// Fold every default a parameter list writes into the row it was declared on:
@@ -11036,6 +11068,11 @@ fn adt_params(
 ) -> Option<Vec<GenericParam>> {
     let mut params = generic_params(store, res, module, generics, None, false, diags)?;
     where_bounds(store, res, module, generics, &mut params, None, None, &[], diags);
+    // `struct Set<T, S = Mark>`: the default is a type the declaration names, read
+    // in the parameter scope the list just built. A default that names an *earlier*
+    // parameter of the same item is filled at the use site with the argument that
+    // position was given, which is a substitution `subst_shape` already composes.
+    param_defaults(store, res, module, generics, &mut params, DefaultSite::Adt, diags);
     Some(params)
 }
 
@@ -12689,7 +12726,13 @@ fn ty_of(
                 return None;
             }
             let expected = res.params(def).len();
-            if expected != args.len() {
+            // A trailing parameter the declaration gives a default may be omitted:
+            // `Set<u8>` names the `Set<u8, Mark>` the declaration's `S = Mark` does.
+            // A position with no default is still `E0107`, so a type that declares
+            // its parameters without one keeps refusing the short spelling.
+            let slots = res.params(def).to_vec();
+            let defaulted = res.defaulted_slots(def);
+            if args.len() > expected || args.len() + defaulted < expected {
                 diags.error(
                     Code::GENERIC_ARGS,
                     span,
@@ -12700,10 +12743,21 @@ fn ty_of(
                 );
                 return None;
             }
-            let slots = res.params(def).to_vec();
-            let mut concrete = Vec::with_capacity(args.len());
+            let mut concrete = Vec::with_capacity(expected);
             for (arg, slot) in args.iter().zip(&slots) {
                 concrete.push(arg_of(store, res, module, arg, slot, name, scope, what, span, diags)?);
+            }
+            res.fill_defaults(store, def, &mut concrete);
+            if concrete.len() != expected {
+                diags.error(
+                    Code::GENERIC_ARGS,
+                    span,
+                    format!(
+                        "wrong number of type arguments for `{name}`: expected {expected}, found {}",
+                        args.len()
+                    ),
+                );
+                return None;
             }
             match res.instantiate(store, def, &concrete) {
                 Some(clone) => {
