@@ -202,6 +202,14 @@ impl<'a> CodegenItem<'a> {
         self.instance_args.get(def).map(|row| row.args.as_ref())
     }
 
+    /// The template an instantiation was built from, when the def is one: the
+    /// generic item whose arguments `instance_types` holds. `TypeId` reads it to
+    /// fold a concrete application to a number that does not depend on the
+    /// instantiation's own, crate-local def id.
+    fn instance_template(&self, def: DefId) -> Option<DefId> {
+        self.instance_args.get(def).map(|row| row.template)
+    }
+
     /// The intrinsic name a callee was declared with, when it is one.
     fn intrinsic(&self, def: DefId) -> Option<&str> {
         self.intrinsics.get(def).map(|name| name.as_str())
@@ -4966,13 +4974,12 @@ fn emit_refcount_release(
         ir.push_str(&format!("{dec}:\n"));
         let slot = temps.next();
         let previous = temps.next();
-        let next = temps.next();
         let last = temps.next();
         let freed = temps.label();
         ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
-        ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
-        ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
-        ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+        // The weak word is atomic even for an `Rc`: one kind covers both weak
+        // handles, and an `Arc`'s may be released on another thread.
+        ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
         ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
         ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{none}\n"));
         ir.push_str(&format!("{freed}:\n"));
@@ -5083,6 +5090,16 @@ fn emit_arc_release(
     // walker can never free a block this path already gave back — the payload above
     // is the one step that can panic between the two, and it is why they are two
     // entries rather than one.
+    let (_, weak_at) = refcount_offsets(item, value_ty);
+    let weak_slot = temps.next();
+    let weak_previous = temps.next();
+    let weak_last = temps.next();
+    let freed = temps.label();
+    ir.push_str(&format!("  %{weak_slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+    ir.push_str(&format!("  %{weak_previous} = atomicrmw sub ptr %{weak_slot}, i64 1 seq_cst\n"));
+    ir.push_str(&format!("  %{weak_last} = icmp eq i64 %{weak_previous}, 1\n"));
+    ir.push_str(&format!("  br i1 %{weak_last}, label %{freed}, label %{done}\n"));
+    ir.push_str(&format!("{freed}:\n"));
     if let Some(tail) = plan.and_then(|plan| plan.tail()) {
         ir.push_str(&format!("  store i1 false, ptr %{}\n", tail.flag));
     }
@@ -5187,6 +5204,273 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
         Ty::Array { elem: ElemTy::Str | ElemTy::Bytes, .. } => true,
         _ => false,
     }
+}
+
+/// The `TypeId` a type carries: FNV-1a 64 over a canonical spelling of it.
+///
+/// The spelling is a function of the type's *identity*, never of a def id that
+/// is local to one compilation: a struct or enum is a def's own mangled symbol,
+/// which this crate computed for its own items and which a dependency's metadata
+/// carries verbatim for an extern one, and a concrete application of a generic is
+/// its template's symbol beside its substituted arguments. Two crates that name
+/// one type therefore fold one number for it.
+///
+/// FNV-1a is a fixed function of the bytes: nothing here reads a hash seed or an
+/// address, so a rebuild that moves a def to a different id still answers the same
+/// number for the same type.
+fn type_id_number(item: &CodegenItem<'_>, ty: Ty) -> Result<u64, String> {
+    let mut spelling = String::new();
+    type_id_spelling(item, ty, &mut spelling)?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in spelling.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(hash)
+}
+
+/// One type's spelling inside a `TypeId`, appended to `out`. Every composite is
+/// `head(…)` and every atom a token of its own, so two different types cannot
+/// spell the same string: the delimiters are characters a symbol cannot hold
+/// (`symbol_at` is `[A-Za-z0-9_]`).
+///
+/// A type that is open — a `Param`, a projection, an inference variable — has no
+/// identity to fold: it cannot reach codegen (an instantiation substitutes every
+/// one), so a row that does is a compiler defect reported rather than hashed.
+fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<(), String> {
+    match ty {
+        Ty::Bool => out.push_str("bool"),
+        Ty::Char => out.push_str("char"),
+        Ty::Int(int) => {
+            out.push_str("int(");
+            out.push_str(int.name());
+            out.push(')');
+        }
+        Ty::Float(float) => {
+            out.push_str("float(");
+            out.push_str(float.name());
+            out.push(')');
+        }
+        Ty::Unit => out.push_str("unit"),
+        Ty::Never => out.push_str("never"),
+        Ty::Adt(def) => type_id_adt(item, def, out)?,
+        Ty::Tuple(row) => {
+            let members = item
+                .tuples
+                .get(row as usize)
+                .ok_or_else(|| "`TypeId::of` of a tuple with no row: the type and the table disagree".to_owned())?;
+            out.push_str("tuple(");
+            for (position, member) in members.iter().enumerate() {
+                if position > 0 {
+                    out.push(',');
+                }
+                type_id_spelling(item, *member, out)?;
+            }
+            out.push(')');
+        }
+        Ty::Ref { def, mutable } => {
+            out.push_str(if mutable { "refmut(" } else { "ref(" });
+            type_id_adt(item, def, out)?;
+            out.push(')');
+        }
+        Ty::PrimRef { elem, mutable } => {
+            out.push_str(if mutable { "primrefmut(" } else { "primref(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::RawPtr { elem, mutable } => {
+            out.push_str(if mutable { "rawmut(" } else { "raw(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::OptRef { elem, mutable } => {
+            out.push_str(if mutable { "optrefmut(" } else { "optref(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::Array { elem, len } => {
+            out.push_str("array(");
+            type_id_elem(item, elem, out)?;
+            out.push(',');
+            out.push_str(&len.to_string());
+            out.push(')');
+        }
+        Ty::Const(value) => {
+            out.push_str("const(");
+            out.push_str(&value.to_string());
+            out.push(')');
+        }
+        Ty::Slice { elem, mutable } => {
+            out.push_str(if mutable { "slicemut(" } else { "slice(" });
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::Str => out.push_str("strref"),
+        Ty::StrMut => out.push_str("strmut"),
+        Ty::StrPointee => out.push_str("str"),
+        Ty::Vec { elem } => {
+            out.push_str("vec(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        Ty::String => out.push_str("string"),
+        Ty::Option { elem } => {
+            out.push_str("option(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        // A closure's row is this compilation's own: a closure type is nameable in
+        // no other crate, so its identity cannot cross one and nothing compares two
+        // crates' closures. Two closures in one crate are two rows, which is the
+        // distinction rustc gives two closure expressions.
+        Ty::Closure(row) => {
+            out.push_str("closure(");
+            out.push_str(&row.to_string());
+            out.push(')');
+        }
+        Ty::Ptr(row) => {
+            out.push_str("ptr(");
+            type_id_spelling(item, type_id_pointee(item, row)?, out)?;
+            out.push(')');
+        }
+        Ty::Box(row) => {
+            out.push_str("box(");
+            type_id_spelling(item, type_id_pointee(item, row)?, out)?;
+            out.push(')');
+        }
+        Ty::BoxSlice { elem } => {
+            out.push_str("boxslice(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
+        // A function pointer is spelled from its signature, not its row: the
+        // signature is what makes two pointers one type, and it crosses a crate
+        // boundary in a metadata signature, so the spelling is stable where a row
+        // index would not be.
+        Ty::FnPtr(row) => {
+            let sig = item
+                .fn_ptrs
+                .get(row as usize)
+                .ok_or_else(|| "`TypeId::of` of a function pointer with no signature: the type and the table disagree".to_owned())?;
+            out.push_str(if sig.unsafety { "fnptru(" } else { "fnptr(" });
+            for (position, param) in sig.params.iter().enumerate() {
+                if position > 0 {
+                    out.push(',');
+                }
+                type_id_spelling(item, *param, out)?;
+            }
+            out.push_str(")->");
+            type_id_spelling(item, sig.ret, out)?;
+            out.push(')');
+        }
+        Ty::FnItem(def) => {
+            out.push_str("fnitem(");
+            out.push_str(&item.symbol_at(def));
+            out.push(')');
+        }
+        Ty::Dyn { def, mutable, owned } => {
+            out.push_str("dyn(");
+            out.push_str(&item.symbol_at(def));
+            out.push(',');
+            out.push_str(if mutable { "mut" } else { "const" });
+            out.push(',');
+            out.push_str(if owned { "owned" } else { "borrowed" });
+            out.push(')');
+        }
+        Ty::RefTo { pointee, mutable } => {
+            out.push_str(if mutable { "reftomut(" } else { "refto(" });
+            type_id_spelling(item, type_id_pointee(item, pointee)?, out)?;
+            out.push(')');
+        }
+        // An open type has no identity: `Param`, a projection, an inference
+        // variable and an unsettled application are all substituted before a body
+        // reaches the backend, so one here is a compiler defect, not a program's.
+        other => {
+            return Err(format!(
+                "`TypeId::of` of `{}`, a type whose identity is open here: the instantiation reached the backend unsettled",
+                other.name()
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// The head of an `Adt`: its concrete application's template beside its arguments,
+/// or the def itself. A prelude type is spelled by its `BuiltinKind` rather than by
+/// its symbol, because a prelude def is this compilation's own (`Vec<T>` and
+/// `ManuallyDrop<T>` are spliced per crate) while the kind is the same everywhere.
+fn type_id_adt(item: &CodegenItem<'_>, def: DefId, out: &mut String) -> Result<(), String> {
+    match (item.instance_template(def), item.instance_types(def)) {
+        (Some(template), Some(args)) => {
+            out.push_str("inst(");
+            type_id_base(item, template, out);
+            for arg in args {
+                out.push(',');
+                type_id_spelling(item, *arg, out)?;
+            }
+            out.push(')');
+        }
+        _ => type_id_base(item, def, out),
+    }
+    Ok(())
+}
+
+fn type_id_base(item: &CodegenItem<'_>, def: DefId, out: &mut String) {
+    match item.builtin_kind(def) {
+        Some(kind) => {
+            out.push_str("builtin(");
+            out.push_str(&format!("{kind:?}"));
+            out.push(')');
+        }
+        None => {
+            out.push_str("def(");
+            out.push_str(&item.symbol_at(def));
+            out.push(')');
+        }
+    }
+}
+
+fn type_id_pointee(item: &CodegenItem<'_>, row: u32) -> Result<Ty, String> {
+    item.pointees
+        .get(row as usize)
+        .copied()
+        .ok_or_else(|| "`TypeId::of` of a pointer with no pointee row: the type and the table disagree".to_owned())
+}
+
+fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Result<(), String> {
+    match elem {
+        ElemTy::Bool => out.push_str("ebool"),
+        ElemTy::Char => out.push_str("echar"),
+        ElemTy::Int(int) => {
+            out.push_str("eint(");
+            out.push_str(int.name());
+            out.push(')');
+        }
+        ElemTy::Float(float) => {
+            out.push_str("efloat(");
+            out.push_str(float.name());
+            out.push(')');
+        }
+        ElemTy::Adt(def) => type_id_adt(item, def, out)?,
+        ElemTy::Str => out.push_str("strref"),
+        ElemTy::String => out.push_str("string"),
+        ElemTy::Bytes => out.push_str("bytesref"),
+        ElemTy::Tuple(row) => type_id_spelling(item, Ty::Tuple(row), out)?,
+        // A container held as an element lives in the pointee table, which names
+        // its `Ty::Vec`; reading that type back is the same spelling a `Vec<T>`
+        // written anywhere else has.
+        ElemTy::Vec(row) => {
+            let ty = type_id_pointee(item, row)?;
+            type_id_spelling(item, ty, out)?;
+        }
+        other => {
+            return Err(format!(
+                "`TypeId::of` of an element `{}` the instantiation reached the backend unsettled",
+                other.name()
+            ))
+        }
+    }
+    Ok(())
 }
 
 fn intrinsic_call(
@@ -5396,8 +5680,11 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
             store_result(ir, "i1", &format!("%{value}"));
         }
-        // An `Arc` is one pointer to a block laid out `{ value: T, strong: i64 }`,
-        // which is what makes it one word wherever it is held.
+        // An `Arc` is the same block an `Rc` is: `{ value: T, strong: i64, weak:
+        // i64 }`, which is what makes it one word wherever it is held and what
+        // lets a `Weak` outlive the last `Arc` without the value's memory going
+        // back — the weak count is the implicit handle every strong handle owns,
+        // so a `downgrade` is one word on a block already there.
         "__busty_arc_new" => {
             let value_ty = param(0);
             let (value, _) = argument(0, temps, ir)?;
@@ -5407,8 +5694,8 @@ fn intrinsic_call(
             // The value first, so that `*arc` is one load: an `Arc`'s word is the
             // block's address, and the strong count sits after the value at a
             // multiple of eight.
-            let count_at = allocation_count_offset(item, value_ty);
-            let bytes = (count_at + 8).next_multiple_of(align_of(item, value_ty).max(8));
+            let (count_at, weak_at) = refcount_offsets(item, value_ty);
+            let bytes = (weak_at + 8).next_multiple_of(align_of(item, value_ty).max(8));
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
             ir.push_str(&format!(
                 "  store {} {value}, ptr %{block}, align {}\n",
@@ -5418,6 +5705,9 @@ fn intrinsic_call(
             let count = temps.next();
             ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
             ir.push_str(&format!("  store i64 1, ptr %{count}, align 8\n"));
+            let weak = temps.next();
+            ir.push_str(&format!("  %{weak} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
+            ir.push_str(&format!("  store i64 1, ptr %{weak}, align 8\n"));
             ir.push_str(&format!("  %{arc} = insertvalue {arc_ty} undef, ptr %{block}, 0\n"));
             store_result(ir, &arc_ty, &format!("%{arc}"));
         }
@@ -5533,7 +5823,7 @@ fn intrinsic_call(
         // `weak_count` is rustc's: the weak handles *besides* the implicit one
         // every strong handle owns, and zero once no strong handle is left —
         // `Rc::weak_count` and `Weak::weak_count` both report that.
-        "__busty_rc_weak_count" | "__busty_weak_weak_count" => {
+        "__busty_rc_weak_count" | "__busty_arc_weak_count" | "__busty_weak_weak_count" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let (strong_at, weak_at) = refcount_offsets(item, value_ty);
@@ -5570,7 +5860,7 @@ fn intrinsic_call(
                 ir.push_str(&format!("{done}:\n"));
             }
         }
-        "__busty_rc_downgrade" => {
+        "__busty_rc_downgrade" | "__busty_arc_downgrade" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let weak_ty = item.llvm(item.mir.ret);
@@ -5582,9 +5872,15 @@ fn intrinsic_call(
             let weak = temps.next();
             ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
             ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
-            ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
-            ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
-            ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            if name == "__busty_arc_downgrade" {
+                // An `Arc` is `Sync`: a `downgrade` on one thread may race the last
+                // `drop` on another, and the count that decides the free is that word.
+                ir.push_str(&format!("  atomicrmw add ptr %{slot}, i64 1 seq_cst\n"));
+            } else {
+                ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
+                ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
+                ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            }
             ir.push_str(&format!("  %{weak} = insertvalue {weak_ty} undef, ptr %{block}, 0\n"));
             store_result(ir, &weak_ty, &format!("%{weak}"));
         }
@@ -5662,14 +5958,19 @@ fn intrinsic_call(
             let count = temps.next();
             let strong = temps.next();
             let zero = temps.next();
+            let deader = temps.label();
             ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
-            ir.push_str(&format!("  %{strong} = load i64, ptr %{count}\n"));
+            // The count is taken before it is compared: an `Arc`'s block can be
+            // released on another thread between a read and a write, so the
+            // increment *is* the claim and a zero it observed means the claim lost.
+            // A lost claim puts the count back, so the block still frees.
+            ir.push_str(&format!("  %{strong} = atomicrmw add ptr %{count}, i64 1 seq_cst\n"));
             ir.push_str(&format!("  %{zero} = icmp eq i64 %{strong}, 0\n"));
-            ir.push_str(&format!("  br i1 %{zero}, label %{none}, label %{some_label}\n"));
+            ir.push_str(&format!("  br i1 %{zero}, label %{deader}, label %{some_label}\n"));
+            ir.push_str(&format!("{deader}:\n"));
+            ir.push_str(&format!("  atomicrmw sub ptr %{count}, i64 1 seq_cst\n"));
+            ir.push_str(&format!("  br label %{none}\n"));
             ir.push_str(&format!("{some_label}:\n"));
-            let next = temps.next();
-            ir.push_str(&format!("  %{next} = add i64 %{strong}, 1\n"));
-            ir.push_str(&format!("  store i64 %{next}, ptr %{count}, align 8\n"));
             let rc = temps.next();
             ir.push_str(&format!("  %{rc} = insertvalue {member} undef, ptr %{block}, 0\n"));
             let tagged = temps.next();
@@ -5851,6 +6152,21 @@ fn intrinsic_call(
                 ));
             };
             store_result(ir, "i64", &size_of(item, pointee).to_string());
+        }
+        // `core::any::TypeId::of`: the type argument is the whole of the answer,
+        // and the number is a fold of the type's identity rather than a call. The
+        // value is computed from the mangled symbol a def already carries and the
+        // instantiation's substituted arguments, so two crates that name one type
+        // compute one number for it — which is what makes an `anyhow` error's
+        // `is::<E>()` compare a value the crate that made it and the crate that
+        // asks agree on.
+        "__busty_type_id" => {
+            let ty = item
+                .instance_types(def)
+                .and_then(|args| args.first().copied())
+                .ok_or_else(|| "`TypeId::of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            let value = type_id_number(item, ty)?;
+            store_result(ir, "i64", &(value as i64).to_string());
         }
         "__busty_swap" => {
             let (a, a_ty) = argument(0, temps, ir)?;
@@ -6527,9 +6843,10 @@ enum RecordRelease {
     /// not take the block with it — rustc frees the block of an `Arc` whose value
     /// panicked, which is what makes the leak a leak and not the price of a panic.
     ///
-    /// `weak_at` is where the weak count sits, which only an `Rc` has: an `Arc`'s
-    /// block is the value and one strong count, so its tail is the `free` alone.
-    HandleTail { weak_at: Option<u64> },
+    /// Every counted handle has the weak word — `Rc` and `Arc` are one block shape
+    /// — so `weak_at` is always a place and the tail is always the same three
+    /// instructions.
+    HandleTail { weak_at: u64 },
 }
 
 /// One field a shape's release gives up, at the place the record names it.
@@ -6620,10 +6937,7 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
             ) =>
         {
             let value_ty = item.builtin_row(def).and_then(|row| row.args.first().copied()).unwrap_or(Ty::Unit);
-            let weak_at = match item.builtin_kind(def) {
-                Some(busty_store::BuiltinKind::Arc) => None,
-                _ => Some(refcount_offsets(item, value_ty).1),
-            };
+            let weak_at = refcount_offsets(item, value_ty).1;
             let mut fields = Vec::new();
             if !matches!(value_ty, Ty::String) && needs_glue(item, value_ty) && size_of(item, value_ty) > 0 {
                 fields.push(GlueField { variant: 0, slot: None, release: RecordRelease::Value(value_ty) });
@@ -7144,24 +7458,19 @@ fn emit_record_release(
         // the block when it was the last. A block freed twice is memory corruption,
         // so the entry's flag — cleared before this runs — is what makes the normal
         // path and this one exclusive.
-        RecordRelease::HandleTail { weak_at: None } => {
-            let block = temps.next();
-            ir.push_str(&format!("  %{block} = load ptr, ptr {address}\n"));
-            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
-        }
-        RecordRelease::HandleTail { weak_at: Some(weak_at) } => {
+        RecordRelease::HandleTail { weak_at } => {
             let block = temps.next();
             ir.push_str(&format!("  %{block} = load ptr, ptr {address}\n"));
             let slot = temps.next();
             let previous = temps.next();
-            let next = temps.next();
             let last = temps.next();
             let freed = temps.label();
             let done = temps.label();
             ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
-            ir.push_str(&format!("  %{previous} = load i64, ptr %{slot}\n"));
-            ir.push_str(&format!("  %{next} = sub i64 %{previous}, 1\n"));
-            ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
+            // An `Arc`'s weak count is atomic — a `Weak` on another thread may be
+            // releasing the same word — and an `Rc`'s is not, but one `atomicrmw`
+            // is correct for both and the block is one shape.
+            ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
             ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
             ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{done}\n"));
             ir.push_str(&format!("{freed}:\n"));
