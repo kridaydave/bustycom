@@ -10,12 +10,13 @@
 // recursion reaches `T` inside the inner vector instead of stopping at the first
 // instantiation it meets.
 //
-// `Vec<Vec<T>>` is not written here because this build has no spelling for it at
-// all: `Vec`'s element is an `ElemTy`, and a `Vec` is not one, so
-// `Vec<Vec<i64>>` is refused at `resolve` ("a vector of `Vec<i64>` (a vector
-// element is a number, a bool, a struct or an enum) is not implemented in this
-// build") before any substitution runs. `Wrap<Vec<T>>` is the same depth in a shape
-// the build can name.
+// A `Vec<Vec<i64>>` is carried as an element today — the declaration, `push`,
+// `len`, `grid[0].len()` and `for row in &grid` all work — but its nested element
+// is not read back through a reference: indexing a `&Vec` row (`row[0]`, where
+// `row` borrows `grid[0]`) is refused ("indexing `&{vec}`: only an array, a slice
+// and a vector have an index"), and `Vec<Option<T>>` is still refused at the
+// declaration, which `nested_generic_vec_option.rs` pins. `Wrap<Vec<T>>` is the
+// same depth in a shape this build names on both sides.
 // ---
 struct Wrap<T> { v: T }
 
