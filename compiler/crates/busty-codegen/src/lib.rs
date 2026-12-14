@@ -1375,6 +1375,14 @@ impl LlvmBackend {
                 if name == "__busty_panic" {
                     needs_panic_intrinsic = true;
                 }
+                // The two clocks are the C runtime's leaves: the module that
+                // reads one declares the symbol, and no other module does.
+                if name == "__busty_clock_monotonic_nanos" {
+                    needed_libc.push("busty_clock_monotonic_nanos");
+                }
+                if name == "__busty_clock_realtime_nanos" {
+                    needed_libc.push("busty_clock_realtime_nanos");
+                }
                 if list::is_list_name(name) {
                     uses_list = true;
                 }
@@ -6090,6 +6098,20 @@ fn intrinsic_call(
             ir.push_str("  call void @busty_unwind()\n");
             ir.push_str(&format!("  br label %{after}\n"));
             ir.push_str(&format!("{after}:\n"));
+        }
+        // `Instant::now` and `SystemTime::now`: one call to the C runtime's clock
+        // leaf, in nanoseconds, and the answer in the caller's slot. The runtime
+        // is `clock_gettime` (`CLOCK_MONOTONIC`, `CLOCK_REALTIME`), so the value
+        // is a real reading and every question a program asks of it — the
+        // distance between two, whether one is later — is a real interval.
+        "__busty_clock_monotonic_nanos" | "__busty_clock_realtime_nanos" => {
+            let symbol = match name {
+                "__busty_clock_monotonic_nanos" => "busty_clock_monotonic_nanos",
+                _ => "busty_clock_realtime_nanos",
+            };
+            let nanos = temps.next();
+            ir.push_str(&format!("  %{nanos} = call i64 @{symbol}()\n"));
+            store_result(ir, "i64", &format!("%{nanos}"));
         }
         // `Cell::get` and `Cell::set`: the only operations here that read and write a
         // value through a **shared** reference. A source body cannot write one — a
@@ -10870,6 +10892,8 @@ fn libc_declaration(name: &str) -> &'static str {
         "unsetenv" => "declare i32 @unsetenv(ptr noundef)\n",
         "_exit" => "declare void @_exit(i32 noundef)\n",
         "__errno_location" => "declare ptr @__errno_location()\n",
+        "busty_clock_monotonic_nanos" => "declare i64 @busty_clock_monotonic_nanos()\n",
+        "busty_clock_realtime_nanos" => "declare i64 @busty_clock_realtime_nanos()\n",
         _ => "",
     }
 }

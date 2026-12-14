@@ -2459,31 +2459,19 @@ fn lower_uitofp(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
         ctx.asm.call_sym(fname);
         ctx.store_xmm0_to_slot(dest,to); return Ok(());
     }
-    // unsigned <64: if value fits signed (top bit clear for width) cvtsi2sd works; else adjust: v>=2^(w-1): result = (v - 2^(w-1)) as signed + 2^(w-1). Implement generic for w<64:
-    // simpler correct method: convert via f64 arithmetic: if v < 2^63 use cvtsi2sd; else cvtsi2sd of (v>>1) *2 + (v&1). Do that when width==64 or unknown; for w<64 values are <2^63 always (w<=32) except i64/u64.
+    // A 32-bit or narrower unsigned value is below `2^63`, so the signed
+    // conversion is exact. A 64-bit one is not: a value with the top bit set
+    // has to be read as `(v >> 1) * 2 + (v & 1)` — both halves below `2^63` —
+    // which is what `lower_uitofp_large` emits. Nothing here branches on the
+    // sign bit itself: an earlier draft did, and returned before the label it
+    // had already jumped to was defined (`undefined label <fn>.L<n>`).
     ctx.load_val(val, &Ty::I64); // zero-extended
-    let w = from.bits();
-    if w >= 64 {
-        // branch on sign bit
-        let lsmall=ctx.fresh_label(); let ldone=ctx.fresh_label();
-        ctx.asm.test_r64_r64(RAX,RAX);
-        ctx.asm.jcc_label(cc_ns(), &lsmall); // SF=0 -> small (positive)
-        // large: rax = (rax>>1) as f64 *2 + (rax&1)
-        ctx.asm.mov_r64_r64(R11, RAX);
-        ctx.asm.shr_r64_imm(R11,1);
-        ctx.asm.cvtsi2sd(0,R11);
-        // xmm0 *= 2.0 ; add (r11_orig&1) converted: mov rcx,orig; and rcx,1; cvtsi2sd xmm1,rcx; addsd xmm0,xmm1
-        ctx.asm.movsd_xmm_mem(1, Mem::BaseDisp(RBP, ctx.slot(dest))); // placeholder overwritten below (dest slot garbage) -- replaced by proper const load
-        ctx.load_f64_imm_to_xmm(1, 2.0);
-        if matches!(to,Ty::Double) { ctx.asm.mulsd(0,1); } else { ctx.asm.mulss(0,1); }
-        ctx.mov_to_reg(RCX, R11); // r11 currently shifted value! need orig&1 lost. Recompute: we saved shifted in R11, orig lost. Fix by using RCX=orig before shift (see patched version in lower_uitofp_large)
-        return lower_uitofp_large(ctx,dest,from,val,to);
-        #[allow(unreachable_code)] { let _=l1_placeholder(); }
+    if from.bits() >= 64 {
+        return lower_uitofp_large(ctx, dest, from, val, to);
     }
     if matches!(to,Ty::Float) { ctx.asm.cvtsi2ss(0,RAX); } else { ctx.asm.cvtsi2sd(0,RAX); }
     ctx.store_xmm0_to_slot(dest,to); Ok(())
 }
-fn l1_placeholder() {}
 impl FnCtx<'_> {
     pub fn load_f64_imm_to_xmm(&mut self, xmm: u32, f: f64) {
         self.load_imm64(f.to_bits());
@@ -2495,8 +2483,11 @@ impl FnCtx<'_> {
         match xmm { 0=>{self.asm.raw(&[0x66,0x0F,0x6E,0xC0]);}, 1=>{self.asm.raw(&[0x66,0x0F,0x6E,0xC8]);}, _=>{self.asm.raw(&[0x66,0x0F,0x6E,0xC0]);} }
     }
 }
+/// The 64-bit half of `uitofp`: a value with its top bit set is read as
+/// `(v >> 1) * 2 + (v & 1)`, both halves below `2^63` and so exact through the
+/// signed conversion. Rounding to nearest of `2 * round(v >> 1) + (v & 1)` is
+/// the round of `v` itself, because doubling an exact conversion is exact.
 fn lower_uitofp_large(ctx: &mut FnCtx, dest: &str, _from: &Ty, val: &Operand, to: &Ty) -> Result<(),String> {
-    // redo cleanly (caller already clobbered; reload val)
     ctx.load_val(val, &Ty::I64);
     let lsmall=ctx.fresh_label(); let ldone=ctx.fresh_label();
     ctx.asm.test_r64_r64(RAX,RAX);

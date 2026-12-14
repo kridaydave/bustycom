@@ -3484,18 +3484,24 @@ pub mod std {
 /// floor's refusal, because a surface built on a widened field compiles and
 /// prints a plausible number.
 ///
-/// The surface is what a crate actually reaches for: the constructors, the two
-/// reads a serialiser writes out, the sub-second splits, `is_zero`, the two
-/// constants rustc has (`ZERO` and `MAX`, and no `MIN` — 1.99 has none), and
-/// the ordering rustc defines — `(secs, nanos)` lexicographic,
-/// written out here rather than derived so the comparison is in one place.
+/// The whole surface a crate reaches for is here, and each method is rustc's
+/// own algorithm rather than an approximation of it: the constructors, the
+/// arithmetic (`checked_*` answering `None` at the range, `saturating_*`
+/// stopping at `ZERO` and `MAX`, and `+`, `-` and `* n` panicking exactly where
+/// rustc's panic), the readings (`as_secs`, the sub-second splits,
+/// `as_millis`/`as_micros`/`as_nanos` as `u128`, `as_secs_f64`/`f32`), `is_zero`,
+/// the two constants rustc has (`ZERO` and `MAX`, and no `MIN` — 1.99 has none),
+/// and the ordering rustc defines — `(secs, nanos)` lexicographic, written out
+/// here rather than derived so the comparison is in one place.
 ///
-/// `Duration`'s arithmetic and its float/milli/micro/nano readings are
-/// **refused by name**: `checked_add` saturates at `MAX` and `saturating_mul`
-/// truncates, and an answer to either that is not rustc's is a program built
-/// from a number this compiler invented. The refusal names the method the
-/// program wrote.
+/// A `Duration` is `Copy`, as rustc's is: it is two scalars, and a crate that
+/// reads one twice is reading a value, not moving it.
+///
+/// The float readings are rustc's own expressions, so the rounding is rustc's:
+/// `secs as f64 + nanos as f64 / 1e9`, evaluated once in `f64`.
 pub mod time {
+    use core::ops::{Add, Mul, Sub};
+
     pub struct Duration {
         secs: u64,
         nanos: u32,
@@ -3506,7 +3512,16 @@ pub mod time {
         pub const MAX: Duration = Duration { secs: u64::MAX, nanos: 999_999_999 };
 
         pub fn new(secs: u64, nanos: u32) -> Duration {
-            Duration { secs, nanos }
+            if nanos < 1_000_000_000 {
+                return Duration { secs, nanos };
+            }
+            // A nanosecond count past a whole second is carried into the seconds
+            // rather than refused — `new(1, 2_000_000_000)` is three seconds in
+            // rustc — and only a carry that passes `u64::MAX` is the panic there.
+            match secs.checked_add((nanos / 1_000_000_000) as u64) {
+                Some(secs) => Duration { secs, nanos: nanos % 1_000_000_000 },
+                None => __busty_panic(),
+            }
         }
 
         pub fn from_secs(secs: u64) -> Duration {
@@ -3545,44 +3560,151 @@ pub mod time {
             self.secs == 0 && self.nanos == 0
         }
 
+        /// `self + other`, or `None` when the sum passes `MAX`. rustc's own
+        /// algorithm: the seconds carry first, and the nanosecond sum is
+        /// normalised against a whole second only when it reaches one.
         pub fn checked_add(&self, other: Duration) -> Option<Duration> {
-            __busty_duration_not_built()
+            if let Some(mut secs) = self.secs.checked_add(other.secs) {
+                let mut nanos = self.nanos + other.nanos;
+                if nanos >= 1_000_000_000 {
+                    nanos = nanos - 1_000_000_000;
+                    match secs.checked_add(1) {
+                        Some(next) => {
+                            secs = next;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+                Some(Duration { secs, nanos })
+            } else {
+                None
+            }
         }
 
+        /// `self - other`, or `None` when the difference reaches below `ZERO` —
+        /// the borrow out of the seconds is the case a `u32` of nanos cannot
+        /// answer alone.
         pub fn checked_sub(&self, other: Duration) -> Option<Duration> {
-            __busty_duration_not_built()
+            if let Some(mut secs) = self.secs.checked_sub(other.secs) {
+                let nanos;
+                if self.nanos >= other.nanos {
+                    nanos = self.nanos - other.nanos;
+                } else {
+                    match secs.checked_sub(1) {
+                        Some(next) => {
+                            secs = next;
+                            nanos = self.nanos + 1_000_000_000 - other.nanos;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+                Some(Duration { secs, nanos })
+            } else {
+                None
+            }
+        }
+
+        /// `self * n`, or `None` past `MAX`. The nanoseconds are multiplied at
+        /// `u64` and their whole seconds carried, so no width is left to wrap.
+        pub fn checked_mul(&self, n: u32) -> Option<Duration> {
+            let total = self.nanos as u64 * n as u64;
+            let extra = total / 1_000_000_000;
+            let nanos = (total % 1_000_000_000) as u32;
+            if let Some(secs) = self.secs.checked_mul(n as u64) {
+                if let Some(secs) = secs.checked_add(extra) {
+                    return Some(Duration { secs, nanos });
+                }
+            }
+            None
         }
 
         pub fn saturating_add(&self, other: Duration) -> Duration {
-            __busty_duration_not_built()
+            match self.checked_add(other) {
+                Some(sum) => sum,
+                None => Duration::MAX,
+            }
         }
 
         pub fn saturating_sub(&self, other: Duration) -> Duration {
-            __busty_duration_not_built()
+            match self.checked_sub(other) {
+                Some(difference) => difference,
+                None => Duration::ZERO,
+            }
         }
 
         pub fn saturating_mul(&self, n: u32) -> Duration {
-            __busty_duration_not_built()
+            match self.checked_mul(n) {
+                Some(product) => product,
+                None => Duration::MAX,
+            }
         }
 
         pub fn as_millis(&self) -> u128 {
-            __busty_duration_not_built()
+            self.secs as u128 * 1_000 + (self.nanos as u128) / 1_000_000
         }
 
         pub fn as_micros(&self) -> u128 {
-            __busty_duration_not_built()
+            self.secs as u128 * 1_000_000 + (self.nanos as u128) / 1_000
         }
 
         pub fn as_nanos(&self) -> u128 {
-            __busty_duration_not_built()
+            self.secs as u128 * 1_000_000_000 + self.nanos as u128
         }
 
         pub fn as_secs_f64(&self) -> f64 {
-            __busty_duration_not_built()
+            (self.secs as f64) + (self.nanos as f64) / 1_000_000_000.0
         }
 
         pub fn as_secs_f32(&self) -> f32 {
-            __busty_duration_not_built()
+            (self.secs as f32) + (self.nanos as f32) / 1_000_000_000.0
+        }
+    }
+
+    impl Copy for Duration {}
+
+    impl Clone for Duration {
+        fn clone(&self) -> Duration {
+            *self
+        }
+    }
+
+    // The three operators, each refusing where rustc's does: a `+` that passed
+    // `MAX`, a `-` that reached below zero and a `*` that passed `MAX` are panics
+    // in rustc, and this build ends the process with the same status.
+    impl Add for Duration {
+        type Output = Duration;
+
+        fn add(self, other: Duration) -> Duration {
+            match self.checked_add(other) {
+                Some(sum) => sum,
+                None => __busty_panic(),
+            }
+        }
+    }
+
+    impl Sub for Duration {
+        type Output = Duration;
+
+        fn sub(self, other: Duration) -> Duration {
+            match self.checked_sub(other) {
+                Some(difference) => difference,
+                None => __busty_panic(),
+            }
+        }
+    }
+
+    impl Mul<u32> for Duration {
+        type Output = Duration;
+
+        fn mul(self, n: u32) -> Duration {
+            match self.checked_mul(n) {
+                Some(product) => product,
+                None => __busty_panic(),
+            }
         }
     }
 
@@ -3626,28 +3748,165 @@ pub mod time {
         }
     }
 
-    fn __busty_duration_not_built<T>() -> T {
-        loop {}
-    }
-
-    /// `core::time::SystemTime`: a reading of the machine's clock. rustc's is its
-    /// inner `Timespec` — 16 bytes, a `Duration` here — and the surface a crate
-    /// reaches is the epoch constant, the distance between two readings, and an
-    /// addition that answers `None` rather than wrapping.
+    /// `std::time::Instant`: rustc's is a `Timespec` read from `CLOCK_MONOTONIC`,
+    /// 16 bytes, and so is this one — a `Duration` of nanoseconds from the kernel's
+    /// own monotonic epoch (boot, on Linux), which a program can only read as a
+    /// *difference*. The reading is taken rather than invented: `clock_gettime`
+    /// through the C runtime's leaf, so two `now()`s are ordered and `elapsed` is
+    /// the distance between them, which is what a crate measures work with.
     ///
-    /// **No call here reads the clock.** `now`, `elapsed` and `checked_sub` are
-    /// declared and refused by name: a clock this build cannot read is not a number
-    /// to invent, and a program that met a made-up reading would be a program built
-    /// from an answer rustc never gives.
-    pub struct SystemTime {
-        dur: Duration,
+    /// Two divergences are stated rather than papered over. The absolute
+    /// nanoseconds are the kernel's epoch and not rustc's, and nothing in `std`
+    /// can read them back — only differences leave this type. And `Debug` is not
+    /// implemented: rustc prints `Instant { tv_sec: .., tv_nsec: .. }`, a number
+    /// that depends on when the program ran, so a `{:?}` of one is a reading
+    /// nothing could compare against.
+    pub struct Instant {
+        t: Duration,
     }
 
-    pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+    impl Instant {
+        /// The monotonic clock, now.
+        pub fn now() -> Instant {
+            Instant { t: Duration::from_nanos(__busty_clock_monotonic_nanos()) }
+        }
+
+        /// The distance from this reading to now, which the monotonic clock never
+        /// answers below zero.
+        pub fn elapsed(&self) -> Duration {
+            Instant::now().duration_since(*self)
+        }
+
+        /// The distance from `earlier` to this reading. Panics where rustc's
+        /// panics: `earlier` later than the receiver is a question the monotonic
+        /// clock makes impossible for two readings in one process.
+        pub fn duration_since(&self, earlier: Instant) -> Duration {
+            match self.t.checked_sub(earlier.t) {
+                Some(d) => d,
+                None => __busty_panic(),
+            }
+        }
+
+        pub fn checked_duration_since(&self, earlier: Instant) -> Option<Duration> {
+            self.t.checked_sub(earlier.t)
+        }
+
+        pub fn saturating_duration_since(&self, earlier: Instant) -> Duration {
+            match self.t.checked_sub(earlier.t) {
+                Some(d) => d,
+                None => Duration::ZERO,
+            }
+        }
+
+        pub fn checked_add(&self, duration: Duration) -> Option<Instant> {
+            match self.t.checked_add(duration) {
+                Some(t) => Some(Instant { t }),
+                None => None,
+            }
+        }
+
+        pub fn checked_sub(&self, duration: Duration) -> Option<Instant> {
+            match self.t.checked_sub(duration) {
+                Some(t) => Some(Instant { t }),
+                None => None,
+            }
+        }
+    }
+
+    impl Copy for Instant {}
+
+    impl Clone for Instant {
+        fn clone(&self) -> Instant {
+            *self
+        }
+    }
+
+    impl PartialEq for Instant {
+        pub fn eq(&self, other: &Instant) -> bool {
+            self.t == other.t
+        }
+        pub fn ne(&self, other: &Instant) -> bool {
+            self.t != other.t
+        }
+    }
+
+    impl Eq for Instant {}
+
+    impl PartialOrd for Instant {
+        pub fn lt(&self, other: &Instant) -> bool {
+            self.t < other.t
+        }
+        pub fn le(&self, other: &Instant) -> bool {
+            self.t <= other.t
+        }
+        pub fn gt(&self, other: &Instant) -> bool {
+            self.t > other.t
+        }
+        pub fn ge(&self, other: &Instant) -> bool {
+            self.t >= other.t
+        }
+    }
+
+    impl Ord for Instant {
+        pub fn cmp(&self, other: &Instant) -> crate::core::cmp::Ordering {
+            self.t.cmp(&other.t)
+        }
+    }
+
+    // `a - b` is a `Duration`, `a + d` and `a - d` are `Instant`s, and each
+    // refuses where rustc's does: the sum past `MAX` and the difference below
+    // zero are panics there, and this build ends the process with the same status.
+    impl Sub<Instant> for Instant {
+        type Output = Duration;
+
+        fn sub(self, earlier: Instant) -> Duration {
+            self.duration_since(earlier)
+        }
+    }
+
+    impl Add<Duration> for Instant {
+        type Output = Instant;
+
+        fn add(self, duration: Duration) -> Instant {
+            match self.checked_add(duration) {
+                Some(later) => later,
+                None => __busty_panic(),
+            }
+        }
+    }
+
+    impl Sub<Duration> for Instant {
+        type Output = Instant;
+
+        fn sub(self, duration: Duration) -> Instant {
+            match self.checked_sub(duration) {
+                Some(earlier) => earlier,
+                None => __busty_panic(),
+            }
+        }
+    }
+
+    /// `core::time::SystemTime`: a reading of the machine's wall clock. rustc's is
+    /// its inner `Timespec` — a signed second count beside a nanosecond count that
+    /// is never negative, 16 bytes — and this one is laid out the same way for the
+    /// same reason: a moment *before* `UNIX_EPOCH` is a negative `secs` here, so the
+    /// order and the readings of such a moment are rustc's rather than a saturation
+    /// at the epoch.
+    ///
+    /// `now` is `clock_gettime(CLOCK_REALTIME)`: the same call rustc makes, so the
+    /// reading is a real moment and `elapsed` is a real interval. A program that
+    /// prints one prints when it ran, which is why no corpus case does. `Debug` is
+    /// not implemented, for the same reason `Instant`'s is not.
+    pub struct SystemTime {
+        secs: i64,
+        nanos: u32,
+    }
+
+    pub const UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nanos: 0 };
 
     /// What `duration_since` answers when its argument is later than the receiver.
-    /// rustc's carries the negative offset; this carries the distance, which is the
-    /// only part a program can read back through `duration`.
+    /// rustc's carries the offset's sign and magnitude; this carries the magnitude,
+    /// which is the only part a program can read back through `duration`.
     pub struct SystemTimeError {
         dur: Duration,
     }
@@ -3661,82 +3920,161 @@ pub mod time {
     impl SystemTime {
         /// rustc's `SystemTime::UNIX_EPOCH`, the same value the module-level
         /// `UNIX_EPOCH` re-exports: a crate writes whichever of the two spellings.
-        pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+        pub const UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nanos: 0 };
+
+        /// Where this reading stands from the epoch, in nanoseconds, keeping the
+        /// sign: one number the additions, the subtractions and the order all read,
+        /// so none of them can disagree about where the epoch is.
+        fn from_epoch(&self) -> i128 {
+            self.secs as i128 * 1_000_000_000 + self.nanos as i128
+        }
+
+        fn moved(&self, dur: Duration, forward: bool) -> Option<SystemTime> {
+            let delta = dur.secs as i128 * 1_000_000_000 + dur.nanos as i128;
+            match forward {
+                true => system_time_from_nanos(self.from_epoch() + delta),
+                false => system_time_from_nanos(self.from_epoch() - delta),
+            }
+        }
 
         pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
-            if self.dur.secs < earlier.dur.secs
-                || (self.dur.secs == earlier.dur.secs && self.dur.nanos < earlier.dur.nanos)
-            {
-                return Err(SystemTimeError { dur: time_between_below(earlier.dur, self.dur) });
+            let distance = self.from_epoch() - earlier.from_epoch();
+            if distance < 0 {
+                return Err(SystemTimeError { dur: duration_from_nanos(-distance) });
             }
-            Ok(time_between_below(self.dur, earlier.dur))
+            Ok(duration_from_nanos(distance))
         }
 
         pub fn checked_add(&self, dur: Duration) -> Option<SystemTime> {
-            // The overflow question asked before any add can wrap: `u64::MAX` minus
-            // a `u64` cannot underflow, and the carry is the only other way past it.
-            if dur.secs > u64::MAX - self.dur.secs {
-                return None;
-            }
-            let secs = self.dur.secs + dur.secs;
-            let nanos = self.dur.nanos + dur.nanos;
-            if nanos < 1_000_000_000 {
-                return Some(SystemTime { dur: Duration { secs, nanos } });
-            }
-            if secs == u64::MAX {
-                return None;
-            }
-            Some(SystemTime { dur: Duration { secs: secs + 1, nanos: nanos - 1_000_000_000 } })
-        }
-
-        pub fn now() -> SystemTime {
-            __busty_duration_not_built()
-        }
-
-        pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
-            __busty_duration_not_built()
+            self.moved(dur, true)
         }
 
         pub fn checked_sub(&self, dur: Duration) -> Option<SystemTime> {
-            __busty_duration_not_built()
+            self.moved(dur, false)
+        }
+
+        /// The wall clock, now: `CLOCK_REALTIME` nanoseconds, which the epoch is
+        /// the zero of.
+        pub fn now() -> SystemTime {
+            let nanos = __busty_clock_realtime_nanos();
+            SystemTime { secs: (nanos / 1_000_000_000) as i64, nanos: (nanos % 1_000_000_000) as u32 }
+        }
+
+        /// How long ago this reading was taken — `now` measured against it, or the
+        /// `Err` rustc answers when the machine's clock has since stepped back past
+        /// it.
+        pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
+            SystemTime::now().duration_since(*self)
+        }
+    }
+
+    impl Copy for SystemTime {}
+
+    impl Clone for SystemTime {
+        fn clone(&self) -> SystemTime {
+            *self
+        }
+    }
+
+    // `t + d` and `t - d`, each a panic where rustc's panics: past the signed
+    // second count a `Timespec` holds.
+    impl Add<Duration> for SystemTime {
+        type Output = SystemTime;
+
+        fn add(self, dur: Duration) -> SystemTime {
+            match self.checked_add(dur) {
+                Some(later) => later,
+                None => __busty_panic(),
+            }
+        }
+    }
+
+    impl Sub<Duration> for SystemTime {
+        type Output = SystemTime;
+
+        fn sub(self, dur: Duration) -> SystemTime {
+            match self.checked_sub(dur) {
+                Some(earlier) => earlier,
+                None => __busty_panic(),
+            }
         }
     }
 
     impl PartialEq for SystemTime {
         pub fn eq(&self, other: &SystemTime) -> bool {
-            self.dur == other.dur
+            self.secs == other.secs && self.nanos == other.nanos
         }
         pub fn ne(&self, other: &SystemTime) -> bool {
-            self.dur != other.dur
+            self.secs != other.secs || self.nanos != other.nanos
         }
     }
 
     impl Eq for SystemTime {}
 
+    // `(secs, nanos)` lexicographic, which is chronological here: the seconds are
+    // signed and the nanos are normalised into `0..1e9`, so a moment before the
+    // epoch is a `-1` second beside 999,999,999 nanoseconds.
     impl PartialOrd for SystemTime {
         pub fn lt(&self, other: &SystemTime) -> bool {
-            self.dur < other.dur
+            self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos)
         }
         pub fn le(&self, other: &SystemTime) -> bool {
-            self.dur <= other.dur
+            self.secs < other.secs || (self.secs == other.secs && self.nanos <= other.nanos)
         }
         pub fn gt(&self, other: &SystemTime) -> bool {
-            self.dur > other.dur
+            self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos)
         }
         pub fn ge(&self, other: &SystemTime) -> bool {
-            self.dur >= other.dur
+            self.secs > other.secs || (self.secs == other.secs && self.nanos >= other.nanos)
         }
     }
 
-    /// The distance from `earlier` to `later`, which the callers only ask for when
-    /// `later` is the later of the two: the borrow is the one a `Duration`
-    /// subtraction needs beyond a `u32` of nanos.
-    fn time_between_below(later: Duration, earlier: Duration) -> Duration {
-        if later.nanos >= earlier.nanos {
-            Duration { secs: later.secs - earlier.secs, nanos: later.nanos - earlier.nanos }
-        } else {
-            Duration { secs: later.secs - earlier.secs - 1, nanos: later.nanos + 1_000_000_000 - earlier.nanos }
+    /// A count of nanoseconds as a `Duration`. The callers only hand it a
+    /// magnitude, so every second in it is a whole one and the nanos are the
+    /// remainder.
+    fn duration_from_nanos(nanos: i128) -> Duration {
+        Duration { secs: (nanos / 1_000_000_000) as u64, nanos: (nanos % 1_000_000_000) as u32 }
+    }
+
+    /// A count of nanoseconds from the epoch as a `SystemTime`, or `None` when it is
+    /// past the signed second count rustc's `Timespec` holds. The nanoseconds are
+    /// normalised into `0..1e9` by borrowing a second, which is the shape rustc
+    /// stores a moment before the epoch in (`secs = -1, nanos = 999_999_999` for one
+    /// nanosecond before it).
+    fn system_time_from_nanos(nanos: i128) -> Option<SystemTime> {
+        if nanos > i64::MAX as i128 * 1_000_000_000 + 999_999_999 {
+            return None;
         }
+        if nanos < i64::MIN as i128 * 1_000_000_000 {
+            return None;
+        }
+        let mut secs = (nanos / 1_000_000_000) as i64;
+        let rem = nanos % 1_000_000_000;
+        let subsec;
+        if rem < 0 {
+            secs = secs - 1;
+            subsec = (rem + 1_000_000_000) as u32;
+        } else {
+            subsec = rem as u32;
+        }
+        Some(SystemTime { secs, nanos: subsec })
+    }
+
+    fn __busty_panic<T>() -> T {
+        loop {}
+    }
+
+    /// The machine's monotonic clock in nanoseconds (`CLOCK_MONOTONIC`), and its
+    /// wall clock (`CLOCK_REALTIME`) in nanoseconds since the epoch. A body cannot
+    /// ask the kernel anything, so both are leaves the C runtime answers --
+    /// `busty_clock_monotonic_nanos` and `busty_clock_realtime_nanos` in
+    /// `std_runtime.c` -- and the backend emits the call where the name stands.
+    fn __busty_clock_monotonic_nanos() -> u64 {
+        loop {}
+    }
+
+    fn __busty_clock_realtime_nanos() -> u64 {
+        loop {}
     }
 }
 "#),
@@ -4999,29 +5337,6 @@ pub fn classify(
             }
         }
     }
-    // `Duration`'s arithmetic. Their bodies name an intrinsic with no emission, but
-    // what a program meets is this table: the call is refused with the method's own
-    // name, because a `checked_add` that answered with an invented saturation point
-    // is worse than one that refuses.
-    let duration = spliced("time").ok().flatten().map(|time| item(Some(time), "Duration", true)).unwrap_or(0);
-    if duration != 0 {
-        for (name, why) in [
-            ("checked_add", "duration arithmetic, whose overflow this build does not model"),
-            ("checked_sub", "duration arithmetic, whose underflow this build does not model"),
-            ("saturating_add", "duration arithmetic, whose saturation point this build does not model"),
-            ("saturating_sub", "duration arithmetic, whose floor this build does not model"),
-            ("saturating_mul", "duration arithmetic, whose saturation point this build does not model"),
-            ("as_millis", "a duration in whole milliseconds, which is a `u128` this build does not read out"),
-            ("as_micros", "a duration in whole microseconds, which is a `u128` this build does not read out"),
-            ("as_nanos", "a duration in whole nanoseconds, which is a `u128` this build does not read out"),
-            ("as_secs_f64", "a duration as a float, whose rounding this build does not model"),
-            ("as_secs_f32", "a duration as a float, whose rounding this build does not model"),
-        ] {
-            if let Some(def) = res.method(duration, name).map(|method| method.def) {
-                not_built.push((def, "Duration", name, why));
-            }
-        }
-    }
     // `CString`'s surface that needs a type this build cannot hand out. The
     // bodies name `__busty_cstring_not_built`, but what a program meets is this
     // table: the call is refused with the method's own name, because a `&CStr`
@@ -5037,22 +5352,9 @@ pub fn classify(
             }
         }
     }
-    // `SystemTime`'s clock reads. The surface a crate reaches is the shape and the
-    // distance between two readings; anything that would have to ask the machine
-    // what time it is refuses by name, because a made-up reading is a program built
-    // from an answer rustc never gives.
-    let system_time = spliced("time").ok().flatten().map(|time| item(Some(time), "SystemTime", true)).unwrap_or(0);
-    if system_time != 0 {
-        for (name, why) in [
-            ("now", "a reading of the machine's clock, which this build does not take"),
-            ("elapsed", "a reading of the machine's clock, which this build does not take"),
-            ("checked_sub", "a subtraction that can reach before the epoch, which this build does not model"),
-        ] {
-            if let Some(def) = res.method(system_time, name).map(|method| method.def) {
-                not_built.push((def, "SystemTime", name, why));
-            }
-        }
-    }
+    // `Duration`'s arithmetic and `SystemTime`'s readings are implemented rather
+    // than declined: both compute rustc's own results and the clocks are the C
+    // runtime's leaves, so there is nothing left in either to refuse by name.
     let str_eq = item(ffi_mod, "__busty_str_eq", false);
     let path_exists = item(path_mod, "__busty_path_exists", false);
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);

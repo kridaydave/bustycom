@@ -225,7 +225,6 @@ alias_default_names_param.rs	BUSTY002	a default on the type parameter `U` that n
 alias_default_generic_alias.rs	BUSTY002	a default on the type parameter `E` that applies a generic type alias
 alias_default_not_trailing.rs	BUSTY002	generic parameters with a default must be trailing
 asm_options_refused.rs	BUSTY002	an `asm!` with `options(…)`
-duration_checked_add_refused.rs	BUSTY002	a call to `Duration::checked_add`
 for_mut_ref_container.rs	BUSTY002	a `for` loop over a `&mut [T]`
 int128_spec.rs	BUSTY002	a placeholder's flags on a 128-bit integer
 float_f32_out_of_range.rs	BUSTY003	literal out of range for `f32`
@@ -238,7 +237,6 @@ range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
 negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
-system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
 trim_view_of_local.rs	BUSTY002	a returned borrow of a place this function owns
 trim_view_of_temporary.rs	BUSTY002	a returned borrow of a place this function owns
 std_slice_from_raw_parts.rs	BUSTY002	a path to `std::slice::from_raw_parts` is not implemented in this build

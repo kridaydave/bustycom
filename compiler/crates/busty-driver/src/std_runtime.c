@@ -1,6 +1,6 @@
 /* The runtime leaves `std`'s surface needs and no source body can write:
- * float formatting, the format-specifier leaves, `str::replace`, and the
- * checkpoint `catch_unwind` arms.
+ * float formatting, the format-specifier leaves, `str::replace`, the two clock
+ * readings, and the checkpoint `catch_unwind` arms.
  *
  * Compiled by the same `cc` the link step already requires and linked into
  * every binary, exactly as `hashmap_runtime.c` is. Everything here is a leaf:
@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static void busty_std_oom(void) {
@@ -2376,4 +2377,34 @@ void *busty_deque_at(void *dp, size_t i) {
         return NULL;
     }
     return (void *)busty_deque_slot(d, i);
+}
+
+/* `Instant::now` and `SystemTime::now`: the two clocks a program reads as a
+ * `Duration` of nanoseconds, taken with the same call rustc makes.
+ * `CLOCK_MONOTONIC` cannot step, which is what makes two `Instant`s ordered —
+ * an `elapsed` is a difference of two of these readings and never negative.
+ * `CLOCK_REALTIME` is the wall clock, so the reading is nanoseconds since the
+ * epoch and `duration_since(UNIX_EPOCH)` answers the same interval rustc's
+ * does. Neither returns an error a program could see: the syscall on the Linux
+ * targets this build emits for cannot fail with a valid clock id, and a zero on
+ * the impossible path is a reading both clocks are, at worst, wrong about
+ * rather than a number that would make a difference nonsense.
+ *
+ * The multiply is done in `__int128` and narrowed, so a host whose uptime or
+ * epoch offset is past 2^63/1e9 nanoseconds does not overflow the intermediate
+ * the way `tv_sec * 1000000000` would. */
+int64_t busty_clock_monotonic_nanos(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)((__int128)ts.tv_sec * 1000000000 + ts.tv_nsec);
+}
+
+int64_t busty_clock_realtime_nanos(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)((__int128)ts.tv_sec * 1000000000 + ts.tv_nsec);
 }

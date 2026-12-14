@@ -1,13 +1,12 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "2\n"
 // exit = 0
-// code = "BUSTY002"
 //
-// `Duration::checked_add` saturates at `MAX` in rustc, and this build does not model
-// that overflow. It is refused **by the method's own name at the call** rather than
-// answered, because a saturation point this compiler invented would be a program
-// built from a number rustc never produces. The `stdout` and `exit` lines are what
-// rustc does with the program; bustc stops at the call and never reaches the print.
+// `Duration::checked_add`, which this build refused by name until it computed
+// rustc's own answer: the seconds carry first and the nanosecond sum is normalised
+// against a whole second only when it reaches one. The header keeps the name the
+// case was written under — a refusal the compiler outgrew is a case that stayed.
+// The `2` is what both compilers print for one second plus one.
 // ---
 use std::time::Duration;
 
