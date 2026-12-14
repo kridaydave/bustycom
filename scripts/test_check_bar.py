@@ -259,14 +259,16 @@ class TheSpreadDecides(unittest.TestCase):
         self.assertIn("9.96x", message)
         self.assertIn("--against", message)
 
-    def test_a_straddling_reading_whose_tree_did_not_move_passes(self):
-        # #337's own measurement: 15 paired reps, 9,692 kB on both arms, delta 0.
+    def test_a_straddling_reading_whose_tree_did_not_move_still_blocks(self):
+        # #337's own measurement: 15 paired reps, 9,692 kB on both arms, delta 0. The pair
+        # says this change did not move the row, which is true and is no longer a pass.
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                                   against={"bin:hello": _change(ratio=1.000, claimable=False,
                                                                 reps=15, delta=0.0)})
-        self.assertTrue(verdict["ok"], verdict["problems"])
-        self.assertEqual(verdict["rows"][0]["verdict"], "pass")
-        self.assertEqual(verdict["rows"][0]["against"]["value"], 1.0)
+        self.assertFalse(verdict["ok"], "a short row passed on an unchanged A/B")
+        self.assertEqual(verdict["rows"][0]["verdict"], "failed")
+        self.assertEqual(verdict["rows"][0]["against"]["value"], 1.0,
+                         "the pair is still recorded, it just does not decide")
 
     def test_a_straddling_reading_whose_tree_costs_more_fails(self):
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
@@ -277,11 +279,14 @@ class TheSpreadDecides(unittest.TestCase):
         self.assertIn("costs +2.1% more", message)
         self.assertIn("1.021", message)
 
-    def test_a_straddling_reading_whose_tree_is_cheaper_passes(self):
+    def test_a_straddling_reading_whose_tree_is_cheaper_still_blocks(self):
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                                   against={"bin:hello": _change(ratio=0.883, claimable=True,
                                                                 increases=False, delta=-702.0)})
-        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertFalse(verdict["ok"],
+                         "a short row passed because the change made it cheaper")
+        self.assertIn("cheaper", " ".join(verdict["problems"]),
+                      "the failure does not say the shortfall predates the change")
 
 
 
@@ -298,12 +303,18 @@ class TheSpreadDecides(unittest.TestCase):
         self.assertIn("9.72x", message)
         self.assertIn("still under the 10x bar", message)
 
-    def test_a_paired_reading_over_the_bar_passes_on_an_unchanged_ab(self):
+    def test_a_paired_reading_over_the_bar_does_not_carry_a_short_one(self):
+        # Kriday, 14 Dec 13:04Z: 10x is the minimum with no exceptions, and the reading
+        # that is judged is the artifact's own. A paired window over the line beside a
+        # point estimate under it is a second number about the same tree, not a licence.
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                                   against={"bin:hello": _change(ratio=1.000, claimable=False,
                                                                 absolute=10.42, rustc_kb=77_760,
                                                                 branch_kb=7_460)})
-        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertFalse(verdict["ok"],
+                         "a short own reading passed because its pair read over the bar")
+        self.assertIn("**9.96x**", " ".join(verdict["problems"]),
+                      "the failure does not name the reading it refuses")
 
     def test_the_verdict_names_which_rule_fired(self):
         cases = {
@@ -438,14 +449,18 @@ class TheBaseIsRead(unittest.TestCase):
         base.update(kwargs)
         return _change(**base)
 
-    def test_a_shortfall_the_base_also_reads_is_inherited(self):
+    def test_a_shortfall_the_base_also_reads_blocks_on_the_tree_that_carries_it(self):
+        # The clause #676 landed and Kriday withdrew on 14 Dec 13:04Z: the base reading
+        # under the bar names the cause and no longer licenses the row.
         verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
                                   against={"bin:hello": self._pair()})
-        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertFalse(verdict["ok"], "an inherited shortfall passed as a row")
         row = verdict["rows"][0]
-        self.assertEqual(row["verdict"], "pass")
-        self.assertEqual(row["clause"], "inherited")
+        self.assertEqual(row["verdict"], "failed")
+        self.assertEqual(row["clause"], "own")
         self.assertEqual(row["rule"], "under the bar, and the base it lands on is under it too")
+        self.assertIn("withdrawn", " ".join(verdict["problems"]),
+                      "the failure does not say the exception that used to pass it is gone")
 
     def test_the_inherited_note_carries_head_base_and_the_paired_delta(self):
         verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
@@ -467,16 +482,18 @@ class TheBaseIsRead(unittest.TestCase):
         self.assertFalse(verdict["ok"])
         self.assertEqual(verdict["rows"][0]["clause"], "own")
 
-    def test_a_base_over_the_bar_within_the_floor_is_the_bars_own_coin(self):
+    def test_a_base_over_the_bar_within_the_floor_still_blocks_the_head(self):
         # The bar is 1-2% wide on this row: a base at 10.08x is 20 kB short of the line
-        # against a 180 kB floor, and the pair moved 0 kB, so "the base is over and the
-        # head is under" is the resolution of the instrument, not a regression.
+        # against a 180 kB floor. That used to make the head's shortfall the instrument's
+        # resolution; with the exception withdrawn (Kriday, 14 Dec 13:04Z) the head is
+        # short and the row blocks, whatever the base read.
         verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
                                   against={"bin:hello": self._pair(base_absolute=10.08,
                                                                    base_kb=8_175,
                                                                    rustc_kb=82_400)})
-        self.assertTrue(verdict["ok"], verdict["problems"])
-        self.assertEqual(verdict["rows"][0]["clause"], "inherited")
+        self.assertFalse(verdict["ok"], "a base near the line licensed a short head")
+        self.assertEqual(verdict["rows"][0]["clause"], "own",
+                         "the row must be decided by its own reading now")
 
     def test_a_base_over_the_bar_makes_it_a_regression(self):
         # The head is under and the base is over: the change put the row under the line.
@@ -505,22 +522,25 @@ class TheBaseIsRead(unittest.TestCase):
         self.assertFalse(verdict["ok"])
         self.assertEqual(verdict["rows"][0]["clause"], "own")
 
-    def test_a_straddle_inherited_from_its_base_passes(self):
+    def test_a_straddle_inherited_from_its_base_blocks_too(self):
         # #676's own second mint: 9.95x on the point, 9.76--10.17 on the spread.
         verdict = check_bar.judge(_payload([_row(own=9.95, own_range=(9.76, 10.17))]),
                                   against={"bin:hello": self._pair(absolute=9.94)})
-        self.assertTrue(verdict["ok"], verdict["problems"])
-        self.assertEqual(verdict["rows"][0]["clause"], "inherited")
+        self.assertFalse(verdict["ok"], "a straddling short row passed as inherited")
+        self.assertEqual(verdict["rows"][0]["clause"], "own")
         self.assertEqual(verdict["rows"][0]["rule"],
                          "straddles the bar, and the base it lands on is under it too")
 
-    def test_the_summary_counts_the_inherited_clause(self):
-        passing = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+    def test_the_summary_counts_no_clause_but_the_reading(self):
+        # With the exception withdrawn there is one clause left that can decide a row:
+        # the own-basis reading. `exempt` still exists for a recorded, reasoned exception.
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
                                   against={"bin:hello": self._pair()})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            check_bar._report(passing["ok"], passing["problems"], True, dict(passing))
-        self.assertIn("(1 on the base it lands on)", out.getvalue())
+            check_bar._report(verdict["ok"], verdict["problems"], True, dict(verdict))
+        self.assertIn("[1 on the own reading]", out.getvalue())
+        self.assertNotIn("on the base it lands on", out.getvalue())
 
 
 class ThePairedChange(unittest.TestCase):
@@ -569,12 +589,13 @@ class TheRowUnderOnEveryRep(unittest.TestCase):
         self.assertEqual(verdict["rows"][0]["rule"], "under the bar on every rep")
         self.assertEqual(verdict["pairable"], ["bin:hello"])
 
-    def test_a_cheaper_base_explains_the_shortfall_and_the_row_passes(self):
+    def test_a_cheaper_base_explains_the_shortfall_and_the_row_still_blocks(self):
         verdict = check_bar.judge(self._payload(),
                                   against={"bin:hello": _change(ratio=0.92, claimable=True)})
-        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertFalse(verdict["ok"], "a short row passed because its base was cheaper")
         self.assertEqual(verdict["rows"][0]["rule"],
                          "under the bar, paired, and this tree is cheaper than its base")
+        self.assertIn("predates this change", " ".join(verdict["problems"]))
 
     def test_a_pair_inside_the_floor_does_not_explain_it(self):
         verdict = check_bar.judge(self._payload(),
@@ -724,7 +745,9 @@ class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
         finally:
             check_bar.ab = original
         self.assertEqual(seen.get("reps"), 7, "the pair was read over a different sample")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 2,
+                         "the row reads 9.95x, so the job must exit on the bar (2); the sample "
+                         "size is what this case is about, not the verdict")
 
     def test_an_explicit_ab_rep_count_is_honoured(self):
         seen = {}
