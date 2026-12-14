@@ -1,18 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "8\n"
 // exit = 0
 //
-// `std::sync::RwLock` is refused by name on purpose. A read/write lock is a
-// concurrency construct: `read` takes a shared exclusion and `write` an exclusive
-// one, and this build runs no threads, so a guard here could only be the shape of a
-// lock without the locking — the outcome worth refusing rather than shipping. (Its
-// `Mutex` neighbour does ship as a non-locking guard, with that divergence documented
-// in `compiler/corpus/README.md`; the difference is that `Mutex` was needed by a
-// crate this build had to compile, and no such crate needs `RwLock` yet.)
-//
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the import and never reaches it.
+// `std::sync::RwLock` was refused by name here until the lock was built: a
+// read/write lock whose guards took nothing is the shape of a lock without the
+// locking. It now has a word of its own — the top bit a writer's, the bits below
+// it a reader count — so this program is the one the refusal stopped at, now
+// running: a writer takes the value from 5 to 6 and the reader prints 6 + 2.
+// `sync_rwlock_exclusion.rs` beside it is the case that holds the exclusion
+// itself, with `try_read`/`try_write` reporting the other side's hold.
 // ---
 use std::sync::RwLock;
 

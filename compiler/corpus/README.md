@@ -1532,16 +1532,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   `use core::result::Result;` bind the prelude's own `Result` rather than a second
   type spelled the same, and `conformance/corpus/crate/core_result_same_type.rs`
   crosses the spellings in one program to hold it.
-  Three names a crate re-exports are **refused on purpose**, each with a case:
+  Two names a crate re-exports are **refused on purpose**, each with a case:
   `core::num::Saturating` (its whole usable surface is operator impls on its
   instantiations, and neither shape std uses is expressible here: a concrete
   `impl Add for W<u8>` is `E0369` under bustc, a bound `T: Add<Output = T>` is
   `E0405`, and the one unbound impl that does dispatch prints `4` where rustc
-  prints `255` — a saturating add that wraps), `std::ffi::CString`
+  prints `255` — a saturating add that wraps) and `std::ffi::CString`
   (an allocation wrapper whose buffer, address and destructor this build has none of:
-  `Vec::as_ptr` and `ptr::null_mut` are both absent), and `std::sync::RwLock` (a
-  read/write lock with no locking to do, refused rather than shipped as the shape of
-  one). `std::hash::BuildHasher` is *modelled*, and to make that honest `Hasher`'s
+  `Vec::as_ptr` and `ptr::null_mut` are both absent). `std::sync::RwLock` was the
+  third until it was built (see the lock paragraph below). `std::hash::BuildHasher` is *modelled*, and to make that honest `Hasher`'s
   member set was aligned to rustc's: `write_bool` and `write_str` are `Fnv`'s own
   methods now, because a hasher implementing them failed rustc's `E0407` and no crate
   could write a hasher that compiled under both.
@@ -1597,11 +1596,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     so `*arc` is one load. `Arc::new` allocates, `Arc::clone` adds to a real atomic
     count, and `std::mem::drop` subtracts and frees at zero; `strong_count` and
     `ptr_eq` read the block back.
-  - `Mutex<T>` is one pointer to its value. `lock` hands out a guard pointing at
-    it and nothing else happens: there is no exclusion to take, no poisoning to
-    report (`PoisonError` is only ever a type that `lock` cannot produce), and
-    dropping the guard releases nothing. A program that holds two guards at once
-    deadlocks under rustc and prints here, which is why no case holds two.
+  - `Mutex<T>` and `RwLock<T>` are a block holding the value beside a word, and the
+    word is the lock. `lock` takes it with a compare-and-exchange loop and the
+    guard's scope gives it back through the release register; `RwLock`'s one word
+    carries a writer's top bit and a reader count below it, so two readers hold at
+    once and a writer holds alone. The wait is a spin because there is nothing here
+    to park a thread on, and no thread to park — but the *exclusion* is not a
+    claim about threads: `try_lock` while the guard is held answers `WouldBlock`
+    for the same word a second thread would lose, which is what
+    `sync_mutex_exclusion` and `sync_rwlock_exclusion` print. Poisoning stays a
+    type `lock` cannot produce (nothing here unwinds), and `RwLock` carries rustc's
+    poison word so its layout matches.
   - `OnceLock<T>` is the address of a value beside a flag. `set` writes it once and
     refuses the second write with the value it was handed back, `get` answers with
     the address, and `get_or_init` runs its closure only when the cell is empty.
@@ -1612,12 +1617,19 @@ because they are runtime behaviour this layer deliberately does not implement:
     a smart pointer names "the address of a `T`", which is what lets `Arc<u64>` and
     `OnceLock<Config>` be one word each. Nothing enforces the convention — the type
     is nameable from any crate — so it is a rule for programs, not a check.
+  - `Once` is rustc's `u32` state word — `0` incomplete, `1` running, `2`
+    complete — so `is_completed` is false while the closure runs, and `call_once`
+    takes the word from `0` to `1` before the call and to `2` after it. `Condvar`'s
+    `new`, `notify_one` and `notify_all` are built and mean nothing without a
+    waiter, which is what they mean in rustc too; `wait` is refused by name,
+    because it parks a thread.
   - Three shapes the sync surface refuses, because there are no traits to reach
     them: `arc.clone()` is `E0599` (a method call needs a trait in scope, so a
     program writes `Arc::clone(&arc)`), a capturing closure passed to `get_or_init`
     is `E0308` (the parameter is `fn() -> T`, where rustc takes any `FnOnce`), and
     an `Ordering` value is not `Copy`, so it cannot be reused across calls — write
-    `Ordering::SeqCst` at each site instead.
+    `Ordering::SeqCst` at each site instead. A fourth is `Condvar::wait`, refused
+    with its own name.
   - `std` is a root module the prelude owns, so a crate cannot declare a `mod std`
     of its own: rustc accepts that and this build refuses it with `E0428`, which is
     the same refusal a second `mod std` gets anywhere.
