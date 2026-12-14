@@ -1799,6 +1799,93 @@ class SelfHostedLaneTest(unittest.TestCase):
                         "the step installs before it checks whether it needs to")
 
 
+class CorpusShardTest(unittest.TestCase):
+    """The corpus is the wall, so it runs as four slices — and the four must be the corpus.
+
+    `in-process` was 340 s per pull request with 318 s of it the LLVM corpus, measured on run
+    `49174310537`. Sharding it as a matrix trades wall for runners: four jobs of a quarter
+    each. The risk is the obvious one for any split — a slice that silently does not run
+    leaves its cases unmeasured while the run reads green, which is the same failure the
+    `verdict` job exists to catch for skipped lanes.
+
+    So three properties are read out of the workflow rather than trusted: each job runs
+    exactly one slice, a slice that measured nothing fails on the spot, and the union job
+    refuses a missing slice before it merges anything.
+    """
+
+    SHARDS = 4
+
+    def read(self, path=".github/workflows/busty.yml"):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def jobs(self):
+        text = self.read()
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        return {name: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, name) in enumerate(marks)}
+
+    def test_the_corpus_runs_as_one_slice_per_job(self):
+        job = self.jobs()["in-process"]
+        matrix = re.search(r"(?ms)^    strategy:\n(.*?)^    (?:steps|env):", job)
+        self.assertIsNotNone(matrix, "`in-process` has no matrix, so the corpus is one job again")
+        shards = re.search(r"shard: \[([^\]]+)\]", matrix.group(1))
+        self.assertIsNotNone(shards, "the matrix names no shard index")
+        self.assertEqual(len([s for s in shards.group(1).split(",") if s.strip()]), self.SHARDS,
+                         "the matrix is not four slices, which is the arithmetic the wall was "
+                         "measured against")
+        self.assertIn("SHARD_INDEX: ${{ matrix.shard }}", job,
+                      "the job does not take its slice from the matrix, so four jobs would "
+                      "measure the same shard")
+        self.assertIn("SHARD_COUNT: '4'", job)
+        corpus = job[job.index("Assemble this shard"):]
+        corpus = corpus[:corpus.index("- name:", 10)]
+        self.assertIn('--shard "$k/$shards"', corpus)
+        self.assertNotIn("while [ \"$k\" -lt \"$shards\" ]", corpus,
+                         "the job loops over slices itself, so the matrix multiplies the corpus "
+                         "instead of dividing it")
+        run_block = corpus[corpus.index("run: |"):]
+        self.assertNotIn("--merge", run_block,
+                         "the shard merges its own slice: a union decided per shard is a union "
+                         "decided on a quarter of the corpus")
+
+    def test_a_slice_that_measured_nothing_fails(self):
+        job = self.jobs()["in-process"]
+        step = job[job.index("Say how many cases this shard carried"):]
+        step = step[:step.index("- name:", 10)]
+        self.assertIn('"$total" -eq 0', step,
+                      "a shard that measured no case passes: four empty slices would read as a "
+                      "fast lane")
+        self.assertIn("::error::", step)
+        self.assertIn("cases", step, "the step does not print the count it judged")
+
+    def test_the_union_refuses_a_slice_that_did_not_report(self):
+        jobs = self.jobs()
+        self.assertIn("corpus-union", jobs,
+                      "no union job: the shards' records never have to be the corpus")
+        union = jobs["corpus-union"]
+        self.assertEqual(union.count("needs:") and re.search(r"(?m)^    needs: (.+)$", union).group(1).strip(),
+                         "[in-process]", "the union job does not wait for the shards")
+        self.assertIn("download-artifact", union, "the union never reads the shards' records")
+        step = union[union.index("Refuse a union that is not the corpus"):]
+        step = step[:step.index("- name:", 10)]
+        self.assertIn('"$present" -ne "$SHARD_COUNT"', step,
+                      "a missing shard record is merged over as if it were never owed")
+        self.assertIn('"$sum" -ne "$merged"', step,
+                      "the union does not check that what it merged is what the shards held")
+        self.assertIn("--run --merge", step, "the union does not use the rig's own refusal")
+        self.assertIn("exit \"$code\"", step, "the union cannot fail the job")
+
+    def test_the_verdict_job_judges_the_union(self):
+        verdict = self.jobs()["verdict"]
+        needs = re.search(r"(?m)^    needs: (.+)$", verdict).group(1)
+        self.assertIn("corpus-union", needs,
+                      "`verdict` cannot see whether the shards were united")
+        self.assertIn("LANE_UNION", verdict,
+                      "`verdict` reads no result for the union, so a skipped union is a pass")
+
+
 class DiagnosticArtifactTest(unittest.TestCase):
     """A diagnostic artifact must not be able to refuse a verdict the log already contains.
 
@@ -2040,28 +2127,40 @@ class MergeQueueTest(unittest.TestCase):
         cases = {
             "a pull request where every lane reported": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
-                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success"}, 0),
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "LANE_UNION": "success"}, 0),
             "a pull request whose selftest skipped": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
-                 "LANE_BUILD": "success", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "success"}, 1),
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "success",
+                 "LANE_UNION": "success"}, 1),
             "a pull request whose memory skipped": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
-                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 1),
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped",
+                 "LANE_UNION": "success"}, 1),
             "a pull request whose build skipped": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
-                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped",
+                 "LANE_UNION": "skipped"}, 1),
             "a pull request whose build failed": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
-                 "LANE_BUILD": "failure", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+                 "LANE_BUILD": "failure", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped",
+                 "LANE_UNION": "skipped"}, 0),
+            "a pull request whose union never ran": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "LANE_UNION": "skipped"}, 1),
             "a landing that stood down": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "no",
-                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped",
+                 "LANE_UNION": "skipped"}, 0),
             "a landing that skipped its build without standing down": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "",
-                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped",
+                 "LANE_UNION": "skipped"}, 1),
             "a landing whose memory was skipped by design": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "yes",
-                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 0),
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped",
+                 "LANE_UNION": "skipped"}, 0),
         }
         for label, (env, expected) in cases.items():
             done = subprocess.run(["bash", "-c", script],

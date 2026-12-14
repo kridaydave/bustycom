@@ -577,7 +577,7 @@ jobs:
     # reported, and turns a silent skip into a red run — except on a landing that `settle`
     # deliberately stood down, which is not a skip but a decision, and says so.
     if: always()
-    needs: [settle, build, selftest, memory]
+    needs: [settle, build, selftest, memory, corpus-union]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -588,6 +588,7 @@ jobs:
           LANE_BUILD: ${{ needs.build.result }}
           LANE_SELFTEST: ${{ needs.selftest.result }}
           LANE_MEMORY: ${{ needs.memory.result }}
+          LANE_UNION: ${{ needs.corpus-union.result }}
         shell: bash
         run: |
           set -uo pipefail
@@ -608,8 +609,12 @@ jobs:
           case "$LANE_BUILD" in success|failure|cancelled) ;; *) bad="$bad build=$LANE_BUILD" ;; esac
           case "$LANE_SELFTEST" in success|failure|cancelled) ;; *) bad="$bad selftest=$LANE_SELFTEST" ;; esac
           # `memory` is a nightly's lane: it is off a landing by design and required everywhere else.
+          # `corpus-union` is the other half of the corpus matrix: four shards measured, one job
+          # proving the four are the corpus. If it skips, the shards' records were never united and
+          # the LLVM arms have no verdict — which is exactly the shape this job exists to refuse.
           if [ "$EVENT_NAME" != "push" ]; then
             case "$LANE_MEMORY" in success|failure|cancelled) ;; *) bad="$bad memory=$LANE_MEMORY" ;; esac
+            case "$LANE_UNION" in success|failure|cancelled) ;; *) bad="$bad corpus-union=$LANE_UNION" ;; esac
           fi
           if [ -n "$bad" ]; then
             echo "::error::a required lane never started:$bad. A skipped required check reads as a pass, so this job turns the skip into a failure rather than letting a merge take a tree whose gate did not run."
@@ -657,10 +662,20 @@ jobs:
     runs-on: *pr-lane-runner
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
+    # The corpus is the wall: 318 s of this lane's 340 s. Four jobs, one quarter of
+    # the cases each, so the wall is a quarter and the runners are four. Both arms
+    # still run inside every job — they share the build and the LLVM install, and
+    # splitting them too would pay both again.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
     # backend with LLVM in one long-lived child process. Both run below, at once.
     env:
       ARMS: direct helper
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_COUNT: '4'
     steps:
       # Full history, for the same reason `selftest` asks for it: the verdict step
       # reads master's floor and scoreboard out of git (`git show origin/master:…`)
@@ -937,7 +952,7 @@ jobs:
             exit 1
           fi
 
-      - name: Assemble the conformance corpus with the LLVM backend, both arms at once
+      - name: Assemble this shard of the conformance corpus with the LLVM backend, both arms at once
         # The `llvm` feature belongs to `LlvmBackend`, which the default build does
         # not select, so `BUSTY_BACKEND=llvm` is what makes this record a verdict on
         # the second backend instead of a second copy of the native backend's.
@@ -953,25 +968,23 @@ jobs:
         # so. One spawn per compiled crate is the shape — the helper is per build,
         # not per module — so the count must be positive.
         #
-        # Each arm is measured by `BUSTY_LLVM_SHARDS` processes rather than one, and
-        # each arm's shards are merged once with `--run --merge`. The arms already ran
-        # at once — two processes on a four-core runner, 483 s of this 534 s job with
-        # half the box idle, because every case is a `cargo build` with rustc, `cc` and
-        # `ld` behind it. The merge is the union and reads no floor: an arm's verdict
-        # is `llvm_arm_verdicts.py`'s, one step down, and a case in no shard is still a
-        # refusal rather than a total. Each arm's stderr goes to its own log, per
-        # shard, so a failure names the arm and the slice it happened in.
+        # This job measures ONE slice of the corpus: the matrix index is the slice and
+        # `SHARD_COUNT` is how many there are. Both arms run inside every slice, as two
+        # processes on a four-core runner — the arms share the build and the LLVM install,
+        # so splitting them as well would pay both again. Four jobs of a quarter each, and
+        # `corpus-union` merges the four: the merge is the union and reads no floor, an
+        # arm's verdict is `llvm_arm_verdicts.py`'s one step down, and a case in no shard
+        # is still a refusal rather than a total. Each arm's stderr goes to its own log,
+        # per slice, so a failure names the arm and the slice it happened in.
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
           BUSTY_BACKEND: llvm
           BUSTY_ASM: ${{ github.workspace }}/compiler/target/debug/busty-asm
-          # Two, because the arms are two processes and this runner has four cores:
-          # four processes fill the box, and this job's slot is already paid for.
-          BUSTY_LLVM_SHARDS: '2'
         run: |
           set -uo pipefail
-          shards="${BUSTY_LLVM_SHARDS:-2}"
+          shards="$SHARD_COUNT"
+          k="$SHARD_INDEX"
           bustc="$PWD/compiler/target/debug/bustc"
           running=""
           for arm in $ARMS; do
@@ -982,21 +995,17 @@ jobs:
               printf '#!/bin/sh\necho spawn >> "%s"\nexec "%s" "$@"\n' "$spawns" "$BUSTY_ASM" > "$wrapper"
               chmod +x "$wrapper"
             fi
-            k=0
-            while [ "$k" -lt "$shards" ]; do
-              record="llvm-$arm-shard$k.json"
-              if [ "$arm" = "helper" ]; then
-                ( BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
-                    nice -n 10 ./scripts/conformance.py --run --shard "$k/$shards" --bustc "$bustc" \
-                    > "$record" ) 2> "llvm-$arm-shard$k.log" &
-              else
-                ( nice -n 10 ./scripts/conformance.py --run --shard "$k/$shards" --bustc "$bustc" \
-                    > "$record" ) 2> "llvm-$arm-shard$k.log" &
-              fi
-              echo "arm $arm shard $k/$shards: started, pid $!"
-              running="$running $!:${arm}:${k}"
-              k=$((k + 1))
-            done
+            record="llvm-$arm-shard$k.json"
+            if [ "$arm" = "helper" ]; then
+              ( BUSTY_ASM_HELPER=1 BUSTY_ASM="$wrapper" \
+                  nice -n 10 ./scripts/conformance.py --run --shard "$k/$shards" --bustc "$bustc" \
+                  > "$record" ) 2> "llvm-$arm-shard$k.log" &
+            else
+              ( nice -n 10 ./scripts/conformance.py --run --shard "$k/$shards" --bustc "$bustc" \
+                  > "$record" ) 2> "llvm-$arm-shard$k.log" &
+            fi
+            echo "arm $arm shard $k/$shards: started, pid $!"
+            running="$running $!:${arm}:${k}"
           done
           code=0
           for entry in $running; do
@@ -1008,23 +1017,6 @@ jobs:
               code=1
             fi
           done
-          for arm in $ARMS; do
-            # The union, which decides nothing: it refuses a case that no shard
-            # measured, a case two shards measured, and shards that measured
-            # different compilers or corpora, then prints the arm's whole record.
-            if ./scripts/conformance.py --run --merge llvm-$arm-shard*.json > "llvm-$arm-run.json"; then
-              echo "arm $arm: $shards shard records merged into llvm-$arm-run.json"
-            else
-              echo "::error::the $arm arm's shard records are not the corpus; see the merge's refusal above"
-              code=1
-            fi
-            for log in llvm-$arm-shard*.log; do
-              if [ -s "$log" ]; then
-                echo "===== $log"
-                tail -n 20 "$log"
-              fi
-            done
-          done
           if [ "$code" -eq 0 ]; then
             n=$(wc -l < "$RUNNER_TEMP/busty-asm-spawns")
             echo "the helper was started $n time(s); one per compiled crate"
@@ -1033,6 +1025,109 @@ jobs:
               code=1
             fi
           fi
+          exit "$code"
+
+      - name: Say how many cases this shard carried
+        # The number `verdict` needs is in the union, but a shard that measured nothing
+        # has to fail here: four jobs that each ran zero cases would look like a fast
+        # lane, and the union would be the only thing that noticed.
+        shell: bash
+        run: |
+          set -uo pipefail
+          total=0
+          for arm in $ARMS; do
+            cases=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("cases", [])))' "llvm-$arm-shard$SHARD_INDEX.json")
+            echo "shard $SHARD_INDEX/$SHARD_COUNT ($arm): $cases cases"
+            total=$((total + cases))
+          done
+          if [ "$total" -eq 0 ]; then
+            echo "::error::shard $SHARD_INDEX of $SHARD_COUNT measured no case: a slice that runs nothing is a hole in the corpus, not a faster lane"
+            exit 1
+          fi
+          echo "shard $SHARD_INDEX/$SHARD_COUNT: $total case rows across: $ARMS"
+
+      - name: Keep this shard's records
+        if: always()
+        uses: ./.github/actions/keep-artifact
+        with:
+          name: busty-llvm-shard${{ matrix.shard }}
+          path: |
+            llvm-*.json
+            llvm-*.log
+          retention-days: 3
+          why: the union job reads these records and refuses a slice that is missing, so the artifact is the slice
+
+
+  corpus-union:
+    # The other half of a matrix: four jobs measure four slices and this one proves the
+    # four are the corpus. It reads the records rather than trusting the jobs, refuses a
+    # slice that did not report or reported nothing, and only then merges — so the arms'
+    # verdicts are still decided on the whole corpus and never on a shard. A failing
+    # slice fails this job by name, and this job failing fails the run.
+    needs: [in-process]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: *pr-lane-runner
+    timeout-minutes: 15
+    env:
+      ARMS: direct helper
+      SHARD_COUNT: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: false
+          cache-targets: false
+
+      - name: Take every shard's records
+        uses: actions/download-artifact@v4
+        with:
+          pattern: busty-llvm-shard*
+          merge-multiple: true
+          path: union
+
+      - name: Refuse a union that is not the corpus
+        working-directory: union
+        env:
+          SHARD_COUNT: '4'
+        shell: bash
+        run: |
+          set -uo pipefail
+          code=0
+          for arm in $ARMS; do
+            present=$(ls llvm-$arm-shard*.json 2>/dev/null | wc -l)
+            echo "arm $arm: $present of $SHARD_COUNT shard records present"
+            if [ "$present" -ne "$SHARD_COUNT" ]; then
+              echo "::error::the $arm arm has $present of $SHARD_COUNT shard records: a slice that did not report leaves its cases unmeasured"
+              code=1
+              continue
+            fi
+            sum=0
+            for f in llvm-$arm-shard*.json; do
+              c=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("cases", [])))' "$f")
+              echo "  $f: $c cases"
+              if [ "$c" -eq 0 ]; then
+                echo "::error::$f measured no case"
+                code=1
+              fi
+              sum=$((sum + c))
+            done
+            if ../scripts/conformance.py --run --merge llvm-$arm-shard*.json > "../llvm-$arm-run.json"; then
+              merged=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["totals"]["cases"])' "../llvm-$arm-run.json")
+              echo "arm $arm: $sum shard rows merged into one record of $merged cases"
+              if [ "$sum" -ne "$merged" ]; then
+                echo "::error::the $arm arm's shards hold $sum rows but their union is $merged cases: shards overlap, or one lost a row"
+                code=1
+              fi
+            else
+              echo "::error::the $arm arm's shard records are not the corpus; see the merge's refusal above"
+              code=1
+            fi
+          done
           exit "$code"
 
       - name: Hold each arm's record to the LLVM arm's two bars
@@ -1138,6 +1233,7 @@ jobs:
             llvm-*-shard*.json
             verdicts-*.md
           if-no-files-found: warn
+
 
   selftest:
     # The merge bar, in one job and three lanes: the harness's own tests and the
