@@ -65,18 +65,14 @@ const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`,
     pub use crate::core::any;
     pub use crate::core::hash;
     pub use crate::core::marker;
-"#;
-
-const ITER_REEXPORT: &str = r#"    pub use crate::core::iter;
-"#;
-
-const ALWAYS_3: &str = r#"    pub use crate::core::ptr;
+    pub use crate::core::iter;
+    pub use crate::core::ptr;
     // `std::arch` is the path a crate spells the vector modules by, and rustc's
     // `std` carries it as a re-export of `core::arch` — one declaration reached by
-    // two names, not two copies of it. (`std::ffi` already exists below, beside the
-    // `OsString` this build ships there, so `CStr` joins that module rather than a
-    // second `std::ffi` being declared.)
-    pub use crate::core::arch;
+    // two names, not two copies of it. It is not spliced here: it goes in the
+    // `"arch"` fragment at the end of this surface, because an always-present
+    // `pub use crate::core::arch;` keeps 266 lines of vector types in every crate's
+    // parse, and this re-export and the floor's `CORE_ARCH` are one decision.
     // `std::convert` is rustc's re-export of `core::convert`, and a crate spells
     // `Infallible` through either. The module is declared rather than the item
     // re-exported bare, because a floor module with no items refuses a name the
@@ -156,7 +152,7 @@ const ALWAYS_3: &str = r#"    pub use crate::core::ptr;
 const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
 "#;
 
-const ALWAYS_4: &str = r#"    }
+const ALWAYS_3: &str = r#"    }
     /// `std::hint`: rustc re-exports `core::hint`, which is where this build
     /// declares `unreachable_unchecked`.
     pub use crate::core::hint;
@@ -169,10 +165,8 @@ const FRAGMENTS: &[(&str, &str)] = &[
     ("", ALWAYS_1),
     ("ops", OPS_REEXPORT),
     ("", ALWAYS_2),
-    ("", ITER_REEXPORT),
-    ("", ALWAYS_3),
     ("mem", MEM_REEXPORT),
-    ("", ALWAYS_4),
+    ("", ALWAYS_3),
     // sync
     ("sync", r#"    pub mod sync {
         /// The shipped `Option`, under a name that is not the word `Option`, for
@@ -3845,9 +3839,24 @@ pub mod time {
         }
     }
 "#),
-    ("", "}"),
 
 ];
+
+/// The line that closes the surface's one `pub mod std`: spliced last, after the
+/// demand-only modules and the `arch` re-export.
+const STD_CLOSE: &str = "}\n";
+
+/// `std::arch`'s re-export: the path a crate spells the vector modules by, and
+/// rustc's `std` carries it as a re-export of `core::arch` — one declaration reached
+/// by two names, not two copies of it.
+///
+/// Spliced exactly when the floor carries `CORE_ARCH` (see [`names_arch`] and
+/// `splice`'s `with_arch`): an always-present `pub use crate::core::arch;` is an
+/// import no crate asked for, and it kept 266 lines of vector types and lane
+/// arithmetic in every crate's parse. It declares no item, so the demand rule cannot
+/// answer for it — the driver decides both halves together, as it does for `rc`.
+const STD_ARCH: &str = r#"    pub use crate::core::arch;
+"#;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
@@ -3863,7 +3872,7 @@ pub const DEMANDED: [&str; 16] = [
 /// ends up: assembling an owned string and adding it copied the surface twice at
 /// once and took the peak *up* by 150 kB, which is the whole point of the split
 /// spent in the wrong direction.
-pub fn splice_text(into: &mut String, demanded: &[&str]) {
+pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
     // The whole surface's length, summed from the fragments rather than written
     // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
     // someone adds a declaration (and one did, within the hour, on a merge), and a
@@ -3871,19 +3880,28 @@ pub fn splice_text(into: &mut String, demanded: &[&str]) {
     // whole compile — 70 kB of the peak for a refactor that was meant to change
     // nothing.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum();
+    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.len()).sum::<usize>()
+        + if with_arch { STD_ARCH.len() } else { 0 }
+        + STD_CLOSE.len();
     into.reserve(total);
     for (name, body) in FRAGMENTS {
         if wanted(name) {
             into.push_str(body);
         }
     }
+    if with_arch {
+        into.push_str(STD_ARCH);
+    }
+    into.push_str(STD_CLOSE);
 }
 
 /// The same text as a value, for a caller that has no map to write into.
+/// The same text as a value, for a caller that has no map to write into. The
+/// `arch` re-export is a driver decision (`with_arch`), so a caller of this one gets
+/// the surface without it.
 pub fn source(demanded: &[&str]) -> String {
     let mut text = String::new();
-    splice_text(&mut text, demanded);
+    splice_text(&mut text, demanded, false);
     text
 }
 
@@ -3942,26 +3960,29 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
             kept.push(module);
         }
     }
-    // The three elidable modules have no text of their own here — it lives in
-    // `pipeline`'s floor — so the names that keep them are read from that text.
+    // The three small `core` modules have no text of their own in the fragments —
+    // it lives in `pipeline`'s floor — so the names that keep them are read from
+    // that text, and a kept fragment that names one (`ffi`'s `OsString::cmp`
+    // answers `core::cmp::Ordering`) keeps it the same way.
     for (module, body) in SMALL_MODULE_ITEMS {
-        if !kept.contains(module) && declared_names(body).iter().any(|declared| words.contains(declared)) {
-            kept.push(module);
-        }
-    }
-    // A kept text that names one of them keeps it too, the rule above: `ffi`'s
-    // `OsString::cmp` answers `core::cmp::Ordering`.
-    for (module, _) in SMALL_MODULE_ITEMS {
         if kept.contains(module) {
             continue;
         }
+        let written = declared_names(body).iter().any(|declared| words.contains(declared));
         let named = FRAGMENTS
             .iter()
             .filter(|(name, _)| name.is_empty() || kept.contains(name))
             .any(|(_, body)| names_module(body, module));
-        if named {
+        if written || named {
             kept.push(module);
         }
+    }
+    // `#[derive(Ord)]`/`#[derive(PartialOrd)]` synthesises a `cmp` whose return
+    // type the checker reads as `Ordering` in the crate's scope, and the crate
+    // never spells that name: `compiler/corpus`'s `p54_str_order` refused with
+    // `E0425: cannot find type Ordering` until this row existed.
+    if !kept.contains(&"cmp") && (words.contains("Ord") || words.contains("PartialOrd")) {
+        kept.push("cmp");
     }
     loop {
         let mut grew = false;
@@ -4006,14 +4027,12 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
 }
 
 /// The module a fragment's text declares: the first `pub mod` in it, or — for a
-/// fragment that is a path re-export rather than a declaration, which is how
-/// `std::mem`'s `core::mem` names are reached — the last segment of the path.
+/// fragment that is a path re-export rather than a declaration — the last segment
+/// of the path it re-exports.
 ///
-/// A re-exported module is a module this fragment's absence leaves without a
-/// node, and the resolver has to answer that as "the surface does not carry it"
-/// rather than as "no such name": `pub use crate::core::mem::{size_of}` with no
-/// `core::mem` behind it is the shape that made every crate fail with "the
-/// prelude item `MaybeUninit` did not register" instead of eliding the module.
+/// A re-exported module whose fragment is elided leaves a node the resolver has to
+/// answer as "the surface does not carry it"; without the row the resolver instead
+/// reported a missing `MaybeUninit` for every crate.
 fn declared_module(body: &'static str) -> Option<&'static str> {
     body.lines().find_map(|line| {
         let line = line.trim_start();
@@ -4124,84 +4143,42 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
 /// program wrote, not of every file the source map holds. A file's *name* is not a
 /// crate, and the stdin root is named `<stdin>`, so a scan that skipped names
 /// starting with `<` read nothing at all for a crate piped in on standard input.
-/// The four small `core` modules the floor used to splice into every parse:
-/// `core::{mem, cmp, ops, iter}`. Each is ~3-5 kB of source, and a `fn main()`
-/// names none of them — the last four always-spliced modules the demand split
-/// had not reached.
+/// The three small `core` modules the floor used to splice into every parse:
+/// `core::{mem, cmp, ops}`. Together they are 12.7 kB, and a `fn main()` names
+/// none of them.
 ///
 /// A module is kept when the crate writes one of the names its text declares
-/// (`size_of`, `Ordering`, `Range`, `Iterator`) or when a fragment the crate
-/// keeps names it (`OsString`'s `cmp` returns `core::cmp::Ordering`, so `ffi`
-/// keeps `cmp`), which is the same rule [`demanded_by`] applies to the `std`
-/// fragments. The `std` facade's re-exports of these modules are fragments keyed
-/// by these same names, so the module and the re-export are one decision: an
-/// always-present `pub use crate::core::cmp;` of a module that was elided is an
-/// import no program wrote, and resolution refuses it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// (`size_of`, `Ordering`, `Range`), which is the same rule [`demanded_by`]
+/// applies to the `std` fragments, plus two things no crate text can say:
+/// `#[derive(Ord)]` writes a `cmp` that answers `Ordering`, and a test build wraps
+/// the crate in this compiler's harness. The `std` facade's re-exports of these
+/// modules are fragments keyed by the same names, so the module and the re-export
+/// are one decision: an always-present `pub use crate::core::cmp;` of a module
+/// that was elided is an import no program wrote, and resolution refuses it.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SmallModules {
     pub mem: bool,
     pub cmp: bool,
     pub ops: bool,
 }
 
-impl SmallModules {
-    /// None kept: the floor assembled with all four elided.
-    pub const NONE: SmallModules = SmallModules { mem: false, cmp: false, ops: false };
-    /// All kept: the answer when the crate's text cannot be read at all, which is
-    /// the superset a splice must never shrink.
-    pub const ALL: SmallModules = SmallModules { mem: true, cmp: true, ops: true };
-
-    /// The texts of the modules this crate keeps, in declaration order.
-    pub fn each(&self) -> impl Iterator<Item = &'static str> {
-        [
-            (self.mem, crate::pipeline::CORE_MEM),
-            (self.cmp, crate::pipeline::CORE_CMP),
-            (self.ops, crate::pipeline::CORE_OPS),
-        ]
-        .into_iter()
-        .filter(|(kept, _)| *kept)
-        .map(|(_, text)| text)
-    }
-
-    /// The bytes the kept modules add to the floor.
-    pub fn bytes(&self) -> usize {
-        self.each().map(str::len).sum()
-    }
-
-    /// Whether the floor is assembled with nothing elided.
-    pub fn none(&self) -> bool {
-        self.each().next().is_none()
-    }
-}
-
-/// The four small modules' declared names, read from `pipeline`'s copy of each
-/// module: the same rule the fragments above follow — a name a crate writes keeps
-/// the module that declares it — applied to text that lives in the `core` floor
-/// rather than in a fragment here.
+/// The names that keep each module, read from `pipeline`'s copy of it: the rule is
+/// a name a crate writes, so there is no second list to keep in step.
 const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
     ("mem", crate::pipeline::CORE_MEM),
     ("cmp", crate::pipeline::CORE_CMP),
     ("ops", crate::pipeline::CORE_OPS),
 ];
 
-/// Which of the four small `core` modules this crate reaches, decided by
-/// [`demanded_by`] over the crate's own words and the floor it will be spliced
-/// with.
+/// Which of the three small `core` modules this crate reaches, decided by
+/// [`demanded_by`] over the crate namespace's own words.
 pub fn small_modules<'a>(texts: impl Iterator<Item = &'a str>, floor: &str) -> SmallModules {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
         collect_words(text, &mut words);
     }
     let kept = demanded_by(&words, floor);
-    // Synthesised code is not in the crate's text: `#[derive(Ord)]` writes a `cmp`
-    // whose return type the checker reads as `Ordering` in the crate's scope, so a
-    // crate that derives an ordering keeps `cmp` whether or not it spells the type.
-    let derived_order = words.contains("Ord") || words.contains("PartialOrd");
-    SmallModules {
-        mem: kept.contains(&"mem"),
-        cmp: kept.contains(&"cmp") || derived_order,
-        ops: kept.contains(&"ops"),
-    }
+    SmallModules { mem: kept.contains(&"mem"), cmp: kept.contains(&"cmp"), ops: kept.contains(&"ops") }
 }
 
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
@@ -4241,6 +4218,160 @@ fn atomic_names() -> Vec<&'static str> {
         .flat_map(|(_, body)| declared_names(body))
         .filter(|name| name.starts_with("Atomic"))
         .collect()
+}
+
+/// Whether the crate reaches `core::arch` / `std::arch`, by any spelling.
+///
+/// The vector types and the `_mm_` intrinsics are the only names the module offers,
+/// and a crate reaches them through the `arch` path — `use core::arch::x86_64::__m128i;`,
+/// `__m128` in a signature, `_mm_add_epi16` in a body. The words are read rather than
+/// a list kept: a name this build adds under `arch` is prefixed `__m` or `_mm_`, and
+/// the module word covers the import that names none of them.
+pub fn names_arch<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.iter().any(|word| {
+        *word == "arch"
+            || (*word).starts_with("__m") && word.len() > 3
+            || (*word).starts_with("_mm_")
+    })
+}
+
+/// Whether the crate reaches the case-mapping table: `char::to_uppercase`,
+/// `char::to_lowercase`, or the `CaseMap` value they answer.
+///
+/// Nothing else in `core::char` reads it, and `to_uppercase`/`to_lowercase` are the
+/// words a crate has to write to reach it — a `.to_uppercase()` call, a `CaseMap` in
+/// a signature, or a `char::to_lowercase` path. The 103-scalar table is 273 lines
+/// that every crate parsed before this.
+pub fn names_casemap<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("to_uppercase") || words.contains("to_lowercase") || words.contains("CaseMap")
+}
+
+/// The names the concrete hashers answer to: the types `core::hash` declares, and
+/// the `DefaultHasher` alias the `collections` surface re-exports.
+const HASHER_WORDS: [&str; 5] = ["Fnv", "SipHasher13", "RandomState", "DefaultHasher", "BuildHasher"];
+
+/// Whether the crate reaches the hashers `core::hash` carries — `SipHasher13`,
+/// `Fnv`, their `BuildHasher`s, `RandomState` and the `DefaultHasher` alias.
+///
+/// The `Hasher` and `Hash` traits stay in the floor whatever this answers: a
+/// derived `Hash` writes `Hash` in its `impl` header, and a crate's own `Hasher`
+/// impl names the trait. What is spliced away is the sink, which a crate that never
+/// hashes pays for on every compile.
+///
+/// The `collections` surface is a second way to reach it: `HashMap<K, V, S =
+/// crate::core::hash::RandomState>` and `HashSet` declare that default, and
+/// `collections::hash_map` re-exports `DefaultHasher` and `RandomState` outright, so
+/// a crate whose words keep that fragment cannot be spliced without the hashers
+/// even when it names none of them. A fragment is kept by a name it declares
+/// ([`demanded_by`]), so the words that fragment declares decide this half too,
+/// rather than a list of table names somebody maintains.
+pub fn names_hasher<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    HASHER_WORDS.iter().any(|name| words.contains(name))
+        || FRAGMENTS
+            .iter()
+            .filter(|(module, _)| *module == "collections")
+            .flat_map(|(_, body)| declared_names(body))
+            .any(|name| words.contains(name))
+}
+
+/// Whether the crate reaches `core::fmt`'s `Debug` builders and `Formatter::pad`.
+///
+/// The builders are reached from a body, not from a name a program spells: a
+/// `#[derive(Debug)]` expands to `f.debug_struct("S").field("a", &self.a).finish()`
+/// — text this compiler writes into a body the crate never wrote — so a demand keyed
+/// on `debug_struct` alone would leave every deriving crate without the sink its
+/// generated body calls, and only a corpus case that derives would say so. The key
+/// is therefore the trait such a body implements (`Debug`), the attribute that makes
+/// the compiler write one (`derive`), and the names a hand-written body writes: the
+/// methods (`pad`, `debug_struct`, `debug_tuple`, `debug_list`) and the builder
+/// types those methods answer (`DebugStruct`, `DebugTuple`, `DebugList`), which a
+/// body names when it holds one in a `let`.
+///
+/// The match is eager in the direction [`demanded_by`] is eager: a crate that names
+/// `Debug` keeps the whole block whether or not its bodies use a builder, which
+/// costs bytes and never a resolution.
+///
+/// The words are read out of the crate's **code** rather than its prose, #683's
+/// rule: a comment that explains a divergence by naming `Debug`, and a corpus
+/// case's doc header, are not references — reading them as one kept the builder
+/// text in every compile that mentioned the trait in a sentence.
+pub fn names_debug<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] =
+        &["Debug", "derive", "pad", "debug_struct", "debug_tuple", "debug_list", "DebugStruct", "DebugTuple", "DebugList"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
+/// Whether one text's *code* names `word` as a whole identifier, skipping comments
+/// and the inside of a literal — neither is something a compile resolves. A `'` that
+/// opens a lifetime is not a character literal, so the code after it is still read; a
+/// block comment runs to its closing `*/` and a `//` comment to the end of its line.
+fn code_names(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            match text[index..].find('\n') {
+                Some(at) => {
+                    index += at;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            match text[index + 2..].find("*/") {
+                Some(at) => {
+                    index += 2 + at + 2;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        let lifetime = byte == b'\''
+            && bytes.get(index + 1).is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+            && bytes.get(index + 2) != Some(&b'\'');
+        if byte == b'"' || (byte == b'\'' && !lifetime) {
+            let quote = byte;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == quote || (quote == b'"' && bytes[index] == b'\n') {
+                    break;
+                }
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            if &text[start..index] == word {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
@@ -4737,6 +4868,7 @@ pub fn splice(
     diags: &mut Diags,
     items: &mut Vec<ItemTree>,
     floor: &str,
+    with_arch: bool,
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
     // Every module, for now: the demand set is the next landing's job, and this one
     // changes only where the text comes from. The assembled copy is dropped as soon
@@ -4775,7 +4907,7 @@ pub fn splice(
         return None;
     };
     let Some(held) = sources.get_mut(file) else { return None };
-    splice_text(&mut held.src, &demanded);
+    splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
@@ -4902,16 +5034,17 @@ pub fn classify(
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
-    // `core::mem` is spliced only when the crate reaches it (see
-    // [`SmallModules`]), so the module node can exist and hold nothing: a name
-    // looked up in it then answers the same as a module the splice never stood up,
-    // which is what `spliced` above does for the `std` modules.
-    let mem_mod = module(0, "core").and_then(|core| module(core, "mem")).filter(|found| !res.is_unspliced(*found));
-    let maybe_uninit = item(mem_mod, "MaybeUninit", true);
+    let maybe_uninit = module(0, "core")
+        .and_then(|core| module(core, "mem"))
+        .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
+        .unwrap_or(0);
     // `core::mem::ManuallyDrop` is a declared type the backend gives one rule to —
     // no release through it, whatever the payload owns — and the one method it does
     // not build is named in the table below.
-    let manually_drop = item(mem_mod, "ManuallyDrop", true);
+    let manually_drop = module(0, "core")
+        .and_then(|core| module(core, "mem"))
+        .map(|mem_mod| item(Some(mem_mod), "ManuallyDrop", true))
+        .unwrap_or(0);
     // `core::num::FpCategory`: declared under `core::num` and re-exported at
     // `std::num`, so the two spellings are one enum. `classify` answers it, which
     // is why the checker needs the def and not just the name.
@@ -5205,7 +5338,7 @@ mod tests {
     fn the_splice_reserves_exactly_the_text_it_writes() {
         for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
             let mut text = String::new();
-            splice_text(&mut text, demanded);
+            splice_text(&mut text, demanded, false);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
     }
@@ -5240,6 +5373,42 @@ mod tests {
         // A crate is every file it pulled in, not only its root.
         assert!(names_rc(["fn main() {}", "fn g() -> Weak<u8> { todo!() }"].into_iter()));
         assert!(!names_rc(Vec::new().into_iter()));
+    }
+
+    /// The demand key for `core::fmt`'s `Debug` builders and `pad` is the trait and
+    /// the attribute, never the method names: a derive's body is written by the
+    /// compiler, so a crate that writes `#[derive(Debug)]` names none of
+    /// `debug_struct`, `field` or `finish`, and a key that asked for those lost the
+    /// sink its own generated body calls. A proc-macro derive is why the attribute
+    /// alone is a key: the body it expands to comes from another crate and is in no
+    /// text this scan reads.
+    #[test]
+    fn the_debug_builders_are_demanded_by_the_trait_and_the_attribute_not_the_method_names() {
+        use crate::prelude::names_debug;
+        assert!(names_debug(std::iter::once("#[derive(Debug)]\nstruct S { a: u8 }\n")));
+        assert!(names_debug(std::iter::once("use core::fmt::Debug;\n")));
+        assert!(names_debug(std::iter::once("impl core::fmt::Debug for S { }\n")));
+        // A proc-macro derive: the body it expands to is not in this text.
+        assert!(names_debug(std::iter::once("#[derive(hello_derive::Greeting)]\nstruct S;\n")));
+        // A hand-written body names the methods, and `Display`'s leaf is `pad`.
+        assert!(names_debug(std::iter::once(
+            "fn fmt(&self, f: &mut Formatter) -> Result {\n    f.debug_struct(\"S\").finish()\n}\n"
+        )));
+        assert!(names_debug(std::iter::once(
+            "impl Display for Word {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        f.pad(\"abc\")\n    }\n}\n"
+        )));
+        // A body that holds a builder in a `let` names the type, and nothing else.
+        assert!(names_debug(std::iter::once("let mut b: DebugList = f.debug_list();\n")));
+        // A `fn main()` reaches none of them, and neither does prose: a comment that
+        // names the trait and a literal that spells a derive are not references
+        // (#683's rule).
+        assert!(!names_debug(std::iter::once("fn main() { println!(\"hello, rustc\"); }\n")));
+        assert!(!names_debug(std::iter::once("// the `Debug` builders and `pad`\nfn main() {}\n")));
+        assert!(!names_debug(std::iter::once("fn main() { let s = \"derive(Debug)\"; }\n")));
+        assert!(!names_debug(std::iter::once("fn main() { let padding = 1; let derived = 2; }\n")));
+        // A `'` that opens a lifetime is not a character literal, so the code after
+        // it is still read: over-keeping costs bytes, under-keeping refuses a program.
+        assert!(names_debug(std::iter::once("fn f<'a>(x: &'a str) -> core::fmt::Debug { }\n")));
     }
 
     /// A path written in prose is not a reference. The floor explains its
