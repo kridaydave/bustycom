@@ -1425,7 +1425,7 @@ pub fn pattern_always(pattern: &TPat) -> bool {
 /// them cover the type. The checker and the constant folder both ask this one, so
 /// the two cannot disagree about which clauses are reachable, and `match` asks the
 /// same question through `uncovered_value`.
-pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: Ty) -> bool {
+pub fn covers_every_value(res: &busty_resolve::Resolution, store: &busty_store::Store, pattern: &TPat, ty: Ty) -> bool {
     let mut covered = Vec::new();
     note_cover(&mut covered, pattern);
     let ty = match ty {
@@ -1437,7 +1437,7 @@ pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: T
         Some((def, _)) => Ty::Adt(def),
         None => ty,
     };
-    uncovered_value(res, &covered, ty, &[]).is_none()
+    uncovered_value(res, store, &covered, ty, &[]).is_none()
 }
 
 /// The first value of `ty` these covers leave unmatched, if any: `None` when they
@@ -1446,6 +1446,7 @@ pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: T
 /// bind.
 fn uncovered_value(
     res: &busty_resolve::Resolution,
+    store: &busty_store::Store,
     covered: &[Cover],
     ty: Ty,
     dead: &[bool],
@@ -1476,9 +1477,27 @@ fn uncovered_value(
             // is exhaustive, and the loop above proves it.
             None
         }
-        // An `Option` is two tags and has no `adt` row to enumerate.
-        Ty::Option { .. } => {
-            let some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
+        // An `Option` is two tags and has no `adt` row to enumerate. A `Some` arm
+        // covers the tag whole (`Cover::Variant(0)`) or only as far as its nested
+        // pattern covers the payload, which is `Cover::SomeOf`.
+        Ty::Option { elem } => {
+            let payload = elem.ty(store);
+            // The arms that name `Some` cover the tag whole or only as far as
+            // their nested patterns do, and those patterns are alternatives for one
+            // value: `Some(Some(_))` beside `Some(None)` covers the payload
+            // between them. So the nested covers are united and asked once.
+            let mut some = false;
+            let mut of: Vec<Cover> = Vec::new();
+            for cover in covered {
+                match cover {
+                    Cover::Variant(0) => some = true,
+                    Cover::SomeOf(inner) => of.extend(inner.iter().cloned()),
+                    _ => {}
+                }
+            }
+            if !some {
+                some = !of.is_empty() && uncovered_value(res, store, &of, payload, &[]).is_none();
+            }
             let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
             match (some, none) {
                 (true, true) => None,
@@ -1527,9 +1546,16 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // this build cannot enumerate an integer's range: the `_` arm is what
         // makes such a match exhaustive.
         TPat::Int { .. } => {}
-        TPat::OptionNested { covers_all, .. } => {
+        // A nested pattern covers `Some(_)` only as far as it covers the payload:
+        // `Some(Some(n))` covers one tag of the payload and `Some(_)` covers it
+        // all, and the two differ in whether `Some(None)` has an arm.
+        TPat::OptionNested { covers_all, inner, .. } => {
             if *covers_all {
                 covered.push(Cover::Variant(0))
+            } else {
+                let mut of = Vec::new();
+                note_cover(&mut of, inner);
+                covered.push(Cover::SomeOf(of))
             }
         }
         TPat::Or(alternatives) => {
@@ -2517,10 +2543,16 @@ fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
 }
 
 /// What one arm covers, for the exhaustiveness check.
+#[derive(Clone)]
 enum Cover {
     All,
     Variant(u32),
     Bool(bool),
+    /// An `Option`'s `Some(...)` whose payload is itself an option, covered by
+    /// `inner` for the payload's own type: `Some(Some(n))` covers `Some(Some(_))`
+    /// and not every `Some(_)`, so the tag's cover is the payload's answer rather
+    /// than a claim about the whole variant.
+    SomeOf(Vec<Cover>),
 }
 
 
@@ -6439,7 +6471,7 @@ self.is_place(base)
                         // rustc's `E0005`: a `let` binds only a pattern that covers
                         // every value, and one that does not is a program that
                         // silently skips its own binding.
-                        if !covers_every_value(self.res, &checked, pattern_ty) {
+                        if !covers_every_value(self.res, self.store, &checked, pattern_ty) {
                             self.diags.error(
                                 Code::REFUTABLE_LET,
                                 stmt.span,
@@ -8056,7 +8088,7 @@ self.is_place(base)
             (ComparisonOperand::Place(l, _), ComparisonOperand::Place(r, _)) => (l, r),
             _ => return None,
         };
-        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples);
+        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
         let equal = TExpr { ty: Ty::Bool, span, kind: TExprKind::VecEq { left: left_place, right: right_place, stride, kind } };
         Some(Ok(match op {
             BinOp::Ne => (Ty::Bool, TExprKind::Binary(BinOp::Eq, Box::new(equal), Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }))),
@@ -18449,7 +18481,7 @@ self.is_place(base)
             refusal(self.diags, span, "a `join` separator that is not text");
             return Err(());
         };
-        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples);
+        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
         Ok(Some(TExpr {
             ty: Ty::String,
             span,
@@ -23019,6 +23051,38 @@ self.is_place(base)
         self.pattern_binding_ty(ty, deref, written, mutable, span)
     }
 
+    /// `Some(<pattern>)`: the payload is read into a local and the nested pattern
+    /// is matched against it, so the value keeps one owner and hands itself on.
+    /// This is how `Some(Some(x))` and `Some(None)` are written — the shape a
+    /// doubly optional field is read with — and the payload is the inner
+    /// pattern's to release when that pattern takes it over.
+    fn some_nested_pattern(&mut self, inner_tree: &PatTree, payload: Ty, span: Span) -> Option<TPat> {
+        let payload_local = {
+            self.locals.push(LocalDecl {
+                name: String::new(),
+                ty: payload,
+                mutable: false,
+                param: false,
+                span,
+                scope: *self.scopes.last().unwrap_or(&0),
+                moved: false,
+                moved_paths: Vec::new(),
+                init: true,
+                assigned: true,
+                untyped: false,
+            });
+            (self.locals.len() - 1) as LocalId
+        };
+        let inner = self.check_pattern(inner_tree, payload, payload, payload_local, false, None).ok()?;
+        // Does the nested pattern cover every value of the payload's own type?
+        // Only then does the whole pattern cover `Some(_)`, which is what the
+        // exhaustiveness walk reads.
+        let mut nested = Vec::new();
+        note_cover(&mut nested, &inner);
+        let covers_all = uncovered_value(self.res, self.store, &nested, payload, &[]).is_none();
+        Some(TPat::OptionNested { payload: payload_local, inner: Box::new(inner), covers_all })
+    }
+
     /// Every arm's pattern against the scrutinee's type; bindings become locals.
     /// One pattern against the scrutinee. `scrutinee_ty` is the type the pattern
     /// sees — behind a reference when `deref` is set, which is rustc's default
@@ -23264,6 +23328,22 @@ self.is_place(base)
                                 ((self.locals.len() - 1) as LocalId, by_ref)
                             }
                             PatTree::Binding { name, mutable, by_ref: written, span } => {
+                                // `Some(None)` one level in: a bare `None` against
+                                // an option payload is its empty tag, not a
+                                // binding that happens to be called `None` — the
+                                // same reading the whole-pattern case gives it.
+                                // Bound as a name it would match every `Some`.
+                                if written.is_none()
+                                    && !*mutable
+                                    && name == "None"
+                                    && matches!(self.representative(payload), Ty::Option { .. })
+                                {
+                                    if deref {
+                                        refusal(self.diags, *span, "a nested pattern inside a `Some` payload read through a reference");
+                                        return Err(());
+                                    }
+                                    return self.some_nested_pattern(&args[0], payload, *path_span).ok_or(());
+                                }
                                 let (ty, by_ref) = self.some_payload_binding(payload, deref, *written, *mutable, *span).ok_or(())?;
                                 self.locals.push(LocalDecl {
                                     name: name.clone(),
@@ -23426,7 +23506,7 @@ self.is_place(base)
                                 // irrefutability is the one that decides it.
                                 let mut nested = Vec::new();
                                 note_cover(&mut nested, &inner);
-                                let covers_all = uncovered_value(self.res, &nested, payload, &[]).is_none();
+                                let covers_all = uncovered_value(self.res, self.store, &nested, payload, &[]).is_none();
                                 return Ok(TPat::OptionNested {
                                     payload: payload_local,
                                     inner: Box::new(inner),
@@ -23440,13 +23520,26 @@ self.is_place(base)
                                 refusal(self.diags, *path_span, "an or-pattern inside a `Some` payload read through a reference");
                                 return Err(());
                             }
+                            // `Some(<pattern>)`: the payload is read into a local
+                            // and the nested pattern is matched against it, so the
+                            // value keeps one owner and hands itself on — the same
+                            // shape an or-pattern in the payload's own position
+                            // takes above. This is how `Some(Some(x))` and
+                            // `Some(None)` are written, and what makes a doubly
+                            // optional field readable.
                             other => {
-                                let (what, span) = match other {
-                                    PatTree::Unsupported { what, span } => (what.clone(), *span),
-                                    _ => ("a nested pattern".to_owned(), *path_span),
-                                };
-                                refusal(self.diags, span, &what);
-                                return Err(());
+                                if let PatTree::Unsupported { what, span } = other {
+                                    refusal(self.diags, *span, what);
+                                    return Err(());
+                                }
+                                // Read through a reference the payload is the
+                                // reference itself, and this build has no place to
+                                // match a pattern through one.
+                                if deref {
+                                    refusal(self.diags, *path_span, "a nested pattern inside a `Some` payload read through a reference");
+                                    return Err(());
+                                }
+                                return self.some_nested_pattern(&args[0], payload, *path_span).ok_or(());
                             }
                         };
                         return Ok(TPat::OptionSome { local, by_ref });
@@ -24281,7 +24374,7 @@ self.is_place(base)
         };
         // One question, asked by `match` here and by a `let` through
         // `covers_every_value`: what does this set of covers leave out?
-        match uncovered_value(self.res, covered, scrutinee_ty, &dead) {
+        match uncovered_value(self.res, self.store, covered, scrutinee_ty, &dead) {
             None => Ok(()),
             Some(missing) => {
                 self.diags.error(
@@ -28080,7 +28173,7 @@ self.function_item_of(segments)
                 // frame, so the ceiling that keeps that arithmetic sound is
                 // `count * size_of(elem)` — checked here, where the element type is
                 // finally known, and refused by name rather than framed and wrapped.
-                let element_bytes = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples);
+                let element_bytes = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
                 let bytes = count.saturating_mul(element_bytes);
                 if bytes > busty_store::MAX_REPEAT_BYTES {
                     refusal(
@@ -30082,7 +30175,7 @@ impl Finalize<'_> {
                     if let Some(otherwise) = otherwise {
                         let outer = self.reachable;
                         let ty = self.representative(init.ty);
-                        if covers_every_value(self.res, pattern, ty) {
+                        if covers_every_value(self.res, self.store, pattern, ty) {
                             self.reachable = false;
                         }
                         self.expr(otherwise, false);

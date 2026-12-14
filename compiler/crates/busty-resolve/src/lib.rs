@@ -5479,6 +5479,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
             .tuples
             .get(id as usize)
             .is_some_and(|parts| parts.iter().any(|part| mentions_projection(store, *part))),
+        // A nested option's row holds the option itself, whose own recursion
+        // walks its payload.
+        ElemTy::Option(id) => store.pointees.get(id as usize).is_some_and(|inner| mentions_projection(store, *inner)),
         _ => false,
     };
     match ty {
@@ -5515,6 +5518,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
         ElemTy::Vec(_) => false,
+        // A nested option is comparable exactly when what it holds is: the row
+        // names the inner option, whose payload is compared by the same walk.
+        ElemTy::Option(id) => store
+            .pointees
+            .get(id as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
@@ -9546,7 +9555,7 @@ pub fn register(
         res.layouts.push(clone, layout_from_adt(&repaired));
     }
 
-    compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
+    compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples, &store.pointees);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
     // dereference with no immutable one beside it is rustc's E0277. It is checked
@@ -12288,7 +12297,7 @@ fn len_intrinsic(
             let mut state: HashMap<DefId, Visit> = HashMap::new();
             let mut scratch = Diags::new();
             if let Ty::Adt(def) = ty {
-                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples);
+                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples, &store.pointees);
             }
             for (def, layout) in done {
                 if res.layouts.get(def).is_none() {
@@ -12310,8 +12319,8 @@ fn len_intrinsic(
         )));
     }
     let folded = match name {
-        "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples),
-        _ => busty_store::size_of(ty, &res.layouts, &store.tuples),
+        "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples, &store.pointees),
+        _ => busty_store::size_of(ty, &res.layouts, &store.tuples, &store.pointees),
     };
     Ok(LenVal::Int(folded as i128))
 }
@@ -13614,11 +13623,17 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
 
 /// Compute every ADT's layout, and refuse a type that contains itself with no
 /// indirection (`E0072`) — the case a layout walk would otherwise never finish.
-fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags, tuples: &[Box<[Ty]>]) {
+fn compute_layouts(
+    adts: &[(DefId, AdtDef)],
+    layouts: &mut Table<AdtLayout>,
+    diags: &mut Diags,
+    tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
+) {
     let mut done: Vec<(DefId, AdtLayout)> = Vec::with_capacity(adts.len());
     let mut state: HashMap<DefId, Visit> = HashMap::new();
     for (def, _) in adts.iter() {
-        if layout_of(*def, adts, &mut done, &mut state, diags, tuples).is_none() {
+        if layout_of(*def, adts, &mut done, &mut state, diags, tuples, pointees).is_none() {
             return;
         }
     }
@@ -13640,6 +13655,7 @@ fn layout_of(
     state: &mut HashMap<DefId, Visit>,
     diags: &mut Diags,
     tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
 ) -> Option<()> {
     match state.get(&def) {
         Some(Visit::Done) => return Some(()),
@@ -13668,14 +13684,14 @@ fn layout_of(
                     return None;
                 }
                 if adts.iter().any(|(id, _)| *id == inner) {
-                    layout_of(inner, adts, layouts, state, diags, tuples)?;
+                    layout_of(inner, adts, layouts, state, diags, tuples, pointees)?;
                 }
             }
         }
     }
     state.insert(def, Visit::Done);
     let layout = match adt.transparent {
-        true => transparent_layout(adt, layouts, tuples, diags)?,
+        true => transparent_layout(adt, layouts, tuples, pointees, diags)?,
         false => layout_from_adt(adt),
     };
     layouts.push((def, layout));
@@ -13781,6 +13797,7 @@ fn transparent_layout(
     adt: &AdtDef,
     layouts: &[(DefId, AdtLayout)],
     tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
     diags: &mut Diags,
 ) -> Option<AdtLayout> {
     let variant = adt.variants.first();
@@ -13807,7 +13824,7 @@ fn transparent_layout(
     let sized: Vec<&busty_store::FieldDef> = fields
         .iter()
         .filter(|field| {
-            busty_store::size_of(field.ty, layouts, tuples) != 0 || busty_store::align_of(field.ty, layouts, tuples) > 1
+            busty_store::size_of(field.ty, layouts, tuples, pointees) != 0 || busty_store::align_of(field.ty, layouts, tuples, pointees) > 1
         })
         .collect();
     // rustc's own sentence, and rustc's own count: a fieldless transparent struct
@@ -13834,7 +13851,7 @@ fn transparent_layout(
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
-        align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples)).unwrap_or(0),
+        align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples, pointees)).unwrap_or(0),
         no_size: false,
     })
 }

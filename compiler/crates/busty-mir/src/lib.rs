@@ -1687,6 +1687,35 @@ impl Builder<'_> {
                 let reference = self.borrow_adt(Operand::Copy(held), ty)?;
                 self.write_adt_debug(formatter, reference, def)?;
             }
+            // A nested option as a payload: `Some(Some(7))`, `Some(None)`,
+            // `None` — the same tag-and-payload walk the `Option` format part
+            // makes, one level in. The value is read, never owned: the copy this
+            // takes of it, and of its payload, is not registered for release, so
+            // nothing here frees what the option the caller holds still owns.
+            Ty::Option { elem } => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
+                let set = self.temp(Ty::Bool);
+                self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                self.append_lit(formatter, "Some(");
+                let payload_ty = elem.ty(self.store);
+                let payload = self.temp(payload_ty);
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.set_flag(payload, false);
+                self.write_debug_payload(formatter, Operand::Copy(payload), payload_ty)?;
+                self.append_lit(formatter, ")");
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.append_lit(formatter, "None");
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+            }
             Ty::Tuple(index) => {
                 // A tuple payload's Debug: `(a, b, c)` with each element read
                 // out of the value and written by its own shape.
@@ -6004,8 +6033,15 @@ impl Builder<'_> {
                 self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail });
                 self.switch_to(matched);
                 self.assign(Local(*payload), Rvalue::OptionPayload(Operand::Copy(place.local)));
-                if owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
-                    || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                // The payload is this local's to release only when the nested
+                // pattern does not take it over. `Some(Some(x))` moves the value
+                // out into `x`, and a flag here would free the buffer `x` now
+                // owns a second time; `Some(None)` and `Some(_)` leave the payload
+                // to this local, which is why the question is the pattern's and
+                // not the type's.
+                if !pattern_moves_owned(self.store, &self.mir.locals, inner)
+                    && (owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                        || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit)))
                 {
                     self.set_flag(Local(*payload), true);
                 }

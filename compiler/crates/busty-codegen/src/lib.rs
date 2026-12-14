@@ -4845,13 +4845,13 @@ fn member_llvm(item: &CodegenItem<'_>, ty: Ty) -> String {
 /// `busty_store`, so a program's `core::mem::size_of` and this backend cannot
 /// disagree about one type.
 fn align_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::align_of(ty, item.layouts, item.tuples)
+    busty_store::align_of(ty, item.layouts, item.tuples, item.pointees)
 }
 
 /// How many bytes a type's storage takes: [`busty_store::size_of`], for the same
 /// reason.
 fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::size_of(ty, item.layouts, item.tuples)
+    busty_store::size_of(ty, item.layouts, item.tuples, item.pointees)
 }
 
 /// How far into an `Arc`'s allocation the strong count sits: past the value, at
@@ -6228,7 +6228,9 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 /// same table by slice.
 fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
     match elem {
-        ElemTy::Vec(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A container element is the row the module's pointee table holds: a
+        // `Vec<T>`'s, or a nested option's `Option<T>`.
+        ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -6238,6 +6240,9 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
 fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
     match ty {
         Ty::Vec { .. } => item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Vec(index as u32)),
+        Ty::Option { .. } => {
+            item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
+        }
         other => ElemTy::inline_of(other),
     }
 }
@@ -9374,7 +9379,7 @@ fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
 /// one said an enum's tag was counted once and `size_of` counted it twice, so a
 /// program that printed `size_of::<E>()` read a number the backend never used.
 fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
-    (busty_store::size_of(ty, item.layouts, item.tuples), busty_store::align_of(ty, item.layouts, item.tuples))
+    (busty_store::size_of(ty, item.layouts, item.tuples, item.pointees), busty_store::align_of(ty, item.layouts, item.tuples, item.pointees))
 }
 
 fn align_up(value: u64, align: u64) -> u64 {
