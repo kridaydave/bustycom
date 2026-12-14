@@ -3105,6 +3105,9 @@ struct Checker<'a> {
     /// occurrence counted once: a single read is walked more than once by this
     /// checker, and a second *occurrence* is what rustc refuses.
     param_reads: Vec<(LocalId, Span)>,
+    /// Set while `ptr::addr_of!` is being lowered: its operand is read as a place
+    /// and no loan is recorded for it, because a raw pointer holds none.
+    suppress_borrow_note: bool,
     /// The constants whose initialisers are being expanded right now: a constant
     /// that names itself is a dependency cycle, refused by name rather than
     /// expanded forever.
@@ -3739,6 +3742,7 @@ impl<'a> Checker<'a> {
             bound_failure: None,
             no_move: false,
             param_reads: Vec::new(),
+            suppress_borrow_note: false,
             created_closures: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
@@ -5516,6 +5520,12 @@ impl<'a> Checker<'a> {
     /// keeps the borrow alive. A place that is not one (`&compute()`) owns
     /// nothing any move could empty.
     fn note_borrow_of(&mut self, inner: &ExprTree) {
+        // `ptr::addr_of!` reads a place's address and forms no reference, so the
+        // place is not left borrowed: the arm that lowers it sets this while the
+        // borrow walk runs, and a raw pointer never blocks a later write.
+        if self.suppress_borrow_note {
+            return;
+        }
         if self.is_place(inner) {
             if let Ok((place, _)) = self.check_place_quietly(inner) {
                 let scope = *self.scopes.last().unwrap_or(&0);
@@ -10245,6 +10255,59 @@ self.is_place(base)
                                 return Ok(TExpr { ty, ..converted });
                             }
                         }
+                        // `u32::from_str_radix(digits, 16)`: rustc's radix parse
+                        // is an associated function of the width, and this build
+                        // compiles it as the `core::num` function that width
+                        // names — one digit loop in source, twelve thin
+                        // judgements of the magnitude against a width's limits.
+                        // `csv`'s `deserialize_int` is the demander: its
+                        // `0x`-prefixed path is `<$inttype>::from_str_radix(digits,
+                        // 16)` and the answer is `Result<$inttype, ParseIntError>`,
+                        // which is the shape `str::parse` already answers.
+                        if item == "from_str_radix" {
+                            let Some(prelude) = self.store.prelude else { return Err(()) };
+                            if !type_args_ok(self, callee_span) {
+                                return Err(());
+                            }
+                            if args.len() != 2 {
+                                self.diags.error(
+                                    Code::WRONG_ARG_COUNT,
+                                    callee_span,
+                                    format!(
+                                        "this function takes 2 arguments but {} were supplied",
+                                        args.len()
+                                    ),
+                                );
+                                return Err(());
+                            }
+                            let body = prelude.from_str_radix[int.radix_slot()];
+                            if body == 0 {
+                                refusal(
+                                    self.diags,
+                                    callee_span,
+                                    &format!("`{}::from_str_radix`, whose body the prelude did not register", int.name()),
+                                );
+                                return Err(());
+                            }
+                            let digits = self.check_expr(&args[0], Some(Ty::Str))?;
+                            let digits = self.coerce(callee_span, Ty::Str, digits)?;
+                            let radix_ty = Ty::Int(IntTy::U32);
+                            let radix = self.check_expr(&args[1], Some(radix_ty))?;
+                            let radix = self.coerce(callee_span, radix_ty, radix)?;
+                            let answer = self.res.app(
+                                prelude.result,
+                                vec![Ty::Int(int), Ty::Adt(prelude.parse_error)],
+                            );
+                            return Ok(TExpr {
+                                ty: answer,
+                                span,
+                                kind: TExprKind::Call {
+                                    callee: body,
+                                    inst: Vec::new(),
+                                    args: vec![digits, radix],
+                                },
+                            });
+                        }
                     }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span, &[]);
                 }
@@ -13076,6 +13139,18 @@ self.is_place(base)
         for (arg, ty) in args.iter().zip(field_tys) {
             fields.push(self.check_expr(arg, Some(ty))?);
         }
+        // The value's type is what the fields settled: `Wrapping(250u8)` is a
+        // `Wrapping<u8>` at the construction, not a `Wrapping<?0>` that becomes one
+        // only where something later reads it. The parameters do settle — checking
+        // a field unifies each one with its argument's type — but a variable read
+        // through an application's arguments is what an impl lookup sees, and an
+        // operator written for the one instantiation (`impl Add for Wrapping<u8>`)
+        // is found only when the argument is followed first: without this,
+        // `Wrapping(250u8) + Wrapping(10u8)` was E0369 on `Wrapping<T>`, and the
+        // blanket `impl<T: Add> Add for Wrapping<T>` was the only spelling that
+        // could answer. A parameter still open here is left as it is, so a
+        // constructor with nothing to settle from is unchanged.
+        let inst: Vec<Ty> = inst.into_iter().map(|arg| self.settled(arg)).collect();
         Ok(TExpr {
             ty: self.res.app(def, inst.clone()),
             span,
@@ -22286,6 +22361,7 @@ self.is_place(base)
             borrow_element: false,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
+            suppress_borrow_note: false,
             open_try_slots: Vec::new(),
             // A closure body is written in the same generic scope as the body that
             // writes it: `let y: T = t;` inside a closure of `fn go<T>(t: T)` names
@@ -29419,6 +29495,65 @@ self.function_item_of(segments)
                 }
             }
             }
+            ExprKind::AddrOfRaw { mutable, inner } => {
+                // `ptr::addr_of!(place)`: the place's address as a raw pointer of
+                // the pointee's own type. The place walk is the borrow's — an
+                // indexed place is bounds checked and a raw dereference needs the
+                // caller's `unsafe`, as `&*p` does — and what differs is the type
+                // it is read as, and that nothing is left borrowed: a raw pointer
+                // holds no loan, so `let p = addr_of!(s.v); s.v = 1;` is legal
+                // exactly as it is in rustc.
+                let borrowed = {
+                    let borrow = ExprTree { span, kind: ExprKind::Ref { mutable: *mutable, inner: inner.clone() } };
+                    self.suppress_borrow_note = true;
+                    let answer = self.check_expr(&borrow, None);
+                    self.suppress_borrow_note = false;
+                    answer?
+                };
+                let referent = self.representative(borrowed.ty);
+                let elem = match referent {
+                    Ty::PrimRef { elem, .. } => elem,
+                    Ty::Ref { def, .. } => ElemTy::Adt(def),
+                    Ty::AppRef { app, .. } => match ElemTy::of(self.store, Ty::App(app)) {
+                        Some(elem) => elem,
+                        None => {
+                            refusal(self.diags, span, "`addr_of!` of a place whose type this build cannot name");
+                            return Err(());
+                        }
+                    },
+                    Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                        Some(ty) => match ElemTy::of(self.store, self.representative(ty)) {
+                            Some(elem) => elem,
+                            None => {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!("`addr_of!` of a place whose type is `{}`", self.shown(self.representative(ty))),
+                                );
+                                return Err(());
+                            }
+                        },
+                        None => {
+                            refusal(self.diags, span, "`addr_of!` of a place whose pointee this build cannot name");
+                            return Err(());
+                        }
+                    },
+                    other => match ElemTy::of(self.store, other) {
+                        Some(elem) if !elem.is_open() => elem,
+                        _ => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`addr_of!` of a place whose type is `{}` (an address here is taken of a number, a bool, a struct or an enum)", self.shown(other)),
+                            );
+                            return Err(());
+                        }
+                    },
+                };
+                let to = Ty::RawPtr { elem, mutable: *mutable };
+                let ty = self.expect(span, to, expected)?;
+                return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(borrowed), to } });
+            }
             ExprKind::Ref { mutable, inner } => {
                 // A borrow a cut could empty under: `let r = &s; let x = s.v;` is
                 // rustc's E0505, and the scope that holds the borrow is what says
@@ -33295,7 +33430,7 @@ out.push(segments.join("::"))
                     }
                 }
             }
-            ExprKind::Unary(_, inner) | ExprKind::Ref { inner, .. } => inner.collect(out),
+            ExprKind::Unary(_, inner) | ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => inner.collect(out),
             ExprKind::Binary(_, left, right) => {
                 left.collect(out);
                 right.collect(out);
