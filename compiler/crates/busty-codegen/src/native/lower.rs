@@ -72,6 +72,7 @@ impl Ty {
     pub fn bits(&self) -> u32 { match self { Ty::I1=>1, Ty::I8=>8, Ty::I16=>16, Ty::I32=>32, Ty::I64=>64, Ty::I128=>128, _=>0 } }
 }
 
+#[derive(Clone)]
 pub struct Module {
     pub named: FxHashMap<String, Ty>,
     pub globals: Vec<Global>,
