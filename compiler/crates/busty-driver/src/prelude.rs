@@ -63,6 +63,16 @@ pub mod std {
     // `OsString` this build ships there, so `CStr` joins that module rather than a
     // second `std::ffi` being declared.)
     pub use crate::core::arch;
+    // `std::convert` is rustc's re-export of `core::convert`, and a crate spells
+    // `Infallible` through either. The module is declared rather than the item
+    // re-exported bare, because a floor module with no items refuses a name the
+    // crate spelled correctly (`std::convert::Infallible` was `BUSTY002` while
+    // `core::convert::Infallible` worked, the same split `core::sync::atomic`
+    // had). `AsRef`/`AsMut` still reach this module through resolve's builtin
+    // trait table, which is consulted before an item lookup.
+    pub mod convert {
+        pub use crate::core::convert::Infallible;
+    }
 
     /// `std::panic::Location`: where a caller stood. rustc fills the fields from
     /// the call site; this build carries the same three parts and never fills them,
