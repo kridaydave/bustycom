@@ -12,6 +12,8 @@ cases are synthetic artifacts shaped exactly like the ones `head_to_head.py` wri
   python3 scripts/test_check_bar.py -v
 """
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -320,6 +322,81 @@ class TheSpreadDecides(unittest.TestCase):
             self.assertEqual(verdict["rows"][0]["rule"], expected,
                              "%r fired, not %r" % (verdict["rows"][0]["rule"], expected))
 
+
+class TheReadingDecides(unittest.TestCase):
+    """A row that meets the bar is not vetoed by a pair that re-divides the same medians.
+
+    #675's `bin:hello` read 10.003x on the compiler's own peak (spread 9.80--10.21 over 8
+    paired reps, 83.5 MB against 8.4 MB), the artifact published `claimable: true` and
+    `ten_x: met`, and the lane went red anyway: a second clause recomputed 9.99x from
+    those same two medians and read it as a shortfall. A paired window exists to attribute
+    a change -- to say whether *this diff* moved the row -- not to veto a row that is
+    already above the line. Six pull requests were blocked on it.
+    """
+
+    HELLO = dict(own=10.003, own_range=(9.80, 10.21), own_reps=8)
+
+    def test_a_row_that_meets_the_bar_survives_an_unchanged_paired_window(self):
+        verdict = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.000, claimable=False, reps=8,
+                                          delta=-0.4, floor=180.0, absolute=9.99)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        row = verdict["rows"][0]
+        self.assertEqual(row["verdict"], "pass")
+        self.assertEqual(row["clause"], "own",
+                         "the absolute reading met the bar, so the own clause decides")
+        self.assertEqual(row["rule"],
+                         "meets the bar on its reading, and the pair is inside the floor")
+        self.assertIn("did not move this row", row["note"])
+
+    def test_the_same_row_still_fails_when_the_pair_is_a_real_regression(self):
+        # The one way the pair still fails a row that met the bar: the delta is outside
+        # the floor and in the wrong direction.
+        verdict = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.012, claimable=True, increases=True,
+                                          reps=8, delta=97.0)})
+        self.assertFalse(verdict["ok"], "a resolved regression must still block")
+        self.assertEqual(verdict["rows"][0]["clause"], "paired")
+        self.assertIn("costs +1.2% more", " ".join(verdict["problems"]))
+
+    def test_a_reading_under_the_bar_is_still_short_in_the_paired_window(self):
+        # The absolute rule is untouched wherever the reading itself is short: 9.96x on
+        # the point, 9.72x in the window, an unchanged pair -- a shortfall the pair does
+        # not explain away.
+        verdict = check_bar.judge(
+            _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+            against={"bin:hello": _change(ratio=1.0, claimable=False, absolute=9.72)})
+        self.assertFalse(verdict["ok"])
+
+    def test_a_row_under_on_every_rep_is_not_bought_by_a_flat_pair(self):
+        verdict = check_bar.judge(
+            _payload([_row(own=9.48, own_range=(9.38, 9.58))]),
+            against={"bin:hello": _change(ratio=1.0, claimable=False, delta=0.0)})
+        self.assertFalse(verdict["ok"], "an unchanged A/B does not license a shortfall")
+        self.assertEqual(verdict["rows"][0]["rule"],
+                         "under the bar, paired, and the pair is inside the floor")
+
+    def test_the_summary_names_the_clause_that_decided(self):
+        passing = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.000, claimable=False, reps=8, absolute=9.99)})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            check_bar._report(passing["ok"], passing["problems"], True, dict(passing))
+        self.assertIn("ok: every priced rung clears 10x on the compiler's own peak "
+                      "(1 on the own reading)", out.getvalue())
+
+        failing = check_bar.judge(
+            _payload([_row(**self.HELLO)]),
+            against={"bin:hello": _change(ratio=1.012, claimable=True, increases=True,
+                                          reps=8, delta=97.0)})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            check_bar._report(failing["ok"], failing["problems"], True, dict(failing))
+        self.assertIn("failed: bin:hello on the paired window", out.getvalue(),
+                      "a red lane has to say which clause to argue with")
 
     def test_the_row_line_names_the_reference_compiler_beside_the_ratio(self):
         # rustc 1.96.1 at ~84 MB and rustc 1.99.0 at ~116 MB give the same tree two
