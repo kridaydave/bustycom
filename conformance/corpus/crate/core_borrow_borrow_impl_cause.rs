@@ -1,18 +1,13 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "an impl's trait argument cannot be `?Sized` in this build"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
 //
-// The same wall reached from the other side. An `impl core::borrow::Borrow<u64> for
-// S` is refused by the header rather than by an import, and it used to repeat the
-// same module-only sentence — so this row is what says the cause reaches *every*
-// site that refuses the name, not only the import one.
-//
-// `phrase` pins the clause the same way its sibling does
-// (`crate/core_borrow_borrow_cause.rs`, the import form). The source here names
-// `Borrow` only in the `impl` header: a `use` would stop at the import and this
-// row would be testing the other case's site. rustc compiles it and prints `1`.
+// Promoted 2026-12-14 with its sibling (`core/borrow_borrow_cause.rs`): an
+// `impl core::borrow::Borrow<u64> for S` is accepted by its header now that the
+// path resolves, and `.n` reads the stored value. The same row used to be the
+// `impl`-site half of the `Borrow` refusal, so it keeps the `impl` header as its
+// only mention of the trait — a `use` here would exercise the import site its
+// sibling already covers.
 // ---
 struct S {
     n: u64,

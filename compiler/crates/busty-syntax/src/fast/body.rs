@@ -2145,6 +2145,12 @@ impl<'a> Parser<'a> {
             self.expect_close(Delim::Bracket)?;
             return Ok(TySrc::Array { elem: Box::new(elem), len });
         }
+        // `unsafe fn(..)`: the safety is part of the pointer's type, so it is read
+        // here rather than left to the `syn` fallback.
+        let unsafety = self.at_kw("unsafe") && self.tok(1).kind == Kind::Ident && self.text(self.tok(1)) == "fn";
+        if unsafety {
+            self.bump();
+        }
         if self.at_kw("fn") {
             self.bump();
             self.expect_open(Delim::Paren)?;
@@ -2157,7 +2163,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_close(Delim::Paren)?;
             let ret = if self.eat_punct("->") { Box::new(self.ty()?) } else { Box::new(TySrc::Unit) };
-            return Ok(TySrc::Fn { params, ret });
+            return Ok(TySrc::Fn { unsafety, params, ret });
         }
         if self.at_kw("dyn") {
             self.bump();
