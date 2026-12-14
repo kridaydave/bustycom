@@ -73,33 +73,71 @@ their public surface is methods on types their metadata image cannot spell
 
 ## 2. The scoreboard
 
-| crate | status | first wall | code | rustc peak (MiB) | bustc peak (MiB) | rlib consumable |
-| --- | --- | --- | --- | --- | --- | --- |
-| anstyle 1.0.15 | refused | color.rs:3 | BUSTY002 | 118.8 | 16.8 | - |
-| anyhow 1.0.105 | refused | build.rs:110 | E0599 | 141.5 | 16.7 | - |
-| clap 4.6.10 | blocked (anstyle) | - | - | 66.9 | - | - |
-| clap_builder 4.6.10 | blocked (anstyle) | - | - | 268.7 | - | - |
-| clap_derive 4.6.9 | blocked (heck) | - | - | 217.7 | - | - |
-| clap_lex 1.1.2 | refused | lib.rs:287 | BUSTY002 | 130.5 | 14.8 | - |
-| csv 1.4.0 | blocked (memchr) | - | - | 167.9 | - | - |
-| csv-core 0.1.13 | blocked (memchr) | - | - | 119.3 | - | - |
-| heck 0.5.0 | refused | kebab.rs:3 | BUSTY002 | 110.2 | 15.1 | - |
-| itoa 1.0.19 | refused | lib.rs:186 | E0428 | 109.7 | 15.0 | - |
-| json2csv 0.1.0 | blocked (anyhow) | - | - | 186.5 | - | - |
-| memchr 2.8.4 | refused | memchr.rs:302 | BUSTY002 | 165.3 | 22.8 | - |
-| proc-macro2 1.0.107 | refused | build.rs:183 | E0599 | 172.3 | 16.7 | - |
-| quote 1.0.47 | blocked (build script compiled) | - | - | 127.1 | 16.5 | - |
-| ryu 1.0.23 | refused | mod.rs:30 | BUSTY002 | 104.4 | 17.8 | - |
-| serde 1.0.230 | refused | build.rs:25 | E0599 | 153.6 | 15.4 | - |
-| serde_core 1.0.230 | refused | build.rs:22 | E0599 | 266.4 | 15.3 | - |
-| serde_derive 1.0.230 | blocked (proc-macro2) | - | - | 263.9 | - | - |
-| serde_json 1.0.157 | refused | build.rs:25 | E0599 | 212.9 | 15.4 | - |
-| syn 3.0.10 | blocked (proc-macro2) | - | - | 289.5 | - | - |
-| unicode-ident 1.0.27 | refused | lib.rs:276 | BUSTY002 | 96.8 | 22.0 | - |
-| zmij 1.0.23 | refused | build.rs:41 | E0599 | 120.6 | 16.5 | - |
+Measured by the harness, not asserted from a build: `./scripts/tree_distance.py run --text --jobs 1
+--bustc compiler/target/release/bustc` at `b44757a` (master `5ee1f018` plus #631, which builds
+`String::with_capacity` and touches no crate in this table's first walls), on a 2 vCPU cloud host at
+load 0.65, cargo 1.99.0 / rustc 1.99.0, `bustc` md5 `3f577bc0…`. The per-crate rows come from cargo's
+own `--message-format=json`: a status is whether an artifact was reported, a wall is the diagnostic's
+code and span.
 
-22 crates, 0 compiled, 13 refused, 9 blocked.
-reference: 3 reps, peak 289.5 MiB on syn, spread 1.4%; attempt peak 22.8 MiB over the 13 crates it reached.
+| crate | status | first wall | construct | rlib read by a dependent |
+| --- | --- | --- | --- | --- |
+| anstyle 1.0.15 | refused | effect.rs:325 | `BUSTY002` a by-value method receiver on a place that is not a local (`w.n.take()`) | - |
+| anyhow 1.0.105 | refused | lib.rs:286 | `E0432` unresolved import `anyhow` | - |
+| clap 4.6.10 | blocked (anstyle, clap_lex) | - | - | - |
+| clap_builder 4.6.10 | blocked (anstyle, clap_lex) | - | - | - |
+| clap_derive 4.6.9 | blocked (proc-macro2) | - | - | - |
+| clap_lex 1.1.2 | refused | lib.rs:498 | `E0282` `None` takes its payload's type from the place it is used | - |
+| csv 1.4.0 | blocked (memchr, serde_core) | - | - | - |
+| csv-core 0.1.13 | blocked (memchr) | - | - | - |
+| heck 0.5.0 | compiled | - | - | read, no method callable |
+| itoa 1.0.19 | compiled | - | - | unproven |
+| json2csv 0.1.0 | blocked (anyhow, clap, csv, serde, serde_json) | - | - | - |
+| memchr 2.8.4 | refused | searcher.rs:267 | `BUSTY002` a type alias is a `unsafe fn(…) -> Option<usize>` | - |
+| proc-macro2 1.0.107 | refused | parse.rs:10 | `BUSTY002` an import of `core::str::Bytes`: `core::str` ships as a module and `Bytes` is not built in it yet | - |
+| quote 1.0.47 | blocked (proc-macro2) | - | - | - |
+| ryu 1.0.23 | compiled | - | - | unproven |
+| serde 1.0.230 | blocked (serde_core) | - | - | - |
+| serde_core 1.0.230 | refused | lib.rs:106 | `BUSTY002` an import of `std::collections::BinaryHeap` | - |
+| serde_derive 1.0.230 | blocked (proc-macro2) | - | - | - |
+| serde_json 1.0.157 | blocked (memchr, serde_core, zmij) | - | - | - |
+| syn 3.0.10 | blocked (proc-macro2) | - | - | - |
+| unicode-ident 1.0.27 | compiled | - | - | read and run |
+| zmij 1.0.23 | refused | lib.rs:279 | `E0437` `type DecUnshuffledType` is not a member of trait `FloatTraits` | - |
+
+22 crates, 4 compiled, 7 refused, 11 blocked by a refused dependency; 14 reached.
+attempt 3.8 s / reference 17.8 s, one rep each, `--jobs 1`.
+
+**The ratio, and its scope.** Over the four crates both arms compile, the own-basis peak is **11.22x**
+(rustc 107 692 kB, bustc 9 600 kB, `VmHWM`). Four crates of 100–300 lines on a 2 vCPU cloud box, not
+a claim about the tree: nothing compiles the tree through bustc, so there is no tree ratio to state
+(whole-tree peaks 284 028 kB rustc / 29 768 kB bustc are what the arms spent, not a comparison).
+
+### What `compiled` does not say
+
+A compiled row means an `rlib` and an `rmeta` were emitted. It does not mean a dependent can **use**
+the crate, and this build's image is why: it carries the public functions, structs, constants, traits,
+modules and macros, and no impls or methods at all (`compiler/crates/busty-meta/src/lib.rs`, the
+module's own opening page). Measured on the two crates whose dependency-free APIs make the difference
+visible:
+
+- **`unicode-ident 1.0.27` — read and run.** A consumer built by bustc against `libunicode_ident.rlib`
+  and run prints `true false true false`; the same program under cargo/rustc prints the same bytes.
+  Its API is two free functions, which is the shape that crosses.
+- **`heck 0.5.0` — read, no method callable.** A consumer that calls `"FooBar".to_kebab_case()`
+  refuses `BUSTY002 … the impl such a call runs is that crate's own`. An inherent method is `E0599`,
+  a derived `Clone` is `E0599`, a derived `Debug` is `E0277`; a public field and a free function are
+  fine. So a dependency's *methods* are the wall behind every compiled crate that is then used, and it
+  is one mechanism, not a list of crates.
+
+The `rlib read by a dependent` column of the table is the harness's own narrower question — is there
+a crate in *this tree* that compiles and depends on it — and it answers `unproven` for `itoa` and
+`ryu` because nothing in the tree both depends on them and compiles. The probe above is the stronger
+claim where one exists, and says nothing where one does not.
+
+**`clap_derive`'s row is about the harness's coverage, not about `heck`.** cargo's resolver has the
+edge, so the column counts it, but `clap_derive`'s own first wall is `proc-macro2` — clearing `heck`
+moves no crate here. `heck`'s fanout to a *usable* consumer in this tree is zero.
 
 ## 3. Reading it
 
@@ -107,20 +145,9 @@ reference: 3 reps, peak 289.5 MiB on syn, spread 1.4%; attempt peak 22.8 MiB ove
   the diagnostic's own code and span — never a phrase matched out of a message.
 - **`blocked`** means cargo never reached the crate because a dependency
   refused; the table names which.
-- **`rustc peak`** and **`bustc peak`** are the compiler's own address-space
-  high-water mark (`VmHWM`), not the `wait4` reading: `ru_maxrss` on a build
-  script includes the `llc` and `cc` it spawned, and charging a compiler for its
-  linker is how a 16 MiB compile reads as 64 MiB. The artifact keeps both
-  (`peaks_kb` and `tree_peaks_kb`).
-- **The RSS ratio is absent, and the row says so.** A ratio needs crates both
-  arms compiled; nothing compiles here but one `build.rs`. The reference arm is
-  measured and kept: rustc's peak for this tree at `-j1`, release profile, is
-  its largest crate, repeated three times with a spread under 2%. The ratio the
-  programme wants is that peak over a *finished* bustc build, which does not
-  exist yet.
-- **A refused crate's peak is a lower bound, not a cost.** Each of those units
-  stopped at its first wall, so its 15-23 MiB is what the pipeline had spent when
-  it gave up, not what compiling the crate would need. They are in the table
-  because they are the only readings there are, and the floor is one of them: a
-  trivial crate through bustc measures 15.4 MiB, so a crate refused at 14.8 MiB
-  had not reached anything expensive yet.
+- **The ratio is over the crates both arms compiled, and the row says so.** Four crates of 100–300
+  lines sit at 11.22x own-basis; the tree itself has no ratio because no arm has finished it with
+  bustc, and the programme's figure is a tree figure.
+- **A refused crate's peak is a lower bound, not a cost.** Each unit stopped at its first wall, so
+  what it spent is what the pipeline had reached when it gave up, not what compiling the crate would
+  need — and the floor is one of them: a trivial crate through bustc measures about 15 MiB.

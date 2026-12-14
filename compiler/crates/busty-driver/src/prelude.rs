@@ -63,6 +63,16 @@ pub mod std {
     // `OsString` this build ships there, so `CStr` joins that module rather than a
     // second `std::ffi` being declared.)
     pub use crate::core::arch;
+    // `std::convert` is rustc's re-export of `core::convert`, and a crate spells
+    // `Infallible` through either. The module is declared rather than the item
+    // re-exported bare, because a floor module with no items refuses a name the
+    // crate spelled correctly (`std::convert::Infallible` was `BUSTY002` while
+    // `core::convert::Infallible` worked, the same split `core::sync::atomic`
+    // had). `AsRef`/`AsMut` still reach this module through resolve's builtin
+    // trait table, which is consulted before an item lookup.
+    pub mod convert {
+        pub use crate::core::convert::Infallible;
+    }
 
     /// `std::panic::Location`: where a caller stood. rustc fills the fields from
     /// the call site; this build carries the same three parts and never fills them,
@@ -1320,6 +1330,7 @@ pub mod std {
         // this path; the type is this build's one `Hasher`, FNV-1a.
         pub mod hash_map {
             pub use crate::core::hash::Fnv as DefaultHasher;
+            pub use crate::core::hash::RandomState;
         }
 
         // The table is a runtime's (`hashmap_runtime.c`, beside this file): the
@@ -1327,7 +1338,7 @@ pub mod std {
         // — `HashMap::new`, `insert`, `get`, `entry` — so no body here is reached.
         // The fields exist so the type has a layout the backend can emit and the
         // glue has an address to hand the runtime when the binding dies.
-        pub struct HashMap<K, V> {
+        pub struct HashMap<K, V, S = crate::core::hash::RandomState> {
             p: __ptr<u8>,
         }
 
@@ -1374,7 +1385,7 @@ pub mod std {
         // here is reached. A set rides as one pointer, as a map does, and the
         // element is the key: the table owns a `String` element's buffer and
         // gives it back when the element is replaced, removed, cleared or freed.
-        pub struct HashSet<T> {
+        pub struct HashSet<T, S = crate::core::hash::RandomState> {
             p: __ptr<u8>,
         }
 
