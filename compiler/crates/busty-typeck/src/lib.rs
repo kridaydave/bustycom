@@ -6198,7 +6198,33 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         let Some(llvm) = self.layout_index(def, 0, index) else { return Err(()) };
-        let ty = self.res.subst_shape(&mut *self.store, adt.variants[0].fields[index as usize].ty, &args);
+        let declared = adt.variants[0].fields[index as usize].ty;
+        // A field declared `&'a T` may be read at an instantiation that still holds
+        // the open variable: a call settles the impl's parameter from its argument,
+        // but the return type was named before that argument was checked, so the
+        // receiver's row is `R3<{generic}>` and `T` is a variable when this
+        // substitution runs — `impl<'a, T> R3<'a, T> { fn new(v: &'a T) -> Self }`
+        // called as `R3::new(&x)` is the shape. `subst_shape` answers a variable
+        // argument with `GenRef`, which nothing settles afterwards, so the field
+        // read `&{generic}` and could not be dereferenced. The one shape that
+        // meets it is a reference to the parameter itself, and the arguments are
+        // read at what they now stand for, as `shape_of_sig` does before it
+        // substitutes a signature.
+        //
+        // Deliberately not every field: a `Box<T>` field read at an open variable
+        // takes the same substitution and today reaches lowering as `Box<{generic}>`,
+        // where a plain copy is allowed. Settling it changes the type lowering sees
+        // (`*h.v` on `Holder<P>` becomes a move out of a box behind a field, which
+        // this build refuses at any instantiation — `expr/box_generic_field.rs`
+        // reads it as a copy only because the pointee is left open), so that row is
+        // its own unit and not this one.
+        let args: Vec<Ty> = match declared {
+            Ty::ParamRef { index: at, .. } if matches!(args.get(at as usize), Some(Ty::GenVar(_))) => {
+                args.iter().map(|arg| self.settled(*arg)).collect()
+            }
+            _ => args,
+        };
+        let ty = self.res.subst_shape(&mut *self.store, declared, &args);
         Ok((llvm, ty))
     }
 
