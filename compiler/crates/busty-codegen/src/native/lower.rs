@@ -419,7 +419,9 @@ pub fn decode_c_string(s: &str) -> Result<Vec<u8>, String> {
                 _ => {
                     let h1 = chars.next().ok_or("bad escape")?;
                     let h2 = chars.next().ok_or("bad escape")?;
-                    let hex = format!("{}{}", h1, h2);
+                    let mut hex = String::with_capacity(2);
+                    hex.push(h1);
+                    hex.push(h2);
                     out.push(u8::from_str_radix(&hex, 16).map_err(|_| "bad hex escape")?);
                 }
             }
@@ -1131,11 +1133,18 @@ impl<'a> FnCtx<'a> {
         }
         *self.slots.get(name).unwrap_or(&0)
     }
-    pub fn tmp(&mut self) -> String { let n = self.tmp_counter; self.tmp_counter+=1; format!("__ntmp{n}") }
+    pub fn tmp(&mut self) -> String { let n = self.tmp_counter; self.tmp_counter+=1; ntmp(n) }
     pub fn tmp_id(&mut self) -> u32 { let n = self.tmp_counter; self.tmp_counter += 1; n }
-    pub fn tmp_name(&self, id: u32) -> String { format!("__ntmp{id}") }
+    pub fn tmp_name(&self, id: u32) -> String { ntmp(id) }
     pub fn tmp_off(&self, id: u32) -> i32 { self.tmp_slot.get(id as usize).copied().unwrap_or(0) }
-    pub fn fresh_label(&mut self) -> String { self.label_counter+=1; format!("{}.L{}", self.label_prefix, self.label_counter) }
+    pub fn fresh_label(&mut self) -> String {
+        self.label_counter+=1;
+        let mut out = String::with_capacity(self.label_prefix.len() + 12);
+        out.push_str(&self.label_prefix);
+        out.push_str(".L");
+        crate::irwrite::dec(&mut out, self.label_counter as u64);
+        out
+    }
     pub fn is_agg(&self, t: &Ty) -> bool {
         match t { Ty::Void => false, Ty::Float|Ty::Double => false, Ty::Ptr => false,
             Ty::I1|Ty::I8|Ty::I16|Ty::I32|Ty::I64 => false,
@@ -1619,7 +1628,7 @@ fn llvm_name(ty: &Ty) -> String {
         Ty::Ptr => "ptr".to_owned(),
         Ty::Float => "float".to_owned(),
         Ty::Double => "double".to_owned(),
-        Ty::Named(name) => format!("%{name}"),
+        Ty::Named(name) => { let mut out = String::with_capacity(name.len() + 1); out.push('%'); out.push_str(name); out }
         Ty::Struct(members) => {
             let mut out = String::from("{ ");
             for (at, member) in members.iter().enumerate() {
@@ -1629,7 +1638,16 @@ fn llvm_name(ty: &Ty) -> String {
             out.push_str(" }");
             out
         }
-        Ty::Array(count, elem) => format!("[{count} x {}]", llvm_name(elem)),
+        Ty::Array(count, elem) => {
+            let text = llvm_name(elem);
+            let mut out = String::with_capacity(text.len() + 12);
+            out.push('[');
+            crate::irwrite::dec(&mut out, *count as u64);
+            out.push_str(" x ");
+            out.push_str(&text);
+            out.push(']');
+            out
+        }
         Ty::EmptyStruct => "{}".to_owned(),
     }
 }
@@ -1935,6 +1953,26 @@ fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str,
     ctx.asm.finish_fixups()?;
     Ok((LoweredFn{ code: std::mem::take(&mut ctx.asm.code), relocs: ctx.asm.relocs.clone(), func_size: fsz }, needed, std::mem::take(&mut ctx.tmp_sizes)))
 }
+/// `__ntmp<n>`: the lowerer's name for one temporary, built without the
+/// `format!` that this name costs once per temp.
+fn ntmp(n: u32) -> String {
+    let mut out = String::with_capacity(14);
+    out.push_str("__ntmp");
+    crate::irwrite::dec(&mut out, n as u64);
+    out
+}
+
+/// `<from>.phi_to_<label>`: one edge-copy block's name, built without the
+/// `format!` that this name costs on every phi edge.
+fn phi_to(from: &str, label: &str) -> String {
+    let clean = sanitize_label(label);
+    let mut out = String::with_capacity(from.len() + clean.len() + 8);
+    out.push_str(from);
+    out.push_str(".phi_to_");
+    out.push_str(&clean);
+    out
+}
+
 fn sanitize_label(s: &str) -> String {
     // One byte out per byte in, so the capacity is known: `collect` would grow
     // from empty and reallocate, and this runs on every phi edge.
@@ -2629,8 +2667,8 @@ fn lower_br(ctx: &mut FnCtx, cond: Option<&Operand>, t: &str, f: Option<&str>) -
         (Some(c), Some(fl)) => {
             ctx.load_val(c, &Ty::I1);
             ctx.asm.cmp_r64_imm32(RAX,0);
-            let tt = format!("{}.phi_to_{}", from, sanitize_label(t));
-            let ft = format!("{}.phi_to_{}", from, sanitize_label(fl));
+            let tt = phi_to(&from, t);
+            let ft = phi_to(&from, fl);
             ctx.asm.jcc_label(cc_ne(), &tt);
             ctx.asm.jmp_label(&ft);
             ctx.asm.label(&tt);
@@ -2663,14 +2701,14 @@ fn lower_switch(ctx: &mut FnCtx, ty: &Ty, val: &Operand, def: &str, cases: &[(i1
         ctx.asm.mov_r64_r64(RAX, R11);
         ctx.asm.mov_r64_imm64(RCX, (*v as u64) & mask);
         ctx.asm.cmp_r64_r64(RAX, RCX);
-        let tl = format!("{}.phi_to_{}", from, sanitize_label(lab));
+        let tl = phi_to(&from, lab);
         ctx.asm.jcc_label(cc_e(), &tl);
         targets.push(lab.clone());
     }
-    let dtl = format!("{}.phi_to_{}", from, sanitize_label(def));
+    let dtl = phi_to(&from, def);
     ctx.asm.jmp_label(&dtl);
     for lab in &targets {
-        let tl = format!("{}.phi_to_{}", from, sanitize_label(lab));
+        let tl = phi_to(&from, lab);
         ctx.asm.label(&tl);
         emit_edge_copies(ctx, &from, lab)?;
         ctx.asm.jmp_label(lab);
