@@ -170,6 +170,47 @@ class StopClassification(unittest.TestCase):
         self.assertEqual(rows[0]["refused"]["busty_codes"], ["BUSTY002"])
         self.assertEqual(h2h.gate(rows), [])
 
+    def test_no_time_ratio_leaves_the_instrument(self):
+        """A measured row carries the arms' own milliseconds and no ratio of them.
+
+        The sampler reads the peak by stopping the child, so the elapsed time it records
+        is the compile plus the stops: on `tier:10k` one medium box that is 740 ms plain
+        against 1,742-2,308 ms here. A ratio of those numbers is a claim about page-table
+        size, and it read 1.645x where a timer read 0.904x -- so both time fields are
+        refusals that name the freeze and the arms keep the raw readings.
+        """
+        rows = self.measure([_case(self.tmp, "time-case")], self.ok)
+        row = rows[0]
+        self.assertEqual(row["status"], "measured")
+        for key in ("wall_ratio", "cpu_ratio"):
+            field = row[key]
+            self.assertIsNone(field["value"], field)
+            self.assertFalse(field["claimable"])
+            self.assertEqual(field["publishing"], "refused")
+            self.assertIn("freezes the child", field["refused"])
+        self.assertTrue(row["arms"]["bustc"]["wall_ms"], "the raw reading stays on the arm")
+        self.assertTrue(row["arms"]["rustc"]["wall_median_ms"])
+        self.assertFalse(h2h.summary_of(rows)["time_published"])
+        text = self.text_of(rows)
+        self.assertIn("cpu/wall: not published", text)
+        self.assertNotIn("cpu 1.0", text)
+
+    def test_a_rep_with_no_page_reading_fails_the_run(self):
+        """A narrower sample is a failed measurement, not a smaller one.
+
+        The bar is judged on the page-table peak, and that is the reading a rep can lose.
+        A ratio over the reps that did land reads a number the run cannot stand behind --
+        on `tier:10k` the old band left `own_ratio` refusing while the tree ratio read
+        17.6x -- so one lost reading fails the run instead.
+        """
+        rows = self.measure([_case(self.tmp, "gap-case")], self.ok)
+        self.assertEqual(rows[0]["status"], "measured")
+        self.assertEqual(rows[0]["arms"]["rustc"]["process_rss_missing_reps"], 0)
+        rows[0]["arms"]["rustc"]["process_rss_missing_reps"] = 1
+        problems = h2h.gate(rows)
+        self.assertTrue(any("narrower sample" in p for p in problems), problems)
+        self.assertTrue(any("failed measurement" in p for p in problems), problems)
+
     def test_an_empty_plan_is_a_failure(self):
         self.assertEqual(h2h.gate([]), ["no input resolved: nothing was measured"])
 
@@ -565,44 +606,116 @@ class TheCompilerIsNamed(unittest.TestCase):
             self.assertIn("--bustc", call, "a published sweep without a named compiler: %r" % call[:120])
 
 
-class TheUnobservedPeak(unittest.TestCase):
-    """A rep whose page peak never reached the water mark is left out, not averaged in.
+class ThePageSeriesIsEveryRep(unittest.TestCase):
+    """A rep that read below the best is a sample; a rep with no reading is a gap.
 
-    A poller that misses the top reads a few MB low. On CI that happened on 2 reps in 10
-    and moved the row's low edge from 10.2 to 9.58 — a bar verdict decided by whether a
-    sampling thread landed on the peak. The series the ratio is paired over keeps only the
-    reps that reached it, and the count is on the row.
+    The series the own-basis ratio is paired over used to keep only the reps within two
+    scaled MADs of the arm's best, and on a 2-vCPU box that threw away 4 of 5 `rustc`
+    reps at `tier:10k` (222,996 / 223,116 / 221,604 / 227,708 / 217,632 kB against a
+    4,128 kB band) and left the row's own ratio refusing for "fewer than two paired
+    reps". The paired ratio is built to absorb exactly that spread, so the whole series
+    is what it reads; the low reps are described, never deleted.
     """
 
-    def test_the_page_series_is_the_observed_one(self):
-        arms = {"rustc": {"process_rss_observed": [80_000, 81_000],
-                          "process_rss_kb": [80_000, 81_000, 68_000]},
-                "bustc": {"process_rss_observed": [8_000, 8_100],
-                          "process_rss_kb": [8_000, 8_100, 8_050]}}
-        self.assertEqual(h2h._peaks(arms, "page"), ([80_000, 81_000], [8_000, 8_100]))
+    def test_a_low_rep_is_paired_and_named(self):
+        band = h2h._page_reps([81_400, 81_200, 69_000])
+        self.assertEqual(band["process_rss_observed"], [81_400, 81_200, 69_000])
+        self.assertEqual(band["process_rss_missing_reps"], 0)
+        self.assertEqual(band["process_rss_low_reps"], [69_000])
+        self.assertEqual(band["process_rss_peak_kb"], 81_400)
+
+    def test_a_rep_with_no_reading_is_a_gap_not_a_sample(self):
+        band = h2h._page_reps([81_400, None, 69_000])
+        self.assertEqual(band["process_rss_observed"], [81_400, 69_000])
+        self.assertEqual(band["process_rss_missing_reps"], 1)
+
+    def test_the_series_the_ratio_reads_is_the_whole_one(self):
+        arms = {"rustc": {"process_rss_observed": [80_000, 81_000, 68_000]},
+                "bustc": {"process_rss_observed": [8_000, 8_100, 8_050]}}
+        self.assertEqual(h2h._peaks(arms, "page"),
+                         ([80_000, 81_000, 68_000], [8_000, 8_100, 8_050]))
 
     def test_a_hwm_only_artifact_falls_back_rather_than_refusing(self):
         arms = {"rustc": {"process_peak_kb": [80_000]}, "bustc": {"process_peak_kb": [8_000]}}
         self.assertEqual(h2h._peaks(arms, "page"), ([80_000], [8_000]))
 
 
+class TheTenKRungIsPriced(unittest.TestCase):
+    """The recorded `tier:10k` series that read `unmeasured`, replayed as a row.
+
+    These are the five page peaks the sweep actually took on one 2-vCPU box (rustc
+    222,996 / 223,116 / 221,604 / 227,708 / 217,632 kB against bustc 14,172 / 14,156 /
+    14,084 / 14,036 / 14,088 kB). Their spread is wider than twice the scaled MAD -- the
+    band was 4,128 kB and only the 227,708 kB rep cleared it -- so the old filter left
+    `ratio_of` one pair and it refused with "fewer than two paired reps" while the same
+    row's tree ratio read 17.558x. The case fails if that filter comes back: it is the
+    readings, not a stub, that have to price.
+    """
+
+    RUSTC = [222_996, 223_116, 221_604, 227_708, 217_632]
+    BUSTC = [14_172, 14_156, 14_084, 14_036, 14_088]
+
+    def arms(self, rustic=None):
+        return {"rustc": {"process_rss_observed": list(rustic or self.RUSTC),
+                          "process_rss_kb": list(rustic or self.RUSTC)},
+                "bustc": {"process_rss_observed": list(self.BUSTC),
+                          "process_rss_kb": list(self.BUSTC)}}
+
+    def test_the_spread_costs_four_reps_the_band_and_none_the_ratio(self):
+        facts = h2h._page_reps(self.RUSTC)
+        self.assertEqual(facts["process_rss_missing_reps"], 0)
+        self.assertGreater(100 * (max(self.RUSTC) - min(self.RUSTC)), facts["process_rss_band_kb"],
+                           "the case is only interesting when the spread is wider than the band")
+        self.assertEqual(len(facts["process_rss_low_reps"]), 4, facts["process_rss_low_reps"])
+        arms = self.arms()
+        arms["rustc"].update(facts)
+        self.assertEqual(len(h2h._peaks(arms, "page")[0]), 5, "every reading is paired")
+
+    def test_the_row_prices_instead_of_refusing(self):
+        arms = self.arms()
+        arms["rustc"].update(h2h._page_reps(self.RUSTC))
+        arms["bustc"].update(h2h._page_reps(self.BUSTC))
+        own = h2h.ratio_of(*h2h._peaks(arms, "page"))
+        self.assertIsNone(own["refused"], own)
+        self.assertTrue(own["claimable"])
+        self.assertEqual(own["paired_reps"], 5)
+        self.assertAlmostEqual(own["value"], 15.735, places=3)
+
+    def test_the_same_row_with_a_lost_reading_fails_the_gate(self):
+        gapped = [self.RUSTC[0], self.RUSTC[1], self.RUSTC[2], self.RUSTC[3], None]
+        arms = self.arms(gapped)
+        arms["rustc"].update(h2h._page_reps(gapped))
+        arms["bustc"].update(h2h._page_reps(self.BUSTC))
+        self.assertEqual(arms["rustc"]["process_rss_missing_reps"], 1)
+        self.assertEqual(len(h2h._peaks(arms, "page")[0]), 4, "the reading that landed is paired")
+        row = {"input": "tier:10k", "status": "measured", "arms": arms,
+               "own_ratio": h2h.ratio_of(*h2h._peaks(arms, "page")),
+               "ratio": {"value": 17.558, "claimable": True, "resolved": True, "refused": None}}
+        for arm in ("rustc", "bustc"):
+            row["arms"][arm].update({"reps": 5, "exits": [0] * 5,
+                                     "process_hwm_kb": [p for p in
+                                                        (gapped if arm == "rustc" else self.BUSTC)]})
+        problems = h2h.gate([row])
+        self.assertTrue(any("narrower sample" in p for p in problems), problems)
+        self.assertTrue(any("failed measurement" in p for p in problems), problems)
+
+
 class TheBandHasAFloor(unittest.TestCase):
     """Two scaled MADs of a tight cluster is smaller than the between-rep difference.
 
-    On CI the band excludes 4 reps of 10 whose peaks sit 1.6 MB under the best. A near-tie
-    is not a miss, and a reader who sees "6 of 10" assumes the worst, so the band never
-    goes below half a megabyte -- while a ten-megabyte miss is still excluded.
+    A near-tie is not a miss, so the description band never goes below half a megabyte --
+    while a ten-megabyte spread is still named in `low`.
     """
 
-    def test_a_near_tie_is_kept(self):
-        band = h2h._observed_band([81_400, 81_390, 81_410, 81_000])
-        self.assertEqual(band["process_rss_dropped_reps"], 0, "a tie within 512 kB is not a miss")
+    def test_a_near_tie_is_not_flagged_low(self):
+        band = h2h._page_reps([81_400, 81_390, 81_410, 81_000])
+        self.assertEqual(band["process_rss_low_reps"], [])
         self.assertEqual(band["process_rss_band_kb"], 512.0)
 
-    def test_a_ten_megabyte_miss_is_still_dropped(self):
-        band = h2h._observed_band([81_400, 81_200, 69_000])
-        self.assertEqual(band["process_rss_excluded"], [69_000])
-        self.assertEqual(band["process_rss_observed"], [81_400, 81_200])
+    def test_a_ten_megabyte_spread_is_named_and_kept(self):
+        band = h2h._page_reps([81_400, 81_200, 69_000])
+        self.assertEqual(band["process_rss_low_reps"], [69_000])
+        self.assertEqual(len(band["process_rss_observed"]), 3)
 
 
 class LaneWiring(unittest.TestCase):
