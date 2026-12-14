@@ -2106,6 +2106,132 @@ class TrunkConcurrencyTest(unittest.TestCase):
         self.assertIs(cancel, True)
 
 
+class PeakLaneTest(unittest.TestCase):
+    """`memory` is scoped to changes that can move the compiler's own peak, and it is
+    executed here rather than read.
+
+    The lane is a merge block because it grades the peak, and it costs four to fourteen
+    minutes of a runner every pull request. Half of this wave's requests cannot move that
+    peak — a corpus row, a doc page, a harness test — so `build` decides once, from the
+    change set, and `memory` reads the answer. The two ways that goes wrong are the two
+    this class is about: a change set that *can* move the peak being called inert (the bar
+    quietly stops applying), and a decider that produces nothing reading as "no measurement
+    needed" (`settle`'s empty-answer bug in a new place). So the step body is run against
+    real merges, and the cases include the ones that must fail open.
+    """
+
+    STEP = "      - name: Decide whether this change can move the compiler's own peak"
+
+    def read(self, path):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+
+    def body(self):
+        text = self.read(".github/workflows/busty.yml")
+        start = text.index(self.STEP)
+        end = text.index("\n      - ", start + len(self.STEP))
+        block = text[start:end]
+        self.assertIn("id: peak", block, "the decider has no `id`, so nothing can read its answer")
+        return textwrap.dedent("\n".join(line[10:] if line.startswith(" " * 10) else line
+                                        for line in block.split("run: |", 1)[1].split("\n")))
+
+    def repo(self, changed, base_files=("README.md",)):
+        """A merge commit whose `HEAD^1..HEAD` is `changed`, the shape checkout hands us."""
+        import shutil as _shutil
+        root = tempfile.mkdtemp(prefix="peak-lane-")
+        self.addCleanup(_shutil.rmtree, root, ignore_errors=True)
+        git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        subprocess.run(["git", "init", "-q", "-b", "trunk"], cwd=root, check=True)
+
+        def write(paths, body="x"):
+            for path in paths:
+                full = os.path.join(root, path)
+                os.makedirs(os.path.dirname(full), exist_ok=True) if os.path.dirname(full) else None
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(body)
+
+        write(base_files)
+        subprocess.run(git + ["add", "-A"], cwd=root, check=True)
+        subprocess.run(git + ["commit", "-qm", "base"], cwd=root, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "head"], cwd=root, check=True)
+        write(changed)
+        subprocess.run(git + ["add", "-A"], cwd=root, check=True)
+        subprocess.run(git + ["commit", "-qm", "the pull request", "--allow-empty"], cwd=root, check=True)
+        subprocess.run(["git", "checkout", "-q", "trunk"], cwd=root, check=True)
+        subprocess.run(git + ["merge", "-q", "--no-ff", "-m", "the merge ref", "head"], cwd=root,
+                       check=True, capture_output=True)
+        return root
+
+    def decide(self, tree, event="pull_request"):
+        out = tempfile.NamedTemporaryFile(prefix="peak-out-", delete=False)
+        out.close()
+        self.addCleanup(os.unlink, out.name)
+        done = subprocess.run(["bash", "-c", self.body()], cwd=tree,
+                              env=dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=out.name),
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        fields = {}
+        with open(out.name, encoding="utf-8") as f:
+            for line in f:
+                if "=" in line:
+                    key, value = line.rstrip("\n").split("=", 1)
+                    fields[key] = value
+        self.assertIn(fields.get("peak"), ("run", "skip"),
+                      "the decider answered %r, which `memory`'s `if` cannot read" % fields.get("peak"))
+        self.assertTrue(fields.get("peak_reason"),
+                        "a decision with no reason is a skip nobody can audit")
+        return fields
+
+    def test_a_change_set_that_cannot_move_the_peak_skips_and_says_so(self):
+        for paths in (("conformance/corpus/arrays/x.rs",),
+                      ("docs/derived-artifacts.md", "README.md"),
+                      ("harness/tests/test_derived.py", "scripts/check_bar.py"),
+                      ("conformance/floor.json", "results/report.md", "handoffs/x.md")):
+            fields = self.decide(self.repo(paths))
+            self.assertEqual(fields["peak"], "skip",
+                             "%s cannot move the peak and the lane runs anyway: %s"
+                             % (list(paths), fields["peak_reason"]))
+            self.assertIn(paths[0], fields["peak_reason"],
+                          "the reason does not name the change set: %s" % fields["peak_reason"])
+
+    def test_a_change_set_that_can_move_the_peak_runs_the_lane(self):
+        for path in ("compiler/crates/busty-driver/src/lib.rs",
+                     "compiler/Cargo.toml",
+                     "compiler/crates/busty-mono/src/prelude.rs",
+                     "bench/workload.rs",
+                     ".github/workflows/busty.yml",
+                     ".github/actions/rust-env/action.yml"):
+            fields = self.decide(self.repo((path,)))
+            self.assertEqual(fields["peak"], "run",
+                             "%s can move the peak and the lane was skipped: %s"
+                             % (path, fields["peak_reason"]))
+            self.assertIn(path, fields["peak_reason"],
+                          "the reason does not name the decisive path: %s" % fields["peak_reason"])
+
+    def test_one_path_that_can_move_the_peak_runs_the_lane(self):
+        fields = self.decide(self.repo(("conformance/corpus/arrays/x.rs",
+                                        "compiler/crates/busty-typeck/src/lib.rs")))
+        self.assertEqual(fields["peak"], "run",
+                         "a corpus row beside a compiler change made the lane skip: %s"
+                         % fields["peak_reason"])
+
+    def test_a_decision_that_cannot_be_made_runs_the_lane(self):
+        # Fail open: no base commit (a depth-1 checkout), an empty change set, and a
+        # non-pull-request run all measure rather than skip. A decider that produced
+        # nothing must never read as "no measurement needed".
+        shallow = self.repo(("compiler/x.rs",))
+        subprocess.run(["git", "checkout", "-q", "--orphan", "only"], cwd=shallow, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=shallow, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.invalid",
+                        "commit", "-qm", "root"], cwd=shallow, check=True)
+        fields = self.decide(shallow)
+        self.assertEqual(fields["peak"], "run", "a checkout with no base commit skipped the lane")
+        fields = self.decide(self.repo(()), event="push")
+        self.assertEqual(fields["peak"], "run", "a push skipped the memory lane")
+        fields = self.decide(self.repo(()))
+        self.assertEqual(fields["peak"], "run", "an empty change set skipped the lane")
+
+
 class MergeQueueTest(unittest.TestCase):
     """The `merge_group` half of the merge bar, walked from the YAML.
 
@@ -2172,6 +2298,13 @@ class MergeQueueTest(unittest.TestCase):
         for job in set(re.findall(r"needs\.(\w+)\.result", expression)):
             if job not in (needs or {}):
                 expression = expression.replace("needs.%s.result" % job, repr("success"))
+        # `build`'s peak decision, and its default is the fail-open one the step itself
+        # has: a caller that is not asking about the declaration gets a lane that runs, so
+        # every other case here stays about the condition it is testing. A case that *is*
+        # about the declaration supplies it.
+        if ("needs.build.outputs.peak" in expression
+                and "peak" not in (needs or {}).get("build", {})):
+            expression = expression.replace("needs.build.outputs.peak", repr("run"))
         expression = (expression.replace("github.event.pull_request.labels.*.name", "labels")
                                .replace("github.event_name", "event")
                                .replace("github.event.action", "action")
@@ -2284,7 +2417,16 @@ class MergeQueueTest(unittest.TestCase):
                  "LANE_BUILD": "success", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "success"}, 1),
             "a pull request whose memory skipped": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
-                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 1),
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped",
+                 "PEAK": "", "PEAK_REASON": ""}, 1),
+            "a pull request the peak decider scoped out": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped",
+                 "PEAK": "skip", "PEAK_REASON": "conformance/corpus/arrays/x.rs — every changed path is inert"}, 0),
+            "a pull request the peak decider scoped out with no reason": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped",
+                 "PEAK": "skip", "PEAK_REASON": ""}, 1),
             "a pull request whose build skipped": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
@@ -2308,6 +2450,23 @@ class MergeQueueTest(unittest.TestCase):
             self.assertEqual(done.returncode, expected,
                              "%s: the verdict job exited %d, expected %d\n%s"
                              % (label, done.returncode, expected, (done.stdout + done.stderr)[-800:]))
+
+    def test_the_peak_declaration_is_what_skips_the_memory_lane(self):
+        """`memory` skips on one value and runs on everything else, including nothing.
+
+        The lane's `if` reads `build`'s decision, and the direction of the default is the
+        whole safety argument: a build that produced no decision (`''`, a re-run of an
+        older attempt) must run the lane, not skip it.
+        """
+        jobs = self.jobs(self.read("busty.yml"))
+        condition = self.condition(jobs["memory"], "memory")
+        self.assertIn("needs.build.outputs.peak", condition,
+                      "`memory` no longer reads the peak decision, so the lane either always "
+                      "runs (the wall this change is about) or skips for another reason")
+        for peak, runs in (("run", True), ("skip", False), ("", True), ("garbage", True)):
+            self.assertEqual(self.runs(condition, "pull_request",
+                                       needs={"build": {"result": "success", "peak": peak}}),
+                             runs, "`memory` with peak=%r runs=%s" % (peak, not runs))
 
     def test_every_required_check_starts_on_a_merge_queue_entry(self):
         jobs = self.jobs(self.read("busty.yml"))
