@@ -618,15 +618,133 @@ pub mod core {
             }
         }
 
-        /// The one-scalar case mappings `char::to_lowercase` and
-        /// `char::to_uppercase` answer with here: rustc's iterators also
-        /// carry the multi-scalar expansions (`ß` uppercases to `SS`, `İ`
-        /// lowercases to two scalars), which a single `char` answer cannot
-        /// spell, so those scalars come back unchanged. The ranges below are
-        /// the contiguous blocks where the mapping is one offset — ASCII,
-        /// Latin-1 supplement, Greek and Cyrillic — plus the few singled-out
-        /// scalars whose pair is one scalar (`ı` to `I`, `ſ` to `S`).
-        pub fn lower_char(c: char) -> char {
+        /// One scalar's full case mapping, as rustc's `ToUppercase` and
+        /// `ToLowercase` iterators carry it: one, two or three scalars, in
+        /// order. `char::to_uppercase` and `char::to_lowercase` answer this
+        /// rather than a `char`, because 102 uppercase scalars and one
+        /// lowercase scalar map to a sequence — `ß` to `SS`, `İ` to `i` and a
+        /// combining dot — and a single-scalar answer drops the rest without
+        /// saying so.
+        ///
+        /// rustc keeps a type per direction (`core::char::ToUppercase`,
+        /// `ToLowercase`); this build keeps one, because the direction is
+        /// settled before the value exists and a program that names either of
+        /// rustc's types names a path this build does not have. `Display`
+        /// writes every scalar of the expansion, `next` walks them and `count`
+        /// says how many are left, so `println!("{}", 'ß'.to_uppercase())`
+        /// prints `SS` and `'ß'.to_uppercase().count()` is 2.
+        pub struct CaseMap {
+            c0: char,
+            c1: char,
+            c2: char,
+            n: u8,
+            pos: u8,
+        }
+
+        impl CaseMap {
+            pub fn next(&mut self) -> Option<char> {
+                if self.pos >= self.n {
+                    return None;
+                }
+                let at = self.pos;
+                self.pos += 1;
+                match at {
+                    0 => Some(self.c0),
+                    1 => Some(self.c1),
+                    _ => Some(self.c2),
+                }
+            }
+
+            pub fn count(self) -> usize {
+                (self.n - self.pos) as usize
+            }
+
+            /// `char::to_uppercase`: a scalar the table below records maps to
+            /// the expansion it records (the whole of rustc's `SpecialCasing`
+            /// entries with more than one scalar — ß, the ligatures, the Greek
+            /// iota-subscript and dialytika shapes, `İ`'s companion rules);
+            /// every other scalar takes `upper_scalar`, the single-offset
+            /// blocks, and comes back unchanged outside them.
+            pub fn upper(c: char) -> CaseMap {
+                let n = c as u32;
+                let mut i = 0usize;
+                while i < UPPER_KEY.len() {
+                    let key = UPPER_KEY[i];
+                    if key == n {
+                        return CaseMap {
+                            c0: scalar(UPPER_0[i]),
+                            c1: scalar(UPPER_1[i]),
+                            c2: scalar(UPPER_2[i]),
+                            n: UPPER_N[i],
+                            pos: 0,
+                        };
+                    }
+                    if key > n {
+                        break;
+                    }
+                    i += 1;
+                }
+                CaseMap { c0: upper_scalar(c), c1: c, c2: c, n: 1, pos: 0 }
+            }
+
+            /// `char::to_lowercase`, the same shape: one scalar in rustc's
+            /// table maps to more than one (`İ` to `i` and U+0307), and the
+            /// rest take `lower_scalar`.
+            pub fn lower(c: char) -> CaseMap {
+                let n = c as u32;
+                let mut i = 0usize;
+                while i < LOWER_KEY.len() {
+                    let key = LOWER_KEY[i];
+                    if key == n {
+                        return CaseMap {
+                            c0: scalar(LOWER_0[i]),
+                            c1: scalar(LOWER_1[i]),
+                            c2: scalar(LOWER_2[i]),
+                            n: LOWER_N[i],
+                            pos: 0,
+                        };
+                    }
+                    if key > n {
+                        break;
+                    }
+                    i += 1;
+                }
+                CaseMap { c0: lower_scalar(c), c1: c, c2: c, n: 1, pos: 0 }
+            }
+        }
+
+        impl Display for CaseMap {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_char(self.c0);
+                if self.n >= 2 {
+                    f.write_char(self.c1);
+                }
+                if self.n >= 3 {
+                    f.write_char(self.c2);
+                }
+                Result::Ok(())
+            }
+        }
+
+        /// One table scalar as a `char`. Every entry is a valid scalar, so the
+        /// `None` arm is unreachable; `U+FFFD` is the answer that cannot be
+        /// mistaken for a mapping if it ever is reached.
+        fn scalar(n: u32) -> char {
+            match char::from_u32(n) {
+                Some(c) => c,
+                None => '\u{fffd}',
+            }
+        }
+
+        /// The one-scalar part of the case mappings below: the contiguous
+        /// blocks where a scalar's mapping is one offset — ASCII, Latin-1
+        /// supplement, Greek and Cyrillic — plus the few singled-out scalars
+        /// whose pair is one scalar (`ı` to `I`, `ſ` to `S`). A letter outside
+        /// those blocks that has a case (Armenian, Georgian, Cherokee,
+        /// fullwidth Latin) comes back unchanged here where rustc maps it:
+        /// that is a named divergence, and it is why `is_lowercase_char`
+        /// answers over the same blocks.
+        fn lower_scalar(c: char) -> char {
             let n = c as u32;
             if n >= 65 && n <= 90 {
                 return char::from_u32(n + 32).unwrap();
@@ -649,7 +767,7 @@ pub mod core {
             c
         }
 
-        pub fn upper_char(c: char) -> char {
+        fn upper_scalar(c: char) -> char {
             let n = c as u32;
             if n >= 97 && n <= 122 {
                 return char::from_u32(n - 32).unwrap();
@@ -681,13 +799,105 @@ pub mod core {
             c
         }
 
+        // Every scalar whose upper- or lower-case mapping in rustc 1.99's
+        // `SpecialCasing` holds more than one scalar, as the sorted key and the
+        // three slots the expansion fills (`N` is how many are live). A scan
+        // walks the keys in order and stops at the first that is not smaller,
+        // so a scalar outside the table pays the whole 102 comparisons only
+        // when it is above the last key; ASCII and Latin-1, the scalars a
+        // program maps most, pay two.
+        //
+        // The data is 1.7 KB of `.rodata` in every binary that carries the
+        // floor, and it replaces no allocation: nothing here is heap, and the
+        // scan is one resident page at most.
+
+        static UPPER_KEY: [u32; 102] = [
+            0xDF, 0x149, 0x1F0, 0x390, 0x3B0, 0x587, 0x1E96, 0x1E97, 0x1E98, 0x1E99, 0x1E9A, 0x1F50,
+            0x1F52, 0x1F54, 0x1F56, 0x1F80, 0x1F81, 0x1F82, 0x1F83, 0x1F84, 0x1F85, 0x1F86, 0x1F87, 0x1F88,
+            0x1F89, 0x1F8A, 0x1F8B, 0x1F8C, 0x1F8D, 0x1F8E, 0x1F8F, 0x1F90, 0x1F91, 0x1F92, 0x1F93, 0x1F94,
+            0x1F95, 0x1F96, 0x1F97, 0x1F98, 0x1F99, 0x1F9A, 0x1F9B, 0x1F9C, 0x1F9D, 0x1F9E, 0x1F9F, 0x1FA0,
+            0x1FA1, 0x1FA2, 0x1FA3, 0x1FA4, 0x1FA5, 0x1FA6, 0x1FA7, 0x1FA8, 0x1FA9, 0x1FAA, 0x1FAB, 0x1FAC,
+            0x1FAD, 0x1FAE, 0x1FAF, 0x1FB2, 0x1FB3, 0x1FB4, 0x1FB6, 0x1FB7, 0x1FBC, 0x1FC2, 0x1FC3, 0x1FC4,
+            0x1FC6, 0x1FC7, 0x1FCC, 0x1FD2, 0x1FD3, 0x1FD6, 0x1FD7, 0x1FE2, 0x1FE3, 0x1FE4, 0x1FE6, 0x1FE7,
+            0x1FF2, 0x1FF3, 0x1FF4, 0x1FF6, 0x1FF7, 0x1FFC, 0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04, 0xFB05,
+            0xFB06, 0xFB13, 0xFB14, 0xFB15, 0xFB16, 0xFB17,
+        ];
+
+        static UPPER_0: [u32; 102] = [
+            0x53, 0x2BC, 0x4A, 0x399, 0x3A5, 0x535, 0x48, 0x54, 0x57, 0x59, 0x41, 0x3A5,
+            0x3A5, 0x3A5, 0x3A5, 0x1F08, 0x1F09, 0x1F0A, 0x1F0B, 0x1F0C, 0x1F0D, 0x1F0E, 0x1F0F, 0x1F08,
+            0x1F09, 0x1F0A, 0x1F0B, 0x1F0C, 0x1F0D, 0x1F0E, 0x1F0F, 0x1F28, 0x1F29, 0x1F2A, 0x1F2B, 0x1F2C,
+            0x1F2D, 0x1F2E, 0x1F2F, 0x1F28, 0x1F29, 0x1F2A, 0x1F2B, 0x1F2C, 0x1F2D, 0x1F2E, 0x1F2F, 0x1F68,
+            0x1F69, 0x1F6A, 0x1F6B, 0x1F6C, 0x1F6D, 0x1F6E, 0x1F6F, 0x1F68, 0x1F69, 0x1F6A, 0x1F6B, 0x1F6C,
+            0x1F6D, 0x1F6E, 0x1F6F, 0x1FBA, 0x391, 0x386, 0x391, 0x391, 0x391, 0x1FCA, 0x397, 0x389,
+            0x397, 0x397, 0x397, 0x399, 0x399, 0x399, 0x399, 0x3A5, 0x3A5, 0x3A1, 0x3A5, 0x3A5,
+            0x1FFA, 0x3A9, 0x38F, 0x3A9, 0x3A9, 0x3A9, 0x46, 0x46, 0x46, 0x46, 0x46, 0x53,
+            0x53, 0x544, 0x544, 0x544, 0x54E, 0x544,
+        ];
+
+        static UPPER_1: [u32; 102] = [
+            0x53, 0x4E, 0x30C, 0x308, 0x308, 0x552, 0x331, 0x308, 0x30A, 0x30A, 0x2BE, 0x313,
+            0x313, 0x313, 0x313, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
+            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
+            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
+            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x399,
+            0x399, 0x399, 0x399, 0x399, 0x399, 0x399, 0x342, 0x342, 0x399, 0x399, 0x399, 0x399,
+            0x342, 0x342, 0x399, 0x308, 0x308, 0x342, 0x308, 0x308, 0x308, 0x313, 0x342, 0x308,
+            0x399, 0x399, 0x399, 0x342, 0x342, 0x399, 0x46, 0x49, 0x4C, 0x46, 0x46, 0x54,
+            0x54, 0x546, 0x535, 0x53B, 0x546, 0x53D,
+        ];
+
+        static UPPER_2: [u32; 102] = [
+            0, 0, 0, 0x301, 0x301, 0, 0, 0, 0, 0, 0, 0,
+            0x300, 0x301, 0x342, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0x399, 0, 0, 0, 0,
+            0, 0x399, 0, 0x300, 0x301, 0, 0x342, 0x300, 0x301, 0, 0, 0x342,
+            0, 0, 0, 0, 0x399, 0, 0, 0, 0, 0x49, 0x4C, 0,
+            0, 0, 0, 0, 0, 0,
+        ];
+
+        static UPPER_N: [u8; 102] = [
+            2, 2, 2, 3, 3, 2, 2, 2, 2, 2, 2, 2,
+            3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+            2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2,
+            2, 3, 2, 3, 3, 2, 3, 3, 3, 2, 2, 3,
+            2, 2, 2, 2, 3, 2, 2, 2, 2, 3, 3, 2,
+            2, 2, 2, 2, 2, 2,
+        ];
+
+        static LOWER_KEY: [u32; 1] = [
+            0x130,
+        ];
+
+        static LOWER_0: [u32; 1] = [
+            0x69,
+        ];
+
+        static LOWER_1: [u32; 1] = [
+            0x307,
+        ];
+
+        static LOWER_2: [u32; 1] = [
+            0,
+        ];
+
+        static LOWER_N: [u8; 1] = [
+            2,
+        ];
+
         /// The case predicates `char::is_lowercase` / `is_uppercase` /
-        /// `is_alphanumeric` answer with here, over exactly the blocks the
-        /// case mappings above cover (ASCII, Latin-1 supplement, Greek,
-        /// Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
+        /// `is_alphanumeric` answer with here, over exactly the blocks
+        /// `lower_scalar`/`upper_scalar` cover (ASCII, Latin-1 supplement,
+        /// Greek, Cyrillic, plus `ı`/`ſ`) and ASCII digits for alphanumeric: a
         /// letter outside those blocks — CJK, Arabic, Hebrew — reads as
         /// non-alphanumeric here where rustc counts it, which is the same
-        /// named divergence as the multi-scalar expansions above.
+        /// named divergence as the single-offset blocks above.
         pub fn is_lowercase_char(c: char) -> bool {
             let n = c as u32;
             (n >= 97 && n <= 122)
