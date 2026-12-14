@@ -17299,9 +17299,6 @@ self.is_place(base)
     /// the actual problem rather than every element rule at once.
     fn element_refusal(&mut self, ty: Ty) -> &'static str {
         match self.representative(ty) {
-            Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                "an array whose element is a zero-sized struct"
-            }
             _ => "an array whose element is not a number, a bool, a char, a `&str`, a `String`, a struct or an enum",
         }
     }
@@ -17328,13 +17325,10 @@ self.is_place(base)
                 _ => return None,
             },
         };
-        // A zero-sized struct has no byte for an element to occupy, and `[3 x
-        // void]` is not a type any backend lays out.
-        if let ElemTy::Adt(def) = elem {
-            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                return None;
-            }
-        }
+        // A zero-sized struct is an element like any other: the array has no bytes
+        // either, the stride is zero, and every element address is the array's own.
+        // `[3 x {}]` is a type LLVM lays out, unlike the `void` the value's own
+        // spelling would give.
         Some(elem)
     }
 
@@ -18118,17 +18112,13 @@ self.is_place(base)
         let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
         let elem_ty = self.representative(elem.ty(self.store));
         let borrowed = match elem_ty {
-            Ty::Adt(def) => {
-                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to the zero-sized type `{}`", self.shown(elem_ty)),
-                    );
-                    return Err(());
-                }
-                Ty::Ref { def, mutable }
-            }
+            // A zero-sized element is borrowed as a thin pointer to it: it occupies
+            // no bytes, so the reference is the element's own address and reads
+            // nothing — the same shape a borrow of a zero-sized local already is.
+            // A zero-sized element is borrowed as the same `&Z` a local's borrow is:
+            // it occupies no bytes, so the reference is the element's own address and
+            // reads nothing.
+            Ty::Adt(def) => Ty::Ref { def, mutable },
             Ty::App(app) => Ty::AppRef { app, mutable },
             // Every other element is the reference `referenced` names, recursing
             // through the element type: `&v[0]` over a `Vec<&str>` is a pointer to
@@ -29691,17 +29681,7 @@ self.function_item_of(segments)
                         let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                         let elem_ty = self.representative(elem.ty(self.store));
                         let borrowed = match elem_ty {
-                            Ty::Adt(def) => {
-                                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                                    refusal(
-                                        self.diags,
-                                        span,
-                                        &format!("a reference to the zero-sized type `{}`", self.shown(elem_ty)),
-                                    );
-                                    return Err(());
-                                }
-                                Ty::Ref { def, mutable: *mutable }
-                            }
+                            Ty::Adt(def) => Ty::Ref { def, mutable: *mutable },
                             Ty::App(app) => Ty::AppRef { app, mutable: *mutable },
                             // The element's reference name, recursing through the
                             // element type exactly as a place borrow does: `&v[0]`
