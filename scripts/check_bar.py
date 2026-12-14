@@ -43,9 +43,11 @@ measures both arms in one session, so when the pair is inside the floor and the 
 reading is under the bar too, the row is **inherited** and it passes with a note carrying
 head kB, base kB and the paired delta. Kriday's rule: a correctness fix may land with a memory
 lane under 10x if its paired delta is inside the noise floor, because the bar still blocks
-anything that costs real pages. A base reading *over* the bar with a head under it is a real
-regression and fails, and an artifact that carries no base reading keeps the old verdict,
-because a claim about inheritance needs the number.
+anything that costs real pages. A base reading *over* the bar by more than one noise floor,
+with a head under it, is a real regression and fails -- the bar is only 1-2% wide on `hello`,
+so a base at 10.08x and a head at 9.97x with a pair that moved 0 kB is the instrument's
+resolution, not a drop this change made. An artifact that carries no base reading keeps the
+old verdict, because a claim about inheritance needs the number.
 
 Every row names the clause and the rule that decided it, and the summary line counts them,
 so a verdict can be diagnosed from the log rather than from a thread.
@@ -392,13 +394,27 @@ def _base_is_under(change, bar):
 
     Only a pair inside the floor reaches this question: an increase outside it is a
     regression that fails whatever the base reads, and that check runs first in both
-    branches. A base reading over the bar with a head under it is therefore a real
-    regression too, and it fails.
+    branches.
+
+    A base reading over the bar is a regression only when it is over by more than the
+    instrument can resolve. On `hello` the line is 1-2% wide -- 8.4 MB of compiler against
+    82 MB of rustc -- so a base at 10.08x and a head at 9.97x with a pair that moved 0 kB
+    is the bar's own coin, not a drop this change made. The base has to be short of the
+    line by more than one noise floor before the shortfall is read as this tree's.
     """
     if change.get("claimable"):
         return False
     base = change.get("base_absolute")
-    return base is not None and base < bar
+    if base is None:
+        return False
+    if base < bar:
+        return True
+    base_kb = change.get("base_kb")
+    rustc_kb = change.get("rustc_kb")
+    floor = change.get("noise_floor_kb") or 0.0
+    if base_kb and rustc_kb and floor:
+        return (rustc_kb / bar - base_kb) <= floor
+    return False
 
 
 def _inherited(change, own_kb, base_kb, bar):
@@ -512,7 +528,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                 note = _inherited(change, change.get("branch_kb"), change.get("base_kb"), bar)
             elif change.get("absolute") is not None and change["absolute"] < bar:
                 problems.append("%s: **%.2fx** on the compiler's own peak and **%.2fx** in the "
-                                "paired window against this tree's base (%s kB / %s kB), both "
+                                "paired window against this tree's base (%s MB / %s MB), both "
                                 "under the %gx bar. %s"
                                 % (name, own["value"], change["absolute"], _mb(change["rustc_kb"]),
                                    _mb(change["branch_kb"]), bar, _row_line(row)))
@@ -611,7 +627,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                 # The reading is under the bar and the window agrees: an unchanged A/B
                 # does not buy a shortfall.
                 problems.append("%s: **%.2fx** on the compiler's own peak, and **%.2fx** in the "
-                                "paired window against this tree's base (%s kB / %s kB), still "
+                                "paired window against this tree's base (%s MB / %s MB), still "
                                 "under the %gx bar. A change does not buy a shortfall with an "
                                 "unchanged A/B. %s"
                                 % (name, own["value"], change["absolute"], _mb(change["rustc_kb"]),

@@ -456,6 +456,27 @@ class TheBaseIsRead(unittest.TestCase):
                           "its base read and how far the pair moved; %r is missing from %r"
                           % (fragment, note))
 
+    def test_a_base_over_the_bar_by_more_than_the_floor_is_a_regression(self):
+        # 10.62x on the base and 9.81x on the head: the base was clear of the line and
+        # this tree is not, so the drop is the change's whatever the pair reads.
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair(base_absolute=10.62,
+                                                                   base_kb=7_760,
+                                                                   rustc_kb=82_400)})
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["rows"][0]["clause"], "own")
+
+    def test_a_base_over_the_bar_within_the_floor_is_the_bars_own_coin(self):
+        # The bar is 1-2% wide on this row: a base at 10.08x is 20 kB short of the line
+        # against a 180 kB floor, and the pair moved 0 kB, so "the base is over and the
+        # head is under" is the resolution of the instrument, not a regression.
+        verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
+                                  against={"bin:hello": self._pair(base_absolute=10.08,
+                                                                   base_kb=8_175,
+                                                                   rustc_kb=82_400)})
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["clause"], "inherited")
+
     def test_a_base_over_the_bar_makes_it_a_regression(self):
         # The head is under and the base is over: the change put the row under the line.
         verdict = check_bar.judge(_payload([_row(own=9.81, own_range=(9.76, 9.97))]),
