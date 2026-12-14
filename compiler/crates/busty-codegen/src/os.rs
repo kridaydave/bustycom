@@ -105,9 +105,10 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::StrFromUtf8Unchecked => &[],
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::EnvVarOs => &["getenv", "strlen", "malloc", "llvm.memcpy"],
-        Intrinsic::ArgsOs => &["malloc", "strlen"],
+        Intrinsic::ArgsOs => &["malloc", "strlen", "llvm.memcpy"],
         Intrinsic::SplitNext | Intrinsic::SplitPredNext => &[],
-        Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp"],
+        // `StrCmp` clamps the `memcmp` to the shorter of the two with `llvm.umin`.
+        Intrinsic::StrEq | Intrinsic::StrCmp => &["memcmp", "llvm.umin"],
         Intrinsic::StrParseInt => &[],
         // The child is one `fork` and one `execvp` behind two `pipe`s, and both
         // streams are drained by `poll` before it is reaped.
@@ -158,6 +159,19 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::RawAllocError => &["exit"],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
+        // One `getcwd` into a stack buffer, whose bytes are copied out into the
+        // path: the buffer is the process's, the string is the caller's.
+        Intrinsic::CurrentDir => &["getcwd", "strlen", "malloc", "llvm.memcpy"],
+        // Two blocks of the heap are the thread's: one carrying the answer's slot,
+        // the shim and the environment, and the environment's copy of its own; the
+        // `pthread_create` that starts it. A start that fails ends the process as
+        // a panic does, because a `join` on a thread that never started would read
+        // a slot nothing wrote.
+        Intrinsic::ThreadStart => &["malloc", "llvm.memcpy", "pthread_create", "exit"],
+        // The answer is read before either block goes back.
+        Intrinsic::ThreadJoin => &["pthread_join", "free"],
+        Intrinsic::ThreadSleep => &["nanosleep"],
+        Intrinsic::AvailableParallelism => &["sysconf"],
         // The `HashMap` table's calls are the map runtime's own, declared where
         // they are emitted.
         Intrinsic::MapNew
@@ -189,8 +203,41 @@ const O_CREAT_TRUNC: i64 = 0o1 | 0o100 | 0o1000;
 const CREATE_MODE: i64 = 0o666;
 const DIR_MODE: i64 = 0o777;
 
+/// Whether this operation fills a path or a name buffer through [`c_path`], which
+/// clamps its copy with `llvm.umin`.
+///
+/// One list, consulted where the declarations are gathered, because an emitter that
+/// calls `c_path` and a declaration table that does not know it is a module LLVM
+/// refuses and the native encoder accepts — `use of undefined value
+/// '@llvm.umin.i64'`. Three arms had that hole before this was written down.
+pub fn uses_path_buffer(intrinsic: Intrinsic) -> bool {
+    matches!(
+        intrinsic,
+        Intrinsic::FsMetadata
+            | Intrinsic::FsCreateDirAll
+            | Intrinsic::FsCreateDir
+            | Intrinsic::FsRemoveDir
+            | Intrinsic::FsRemoveFile
+            | Intrinsic::FsWrite
+            | Intrinsic::FsReadDir
+            | Intrinsic::FileOpen
+            | Intrinsic::FileCreate
+            | Intrinsic::EnvVar
+            | Intrinsic::EnvVarOs
+            | Intrinsic::PathExists
+            | Intrinsic::PathIsDir
+            | Intrinsic::PathIsFile
+    )
+}
+
 /// The stack buffer a path is copied into, NUL-terminated: `PATH_MAX` on Linux.
 const PATH_BUF: u64 = 4096;
+
+/// `_SC_NPROCESSORS_ONLN` on glibc's Linux: the count of processors that are
+/// online, which is the answer `std::thread::available_parallelism` gives there.
+/// It is a number rather than a name because the call is a plain `sysconf` and
+/// this build carries no header to read the constant out of.
+const SC_NPROCESSORS_ONLN: i32 = 84;
 
 pub fn emit(
     item: &CodegenItem<'_>,
@@ -605,6 +652,10 @@ pub fn emit(
             ir.push_str(&format!("  %{idx} = alloca i64\n"));
             ir.push_str(&format!("  store i64 0, ptr %{idx}\n"));
             let (head, body, exit) = (temps.label(), temps.label(), temps.label());
+            // A block starts at a terminator's branch, never by falling into a
+            // label: without this the module reads under the native encoder and is
+            // `expected instruction opcode` to LLVM.
+            ir.push_str(&format!("  br label %{head}\n"));
             ir.push_str(&format!("{head}:\n"));
             let i = temps.next();
             ir.push_str(&format!("  %{i} = load i64, ptr %{idx}\n"));
@@ -618,17 +669,27 @@ pub fn emit(
             ir.push_str(&format!("  %{arg} = load ptr, ptr %{slot}\n"));
             let len = temps.next();
             ir.push_str(&format!("  %{len} = call i64 @strlen(ptr %{arg})\n"));
+            // Each word is copied into a block of its own. The table `main`
+            // received belongs to the C runtime, not to the allocator, and an
+            // `OsString` here is a `String`: its release is a `free` of the first
+            // word, so a word that pointed at `argv` would be an invalid free the
+            // moment a vector of them was dropped.
+            let len_bytes = temps.next();
+            ir.push_str(&format!("  %{len_bytes} = add i64 %{len}, 1\n"));
+            let word = temps.next();
+            ir.push_str(&format!("  %{word} = call ptr @malloc(i64 %{len_bytes})\n"));
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{word}, ptr %{arg}, i64 %{len_bytes}, i1 false)\n"));
             let off = temps.next();
             ir.push_str(&format!("  %{off} = mul i64 %{i}, 24\n"));
             let elem = temps.next();
             ir.push_str(&format!("  %{elem} = getelementptr i8, ptr %{buf}, i64 %{off}\n"));
-            ir.push_str(&format!("  store ptr %{arg}, ptr %{elem}\n"));
+            ir.push_str(&format!("  store ptr %{word}, ptr %{elem}\n"));
             let len_at = temps.next();
             ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr %{elem}, i64 8\n"));
             ir.push_str(&format!("  store i64 %{len}, ptr %{len_at}\n"));
             let cap_at = temps.next();
             ir.push_str(&format!("  %{cap_at} = getelementptr i8, ptr %{elem}, i64 16\n"));
-            ir.push_str(&format!("  store i64 %{len}, ptr %{cap_at}\n"));
+            ir.push_str(&format!("  store i64 %{len_bytes}, ptr %{cap_at}\n"));
             let next = temps.next();
             ir.push_str(&format!("  %{next} = add i64 %{i}, 1\n"));
             ir.push_str(&format!("  store i64 %{next}, ptr %{idx}\n"));
@@ -641,6 +702,188 @@ pub fn emit(
             let cap_slot = temps.next();
             ir.push_str(&format!("  %{cap_slot} = getelementptr i8, ptr %l{}, i64 16\n", dest.0));
             ir.push_str(&format!("  store i64 %{argc}, ptr %{cap_slot}\n"));
+            Ok(())
+        }
+        // `env::current_dir`: one `getcwd` into a stack buffer, and the bytes
+        // copied out into memory the `PathBuf` owns — one allocation, so the
+        // path is the caller's and nothing points at the stack frame that read
+        // it. The first byte is cleared before the call so a failed `getcwd`
+        // leaves a buffer `strlen` can read; every field is then selected on the
+        // call's own word, and a failure hands back the empty string a `String`
+        // releases as `free(null)`. The word this returns is 0 or -1, which is
+        // what the `Result` the source declared is built from.
+        Intrinsic::CurrentDir => {
+            // The only argument: `env::current_dir` takes none of its own, so the
+            // path this fills is the first, where `fs::metadata`'s is the second.
+            let out = pointer_arg(item, args, 0, temps, ir)?;
+            let buffer = temps.slot(&format!("[{} x i8]", PATH_BUF));
+            let base = temps.next();
+            ir.push_str(&format!("  %{base} = getelementptr inbounds [{} x i8], ptr %{buffer}, i64 0, i64 0\n", PATH_BUF));
+            ir.push_str(&format!("  store i8 0, ptr %{base}\n"));
+            let status = temps.next();
+            ir.push_str(&format!("  %{status} = call ptr @getcwd(ptr %{base}, i64 {PATH_BUF})\n"));
+            let ok = temps.next();
+            ir.push_str(&format!("  %{ok} = icmp ne ptr %{status}, null\n"));
+            let measured = temps.next();
+            ir.push_str(&format!("  %{measured} = call i64 @strlen(ptr %{base})\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = select i1 %{ok}, i64 %{measured}, i64 0\n"));
+            let bytes = temps.next();
+            ir.push_str(&format!("  %{bytes} = add i64 %{len}, 1\n"));
+            let want = temps.next();
+            ir.push_str(&format!("  %{want} = select i1 %{ok}, i64 %{bytes}, i64 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = call ptr @malloc(i64 %{want})\n"));
+            ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{data}, ptr %{base}, i64 %{want}, i1 false)\n"));
+            ir.push_str(&format!("  store ptr %{data}, ptr {out}\n"));
+            let len_at = temps.next();
+            ir.push_str(&format!("  %{len_at} = getelementptr i8, ptr {out}, i64 8\n"));
+            ir.push_str(&format!("  store i64 %{len}, ptr %{len_at}\n"));
+            let cap_at = temps.next();
+            ir.push_str(&format!("  %{cap_at} = getelementptr i8, ptr {out}, i64 16\n"));
+            ir.push_str(&format!("  store i64 %{want}, ptr %{cap_at}\n"));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = select i1 %{ok}, i64 0, i64 -1\n"));
+            store_raw(item, dest, dest_ty, &result, ir);
+            Ok(())
+        }
+        // `thread::spawn`: the closure's environment copied onto the heap, one
+        // `pthread_create` on the shim, and the `JoinHandle` the two blocks make.
+        // The environment is copied and not moved because the pair a closure value
+        // is holds the *address* of the frame it was built in, and that frame is
+        // gone by the time the thread runs.
+        Intrinsic::ThreadStart => {
+            let (value, ty) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let Ty::Closure(id) = ty else {
+                return Err(format!("`thread::spawn` of a `{}`, which is not a closure", ty.name()));
+            };
+            let Some(row) = item.closures.get(id as usize) else {
+                return Err(format!("a spawned closure of row {id}, which is not declared"));
+            };
+            let answer = row.sig.ret;
+            let shim = temps.next();
+            ir.push_str(&format!("  %{shim} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+            let mut environment = "null".to_owned();
+            if !row.captures.is_empty() {
+                let source = temps.next();
+                ir.push_str(&format!("  %{source} = extractvalue {{ ptr, ptr }} {value}, 1\n"));
+                let bytes = crate::size_of(item, Ty::Adt(row.env));
+                let copy = temps.next();
+                ir.push_str(&format!("  %{copy} = call ptr @malloc(i64 {bytes})\n"));
+                ir.push_str(&format!(
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr %{copy}, ptr %{source}, i64 {bytes}, i1 false)\n"
+                ));
+                environment = format!("%{copy}");
+            }
+            // The answer's block is one byte wide at least, so a value with no
+            // bytes still has an address the trampoline can store through and the
+            // joining thread can give back.
+            let slot_bytes = crate::size_of(item, answer).max(1);
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = call ptr @malloc(i64 {slot_bytes})\n"));
+            let job = temps.next();
+            ir.push_str(&format!("  %{job} = call ptr @malloc(i64 24)\n"));
+            ir.push_str(&format!("  store ptr %{slot}, ptr %{job}\n"));
+            let shim_at = temps.next();
+            ir.push_str(&format!("  %{shim_at} = getelementptr i8, ptr %{job}, i64 8\n"));
+            ir.push_str(&format!("  store ptr %{shim}, ptr %{shim_at}\n"));
+            let env_at = temps.next();
+            ir.push_str(&format!("  %{env_at} = getelementptr i8, ptr %{job}, i64 16\n"));
+            ir.push_str(&format!("  store ptr {environment}, ptr %{env_at}\n"));
+            let handle = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{handle}\n"));
+            let created = temps.next();
+            ir.push_str(&format!(
+                "  %{created} = call i32 @pthread_create(ptr %{handle}, ptr null, ptr @{}, ptr %{job})\n",
+                crate::thread_symbol(item, id)
+            ));
+            let failed = temps.next();
+            ir.push_str(&format!("  %{failed} = icmp ne i32 %{created}, 0\n"));
+            let (gone, alive) = (temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 %{failed}, label %{gone}, label %{alive}\n"));
+            ir.push_str(&format!("{gone}:\n  call void @exit(i32 101)\n  unreachable\n"));
+            ir.push_str(&format!("{alive}:\n"));
+            let tid = temps.next();
+            ir.push_str(&format!("  %{tid} = load i64, ptr %{handle}\n"));
+            let handle_ty = item.llvm(dest_ty);
+            let named = temps.next();
+            ir.push_str(&format!("  %{named} = insertvalue {handle_ty} undef, i64 %{tid}, 0\n"));
+            let with_job = temps.next();
+            ir.push_str(&format!("  %{with_job} = insertvalue {handle_ty} %{named}, ptr %{job}, 1\n"));
+            let with_slot = temps.next();
+            ir.push_str(&format!("  %{with_slot} = insertvalue {handle_ty} %{with_job}, ptr %{slot}, 2\n"));
+            ir.push_str(&format!("  store {handle_ty} %{with_slot}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        // `JoinHandle::join`: wait for the thread, read the value it stored, and
+        // give both blocks back. The read happens before the frees, and the value is
+        // the caller's, so nothing it holds points into either block.
+        Intrinsic::ThreadJoin => {
+            let handle = pointer_arg(item, args, 0, temps, ir)?;
+            let tid = temps.next();
+            ir.push_str(&format!("  %{tid} = load i64, ptr {handle}\n"));
+            let job_at = temps.next();
+            ir.push_str(&format!("  %{job_at} = getelementptr i8, ptr {handle}, i64 8\n"));
+            let job = temps.next();
+            ir.push_str(&format!("  %{job} = load ptr, ptr %{job_at}\n"));
+            let slot_at = temps.next();
+            ir.push_str(&format!("  %{slot_at} = getelementptr i8, ptr {handle}, i64 16\n"));
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = load ptr, ptr %{slot_at}\n"));
+            let env_at = temps.next();
+            ir.push_str(&format!("  %{env_at} = getelementptr i8, ptr %{job}, i64 16\n"));
+            let environment = temps.next();
+            ir.push_str(&format!("  %{environment} = load ptr, ptr %{env_at}\n"));
+            ir.push_str(&format!("  call i32 @pthread_join(i64 %{tid}, ptr null)\n"));
+            if item.llvm(dest_ty) == "void" {
+                store_raw(item, dest, dest_ty, "0", ir);
+            } else {
+                let answered = temps.next();
+                ir.push_str(&format!("  %{answered} = load {}, ptr %{slot}\n", item.llvm(dest_ty)));
+                store_raw(item, dest, dest_ty, &format!("%{answered}"), ir);
+            }
+            ir.push_str(&format!("  call void @free(ptr %{slot})\n"));
+            // The environment's copy is a block of its own, and a closure that
+            // captured nothing has none: `free(null)` is what the null it stored
+            // then gets, which is no allocation at all.
+            ir.push_str(&format!("  call void @free(ptr %{environment})\n"));
+            ir.push_str(&format!("  call void @free(ptr %{job})\n"));
+            Ok(())
+        }
+        // `thread::sleep`: the `Duration`'s two fields as a `timespec`, and one
+        // `nanosleep`. A signal that wakes the call early leaves its remainder in
+        // the request, which is what `std` reads and sleeps again for — nothing in
+        // this build catches a signal, so the call either slept or it did not.
+        Intrinsic::ThreadSleep => {
+            let (value, ty) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let shape = item.llvm(ty);
+            let seconds = temps.next();
+            ir.push_str(&format!("  %{seconds} = extractvalue {shape} {value}, 0\n"));
+            let nanos32 = temps.next();
+            ir.push_str(&format!("  %{nanos32} = extractvalue {shape} {value}, 1\n"));
+            let nanos = temps.next();
+            ir.push_str(&format!("  %{nanos} = zext i32 %{nanos32} to i64\n"));
+            let request = temps.slot("[2 x i64]");
+            let secs_at = temps.next();
+            ir.push_str(&format!(
+                "  %{secs_at} = getelementptr inbounds [2 x i64], ptr %{request}, i64 0, i64 0\n"
+            ));
+            ir.push_str(&format!("  store i64 %{seconds}, ptr %{secs_at}\n"));
+            let nanos_at = temps.next();
+            ir.push_str(&format!(
+                "  %{nanos_at} = getelementptr inbounds [2 x i64], ptr %{request}, i64 0, i64 1\n"
+            ));
+            ir.push_str(&format!("  store i64 %{nanos}, ptr %{nanos_at}\n"));
+            ir.push_str(&format!("  call i32 @nanosleep(ptr %{request}, ptr null)\n"));
+            store_raw(item, dest, dest_ty, "0", ir);
+            Ok(())
+        }
+        // `available_parallelism`: `_SC_NPROCESSORS_ONLN`'s own number, and -1
+        // where `sysconf` could not answer, which the `Result` reads as the error.
+        Intrinsic::AvailableParallelism => {
+            let count = temps.next();
+            ir.push_str(&format!("  %{count} = call i64 @sysconf(i32 {SC_NPROCESSORS_ONLN})\n"));
+            store_raw(item, dest, dest_ty, &format!("%{count}"), ir);
             Ok(())
         }
         Intrinsic::ReadDirNext => {
@@ -746,8 +989,14 @@ pub fn emit(
             let problem = pointer_arg(item, args, 0, temps, ir)?;
             let ty = operand_ty(item, &args[0]).ok_or("a UTF-8 error with no type")?;
             let slot = field_pointer(item, ty, 0, &problem, temps, ir)?;
+            // The error keeps the validator's one word — `((valid_up_to + 1) << 3)
+            // | error_len` — so the offset is the answer shifted back down.
+            let packed = temps.next();
+            ir.push_str(&format!("  %{packed} = load i64, ptr {slot}\n"));
+            let scaled = temps.next();
+            ir.push_str(&format!("  %{scaled} = ashr i64 %{packed}, 3\n"));
             let valid = temps.next();
-            ir.push_str(&format!("  %{valid} = load i64, ptr {slot}\n"));
+            ir.push_str(&format!("  %{valid} = sub i64 %{scaled}, 1\n"));
             store_raw(item, dest, dest_ty, &valid, ir);
             Ok(())
         }
@@ -927,8 +1176,14 @@ pub fn emit(
             let problem = pointer_arg(item, args, 0, temps, ir)?;
             let ty = operand_ty(item, &args[0]).ok_or("a UTF-8 error with no type")?;
             let slot = field_pointer(item, ty, 0, &problem, temps, ir)?;
+            // The error keeps the validator's one word — `((valid_up_to + 1) << 3)
+            // | error_len` — so the offset is the answer shifted back down.
+            let packed = temps.next();
+            ir.push_str(&format!("  %{packed} = load i64, ptr {slot}\n"));
+            let scaled = temps.next();
+            ir.push_str(&format!("  %{scaled} = ashr i64 %{packed}, 3\n"));
             let valid = temps.next();
-            ir.push_str(&format!("  %{valid} = load i64, ptr {slot}\n"));
+            ir.push_str(&format!("  %{valid} = sub i64 %{scaled}, 1\n"));
             store_raw(item, dest, dest_ty, &valid, ir);
             Ok(())
         }
@@ -992,13 +1247,18 @@ pub fn emit(
             let sep_at = field_pointer(item, reference, 2, &base, temps, ir)?;
             let sep = temps.next();
             ir.push_str(&format!("  %{sep} = load i32, ptr {sep_at}\n"));
-            let sep8 = temps.next();
-            ir.push_str(&format!("  %{sep8} = trunc i32 %{sep} to i8\n"));
+            let (separator, separator_len) = utf8_separator(&sep, temps, ir);
             // The walk's own cursor, in a slot rather than a phi: the loop has
             // three entries into its head and one of them is a jump back.
             let cursor = temps.slot("i64");
             ir.push_str(&format!("  store i64 %{at}, ptr %{cursor}\n"));
-            let (none, head, tail, probe, step, found, join) = (
+            let matched = temps.slot("i64");
+            let (none, head, tail, probe, first, more, reached, compare, matched_step, found, step, join) = (
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
                 temps.label(),
                 temps.label(),
                 temps.label(),
@@ -1021,30 +1281,73 @@ pub fn emit(
             let past = temps.next();
             ir.push_str(&format!("  %{past} = icmp uge i64 %{here}, {text_len}\n"));
             ir.push_str(&format!("  br i1 %{past}, label %{tail}, label %{probe}\n"));
+            // A separator is a `char`'s own bytes — one to four of them — so the
+            // probe first asks whether the whole sequence fits and then compares
+            // it. A `&str` here is always well-formed text, so a lead byte never
+            // appears inside another scalar and a sequence match can only start on
+            // a boundary.
             ir.push_str(&format!("{probe}:\n"));
-            let byte_at = temps.next();
-            ir.push_str(&format!("  %{byte_at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
-            let byte = temps.next();
-            ir.push_str(&format!("  %{byte} = load i8, ptr %{byte_at}\n"));
-            let hit = temps.next();
-            ir.push_str(&format!("  %{hit} = icmp eq i8 %{byte}, %{sep8}\n"));
-            ir.push_str(&format!("  br i1 %{hit}, label %{found}, label %{step}\n"));
-            ir.push_str(&format!("{step}:\n"));
+            let ends = temps.next();
+            ir.push_str(&format!("  %{ends} = add i64 %{here}, {separator_len}\n"));
+            let fits = temps.next();
+            ir.push_str(&format!("  %{fits} = icmp ule i64 %{ends}, {text_len}\n"));
+            ir.push_str(&format!("  br i1 %{fits}, label %{first}, label %{step}\n"));
+            ir.push_str(&format!("{first}:\n"));
+            let first_at = temps.next();
+            ir.push_str(&format!("  %{first_at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
+            let first_byte = temps.next();
+            ir.push_str(&format!("  %{first_byte} = load i8, ptr %{first_at}\n"));
+            let first_want = temps.next();
+            ir.push_str(&format!("  %{first_want} = load i8, ptr {separator}\n"));
+            let first_hit = temps.next();
+            ir.push_str(&format!("  %{first_hit} = icmp eq i8 %{first_byte}, %{first_want}\n"));
+            ir.push_str(&format!("  br i1 %{first_hit}, label %{more}, label %{step}\n"));
+            ir.push_str(&format!("{more}:\n"));
+            ir.push_str(&format!("  store i64 1, ptr %{matched}\n"));
+            ir.push_str(&format!("  br label %{reached}\n"));
+            // Every byte of the sequence, from the second on, compared at its own
+            // offset — a one-byte separator skips the loop entirely.
+            ir.push_str(&format!("{reached}:\n"));
+            let index = temps.next();
+            ir.push_str(&format!("  %{index} = load i64, ptr %{matched}\n"));
+            let done = temps.next();
+            ir.push_str(&format!("  %{done} = icmp uge i64 %{index}, {separator_len}\n"));
+            ir.push_str(&format!("  br i1 %{done}, label %{found}, label %{compare}\n"));
+            ir.push_str(&format!("{compare}:\n"));
+            let text_here = temps.next();
+            ir.push_str(&format!("  %{text_here} = add i64 %{here}, %{index}\n"));
+            let text_at_here = temps.next();
+            ir.push_str(&format!("  %{text_at_here} = getelementptr i8, ptr {text}, i64 %{text_here}\n"));
+            let have = temps.next();
+            ir.push_str(&format!("  %{have} = load i8, ptr %{text_at_here}\n"));
+            let want_at = temps.next();
+            ir.push_str(&format!("  %{want_at} = getelementptr i8, ptr {separator}, i64 %{index}\n"));
+            let want = temps.next();
+            ir.push_str(&format!("  %{want} = load i8, ptr %{want_at}\n"));
+            let same = temps.next();
+            ir.push_str(&format!("  %{same} = icmp eq i8 %{have}, %{want}\n"));
             let further = temps.next();
-            ir.push_str(&format!("  %{further} = add i64 %{here}, 1\n"));
-            ir.push_str(&format!("  store i64 %{further}, ptr %{cursor}\n"));
-            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("  %{further} = add i64 %{index}, 1\n"));
+            ir.push_str(&format!("  br i1 %{same}, label %{matched_step}, label %{step}\n"));
+            ir.push_str(&format!("{matched_step}:\n"));
+            ir.push_str(&format!("  store i64 %{further}, ptr %{matched}\n"));
+            ir.push_str(&format!("  br label %{reached}\n"));
             ir.push_str(&format!("{found}:\n"));
             let size = temps.next();
             ir.push_str(&format!("  %{size} = sub i64 %{here}, %{at}\n"));
             let after = temps.next();
-            ir.push_str(&format!("  %{after} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  %{after} = add i64 %{here}, {separator_len}\n"));
             ir.push_str(&format!("  store i64 %{after}, ptr {at_at}\n"));
             let start = temps.next();
             ir.push_str(&format!("  %{start} = getelementptr i8, ptr {text}, i64 %{at}\n"));
             let built = option_of_str(ir, temps, &opt, &format!("%{start}"), &format!("%{size}"));
             ir.push_str(&format!("  store {opt} {built}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{step}:\n"));
+            let forward = temps.next();
+            ir.push_str(&format!("  %{forward} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{forward}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
             // No separator left: the rest of the string is the last segment, and
             // the cursor is left one past the end. An input that ends in its
             // separator therefore answers one more, empty, segment — rustc's
@@ -1888,28 +2191,125 @@ fn file_descriptor(
     Ok(format!("%{fd}"))
 }
 
-/// The UTF-8 check: `0` for a well-formed byte string, and otherwise one past the
-/// offset of the first byte that is not — which is the `valid_up_to` an
-/// `Utf8Error` carries.
+/// A `char` separator's own UTF-8 bytes, laid in a four-byte frame slot, and how
+/// many of them there are: `split` breaks between whole chars, so the walk
+/// compares the sequence the scalar encodes rather than one byte — `"aéb".split
+/// ('é')` is two parts, and a byte compare would answer three.
+fn utf8_separator(sep: &str, temps: &mut TempCounter, ir: &mut String) -> (String, String) {
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = alloca [4 x i8]\n"));
+    let lead_bits = temps.next();
+    ir.push_str(&format!("  %{lead_bits} = ashr i32 %{sep}, 18\n"));
+    let third = temps.next();
+    ir.push_str(&format!("  %{third} = ashr i32 %{sep}, 12\n"));
+    let third_bits = temps.next();
+    ir.push_str(&format!("  %{third_bits} = and i32 %{third}, 63\n"));
+    let second = temps.next();
+    ir.push_str(&format!("  %{second} = ashr i32 %{sep}, 6\n"));
+    let second_bits = temps.next();
+    ir.push_str(&format!("  %{second_bits} = and i32 %{second}, 63\n"));
+    let last_bits = temps.next();
+    ir.push_str(&format!("  %{last_bits} = and i32 %{sep}, 63\n"));
+    let ascii = temps.next();
+    ir.push_str(&format!("  %{ascii} = icmp ult i32 %{sep}, 128\n"));
+    let two = temps.next();
+    ir.push_str(&format!("  %{two} = icmp slt i32 %{sep}, 2048\n"));
+    let three = temps.next();
+    ir.push_str(&format!("  %{three} = icmp slt i32 %{sep}, 65536\n"));
+    // The lead byte each width carries, picked from the width itself: `0xxxxxxx`
+    // for one byte, `110xxxxx`/`1110xxxx`/`11110xxx` above it.
+    let lead_two = temps.next();
+    ir.push_str(&format!("  %{lead_two} = or i32 %{second_bits}, 192\n"));
+    let lead_three = temps.next();
+    ir.push_str(&format!("  %{lead_three} = or i32 %{third_bits}, 224\n"));
+    let lead_four = temps.next();
+    ir.push_str(&format!("  %{lead_four} = or i32 %{lead_bits}, 240\n"));
+    let wide_lead = temps.next();
+    ir.push_str(&format!("  %{wide_lead} = select i1 %{three}, i32 %{lead_three}, i32 %{lead_four}\n"));
+    let narrower = temps.next();
+    ir.push_str(&format!("  %{narrower} = select i1 %{two}, i32 %{lead_two}, i32 %{wide_lead}\n"));
+    let lead = temps.next();
+    ir.push_str(&format!("  %{lead} = select i1 %{ascii}, i32 %{sep}, i32 %{narrower}\n"));
+    let lead_byte = temps.next();
+    ir.push_str(&format!("  %{lead_byte} = trunc i32 %{lead} to i8\n"));
+    ir.push_str(&format!("  store i8 %{lead_byte}, ptr %{buffer}\n"));
+    // The second byte is the last one for a two-byte sequence, the middle one for
+    // three and the first payload byte for four; the third is the last one for
+    // three and the middle one for four; the fourth is always last.
+    let inside = temps.next();
+    ir.push_str(&format!("  %{inside} = select i1 %{three}, i32 %{second_bits}, i32 %{third_bits}\n"));
+    let early = temps.next();
+    ir.push_str(&format!("  %{early} = select i1 %{two}, i32 %{last_bits}, i32 %{inside}\n"));
+    let second_byte = temps.next();
+    ir.push_str(&format!("  %{second_byte} = or i32 %{early}, 128\n"));
+    let second_slot = temps.next();
+    ir.push_str(&format!("  %{second_slot} = getelementptr i8, ptr %{buffer}, i64 1\n"));
+    let second_narrow = temps.next();
+    ir.push_str(&format!("  %{second_narrow} = trunc i32 %{second_byte} to i8\n"));
+    ir.push_str(&format!("  store i8 %{second_narrow}, ptr %{second_slot}\n"));
+    let late = temps.next();
+    ir.push_str(&format!("  %{late} = select i1 %{three}, i32 %{last_bits}, i32 %{second_bits}\n"));
+    let third_byte = temps.next();
+    ir.push_str(&format!("  %{third_byte} = or i32 %{late}, 128\n"));
+    let third_slot = temps.next();
+    ir.push_str(&format!("  %{third_slot} = getelementptr i8, ptr %{buffer}, i64 2\n"));
+    let third_narrow = temps.next();
+    ir.push_str(&format!("  %{third_narrow} = trunc i32 %{third_byte} to i8\n"));
+    ir.push_str(&format!("  store i8 %{third_narrow}, ptr %{third_slot}\n"));
+    let fourth_byte = temps.next();
+    ir.push_str(&format!("  %{fourth_byte} = or i32 %{last_bits}, 128\n"));
+    let fourth_slot = temps.next();
+    ir.push_str(&format!("  %{fourth_slot} = getelementptr i8, ptr %{buffer}, i64 3\n"));
+    let fourth_narrow = temps.next();
+    ir.push_str(&format!("  %{fourth_narrow} = trunc i32 %{fourth_byte} to i8\n"));
+    ir.push_str(&format!("  store i8 %{fourth_narrow}, ptr %{fourth_slot}\n"));
+    let width3 = temps.next();
+    ir.push_str(&format!("  %{width3} = select i1 %{three}, i64 3, i64 4\n"));
+    let width2 = temps.next();
+    ir.push_str(&format!("  %{width2} = select i1 %{two}, i64 2, i64 %{width3}\n"));
+    let width = temps.next();
+    ir.push_str(&format!("  %{width} = select i1 %{ascii}, i64 1, i64 %{width2}\n"));
+    (format!("%{buffer}"), format!("%{width}"))
+}
+
+/// The UTF-8 check: `0` for a well-formed byte string, and otherwise the two
+/// numbers an `Utf8Error` carries packed into one word,
+/// `((valid_up_to + 1) << 3) | error_len` — `valid_up_to` is the offset of the
+/// first byte that starts nothing valid, and `error_len` is `0` when the input
+/// ended inside a sequence that was well-formed so far, and `n` when the
+/// sequence's `n`th byte is the first that cannot belong to it (which is the
+/// `Option<usize>` rustc's `Utf8Error::error_len` answers, `None` for the `0`).
 ///
-/// The walk is structural: a lead byte decides how many continuation bytes follow
-/// it, and a lone continuation byte or a wrong count fails. Overlong forms and
-/// surrogates pass, which `compiler/corpus/README.md` names beside the surface.
+/// The walk is rustc's own (`core::str::validations`): a lead byte picks the
+/// width of the sequence *and* the range its second byte must fall in, and that
+/// pair is what separates text from a byte string a structural check would call
+/// text — an overlong form (`E0 80 80`), a surrogate half (`ED A0 80`) and a
+/// scalar past `U+10FFFF` (`F4 90 80 80`) are each well-shaped and each decodes
+/// to a different scalar than the bytes spell. The pair check runs before the
+/// third byte is read, because rustc reports `error_len = 1` for `E0 80 28`
+/// (the pair is invalid) where the same bytes read left to right would blame
+/// the third.
 fn utf8_prefix(data: &str, len: &str, temps: &mut TempCounter, ir: &mut String) -> Result<String, String> {
     let index = temps.slot("i64");
-    let position = temps.slot("i64");
-    // Where the sequence being read started: `valid_up_to` is the offset of the
-    // first byte of the invalid sequence, not the byte the walk stopped on.
     let sequence = temps.slot("i64");
+    let lead = temps.slot("i32");
+    let width = temps.slot("i32");
     let owed = temps.slot("i32");
+    let cursor = temps.slot("i64");
     ir.push_str(&format!("  store i64 0, ptr %{index}\n"));
     let head = temps.next();
     let body = temps.next();
-    let walk = temps.next();
-    let cont = temps.next();
+    let next_byte = temps.next();
+    let check = temps.next();
+    let read = temps.next();
+    let pair = temps.next();
+    let step = temps.next();
     let advance = temps.next();
-    let reject = temps.next();
-    let ok_bb = temps.next();
+    let fail_lead = temps.next();
+    let fail_byte = temps.next();
+    let fail_pair = temps.next();
+    let incomplete = temps.next();
+    let done = temps.next();
     let end = temps.next();
     ir.push_str(&format!("  br label %{head}\n"));
 
@@ -1918,101 +2318,216 @@ fn utf8_prefix(data: &str, len: &str, temps: &mut TempCounter, ir: &mut String) 
     ir.push_str(&format!("  %{at} = load i64, ptr %{index}\n"));
     let more = temps.next();
     ir.push_str(&format!("  %{more} = icmp ult i64 %{at}, {len}\n"));
-    ir.push_str(&format!("  br i1 %{more}, label %{body}, label %{ok_bb}\n"));
+    ir.push_str(&format!("  br i1 %{more}, label %{body}, label %{done}\n"));
 
+    // The lead byte's width: 1 below 0x80, 2 for C2..=DF, 3 for E0..=EF, 4 for
+    // F0..=F4, and nothing else — C0 and C1 are the two-byte encodings of ASCII
+    // (overlong), and F5..=FD start scalars past U+10FFFF.
     ir.push_str(&format!("{body}:\n"));
-    ir.push_str(&format!("  store i64 %{at}, ptr %{position}\n"));
     ir.push_str(&format!("  store i64 %{at}, ptr %{sequence}\n"));
     let here = temps.next();
     ir.push_str(&format!("  %{here} = getelementptr i8, ptr {data}, i64 %{at}\n"));
-    let byte = temps.next();
-    ir.push_str(&format!("  %{byte} = load i8, ptr %{here}\n"));
-    let wide = temps.next();
-    ir.push_str(&format!("  %{wide} = zext i8 %{byte} to i32\n"));
+    let raw_lead = temps.next();
+    ir.push_str(&format!("  %{raw_lead} = load i8, ptr %{here}\n"));
+    let b0 = temps.next();
+    ir.push_str(&format!("  %{b0} = zext i8 %{raw_lead} to i32\n"));
+    ir.push_str(&format!("  store i32 %{b0}, ptr %{lead}\n"));
     let ascii = temps.next();
-    ir.push_str(&format!("  %{ascii} = icmp ult i32 %{wide}, 128\n"));
-    let two = temps.next();
-    ir.push_str(&format!("  %{two} = and i32 %{wide}, 224\n"));
-    let is_two = temps.next();
-    ir.push_str(&format!("  %{is_two} = icmp eq i32 %{two}, 192\n"));
-    let three = temps.next();
-    ir.push_str(&format!("  %{three} = and i32 %{wide}, 240\n"));
-    let is_three = temps.next();
-    ir.push_str(&format!("  %{is_three} = icmp eq i32 %{three}, 224\n"));
-    let four = temps.next();
-    ir.push_str(&format!("  %{four} = and i32 %{wide}, 248\n"));
-    let is_four = temps.next();
-    ir.push_str(&format!("  %{is_four} = icmp eq i32 %{four}, 240\n"));
-    let wanted2 = temps.next();
-    ir.push_str(&format!("  %{wanted2} = select i1 %{is_two}, i32 1, i32 -1\n"));
-    let wanted3 = temps.next();
-    ir.push_str(&format!("  %{wanted3} = select i1 %{is_three}, i32 2, i32 %{wanted2}\n"));
-    let wanted4 = temps.next();
-    ir.push_str(&format!("  %{wanted4} = select i1 %{is_four}, i32 3, i32 %{wanted3}\n"));
-    let wanted = temps.next();
-    ir.push_str(&format!("  %{wanted} = select i1 %{ascii}, i32 0, i32 %{wanted4}\n"));
-    ir.push_str(&format!("  store i32 %{wanted}, ptr %{owed}\n"));
-    let bad_lead = temps.next();
-    ir.push_str(&format!("  %{bad_lead} = icmp slt i32 %{wanted}, 0\n"));
-    ir.push_str(&format!("  br i1 %{bad_lead}, label %{reject}, label %{walk}\n"));
-
-    ir.push_str(&format!("{walk}:\n"));
+    ir.push_str(&format!("  %{ascii} = icmp ult i32 %{b0}, 128\n"));
+    let ge2 = temps.next();
+    ir.push_str(&format!("  %{ge2} = icmp uge i32 %{b0}, 194\n"));
+    let le2 = temps.next();
+    ir.push_str(&format!("  %{le2} = icmp ule i32 %{b0}, 223\n"));
+    let is2 = temps.next();
+    ir.push_str(&format!("  %{is2} = and i1 %{ge2}, %{le2}\n"));
+    let ge3 = temps.next();
+    ir.push_str(&format!("  %{ge3} = icmp uge i32 %{b0}, 224\n"));
+    let le3 = temps.next();
+    ir.push_str(&format!("  %{le3} = icmp ule i32 %{b0}, 239\n"));
+    let is3 = temps.next();
+    ir.push_str(&format!("  %{is3} = and i1 %{ge3}, %{le3}\n"));
+    let ge4 = temps.next();
+    ir.push_str(&format!("  %{ge4} = icmp uge i32 %{b0}, 240\n"));
+    let le4 = temps.next();
+    ir.push_str(&format!("  %{le4} = icmp ule i32 %{b0}, 244\n"));
+    let is4 = temps.next();
+    ir.push_str(&format!("  %{is4} = and i1 %{ge4}, %{le4}\n"));
+    let w2 = temps.next();
+    ir.push_str(&format!("  %{w2} = select i1 %{is2}, i32 2, i32 0\n"));
+    let w3 = temps.next();
+    ir.push_str(&format!("  %{w3} = select i1 %{is3}, i32 3, i32 %{w2}\n"));
+    let w4 = temps.next();
+    ir.push_str(&format!("  %{w4} = select i1 %{is4}, i32 4, i32 %{w3}\n"));
+    let w = temps.next();
+    ir.push_str(&format!("  %{w} = select i1 %{ascii}, i32 1, i32 %{w4}\n"));
+    ir.push_str(&format!("  store i32 %{w}, ptr %{width}\n"));
+    let leadless = temps.next();
+    ir.push_str(&format!("  %{leadless} = icmp eq i32 %{w}, 0\n"));
+    let start = temps.next();
+    ir.push_str(&format!("  %{start} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{start}, ptr %{cursor}\n"));
     let left = temps.next();
-    ir.push_str(&format!("  %{left} = load i32, ptr %{owed}\n"));
-    let owing = temps.next();
-    ir.push_str(&format!("  %{owing} = icmp sgt i32 %{left}, 0\n"));
-    ir.push_str(&format!("  br i1 %{owing}, label %{cont}, label %{advance}\n"));
+    ir.push_str(&format!("  %{left} = sub i32 %{w}, 1\n"));
+    ir.push_str(&format!("  store i32 %{left}, ptr %{owed}\n"));
+    ir.push_str(&format!("  br i1 %{leadless}, label %{fail_lead}, label %{next_byte}\n"));
 
-    ir.push_str(&format!("{cont}:\n"));
-    let cursor = temps.next();
-    ir.push_str(&format!("  %{cursor} = load i64, ptr %{position}\n"));
-    let following = temps.next();
-    ir.push_str(&format!("  %{following} = add i64 %{cursor}, 1\n"));
-    ir.push_str(&format!("  store i64 %{following}, ptr %{position}\n"));
-    let past = temps.next();
-    ir.push_str(&format!("  %{past} = icmp uge i64 %{following}, {len}\n"));
-    let check = temps.next();
-    ir.push_str(&format!("  br i1 %{past}, label %{reject}, label %{check}\n"));
+    ir.push_str(&format!("{next_byte}:\n"));
+    let owing = temps.next();
+    ir.push_str(&format!("  %{owing} = load i32, ptr %{owed}\n"));
+    let wants = temps.next();
+    ir.push_str(&format!("  %{wants} = icmp sgt i32 %{owing}, 0\n"));
+    ir.push_str(&format!("  br i1 %{wants}, label %{check}, label %{advance}\n"));
+
     ir.push_str(&format!("{check}:\n"));
+    let cur = temps.next();
+    ir.push_str(&format!("  %{cur} = load i64, ptr %{cursor}\n"));
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp uge i64 %{cur}, {len}\n"));
+    ir.push_str(&format!("  br i1 %{past}, label %{incomplete}, label %{read}\n"));
+
+    ir.push_str(&format!("{read}:\n"));
     let address = temps.next();
-    ir.push_str(&format!("  %{address} = getelementptr i8, ptr {data}, i64 %{following}\n"));
-    let next_byte = temps.next();
-    ir.push_str(&format!("  %{next_byte} = load i8, ptr %{address}\n"));
-    let next_wide = temps.next();
-    ir.push_str(&format!("  %{next_wide} = zext i8 %{next_byte} to i32\n"));
+    ir.push_str(&format!("  %{address} = getelementptr i8, ptr {data}, i64 %{cur}\n"));
+    let raw_next = temps.next();
+    ir.push_str(&format!("  %{raw_next} = load i8, ptr %{address}\n"));
+    let nb = temps.next();
+    ir.push_str(&format!("  %{nb} = zext i8 %{raw_next} to i32\n"));
     let top = temps.next();
-    ir.push_str(&format!("  %{top} = and i32 %{next_wide}, 192\n"));
+    ir.push_str(&format!("  %{top} = and i32 %{nb}, 192\n"));
     let continuation = temps.next();
     ir.push_str(&format!("  %{continuation} = icmp eq i32 %{top}, 128\n"));
+    ir.push_str(&format!("  br i1 %{continuation}, label %{pair}, label %{fail_byte}\n"));
+
+    // The second byte of a three- or four-byte sequence carries the pair rule
+    // that no later byte can repair: `E0` must be followed by `A0..=BF` (below it
+    // is an overlong form), `ED` by `80..=9F` (above it is a surrogate), `F0` by
+    // `90..=BF` (below it is an overlong form) and `F4` by `80..=8F` (above it is
+    // past U+10FFFF). Every other second byte in a sequence is 0x80..=0xBF.
+    ir.push_str(&format!("{pair}:\n"));
+    let seq = temps.next();
+    ir.push_str(&format!("  %{seq} = load i64, ptr %{sequence}\n"));
+    let second_at = temps.next();
+    ir.push_str(&format!("  %{second_at} = add i64 %{seq}, 1\n"));
+    let second = temps.next();
+    ir.push_str(&format!("  %{second} = icmp eq i64 %{cur}, %{second_at}\n"));
+    let wide = temps.next();
+    ir.push_str(&format!("  %{wide} = load i32, ptr %{width}\n"));
+    let three_or_four = temps.next();
+    ir.push_str(&format!("  %{three_or_four} = icmp uge i32 %{wide}, 3\n"));
+    let tested = temps.next();
+    ir.push_str(&format!("  %{tested} = and i1 %{second}, %{three_or_four}\n"));
+    let rule = temps.next();
+    let checked = temps.next();
+    ir.push_str(&format!("  br i1 %{tested}, label %{rule}, label %{step}\n"));
+
+    ir.push_str(&format!("{rule}:\n"));
+    let lead_again = temps.next();
+    ir.push_str(&format!("  %{lead_again} = load i32, ptr %{lead}\n"));
+    // E0 A0..=BF, ED 80..=9F
+    let e0 = temps.next();
+    ir.push_str(&format!("  %{e0} = icmp eq i32 %{lead_again}, 224\n"));
+    let below_a0 = temps.next();
+    ir.push_str(&format!("  %{below_a0} = icmp ult i32 %{nb}, 160\n"));
+    let e0_bad = temps.next();
+    ir.push_str(&format!("  %{e0_bad} = and i1 %{e0}, %{below_a0}\n"));
+    let ed = temps.next();
+    ir.push_str(&format!("  %{ed} = icmp eq i32 %{lead_again}, 237\n"));
+    let above_9f = temps.next();
+    ir.push_str(&format!("  %{above_9f} = icmp ugt i32 %{nb}, 159\n"));
+    let ed_bad = temps.next();
+    ir.push_str(&format!("  %{ed_bad} = and i1 %{ed}, %{above_9f}\n"));
+    // F0 90..=BF, F4 80..=8F
+    let f0 = temps.next();
+    ir.push_str(&format!("  %{f0} = icmp eq i32 %{lead_again}, 240\n"));
+    let below_90 = temps.next();
+    ir.push_str(&format!("  %{below_90} = icmp ult i32 %{nb}, 144\n"));
+    let f0_bad = temps.next();
+    ir.push_str(&format!("  %{f0_bad} = and i1 %{f0}, %{below_90}\n"));
+    let f4 = temps.next();
+    ir.push_str(&format!("  %{f4} = icmp eq i32 %{lead_again}, 244\n"));
+    let above_8f = temps.next();
+    ir.push_str(&format!("  %{above_8f} = icmp ugt i32 %{nb}, 143\n"));
+    let f4_bad = temps.next();
+    ir.push_str(&format!("  %{f4_bad} = and i1 %{f4}, %{above_8f}\n"));
+    let bad_three = temps.next();
+    ir.push_str(&format!("  %{bad_three} = or i1 %{e0_bad}, %{ed_bad}\n"));
+    let bad_four = temps.next();
+    ir.push_str(&format!("  %{bad_four} = or i1 %{f0_bad}, %{f4_bad}\n"));
+    ir.push_str(&format!("  %{checked} = or i1 %{bad_three}, %{bad_four}\n"));
+    ir.push_str(&format!("  br i1 %{checked}, label %{fail_pair}, label %{step}\n"));
+
+    ir.push_str(&format!("{step}:\n"));
     let fewer = temps.next();
-    ir.push_str(&format!("  %{fewer} = sub i32 %{left}, 1\n"));
-    ir.push_str(&format!("  store i32 %{fewer}, ptr %{owed}\n"));
-    ir.push_str(&format!("  br i1 %{continuation}, label %{walk}, label %{reject}\n"));
+    ir.push_str(&format!("  %{fewer} = load i32, ptr %{owed}\n"));
+    let reduced = temps.next();
+    ir.push_str(&format!("  %{reduced} = sub i32 %{fewer}, 1\n"));
+    ir.push_str(&format!("  store i32 %{reduced}, ptr %{owed}\n"));
+    let following = temps.next();
+    ir.push_str(&format!("  %{following} = add i64 %{cur}, 1\n"));
+    ir.push_str(&format!("  store i64 %{following}, ptr %{cursor}\n"));
+    ir.push_str(&format!("  br label %{next_byte}\n"));
 
     ir.push_str(&format!("{advance}:\n"));
-    let cursor = temps.next();
-    ir.push_str(&format!("  %{cursor} = load i64, ptr %{position}\n"));
-    let stepped = temps.next();
-    ir.push_str(&format!("  %{stepped} = add i64 %{cursor}, 1\n"));
-    ir.push_str(&format!("  store i64 %{stepped}, ptr %{index}\n"));
+    let span = temps.next();
+    ir.push_str(&format!("  %{span} = load i32, ptr %{width}\n"));
+    let widened = temps.next();
+    ir.push_str(&format!("  %{widened} = sext i32 %{span} to i64\n"));
+    let forward = temps.next();
+    ir.push_str(&format!("  %{forward} = add i64 %{at}, %{widened}\n"));
+    ir.push_str(&format!("  store i64 %{forward}, ptr %{index}\n"));
     ir.push_str(&format!("  br label %{head}\n"));
 
-    ir.push_str(&format!("{reject}:\n"));
-    let failed_at = temps.next();
-    ir.push_str(&format!("  %{failed_at} = load i64, ptr %{sequence}\n"));
-    let bad = temps.next();
-    ir.push_str(&format!("  %{bad} = add i64 %{failed_at}, 1\n"));
+    // Each failure answers `((valid_up_to + 1) << 3) | error_len` from the
+    // sequence's own start, so the walk's cursor never has to be undone.
+    let answer = temps.next();
+    ir.push_str(&format!("{fail_lead}:\n"));
+    let lead_word = temps.next();
+    ir.push_str(&format!("  %{lead_word} = load i64, ptr %{sequence}\n"));
+    let lead_answer = packed_answer(&lead_word, "1", temps, ir);
     ir.push_str(&format!("  br label %{end}\n"));
 
-    ir.push_str(&format!("{ok_bb}:\n"));
+    ir.push_str(&format!("{fail_pair}:\n"));
+    let pair_word = temps.next();
+    ir.push_str(&format!("  %{pair_word} = load i64, ptr %{sequence}\n"));
+    let pair_answer = packed_answer(&pair_word, "1", temps, ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+
+    ir.push_str(&format!("{fail_byte}:\n"));
+    let byte_word = temps.next();
+    ir.push_str(&format!("  %{byte_word} = load i64, ptr %{sequence}\n"));
+    let offset = temps.next();
+    ir.push_str(&format!("  %{offset} = sub i64 %{cur}, %{byte_word}\n"));
+    let byte_answer = packed_answer(&byte_word, &format!("%{offset}"), temps, ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+
+    ir.push_str(&format!("{incomplete}:\n"));
+    let short_word = temps.next();
+    ir.push_str(&format!("  %{short_word} = load i64, ptr %{sequence}\n"));
+    let short_answer = packed_answer(&short_word, "0", temps, ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+
+    ir.push_str(&format!("{done}:\n"));
     ir.push_str(&format!("  br label %{end}\n"));
 
     ir.push_str(&format!("{end}:\n"));
-    let answer = temps.next();
-    ir.push_str(&format!("  %{answer} = phi i64 [ %{bad}, %{reject} ], [ 0, %{ok_bb} ]\n"));
+    ir.push_str(&format!(
+        "  %{answer} = phi i64 [ %{lead_answer}, %{fail_lead} ], [ %{pair_answer}, %{fail_pair} ], [ %{byte_answer}, %{fail_byte} ], [ %{short_answer}, %{incomplete} ], [ 0, %{done} ]\n"
+    ));
     Ok(format!("%{answer}"))
 }
 
+/// The packed `Utf8Error` word for a failure whose sequence starts at
+/// `valid_up_to` (`%sequence`): `((valid_up_to + 1) << 3) | error_len`. The
+/// `+ 1` keeps a failure at offset 0 from reading as the success `0`.
+fn packed_answer(valid_up_to: &str, error_len: &str, temps: &mut TempCounter, ir: &mut String) -> String {
+    let ended = temps.next();
+    ir.push_str(&format!("  %{ended} = add i64 %{valid_up_to}, 1\n"));
+    let shifted = temps.next();
+    ir.push_str(&format!("  %{shifted} = shl i64 %{ended}, 3\n"));
+    let answer = temps.next();
+    ir.push_str(&format!("  %{answer} = or i64 %{shifted}, {error_len}\n"));
+    answer
+}
 /// The raw value into the destination local, at the width the MIR asked for.
 fn store_raw(item: &CodegenItem<'_>, dest: Local, dest_ty: Ty, value: &str, ir: &mut String) {
     if item.llvm(dest_ty) == "void" {

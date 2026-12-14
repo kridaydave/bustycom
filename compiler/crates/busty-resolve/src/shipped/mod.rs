@@ -49,6 +49,7 @@ use crate::{ModuleId, Namespace, Resolution, CRATE_ROOT};
 
 mod arch;
 mod borrow;
+mod cell;
 mod clone;
 mod cmp;
 mod collections;
@@ -109,6 +110,11 @@ pub struct Builtins {
     pub arc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
+    /// `core::cell::RefCell`'s two guards: their release is the borrow count the
+    /// backend emits in the guard's glue, because a floor `Drop` body has no call
+    /// site for the item pass to reach it from.
+    pub ref_guard: Option<DefId>,
+    pub ref_mut_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
     /// `std::collections::HashMap` and its `Entry`.
     pub hashmap: Option<DefId>,
@@ -156,11 +162,17 @@ pub struct Builtins {
     pub string_from_utf8: Option<DefId>,
     pub string_from_utf8_unchecked: Option<DefId>,
     pub from_utf8_error: Option<DefId>,
+    /// `core::str::{is_char_boundary, char_len_utf8}`: the floor's byte-boundary
+    /// functions, called by the checker for `text.is_char_boundary(i)` and
+    /// `c.len_utf8()` — no inherent `impl str` can declare them here, the same
+    /// reason `chars()` goes through `Chars::from_text`.
+    pub str_is_char_boundary: Option<DefId>,
+    pub char_len_utf8: Option<DefId>,
 }
 
 impl Builtins {
     /// The template defs, paired with what each one is.
-    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 19] {
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 21] {
         [
             (self.ordering, BuiltinKind::Ordering),
             (self.arc, BuiltinKind::Arc),
@@ -169,6 +181,8 @@ impl Builtins {
             (self.arc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
+            (self.ref_guard, BuiltinKind::RefGuard),
+            (self.ref_mut_guard, BuiltinKind::RefMutGuard),
             (self.once_lock, BuiltinKind::OnceLock),
             (self.std_result, BuiltinKind::Result),
             (self.option, BuiltinKind::Option),
@@ -295,6 +309,7 @@ const AREAS: &[Area] = &[
     str::AREA,
     string::AREA,
     borrow::AREA,
+    cell::AREA,
     convert::AREA,
     clone::AREA,
     cmp::AREA,

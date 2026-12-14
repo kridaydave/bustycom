@@ -180,8 +180,16 @@ impl Code {
     /// An assignment to a binding that was not declared `mut`.
     pub const ASSIGN_TO_IMMUTABLE: Code = Code("E0384");
     /// An operation rustc requires an `unsafe` block for: a raw-pointer read or
-    /// write, or a call to one of the `unsafe` methods this build has.
+    /// write, an access to a union field, or a call to one of the `unsafe`
+    /// methods this build has.
     pub const UNSAFE_OP: Code = Code("E0133");
+    /// A union field whose type is not `Copy` and is not wrapped in
+    /// `ManuallyDrop`: rustc's "field must implement `Copy` or be wrapped in
+    /// `ManuallyDrop<...>` to be used in a union".
+    pub const UNION_FIELD_NOT_COPY: Code = Code("E0740");
+    /// A union expression that initialises no field or more than one: rustc's
+    /// "union expressions should have exactly one field".
+    pub const UNION_FIELD_COUNT: Code = Code("E0784");
     /// A `*x` on a type that is not an address, and an `as` between types that
     /// have no conversion.
     pub const INVALID_DEREF: Code = Code("E0614");
@@ -351,6 +359,13 @@ impl Code {
     /// A trait bound a call site does not satisfy. rustc's code, and the one a
     /// bound is checked under at the instantiation that needs it.
     pub const TRAIT_NOT_IMPLEMENTED: Code = Code("E0277");
+    /// A bound that re-asks itself and never becomes smaller, so nothing settles
+    /// it: rustc's E0275, "overflow evaluating the requirement". Distinct from
+    /// E0277 because the program is not simply missing an impl — `impl<T: Copy +
+    /// Show> Show for T` asks its own parameter for the obligation it is
+    /// answering, and rustc names that cycle rather than reporting the bound
+    /// unsatisfied.
+    pub const TRAIT_OVERFLOW: Code = Code("E0275");
     /// A `Self` whose size is unknown where rustc demands one: rustc's E0277,
     /// "the size for values of type `Self` cannot be known at compilation time".
     /// A `Self` inside an applied type reaches this rather than E0038, because
@@ -364,6 +379,9 @@ impl Code {
     /// `X` cannot be made into an object". This build's table holds methods and
     /// nothing else, so every rule it enforces is rustc's own or narrower.
     pub const OBJECT_UNSAFE: Code = Code("E0038");
+    /// `dyn A + B` with a trait beside the object's own: rustc's E0225, "only
+    /// auto traits can be used as additional traits in a trait object".
+    pub const NON_AUTO_TRAIT_BOUND: Code = Code("E0225");
     /// A move of a value whose size is not known: calling a by-value method
     /// through a trait object, where rustc's E0161 is "cannot move a value of
     /// type `dyn X`: the size ... cannot be statically determined".

@@ -80,8 +80,11 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             self::ty(out, item, elem_ty(item, elem));
             out.push(']');
         }
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => out.push_str("{ ptr, i64 }"),
-        Ty::StrPointee => out.push_str("void"),
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
+        // `str` and `dyn Trait` are unsized: they are never values, so no LLVM
+        // type describes either, and a body that reaches here is a refusal the
+        // checker should have made.
+        Ty::StrPointee | Ty::DynPointee { .. } => out.push_str("void"),
         Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
         Ty::String => out.push_str("{ ptr, i64, i64 }"),
         Ty::Option { elem } => {
@@ -146,7 +149,7 @@ pub(crate) fn value_ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
 /// Whether `ty` has no LLVM type at all — `llvm()` answers `void` for it.
 pub(crate) fn is_void(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
-        Ty::Unit | Ty::Never | Ty::StrPointee => true,
+        Ty::Unit | Ty::Never | Ty::StrPointee | Ty::DynPointee { .. } => true,
         Ty::Adt(def) => matches!(item.layout(def), Some(layout) if layout.is_zst()),
         Ty::Tuple(index) => item.tuples.get(index as usize).is_none(),
         _ => false,
@@ -195,6 +198,28 @@ pub(crate) fn joined(out: &mut String, parts: &[String]) {
     }
 }
 
+/// `  %<temp> = load ptr, ptr <pointer>`: an address read out of the place that
+/// holds it, which is the line every dereference emits.
+pub(crate) fn load_ptr(out: &mut String, temp: &str, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = load ptr, ptr ");
+    out.push_str(pointer);
+    out.push('\n');
+}
+
+/// The head of `  %<temp> = getelementptr inbounds <ty>, ptr <pointer>`: the
+/// indices and the newline are the caller's, because the shape of an address
+/// depends on what is being indexed.
+pub(crate) fn gep(out: &mut String, temp: &str, item: &CodegenItem<'_>, ty: Ty, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = getelementptr inbounds ");
+    self::ty(out, item, ty);
+    out.push_str(", ptr ");
+    out.push_str(pointer);
+}
+
 /// The name a temporary is referred to by: `%` and its stem, built without the
 /// `format!` that this name costs once per instruction.
 pub(crate) fn ssa(name: &str) -> String {
@@ -202,4 +227,39 @@ pub(crate) fn ssa(name: &str) -> String {
     out.push('%');
     out.push_str(name);
     out
+}
+
+/// A local's own slot: `%l<n>`, the name `place_address` starts every walk from.
+pub(crate) fn local_name(n: u32) -> String {
+    let mut out = String::with_capacity(10);
+    out.push_str("%l");
+    dec(&mut out, n as u64);
+    out
+}
+
+/// `  %<temp> = load <ty>, ptr <pointer>`: one load of a typed place.
+pub(crate) fn load_ty(out: &mut String, temp: &str, ty: &str, pointer: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = load ");
+    out.push_str(ty);
+    out.push_str(", ptr ");
+    out.push_str(pointer);
+    out.push('\n');
+}
+
+/// `  %<temp> = <op> <from> <value> to <to>`: one conversion line, the shape
+/// every integer, float and pointer cast in `cast_value` writes.
+pub(crate) fn cast(out: &mut String, temp: &str, op: &str, from: &str, value: &str, to: &str) {
+    out.push_str("  %");
+    out.push_str(temp);
+    out.push_str(" = ");
+    out.push_str(op);
+    out.push(' ');
+    out.push_str(from);
+    out.push(' ');
+    out.push_str(value);
+    out.push_str(" to ");
+    out.push_str(to);
+    out.push('\n');
 }

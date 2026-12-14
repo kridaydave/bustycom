@@ -201,8 +201,12 @@ spells them by the path a program writes:
 
 That is an ordinary `MetaTy::Ref` and `MetaTy::Adt`, not a new record kind: the
 dependent resolves the path through its own floor, and the spelling costs nothing
-because both crates' `Formatter` is the same floor type. Only this walk uses the
-spelling — a `fn` record still keeps to the surface its crate owns.
+because both crates' `Formatter` is the same floor type. **Every** walk that writes a
+type uses it — a `fn` record, an inherent method, a carried trait method, a `const`
+and a public field — because the question is the same one in each, and the reader
+resolves every one of those record kinds' paths through the floor before it decodes
+a row. So a dependency may export `pub fn e_id() -> core::any::TypeId`, and a
+dependent may call it and pass a `TypeId` back in.
 
 The value of it is that a dependent formats a value whose impl lives elsewhere:
 `println!("{:?}", s)` on a dependency's `#[derive(Debug)]` struct prints the struct,
@@ -213,11 +217,39 @@ output, not merely that the call compiles.
 One seam is worth stating because it is where a carried impl is *not* an impl. A
 dependency's impl is carried as **method rows**, and the block itself is in the other
 crate; so the dispatch that answers "which body runs for `ty: Trait`" reads the rows
-when no local `impl` header answers — which is the path `{:?}` and `{}` take. An
-**operator** selects on the header instead (`impl PartialEq<B> for A` picks by the
-right operand), so an operator whose impl lives in a dependency is a false refusal
-and not a wrong answer. A signature naming a *container* of a shipped type is still
-withheld, for the same reason a container of a type-parameter is.
+when no local `impl` header answers — which is the path `{:?}` and `{}` take.
+
+An **operator** selects its impl by the *right operand* (`impl PartialEq<B> for A`
+answers `a == b` only for `B = b`), and a carried row wrote no trait argument. So a
+row is carried only when the argument its impl wrote is its own self type — which is
+the common case, because a trait's declared argument defaults to `Self`: `impl Add for
+Q` is `Add<Q>`, and the rule the row then obeys is "both sides are the same type",
+exactly rustc's rule for that impl. An impl that wrote another argument
+(`impl PartialEq<i64> for F`) is **not** carried, and a comparison through it is a
+false refusal — never a wrong answer, which is what a row that lost the argument would
+give by running a different body than rustc.
+
+Carrying those is a **trait-argument field on the record**: the writer would spell the
+argument with `MetaTy`, the reader would resolve it, and the operand rule would compare
+heads against it instead of against the self type. It is priced and not done, because
+what it buys is `PartialEq<Other>`-shaped impls only.
+
+A signature naming a *container* of a shipped type is still withheld, for the same
+reason a container of a type-parameter is.
+
+**A type's own symbol crosses with its record.** Nothing links a struct, so the
+image never needed its symbol before `TypeId` did. `TypeId::of::<T>()` folds a
+number from `T`'s mangled identity, and a *second* crate cannot derive that string:
+a def id is this compilation's. So a `struct`/`enum` record now carries the symbol
+the dependency's backend emitted, ahead of its variants:
+
+    struct	dep::E	busty_dep-<hash>_<def>
+
+(`BUSTYMETA7`, the first with this field — a v6 reader would read the symbol as a
+variant record.) The dependent registers it with the def, so both crates spelling
+`T`'s identity read one string and fold one number. That is what makes
+`dep::e_id() == TypeId::of::<dep::E>()` true across the boundary rather than a
+typing coincidence, and it is the row the corpus case and the driver test assert.
 
 An `impl` of a dependency's trait for a type **in this crate** is registered on its
 own terms: the methods and constants it declares are taken as written, because the

@@ -21,9 +21,18 @@ use crate::{GlobSource, ModuleId, Resolution};
 /// case whose `phrase` is that clause, so a name that is modelled later fails its
 /// own case until the row is deleted with it.
 ///
-/// Empty today: `core::borrow::Borrow` was the last row, and it landed as a name,
-/// a `?Sized` trait argument and a blanket impl that answers a call.
-const NOT_BUILT_REASONS: &[(&str, &str)] = &[];
+/// One row: `slice::from_raw_parts`, whose absence is a decision rather than a
+/// pending name.
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[
+    (
+        "core::slice::from_raw_parts",
+        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
+    ),
+    (
+        "std::slice::from_raw_parts",
+        "it builds a slice from an address and a length, and every reference here carries the place it borrows, so a slice made from a bare address would have no provenance for the returned-reference rules to check",
+    ),
+];
 
 /// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
 /// nothing at all for every other name.
@@ -105,7 +114,7 @@ pub fn arch_intrinsic_message(name: &str) -> String {
         )
     } else {
         format!(
-            "the vector op `{name}` is not lowered in this build: the subset is `__m128i`'s sse2 loads, lane arithmetic, shifts, `cmpgt_epi8`, `movemask_epi8` and `shuffle_epi32`, and every name outside it — sse4.1 and later included — is refused by name"
+            "the vector op `{name}` is not lowered in this build: the subset is `__m128i`'s sse2 loads, lane arithmetic, shifts, `cmpgt_epi8`, `movemask_epi8`, `shuffle_epi32`, `set1_epi8`, `cmpeq_epi8` and `and_si128`, with `__m256i`'s `set1_epi8`, `cmpeq_epi8`, `and_si256`, `or_si256`, `loadu_si256`, `load_si256` and `movemask_epi8`, and every name outside it — sse4.1 and later included — is refused by name"
         )
     }
 }

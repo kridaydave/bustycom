@@ -75,7 +75,13 @@ class ManifestTest(unittest.TestCase):
                          "a corpus case or a page edit is not a build input")
 
     def test_a_binary_older_than_a_source_is_refused_at_write(self):
-        old = time.time() - 3600
+        # Older than the *newest source*, not older than the clock. The fixture has no
+        # sources of its own: `build_manifest.sources()` walks this checkout, and a tree
+        # longer-lived than an hour -- a self-hosted worker's, exactly -- has no source
+        # newer than `time.time() - 3600`, so the write legitimately refused nothing and
+        # this test read that as a missing refusal.
+        newest = max(os.stat(path).st_mtime for _, path in build_manifest.sources())
+        old = newest - 3600
         os.utime(self.binary, (old, old))
         with self.assertRaises(build_manifest.ManifestError) as refused:
             self.write()

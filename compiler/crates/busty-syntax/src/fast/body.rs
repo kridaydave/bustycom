@@ -20,7 +20,7 @@ use super::lex::{self, Delim, Kind, Token};
 use crate::{
     ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
     ExprTree, FieldExpr, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
-    ConstArgExpr, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
+    ConstArgExpr, DynBound, PatTree, PathExpr, PlaceTree, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, UseLeaf,
     WhileExpr, CfgSet,
 };
 use busty_span::{FileId, Span};
@@ -65,20 +65,33 @@ pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Resul
     // inside one — `#![cfg(..)]` — is the driver's to refuse).
     let stripped = crate::strip_block_inner_attrs(src, file, base);
     let src = stripped.0.as_str();
-    let lexed = lex::lex(src, file, base).map_err(|e| Refusal { span: Span::new(file, e.lo, 1), message: e.message })?;
-    let mut parser = Parser {
-        src: lexed.src,
-        tokens: lexed.tokens,
-        pos: 0,
-        file,
-        expr_depth: 0,
-        block_depth: 0,
-        no_struct: false,
-        stmt_pos: false,
-        base: lexed.base,
-        cfg: cfg.clone(),
+    // The one door a refused body leaves by, and so the one place a refusal is
+    // counted (`BUSTY_BODY_REFUSALS`): a count per refusal *site* would need an
+    // edit at every `return Err` in this file and would still miss the lexer's
+    // and the nested item mapper's, which are most of them.
+    super::refusals::note_attempt();
+    let outcome = match lex::lex(src, file, base) {
+        Ok(lexed) => {
+            let mut parser = Parser {
+                src: lexed.src,
+                tokens: lexed.tokens,
+                pos: 0,
+                file,
+                expr_depth: 0,
+                block_depth: 0,
+                no_struct: false,
+                stmt_pos: false,
+                base: lexed.base,
+                cfg: cfg.clone(),
+            };
+            parser.block_body()
+        }
+        Err(e) => Err(Refusal { span: Span::new(file, e.lo, 1), message: e.message }),
     };
-    parser.block_body()
+    if let Err(refusal) = &outcome {
+        super::refusals::note_refusal(src, base, refusal);
+    }
+    outcome
 }
 
 struct Parser<'a> {
@@ -144,6 +157,10 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
+    fn text_between(&self, lo: u32, hi: u32) -> &'a str {
+        &self.src[(lo - self.base) as usize..(hi - self.base) as usize]
+    }
+
     fn text(&self, tok: Token) -> &'a str {
         let lo = (tok.lo - self.base) as usize;
         let hi = (tok.hi - self.base) as usize;
@@ -1079,6 +1096,26 @@ impl<'a> Parser<'a> {
                         })
                     }
                 }
+            } else if self.starts_const_arg() {
+                // A constant written without braces: `Cell::<Mark, 3>::filled(…)`.
+                // `syn` classifies a literal as `GenericArgument::Const` by its
+                // leading token and everything else as a type, so this test is
+                // the same test, and the tree built here is the tree
+                // `const_arg_src` builds: a bare integer literal is
+                // `TySrc::Const`, every other spelling goes through the folder.
+                let expr = self.unary()?;
+                match &expr.kind {
+                    ExprKind::Int { value, .. } => match u64::try_from(value.get()) {
+                        Ok(value) => args.push(TySrc::Const(value)),
+                        Err(_) => return Err(Refusal { span: expr.span, message: "a constant this build cannot hold".to_owned() }),
+                    },
+                    _ => match const_arg_from_tree(&expr) {
+                        Some(folded) => args.push(TySrc::ConstExpr(Box::new(folded))),
+                        None => {
+                            return Err(Refusal { span: expr.span, message: "a const argument this build cannot read".to_owned() })
+                        }
+                    },
+                }
             } else {
                 args.push(self.ty()?);
             }
@@ -1088,6 +1125,26 @@ impl<'a> Parser<'a> {
         }
         self.expect_close_angle()?;
         Ok(args)
+    }
+
+    /// Whether the token at `pos` begins a const argument in `syn`'s grammar: an
+    /// integer literal, or `-`/`!` in front of one or in front of a name. A bare
+    /// name is a type argument on both sides (which of a type and a const
+    /// parameter it names is the scope's answer, not the parser's), a `{ … }`
+    /// block is the arm above, and the literals `syn` does not fold into a
+    /// constant (`true`, `'a'`, a string) are refused by `syn` too.
+    fn starts_const_arg(&self) -> bool {
+        fn foldable(p: &Parser<'_>, at: usize) -> bool {
+            match p.tokens.get(at).map(|t| t.kind) {
+                Some(Kind::Int) | Some(Kind::Ident) => true,
+                _ => false,
+            }
+        }
+        match self.cur().kind {
+            Kind::Int => true,
+            Kind::Punct => matches!(self.text(self.cur()), "-" | "!") && foldable(self, self.pos + 1),
+            _ => false,
+        }
     }
 
     fn at_close_angle(&self) -> bool {
@@ -1701,20 +1758,21 @@ impl<'a> Parser<'a> {
         while !self.at_close(Delim::Brace) && !self.at_eof() {
             let arm_start = self.pos;
             let pattern = self.pattern()?;
-            if self.at_kw("if") {
-                return Ok(ExprTree {
-                    span: self.span_from(start),
-                    kind: ExprKind::Unsupported("a `match` arm with a guard (`if …`)".to_owned()),
-                });
-            }
+            let guard = if self.at_kw("if") {
+                self.bump();
+                Some(self.expr()?)
+            } else {
+                None
+            };
             self.expect_punct("=>")?;
             let body = self.expr()?;
             self.eat_punct(",");
             let span = self.span_from(arm_start);
-            arms.push(ArmTree { pattern, guard: None, body, span });
+            arms.push(ArmTree { pattern, guard, body, span });
         }
         self.expect_close(Delim::Brace)?;
-        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
+        let span = self.span_from(start);
+        Ok(ExprTree { span, kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
     }
 
     fn closure_expr(&mut self) -> Result<ExprTree, Refusal> {
@@ -1758,6 +1816,45 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
                 });
             }
+            // `Cursor { rest, #[cfg(span_locations)] off: … }`: a field initializer an
+            // attribute gates, which decides whether the field is written at all.
+            // The predicate is read from the source and judged by the same
+            // `cfg_expr`/`CfgSet` the `syn` front end's arm uses, so the two trees
+            // cannot disagree about one build; a predicate this build cannot read
+            // keeps the field, and the judgement refuses it by name downstream
+            // rather than dropping a name quietly.
+            let mut gated_out = false;
+            while self.at_punct("#") {
+                self.bump();
+                let open = self.expect_open(Delim::Bracket)?;
+                let mut close = open;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let token = self.bump();
+                    match token.kind {
+                        Kind::Open(_) => depth += 1,
+                        Kind::Close(_) => {
+                            depth -= 1;
+                            close = token;
+                        }
+                        Kind::Eof => return Err(self.unexpected("`]`")),
+                        _ => {}
+                    }
+                }
+                let inner = self.slice_between(open.hi, close.lo);
+                let argument = inner
+                    .strip_prefix("cfg")
+                    .map(str::trim_start)
+                    .and_then(|rest| rest.strip_prefix('('))
+                    .and_then(|rest| rest.strip_suffix(')'));
+                if let Some(argument) = argument {
+                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
+                        if !self.cfg.holds(&predicate) {
+                            gated_out = true;
+                        }
+                    }
+                }
+            }
             let field_start = self.pos;
             let (field, name_span) = if self.cur().kind == Kind::Int {
                 let t = self.bump();
@@ -1768,13 +1865,17 @@ impl<'a> Parser<'a> {
             };
             if self.eat_punct(":") {
                 let value = self.expr()?;
-                fields.push((field, value, self.span_from(field_start)));
+                if !gated_out {
+                    fields.push((field, value, self.span_from(field_start)));
+                }
             } else {
                 let value = ExprTree {
                     span: name_span,
                     kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], span: name_span })),
                 };
-                fields.push((field, value, self.span_from(field_start)));
+                if !gated_out {
+                    fields.push((field, value, self.span_from(field_start)));
+                }
             }
             if !self.eat_punct(",") {
                 break;
@@ -2206,7 +2307,29 @@ impl<'a> Parser<'a> {
         if self.at_kw("dyn") {
             self.bump();
             let (segments, _l, _s) = self.pattern_path()?;
-            return Ok(TySrc::Dyn(segments));
+            // `dyn Trait + Send + 'a`: the bounds beside the object trait, read
+            // exactly as the `syn` front end reads them. `?Trait` and an argument
+            // list are the two shapes neither front end carries, and a `?` beside
+            // a bound is left for the `syn` fallback to refuse in one wording.
+            let mut bounds = Vec::new();
+            while self.at_punct("+") {
+                self.bump();
+                if self.cur().kind == Kind::Lifetime {
+                    let lifetime = self.bump();
+                    let text = self.text(lifetime);
+                    bounds.push(DynBound::Lifetime(text.trim_start_matches('\'').to_owned()));
+                    continue;
+                }
+                if self.at_punct("?") {
+                    return Err(Refusal {
+                        span: self.tok_span(self.cur()),
+                        message: "a `?Trait` bound on a trait object".to_owned(),
+                    });
+                }
+                let (path, _l, _s) = self.pattern_path()?;
+                bounds.push(DynBound::Trait(path));
+            }
+            return Ok(TySrc::Dyn { path: segments, bounds });
         }
         if self.at_kw("impl") {
             // One bare bound, as `dyn` reads one: a richer `impl Trait + …`
@@ -2230,12 +2353,30 @@ impl<'a> Parser<'a> {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let (trait_path, _l, _s) = self.pattern_path()?;
+        // `Tr<u8>`: the trait applied to arguments, which select the impl row the
+        // binding is read from. Lifetimes are erased here as they are everywhere
+        // else, and a list that held only those names no argument at all.
+        let mut trait_args = Vec::new();
+        if self.at_punct("<") {
+            self.bump();
+            while !self.at_close_angle() && !self.at_eof() {
+                if self.cur().kind == Kind::Lifetime {
+                    self.bump();
+                } else {
+                    trait_args.push(self.ty()?);
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_close_angle()?;
+        }
         self.expect_close_angle()?;
         if !self.eat_punct("::") {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let name = self.expect_ident()?.to_owned();
-        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, name })
+        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, trait_args, name })
     }
 
     fn path_ty(&mut self) -> Result<TySrc, Refusal> {

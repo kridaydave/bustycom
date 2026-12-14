@@ -42,6 +42,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA7` is the first whose `struct`/`enum` record carries the type's own
+/// symbol, ahead of its variants. A `BUSTYMETA6` reader would read that symbol as a
+/// variant record and answer a type with a field named `busty_…`, so the number is
+/// the difference between a version refusal and a silently different layout.
+///
 /// `BUSTYMETA6` is the first that carries a **trait impl's** methods (`trait-method`
 /// records). It is a version of its own rather than v5 with one more record kind:
 /// a `BUSTYMETA5` reader meets `trait-method` and answers `MetaError::Record`, so a
@@ -60,7 +65,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA6";
+pub const MAGIC: &str = "BUSTYMETA7";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -368,6 +373,12 @@ pub struct MetaField {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaStruct {
     pub path: String,
+    /// The symbol this crate's backend emits for the type: `busty_<stem>_<def>`.
+    /// A type is not called, so nothing linked ever reads it — it crosses because
+    /// it is the one name for the def that a *second* crate could not derive (the
+    /// def id is this compilation's), and `TypeId::of::<T>()` folds a type's
+    /// identity from exactly that string in both crates.
+    pub symbol: String,
     /// `struct` or `enum`.
     pub kind: MetaKind,
     /// For a struct, the one variant's fields. For an enum, one entry per variant.
@@ -736,6 +747,10 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
             MetaKind::Enum => "enum\t",
         });
         out.push_str(&structure.path);
+        // The symbol is a record field of its own, ahead of the variants: a symbol
+        // is `[A-Za-z0-9_]`, so it can never be read as a variant record.
+        out.push('\t');
+        out.push_str(&structure.symbol);
         for variant in &structure.variants {
             out.push('\t');
             out.push_str(&variant.name);
@@ -966,8 +981,10 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
             }
             Some(kind @ ("struct" | "enum")) => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let mut structure = MetaStruct {
                     path: path.to_owned(),
+                    symbol: symbol.to_owned(),
                     kind: match kind {
                         "struct" => MetaKind::Struct,
                         _ => MetaKind::Enum,
@@ -1122,6 +1139,7 @@ mod tests {
         index.consts.push(MetaConst { path: "FLAG".to_owned(), ty: MetaTy::Bool, value: MetaConstVal::Bool(true) });
         index.structs.push(MetaStruct {
             path: "Point".to_owned(),
+            symbol: "busty_test".to_owned(),
             kind: MetaKind::Struct,
             variants: vec![MetaVariant {
                 name: "Point".to_owned(),
@@ -1218,6 +1236,7 @@ mod tests {
         let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
         index.structs.push(MetaStruct {
             path: "Buffer".to_owned(),
+            symbol: "busty_test".to_owned(),
             kind: MetaKind::Struct,
             variants: vec![MetaVariant {
                 name: "Buffer".to_owned(),
@@ -1246,6 +1265,7 @@ mod tests {
         let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
         index.structs.push(MetaStruct {
             path: "Quad".to_owned(),
+            symbol: "busty_test".to_owned(),
             kind: MetaKind::Struct,
             variants: vec![MetaVariant {
                 name: "Quad".to_owned(),

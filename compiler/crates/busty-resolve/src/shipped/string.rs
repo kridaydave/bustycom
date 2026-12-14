@@ -14,10 +14,10 @@ pub(super) const AREA: Area = Area {
 };
 
 fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
-    out.string_from_utf8 = value(store, res, &["__busty_alloc_crate", "string", "from_utf8"]);
+    out.string_from_utf8 = value(store, res, &["core", "string_bytes", "from_utf8"]);
     out.string_from_utf8_unchecked =
-        value(store, res, &["__busty_alloc_crate", "string", "from_utf8_unchecked"]);
-    out.from_utf8_error = item(store, res, &["__busty_alloc_crate", "string", "FromUtf8Error"]);
+        value(store, res, &["core", "string_bytes", "from_utf8_unchecked"]);
+    out.from_utf8_error = item(store, res, &["core", "string_bytes", "FromUtf8Error"]);
 }
 
 fn signature(
