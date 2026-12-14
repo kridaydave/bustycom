@@ -191,17 +191,24 @@ def compare(ref, got):
 def emit_table(ref, indent=8):
     """The packed tables `CaseMap::upper` and `CaseMap::lower` search, from `ref`.
 
-    One row per scalar per direction, 17 characters: four base-64 characters
-    holding the key's 21 bits (six bits each), four for each of the three
-    expansion slots, and one for how many slots are live. The alphabet is
-    `A-Za-z0-9+.` rather than RFC 4648's, so that no character of the table needs
-    an escape inside the string literal the floor carries. Fixed width, so row
-    `i` starts at `17 * i` and a binary search costs twelve row decodes.
+    Four constants, and two record widths, because a row only carries what its
+    shape needs. A scalar with a one-scalar mapping is a *pair*: eight characters,
+    four holding the key's 21 bits and four its target's (six bits a character;
+    the alphabet is `A-Za-z0-9+.` rather than RFC 4648's, so no character of the
+    table needs an escape inside the string literal). A scalar whose expansion is
+    a sequence is a *row*: seventeen characters — key, three slots, and how many
+    are live. Of the 3,037 scalars rustc maps, 2,934 are pairs and 103 are rows,
+    so carrying a count and two dead slots on every pair would have cost the floor
+    twice the text it needs.
+
+    Both widths are fixed, so row `i` starts at `width * i` and a binary search
+    costs twelve decodes whoever is being mapped.
 
     The tables are string constants rather than arrays of integers because the
     floor is parsed and checked on every compile: the same rows as `[u32; N]`
-    literals moved `hello`'s own peak by 6 MB, and as two string constants they
-    cost a compile nothing it can see.
+    literals moved `hello`'s own peak by 6 MB, and what is left is proportional to
+    the text — 52 kB of it moves the `hello` row by 450 kB of pages, 13 kB by 118 kB
+    — which is why the pairs are eight characters and not seventeen.
     """
     pad = " " * indent
     digits = string.ascii_uppercase + string.ascii_lowercase + string.digits + "+."
@@ -212,15 +219,11 @@ def emit_table(ref, indent=8):
     def rows(direction):
         return [(n,) + ref[n][direction] for n in sorted(ref) if ref[n][direction] != (n,)]
 
-    def record(r):
-        slots = list(r[1:]) + [0] * (3 - (len(r) - 1))
-        return pack(r[0]) + "".join(pack(s) for s in slots) + digits[len(r) - 1]
+    def records(direction, width):
+        return [r for r in rows(direction) if (len(r) - 1 == 1) == (width == 8)]
 
-    out = []
-    for name, direction in (("UPPER", 0), ("LOWER", 1)):
-        rs = rows(direction)
-        blob = "".join(record(r) for r in rs)
-        out.append("%sstatic %s_TABLE: &str = \"\\" % (pad, name))
+    def text(blob):
+        out = []
         line = pad + "    "
         for ch in blob:
             line += ch
@@ -228,6 +231,19 @@ def emit_table(ref, indent=8):
                 out.append(line + "\\")
                 line = pad + "    "
         out.append(line + "\";")
+        return out
+
+    out = []
+    for name, direction in (("UPPER", 0), ("LOWER", 1)):
+        pairs = "".join(pack(r[0]) + pack(r[1]) for r in records(direction, 8))
+        multi = "".join(
+            pack(r[0]) + "".join(pack(s) for s in list(r[1:]) + [0] * (3 - (len(r) - 1)))
+            + digits[len(r) - 1]
+            for r in records(direction, 17))
+        out.append('%sstatic %s_PAIRS: &str = "\\' % (pad, name))
+        out += text(pairs)
+        out.append('%sstatic %s_ROWS: &str = "\\' % (pad, name))
+        out += text(multi)
     return "\n".join(out)
 
 
