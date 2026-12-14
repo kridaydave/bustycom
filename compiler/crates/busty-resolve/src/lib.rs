@@ -1046,11 +1046,15 @@ pub struct Methods {
     by_def: HashMap<DefId, u32>,
     by_self: HashMap<DefId, Vec<u32>>,
     by_head: HashMap<Ty, Vec<u32>>,
+    /// Methods of a *blanket* impl — one whose self type is still a parameter
+    /// (`impl<T> Borrow<T> for T`, `impl<T> Show for &T`). They have no head to
+    /// be filed under, so a call on a concrete receiver asks this list by name.
+    blanket: Vec<u32>,
 }
 
 impl Methods {
     pub fn new() -> Self {
-        Methods { rows: Vec::new(), by_def: HashMap::new(), by_self: HashMap::new(), by_head: HashMap::new() }
+        Methods { rows: Vec::new(), by_def: HashMap::new(), by_self: HashMap::new(), by_head: HashMap::new(), blanket: Vec::new() }
     }
 
     /// Append a method under the three keys it is looked up by; `head` is the
@@ -1060,6 +1064,12 @@ impl Methods {
         self.by_def.entry(method.def).or_insert(at);
         self.by_self.entry(method.self_def).or_default().push(at);
         self.by_head.entry(head).or_default().push(at);
+        if !method.impl_params().is_empty() && open_head(head) {
+            // A blanket impl's self type is open: the call that reaches it is
+            // every type at once, and `candidate_fits` is what settles whether
+            // this receiver is one of them.
+            self.blanket.push(at);
+        }
         self.rows.push(method);
     }
 
@@ -1070,6 +1080,15 @@ impl Methods {
             .into_iter()
             .flatten()
             .map(|at| &self.rows[*at as usize])
+    }
+
+    /// The blanket impls' methods named `name`: the candidates a concrete
+    /// receiver's call would never find through a head.
+    pub fn blanket_named(&self, name: &str) -> impl Iterator<Item = &Method> {
+        self.blanket
+            .iter()
+            .map(|at| &self.rows[*at as usize])
+            .filter(move |method| method.name == name)
     }
 
     /// The method whose own def is `def`.
@@ -1109,6 +1128,7 @@ impl Methods {
         for positions in self.by_head.values_mut() {
             positions.shrink_to_fit();
         }
+        self.blanket.shrink_to_fit();
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -1132,6 +1152,25 @@ impl Default for Methods {
     fn default() -> Self {
         Methods::new()
     }
+}
+
+/// Whether `head` is one of the open self types `impl_head` never files an impl
+/// under — a parameter, a variable still being settled, or a projection. A method
+/// of such an impl is a blanket candidate: no receiver's head finds it, so the
+/// call site asks [`Methods::blanket_named`] by name instead.
+fn open_head(head: Ty) -> bool {
+    matches!(
+        head,
+        Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::Param(_)
+            | Ty::ParamRef { .. }
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::Assoc(_)
+            | Ty::AssocRef { .. }
+            | Ty::ConstParam(_)
+    )
 }
 
 impl std::ops::Deref for Methods {
@@ -3232,6 +3271,10 @@ impl Resolution {
                 .filter(|method| method.trait_def.is_some() && method.name == name)
                 .cloned(),
         );
+        // A blanket impl has no head to be filed under, so a call on a concrete
+        // receiver reaches its methods here or nowhere: `impl<T> Borrow<T> for T`
+        // answers `String::borrow` only because this list is asked by name.
+        found.extend(self.methods.blanket_named(name).cloned());
         found
     }
 
@@ -7696,8 +7739,7 @@ pub fn resolve_leaf(
 /// A refusal is only useful if it says what would have to land for the name to
 /// exist: "`core::borrow` ships as a module and `Borrow` is not built in it yet"
 /// names the module, and the clause this table appends names the construct. The
-/// entry is a wall measured by compiling it, not a guess — `impl Borrow<u64> for S`
-/// and `(&1u8).borrow()` both stop at the same two things.
+/// entry is a wall measured by compiling it, not a guess.
 ///
 /// This is not an inventory of everything the compiler does not build: nothing here
 /// decides *whether* a name is refused, the floor's own test does, so a name this
@@ -7705,10 +7747,10 @@ pub fn resolve_leaf(
 /// being reachable at all. Each row is pinned the other way round by a conformance
 /// case whose `phrase` is that clause, so a name that is modelled later fails its
 /// own case until the row is deleted with it.
-const NOT_BUILT_REASONS: &[(&str, &str)] = &[(
-    "core::borrow::Borrow",
-    "an impl's trait argument cannot be `?Sized` in this build, and the blanket `impl<T> Borrow<T> for T` registers but answers no method call",
-)];
+///
+/// Empty today: `core::borrow::Borrow` was the last row, and it landed as a name,
+/// a `?Sized` trait argument and a blanket impl that answers a call.
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[];
 
 /// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
 /// nothing at all for every other name.
@@ -14907,9 +14949,24 @@ fn register_impl(
             if trait_arity(res, def, tree.trait_args.len(), tree.self_ty_span, diags).is_none() {
                 return;
             }
-            for arg in &tree.trait_args {
+            // The positions the declaration relaxed with `?Sized`. An argument
+            // written there may be unsized, and `str` is the one unsized type this
+            // build spells: `impl Borrow<str> for String` is a legal header under
+            // `trait Borrow<Borrowed: ?Sized>`, and the argument is the pointee,
+            // not the `&str` view the same word names elsewhere.
+            let relaxed: Vec<bool> = res
+                .params(def)
+                .iter()
+                .skip(1)
+                .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
+                .collect();
+            for (index, arg) in tree.trait_args.iter().enumerate() {
                 let what = format!("a type argument of the trait `{name}` in an `impl` header");
-                match ty_of(store, res, module, arg, &scope, &what, tree.self_ty_span, diags) {
+                let read = match arg {
+                    TySrc::Str if relaxed.get(index).copied().unwrap_or(false) => Some(Ty::StrPointee),
+                    _ => ty_of(store, res, module, arg, &scope, &what, tree.self_ty_span, diags),
+                };
+                match read {
                     Some(ty) => trait_args.push(ty),
                     None => return,
                 }
@@ -16267,6 +16324,16 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
             if !res.trait_args_meet(&one.trait_args(), &one.params(), &other.trait_args(), &other.params()) {
                 continue;
             }
+            // A trait argument that *is* the impl's own self type is not a second
+            // question: `impl<T> Borrow<T> for T` names one type twice, so a
+            // partner meets that position exactly when its own argument is its
+            // self type too. Without this, the arguments were compared on their
+            // own and `T` "met" `[u8]` while the self types had already said
+            // `T = Vec<u8>` — which made rustc's real pair
+            // (`impl Borrow<[u8]> for Vec<u8>`) look like E0119.
+            if !self_type_arguments_meet(one, other) {
+                continue;
+            }
             if res.overlaps_with(one.self_ty, &one.params(), other.self_ty, &other.params()) {
                 diags.error(
                     Code::CONFLICTING_IMPL,
@@ -16281,6 +16348,22 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
             }
         }
     }
+}
+
+/// Whether two impls whose trait arguments are compared can agree at every
+/// position where an argument *is* the impl's own self type.
+///
+/// `impl<T> Borrow<T> for T` writes the same type twice: whatever the two self
+/// types match to, the argument is that type as well, so a partner meets it at
+/// that position only if its own argument is its own self type too. Compared on
+/// their own, the arguments said `T` meets `[u8]` while the self types had
+/// already fixed `T = Vec<u8>` — which turned rustc's legal pair
+/// (`impl Borrow<[u8]> for Vec<u8>` beside it) into E0119.
+fn self_type_arguments_meet(one: &ImplHeader, other: &ImplHeader) -> bool {
+    one.trait_args()
+        .iter()
+        .zip(other.trait_args().iter())
+        .all(|(left, right)| (*left == one.self_ty) == (*right == other.self_ty))
 }
 
 /// One associated constant: its declared type, and its initialiser folded.
