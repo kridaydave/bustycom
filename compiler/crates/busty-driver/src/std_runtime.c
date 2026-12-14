@@ -2545,6 +2545,18 @@ int busty_heap_pop(void *hp, void *out) {
     return 1;
 }
 
+/* `iter()`: the backing vector's slot `i`, which is storage order and not the
+ * pop order. `BinaryHeap::iter` walks the `Vec` the block mirrors, so a heap that
+ * answered sorted elements here would print the right set in the wrong sequence.
+ * The address is the borrow the loop binds. */
+void *busty_heap_at(void *hp, size_t i) {
+    busty_heap *h = (busty_heap *)hp;
+    if (h == NULL || i >= h->len || h->esize == 0) {
+        return NULL;
+    }
+    return (void *)busty_heap_slot(h, i);
+}
+
 void busty_heap_free(void *hp) {
     busty_heap *h = (busty_heap *)hp;
     if (h == NULL) {

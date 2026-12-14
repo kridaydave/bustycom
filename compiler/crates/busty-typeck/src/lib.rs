@@ -719,6 +719,12 @@ pub enum TExprKind {
     HeapReserve { heap: TPlace, heap_ty: Ty, elem: ElemTy, additional: Box<TExpr> },
     /// `h.len()`.
     HeapLen(Box<TExpr>),
+    /// `h.iter()`: a borrow of the block, which a `for` loop walks in storage
+    /// order — the backing vector's, which is what rustc's `BinaryHeap::iter`
+    /// answers, not the pop order.
+    HeapIter { heap: TPlace, heap_ty: Ty },
+    /// `for v in &heap { body }`: one turn per slot in storage order.
+    ForHeap { var: LocalId, heap: Box<TExpr>, body: TBlock },
     /// `s.insert(v)`: `true` when the value was not there.
     BTreeSetInsert { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.contains(&v)`.
@@ -2011,6 +2017,12 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::HeapPop { heap, .. } | TExprKind::HeapLen(heap) => shift_expr(heap),
         TExprKind::HeapClear { heap, .. } => shift_place(heap),
+        TExprKind::HeapIter { heap, .. } => shift_place(heap),
+        TExprKind::ForHeap { var, heap, body } => {
+            shift_local(var);
+            shift_expr(heap);
+            shift_block(body);
+        }
         TExprKind::HeapReserve { heap, additional, .. } => {
             shift_place(heap);
             shift_expr(additional);
@@ -18656,6 +18668,53 @@ self.is_place(base)
     }
 
 
+    /// `for v in &heap` / `for v in heap.iter()`: the backing vector's slots, in
+    /// storage order — the order `BinaryHeap::iter` answers, which is not the pop
+    /// order. The binding is a borrow of the slot, as rustc's is for a borrow of
+    /// the container.
+    fn for_over_heap(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        value: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let (place, def) = match &value.kind {
+            TExprKind::Borrow { place, .. } => match self.representative(value.ty) {
+                Ty::Ref { def, .. } => (place.clone(), def),
+                _ => return Ok(None),
+            },
+            TExprKind::HeapIter { heap, heap_ty } => match self.representative(*heap_ty) {
+                Ty::Adt(def) => (heap.clone(), def),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some((busty_store::BuiltinKind::BinaryHeap, params)) = self.res.builtin_kind(def) else {
+            return Ok(None);
+        };
+        let Some(&elem_ty) = params.first() else {
+            refusal(self.diags, span, "a `BinaryHeap` instantiation with no element");
+            return Err(());
+        };
+        let Some(elem) = self.heap_elem(elem_ty, span) else { return Err(()) };
+        let (var_ty, by_ref) = match elem {
+            ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
+            ElemTy::Str => (Ty::Str, true),
+            ElemTy::Bytes => (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, true),
+            other => (Ty::PrimRef { elem: other, mutable: false }, true),
+        };
+        let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+        Ok(Some(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForHeap {
+                var,
+                heap: Box::new(TExpr { ty: Ty::Adt(def), span: value.span, kind: TExprKind::Read { place } }),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }))
+    }
+
     /// `for x in arr` over an array by value. rustc moves the array and hands the
     /// loop its elements, so a `Copy` element is the same value either way and the
     /// loop binds it by value. An element that is not `Copy` would have to be *moved*
@@ -19251,6 +19310,8 @@ self.is_place(base)
                     walk.kind
                 } else if let Some(walk) = self.for_over_deque(binding, &slice, span)? {
                     walk.kind
+                } else if let Some(walk) = self.for_over_heap(binding, &slice, span)? {
+                    walk.kind
                 } else if let Some(walk) = self.for_over_array_value(binding, &slice, span)? {
                     walk.kind
                 } else if let Some(walk) = self.for_over_list_value(binding, &slice, span)? {
@@ -19384,6 +19445,13 @@ self.is_place(base)
                 TExprKind::Read { place } => Some(place.clone()),
                 _ => None,
             },
+            // A heap walked by its loop is borrowed for the body's check, as a
+            // deque's is: a `push` in the body would sift through the block the
+            // walk is reading, and rustc refuses that write (E0502).
+            TExprKind::ForHeap { heap, .. } => match &heap.kind {
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            },
             // A list walked by its loop is borrowed for the body's check: a
             // `push_back` inside the body would free no node the walk holds, but
             // it can reallocate, and rustc refuses the write outright (E0502)
@@ -19452,6 +19520,7 @@ self.is_place(base)
             | TExprKind::ForVec { body, var, .. }
             | TExprKind::ForChars { body, var, .. }
             | TExprKind::ForDeque { body, var, .. }
+            | TExprKind::ForHeap { body, var, .. }
             | TExprKind::ForReadDir { body, var, .. } => {
                 *body = checked;
                 rebound.push(*var);
@@ -25275,6 +25344,12 @@ self.is_place(base)
                 let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
                 Some(Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) }))
             }
+            "iter" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Ref { def, mutable: false }, span, kind: TExprKind::HeapIter { heap: place, heap_ty: Ty::Adt(def) } }))
+            }
             other => {
                 refusal(self.diags, span, &format!("a `BinaryHeap` method this build does not implement (`{other}`)"));
                 Some(Err(()))
@@ -30015,6 +30090,11 @@ impl Finalize<'_> {
             TExprKind::HeapPop { heap, .. } | TExprKind::HeapLen(heap) => self.expr(heap, false),
             TExprKind::HeapClear { .. } => {}
             TExprKind::HeapReserve { additional, .. } => self.expr(additional, false),
+            TExprKind::HeapIter { .. } => {}
+            TExprKind::ForHeap { heap, body, .. } => {
+                self.expr(heap, false);
+                self.block(body);
+            }
             TExprKind::Some(value) => self.expr(value, false),
             TExprKind::OptionUnwrapOr { option, default } => {
                 self.expr(option, false);

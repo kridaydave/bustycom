@@ -2944,6 +2944,11 @@ impl Builder<'_> {
                 Ok(block)
             }
             TExprKind::ForDeque { var, deque, body } => self.lower_for_deque(*var, deque, body),
+            TExprKind::HeapIter { heap, heap_ty } => {
+                let block = self.map_block(heap, *heap_ty);
+                Ok(block)
+            }
+            TExprKind::ForHeap { var, heap, body } => self.lower_for_heap(*var, heap, body),
             TExprKind::HeapNew { capacity, .. } => {
                 let (callee, cap) = match capacity {
                     Some(cap) => (Intrinsic::HeapWithCapacity, self.lower_expr(cap)?),
@@ -5770,6 +5775,51 @@ impl Builder<'_> {
         self.assign(
             elem,
             Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::DequeAt), args: vec![block, Operand::Copy(index)] },
+        );
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
+        // A loop body runs more than once: the temporaries its tail expression
+        // built are this turn's, and go before the next turn begins.
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, usize_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
+    /// `for v in &heap`: one turn per slot in storage order. The walk is the
+    /// block's own index — `busty_heap_at` multiplies it by the element's width —
+    /// so the loop reads the backing vector exactly as rustc's `iter` does, and
+    /// the pop order never enters it.
+    fn lower_for_heap(&mut self, var: u32, heap: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let block = self.one_word_block_expr(heap)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(usize_ty);
+        self.assign(index, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::HeapLen), args: vec![block.clone()] });
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let var_ty = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
+        let elem = self.temp(var_ty);
+        self.assign(
+            elem,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::HeapAt), args: vec![block, Operand::Copy(index)] },
         );
         self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
         // A loop body runs more than once: the temporaries its tail expression

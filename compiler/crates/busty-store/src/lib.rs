@@ -625,6 +625,10 @@ pub enum Intrinsic {
     HeapLen,
     /// `BinaryHeap::is_empty()`.
     HeapIsEmpty,
+    /// The element's address at the `i`th storage position of the heap's block,
+    /// or null past the length. `iter()` walks the backing vector, not the pop
+    /// order, so this is the block's own slot and not a sift.
+    HeapAt,
 }
 
 impl Intrinsic {
@@ -680,6 +684,7 @@ impl Intrinsic {
                 | Intrinsic::HeapClear
                 | Intrinsic::HeapLen
                 | Intrinsic::HeapIsEmpty
+                | Intrinsic::HeapAt
         )
     }
 

@@ -17,7 +17,7 @@ use busty_store::{BuiltinKind, Intrinsic, Ty};
 use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BinaryHeap` declares.
-pub const DECLARATIONS: [&'static str; 9] = [
+pub const DECLARATIONS: [&'static str; 10] = [
     "declare ptr @busty_heap_new(i64 noundef, i64 noundef)",
     "declare ptr @busty_heap_with_capacity(i64 noundef, i64 noundef, i64 noundef)",
     "declare void @busty_heap_reserve(ptr noundef, i64 noundef)",
@@ -26,6 +26,7 @@ pub const DECLARATIONS: [&'static str; 9] = [
     "declare void @busty_heap_clear(ptr noundef)",
     "declare i64 @busty_heap_len(ptr noundef)",
     "declare i32 @busty_heap_is_empty(ptr noundef)",
+    "declare ptr @busty_heap_at(ptr noundef, i64 noundef)",
     "declare void @busty_heap_free(ptr noundef)",
 ];
 
@@ -195,6 +196,26 @@ pub fn emit(
             let as_bool = temps.next();
             ir.push_str(&format!("  %{as_bool} = icmp ne i32 %{empty}, 0\n"));
             store_result(ir, "i1", &format!("%{as_bool}"));
+        }
+        Intrinsic::HeapAt => {
+            let (heap_value, _) = value_of(item, &args[0], temps, ir)?;
+            let block = block_of(item, heap_ty, &heap_value, temps, ir)?;
+            let (index, _) = value_of(item, &args[1], temps, ir)?;
+            let at = temps.next();
+            ir.push_str(&format!("  %{at} = call ptr @busty_heap_at(ptr noundef %{block}, i64 {index})\n"));
+            // Storage order, read at the block's own width: the runtime multiplies
+            // the index by the element's size, which is why the element type
+            // travels on the call and not the index's width.
+            match dest_ty {
+                Ty::Str => {
+                    let loaded = temps.next();
+                    ir.push_str(&format!("  %{loaded} = load {{ ptr, i64 }}, ptr %{at}\n"));
+                    store_result(ir, "{ ptr, i64 }", &format!("%{loaded}"));
+                }
+                _ => {
+                    store_result(ir, "ptr", &format!("%{at}"));
+                }
+            }
         }
         _ => return Err(format!("{intrinsic:?}, which is not a `BinaryHeap` operation")),
     }

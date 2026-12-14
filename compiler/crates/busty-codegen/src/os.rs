@@ -48,6 +48,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         | Intrinsic::HeapClear
         | Intrinsic::HeapLen
         | Intrinsic::HeapIsEmpty
+        | Intrinsic::HeapAt
         | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString
@@ -232,6 +233,7 @@ pub fn emit(
         | Intrinsic::HeapClear
         | Intrinsic::HeapLen
         | Intrinsic::HeapIsEmpty
+        | Intrinsic::HeapAt
         | Intrinsic::Open
         | Intrinsic::Take
         | Intrinsic::TakeString
