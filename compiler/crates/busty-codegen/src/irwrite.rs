@@ -1,0 +1,205 @@
+//! Appending IR text without a temporary `String` and without the formatter.
+//!
+//! `module_text_into` used to build every line with `format!` and copy the
+//! result into the module buffer: one allocation and one pass through
+//! `core::fmt` per instruction line, plus one allocation per type text
+//! (`CodegenItem::llvm`). callgrind prices that write at 22.3% of the item pass
+//! on `tier:10k`, with `format_inner` and the allocator the largest parts of it
+//! (BUST-325). The appenders here write the same bytes straight into the
+//! buffer, so a line costs a handful of `push_str` copies and a decimal.
+//!
+//! Every function here must reproduce the text `LlvmBackend::llvm` and
+//! `format!` produced, byte for byte: the IR text is what the object was
+//! assembled from, so a difference here is a difference in the artifact.
+
+use busty_store::Ty;
+
+use super::{elem_ty, CodegenItem};
+
+/// `v` in decimal, appended. The writer's numbers are register indices,
+/// instruction offsets and integer literals, all of which fit a `u64`.
+pub(crate) fn dec(out: &mut String, v: u64) {
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    let mut n = v;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[at..]).unwrap_or("0"));
+}
+
+/// `v` in decimal with its sign, appended.
+pub(crate) fn sdec(out: &mut String, v: i128) {
+    if v < 0 {
+        out.push('-');
+        // `i128::MIN` negates out of range, so the magnitude is taken unsigned.
+        dec_u128(out, v.unsigned_abs());
+    } else {
+        dec_u128(out, v as u128);
+    }
+}
+
+pub(crate) fn dec_u128(out: &mut String, v: u128) {
+    let mut buf = [0u8; 40];
+    let mut at = buf.len();
+    let mut n = v;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[at..]).unwrap_or("0"));
+}
+
+/// The LLVM type text of `ty`, appended: `LlvmBackend::llvm` with no `String`
+/// per call and no allocation at all below an array or a tuple element.
+pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
+    match ty {
+        Ty::Bool => out.push_str("i1"),
+        Ty::Char => out.push_str("i32"),
+        Ty::Int(int) => {
+            out.push('i');
+            dec(out, int.bits() as u64);
+        }
+        Ty::Float(busty_store::FloatTy::F32) => out.push_str("float"),
+        Ty::Float(busty_store::FloatTy::F64) => out.push_str("double"),
+        Ty::Unit | Ty::Never => out.push_str("void"),
+        Ty::Ref { .. } => out.push_str("ptr"),
+        Ty::Array { elem, len } => {
+            out.push('[');
+            dec(out, len);
+            out.push_str(" x ");
+            self::ty(out, item, elem_ty(item, elem));
+            out.push(']');
+        }
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => out.push_str("{ ptr, i64 }"),
+        Ty::StrPointee => out.push_str("void"),
+        Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
+        Ty::String => out.push_str("{ ptr, i64, i64 }"),
+        Ty::Option { elem } => {
+            out.push_str("{ i1, ");
+            value_ty(out, item, elem_ty(item, elem));
+            out.push_str(" }");
+        }
+        Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => out.push_str("ptr"),
+        Ty::RefTo { .. } => out.push_str("ptr"),
+        Ty::RawPtr { .. } | Ty::PrimRef { .. } => out.push_str("ptr"),
+        Ty::OptRef { .. } => out.push_str("{ i1, ptr }"),
+        Ty::Closure(_) => out.push_str("{ ptr, ptr }"),
+        Ty::Dyn { .. } => out.push_str("{ ptr, ptr }"),
+        Ty::Adt(def) => match item.layout(def) {
+            Some(layout) if layout.is_zst() => out.push_str("void"),
+            _ => {
+                out.push_str("%adt");
+                dec(out, def as u64);
+            }
+        },
+        Ty::Tuple(index) => match item.tuples.get(index as usize) {
+            Some(elements) => {
+                out.push_str("{ ");
+                let mut first = true;
+                for element in elements {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    value_ty(out, item, *element);
+                }
+                out.push_str(" }");
+            }
+            None => out.push_str("void"),
+        },
+        Ty::IntVar(_) | Ty::FloatVar(_) => out.push_str("i32"),
+        Ty::Param(_)
+        | Ty::GenVar(_)
+        | Ty::App(_)
+        | Ty::AppRef { .. }
+        | Ty::ParamRef { .. }
+        | Ty::GenRef { .. }
+        | Ty::Assoc(_)
+        | Ty::AssocRef { .. }
+        | Ty::ArrayParam { .. }
+        | Ty::Const(_)
+        | Ty::ConstParam(_)
+        | Ty::Opaque(_) => out.push_str("i32"),
+    }
+}
+
+/// The type text a value sits in: `ty`, except that a type of no bytes is the
+/// empty struct `{}`.
+pub(crate) fn value_ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
+    if is_void(item, ty) {
+        out.push_str("{}");
+    } else {
+        self::ty(out, item, ty);
+    }
+}
+
+/// Whether `ty` has no LLVM type at all — `llvm()` answers `void` for it.
+pub(crate) fn is_void(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    match ty {
+        Ty::Unit | Ty::Never | Ty::StrPointee => true,
+        Ty::Adt(def) => matches!(item.layout(def), Some(layout) if layout.is_zst()),
+        Ty::Tuple(index) => item.tuples.get(index as usize).is_none(),
+        _ => false,
+    }
+}
+
+/// One spill: `  store <ty> <value>, ptr %l<dest>`, unless the type has no
+/// bytes — a store of one is not an instruction.
+pub(crate) fn spill(out: &mut String, item: &CodegenItem<'_>, ty: Ty, value: &str, dest: u32) {
+    if is_void(item, ty) {
+        return;
+    }
+    out.push_str("  store ");
+    self::ty(out, item, ty);
+    out.push(' ');
+    out.push_str(value);
+    out.push_str(", ptr %l");
+    dec(out, dest as u64);
+    out.push('\n');
+}
+
+/// One spill of a named temporary: `spill` with the `%` the name is used under.
+pub(crate) fn spill_temp(out: &mut String, item: &CodegenItem<'_>, ty: Ty, temp: &str, dest: u32) {
+    if is_void(item, ty) {
+        return;
+    }
+    out.push_str("  store ");
+    self::ty(out, item, ty);
+    out.push_str(" %");
+    out.push_str(temp);
+    out.push_str(", ptr %l");
+    dec(out, dest as u64);
+    out.push('\n');
+}
+
+/// A list of already-rendered parts, `", "`-separated, appended without the
+/// `String` a `join` allocates.
+pub(crate) fn joined(out: &mut String, parts: &[String]) {
+    let mut first = true;
+    for part in parts {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push_str(part);
+    }
+}
+
+/// The name a temporary is referred to by: `%` and its stem, built without the
+/// `format!` that this name costs once per instruction.
+pub(crate) fn ssa(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 1);
+    out.push('%');
+    out.push_str(name);
+    out
+}

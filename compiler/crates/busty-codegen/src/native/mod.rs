@@ -49,7 +49,25 @@ pub fn build_object(module_text: &str) -> Result<Vec<u8>, String> {
 
 /// Emit one object from an already-parsed module: the shape a direct emitter
 /// hands the lowerer, so no IR text has to be written and read back.
+///
+/// What the module has to carry, for a caller that builds one without the text
+/// writer — the tables the lowerer resolves through, and what a missing row
+/// means for each:
+///
+/// - `named`: every type a body, a global or another row names, because a
+///   `Ty::Named` with no row lays out as zero bytes at alignment one, silently.
+/// - `globals`: every global the bodies *name*, including one this module does
+///   not define — `@stderr` arrives as `Init::External` — since a store or a
+///   load reaches the symbol by name and the object has to export it.
+/// - `declares`: one per call target, with the signature the call passes, which
+///   is what binds `STT_FUNC` to the name below.
+/// - `defines`: bodies in emission order, each with its blocks in order, the
+///   first label `entry` when the body names none.
+///
+/// The store-width self-check runs here rather than on the text, so a module
+/// built directly is held to the same widths as one that was parsed.
 pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
+    check_store_widths(&module)?;
     // Move (not clone) the named-type table into the layouts: nothing
     // below reads `module.named` again.
     let layouts = Layouts { named: std::mem::take(&mut module.named) };
@@ -614,4 +632,59 @@ entry:
         assert!(st.success(), "weak dedup link");
     }
 
+    /// A module built without text at all lowers to the object the text reader
+    /// gives. This is the read side's whole contract — the tables, the blocks and
+    /// the instructions are enough — and it is what a direct emitter hands over.
+    #[test]
+    fn a_module_built_without_text_lowers_to_the_same_object() {
+        let built = Module {
+            named: FxHashMap::default(),
+            globals: Vec::new(),
+            declares: Vec::new(),
+            defines: vec![Define {
+                linkage: String::new(),
+                ret: Ty::I32,
+                name: "ret42".to_string(),
+                params: Vec::new(),
+                blocks: vec![Block {
+                    label: "entry".to_string(),
+                    instrs: vec![Instr::Ret { ty: Ty::I32, val: Some(Operand::Int(42)) }],
+                }],
+            }],
+        };
+        let text = "define i32 @ret42() {\nentry:\n  ret i32 42\n}\n";
+        assert_eq!(
+            build_object_from_module(built).expect("the module lowers"),
+            build_object(text).expect("the text lowers")
+        );
+    }
+
+    /// The width check reads the module rather than the text it was written as, so
+    /// a module that never had text is still held to the width of what it stores
+    /// through — the check is not lost to the direct path.
+    #[test]
+    fn a_module_built_without_text_is_still_width_checked() {
+        let built = Module {
+            named: FxHashMap::default(),
+            globals: Vec::new(),
+            declares: Vec::new(),
+            defines: vec![Define {
+                linkage: String::new(),
+                ret: Ty::Void,
+                name: "f".to_string(),
+                params: Vec::new(),
+                blocks: vec![Block {
+                    label: "entry".to_string(),
+                    instrs: vec![
+                        Instr::Alloca { dest: "a".to_string(), ty: Ty::I32 },
+                        Instr::Store { ty: Ty::I64, val: Operand::Int(7), dst: Operand::Var("a".to_string()), atomic: false },
+                        Instr::Ret { ty: Ty::Void, val: None },
+                    ],
+                }],
+            }],
+        };
+        let error = build_object_from_module(built).expect_err("an eight-byte store into four bytes must be refused");
+        assert!(error.contains("8 bytes into a 4-byte destination (%a)"), "{error}");
+        assert!(error.contains("i64"), "{error}");
+    }
 }

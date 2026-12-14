@@ -1436,6 +1436,269 @@ impl<'a> FnCtx<'a> {
     }
 }
 
+// ================= module self-check =================
+/// Refuse a store wider than the storage it writes through.
+///
+/// A store wider than the storage its pointer names is a wrong program that runs
+/// silently: `store i64 %v, ptr %l` where `%l` holds an `i32` writes four bytes
+/// past the value the source has, and the number the program prints is whatever
+/// lived there. It is the shape behind three of this campaign's silent wrong
+/// answers — `f32::to_bits` stored as `i64` into an `i32`, an `i32` into a
+/// one-byte struct, an eight-byte word into a one-byte array element.
+///
+/// This is a self-check on the emitter, not on the program: the module it reads
+/// is one this compiler just produced, so a store that does not fit names a bug
+/// here rather than a program to refuse. It reads the `Module` itself — an
+/// alloca's own type, a `getelementptr`'s result type and the store's value type
+/// are all in hand — so no text has to be written, scanned or parsed to ask the
+/// question, and it asks it of a directly built module exactly as of a parsed one.
+///
+/// A destination the module does not size is skipped, never guessed at: a global's
+/// storage is another module's, and a byte cursor (`getelementptr i8, ptr %buf`)
+/// names an offset rather than a destination — a wide store through either is how
+/// the emitter writes into a buffer.
+pub fn check_store_widths(module: &Module) -> Result<(), String> {
+    /// Record what one pointer names. A name the module reuses for two different
+    /// pointer types — `%bufp` is a `%fmt.sink` field in one function and a byte
+    /// cursor in another — cannot be followed, so it becomes unknown rather than
+    /// whichever assignment came last.
+    fn record<'a>(
+        pointee: &mut FxHashMap<&'a str, Option<u64>>,
+        unknown: &mut FxHashSet<&'a str>,
+        name: &'a str,
+        size: Option<u64>,
+    ) {
+        if unknown.contains(name) {
+            return;
+        }
+        match pointee.get(name) {
+            Some(seen) if *seen == size => {}
+            Some(_) => {
+                unknown.insert(name);
+                pointee.insert(name, None);
+            }
+            None => {
+                pointee.insert(name, size);
+            }
+        }
+    }
+
+    /// The index a projection names, when it is a constant: only a constant
+    /// projects to a field this check can follow.
+    fn constant_index(op: &Operand) -> Option<u64> {
+        match op {
+            Operand::Int(v) if *v >= 0 => Some(*v as u64),
+            Operand::UInt(v) => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    let named = &module.named;
+    let mut pointee: FxHashMap<&str, Option<u64>> = FxHashMap::default();
+    let mut unknown: FxHashSet<&str> = FxHashSet::default();
+    for def in &module.defines {
+        for block in &def.blocks {
+            for instr in &block.instrs {
+                match instr {
+                    // An alloca's own size is the whole object, so a store wider
+                    // than it writes past the object however narrow its element
+                    // type looks.
+                    Instr::Alloca { dest, ty } => {
+                        record(&mut pointee, &mut unknown, dest, module_type_size(ty, named));
+                    }
+                    Instr::Gep { dest, ty, indices, .. } => {
+                        if !is_aggregate_ty(ty) {
+                            record(&mut pointee, &mut unknown, dest, None);
+                            continue;
+                        }
+                        let mut walked = ty;
+                        let mut judged = None;
+                        // The base operand and the first index scale the whole
+                        // object — `[3 x T], ptr %c, i64 0, i64 2` — and every
+                        // index after those projects into it.
+                        for (_, index) in indices.iter().skip(1) {
+                            let Some(value) = constant_index(index) else { break };
+                            let inner = match walked {
+                                Ty::Named(name) => match named.get(name) {
+                                    Some(inner) => inner,
+                                    None => break,
+                                },
+                                other => other,
+                            };
+                            match inner {
+                                Ty::Array(_, elem) => {
+                                    walked = elem;
+                                    // An array of bytes is storage the emitter
+                                    // addresses by offset; its element is not a
+                                    // declared field, so it is left alone. An
+                                    // array of aggregates is each element's own
+                                    // value.
+                                    judged = is_aggregate_ty(elem)
+                                        .then(|| module_type_size(elem, named))
+                                        .flatten();
+                                }
+                                Ty::Struct(members) => {
+                                    let Some(member) = members.get(value as usize) else { break };
+                                    walked = member;
+                                    judged = module_type_size(member, named);
+                                }
+                                _ => break,
+                            }
+                        }
+                        record(&mut pointee, &mut unknown, dest, judged);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for def in &module.defines {
+        for block in &def.blocks {
+            for instr in &block.instrs {
+                let Instr::Store { ty, dst: Operand::Var(dest), .. } = instr else { continue };
+                let Some(Some(dest_size)) = pointee.get(dest.as_str()) else { continue };
+                let Some(value_size) = module_type_size(ty, named) else { continue };
+                if value_size > *dest_size {
+                    return Err(format!(
+                        "a store of {value_size} bytes into a {dest_size}-byte destination (%{dest}): `{}` is wider than the `%{dest}` it is stored through",
+                        llvm_name(ty)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a type is one whose element or member this check sizes: an array, a
+/// struct, or a named row. Scalars are not, and neither is `ptr`.
+fn is_aggregate_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Array(..) | Ty::Struct(..) | Ty::Named(..))
+}
+
+/// The bytes a module type occupies, by the arithmetic the emitter's own offsets
+/// use: a struct is the sum of its members and an array its element's size times
+/// its count. `None` is "the module does not state it" — a named row it never
+/// defines — never zero, so an unknown destination is skipped, not compared.
+fn module_type_size(ty: &Ty, named: &FxHashMap<String, Ty>) -> Option<u64> {
+    match ty {
+        Ty::Void | Ty::EmptyStruct => Some(0),
+        Ty::I1 | Ty::I8 => Some(1),
+        Ty::I16 => Some(2),
+        Ty::I32 | Ty::Float => Some(4),
+        Ty::I64 | Ty::Double | Ty::Ptr => Some(8),
+        Ty::I128 => Some(16),
+        Ty::Array(count, elem) => Some(count * module_type_size(elem, named)?),
+        Ty::Struct(members) => {
+            let mut total = 0u64;
+            for member in members {
+                total += module_type_size(member, named)?;
+            }
+            Some(total)
+        }
+        Ty::Named(name) => module_type_size(named.get(name)?, named),
+    }
+}
+
+/// The module type's LLVM spelling, for the refusal above.
+fn llvm_name(ty: &Ty) -> String {
+    match ty {
+        Ty::Void => "void".to_owned(),
+        Ty::I1 => "i1".to_owned(),
+        Ty::I8 => "i8".to_owned(),
+        Ty::I16 => "i16".to_owned(),
+        Ty::I32 => "i32".to_owned(),
+        Ty::I64 => "i64".to_owned(),
+        Ty::I128 => "i128".to_owned(),
+        Ty::Ptr => "ptr".to_owned(),
+        Ty::Float => "float".to_owned(),
+        Ty::Double => "double".to_owned(),
+        Ty::Named(name) => format!("%{name}"),
+        Ty::Struct(members) => {
+            let mut out = String::from("{ ");
+            for (at, member) in members.iter().enumerate() {
+                if at > 0 { out.push_str(", "); }
+                out.push_str(&llvm_name(member));
+            }
+            out.push_str(" }");
+            out
+        }
+        Ty::Array(count, elem) => format!("[{count} x {}]", llvm_name(elem)),
+        Ty::EmptyStruct => "{}".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod store_width_tests {
+    use super::{check_store_widths, parse_module, Module};
+
+    /// The module these programs build, read the way the consumer reads one:
+    /// the check is asked of structures, so the text is only how the test states
+    /// a shape.
+    fn module(ir: &str) -> Module {
+        parse_module(ir).expect("the test's module parses")
+    }
+
+    /// A one-byte struct, so an element and a member are both one byte wide.
+    const ROWS: &str = "%adt0 = type { i8 }\n";
+
+    #[test]
+    fn an_i64_into_an_i32_alloca_is_refused() {
+        let ir = format!("{ROWS}define void @f() {{\n  %a = alloca i32\n  store i64 7, ptr %a\n  ret void\n}}");
+        let error = check_store_widths(&module(&ir)).expect_err("an eight-byte store into four bytes must be refused");
+        assert!(error.contains("8 bytes into a 4-byte destination (%a)"), "{error}");
+        assert!(error.contains("i64"), "{error}");
+    }
+
+    #[test]
+    fn an_i32_into_a_one_byte_struct_is_refused() {
+        let ir = format!("{ROWS}define void @f() {{\n  %b = alloca %adt0\n  store i32 7, ptr %b\n  ret void\n}}");
+        let error = check_store_widths(&module(&ir)).expect_err("four bytes into one must be refused");
+        assert!(error.contains("4 bytes into a 1-byte destination (%b)"), "{error}");
+    }
+
+    #[test]
+    fn an_i64_into_a_one_byte_array_element_is_refused() {
+        let ir = format!(
+            "{ROWS}define void @f() {{\n  %c = alloca [3 x %adt0]\n  %g = getelementptr inbounds [3 x %adt0], ptr %c, i64 0, i64 2\n  store i64 7, ptr %g\n  ret void\n}}"
+        );
+        let error = check_store_widths(&module(&ir)).expect_err("a word into one array element must be refused");
+        assert!(error.contains("8 bytes into a 1-byte destination (%g)"), "{error}");
+    }
+
+    #[test]
+    fn a_store_at_its_own_width_is_left_alone() {
+        let ir = format!(
+            "{ROWS}define void @f() {{\n  %a = alloca i32\n  %b = alloca %adt0\n  %c = alloca [3 x %adt0]\n  %g = getelementptr inbounds [3 x %adt0], ptr %c, i64 0, i64 2\n  store i32 7, ptr %a\n  store i8 1, ptr %b\n  store %adt0 %v, ptr %g\n  ret void\n}}"
+        );
+        assert!(check_store_widths(&module(&ir)).is_ok(), "{:?}", check_store_widths(&module(&ir)));
+    }
+
+    #[test]
+    fn a_narrower_store_into_a_wider_alloca_is_left_alone() {
+        let ir = format!("{ROWS}define void @f() {{\n  %a = alloca i32\n  store i8 1, ptr %a\n  ret void\n}}");
+        assert!(check_store_widths(&module(&ir)).is_ok());
+    }
+
+    #[test]
+    fn a_destination_the_text_cannot_size_is_skipped() {
+        // A global, and a byte pointer: neither says how wide its storage is, so
+        // a store through one is judged by nothing rather than guessed at.
+        let ir = format!(
+            "{ROWS}@g = global i8 0\ndefine void @f() {{\n  %buf = alloca i8\n  %p = getelementptr inbounds i8, ptr %buf, i64 0\n  store i64 7, ptr @g\n  store i64 7, ptr %p\n  ret void\n}}"
+        );
+        assert!(check_store_widths(&module(&ir)).is_ok());
+    }
+
+    #[test]
+    fn a_struct_field_is_sized_by_the_member_the_index_names() {
+        // `%s = { i8, i32 }`, so field 1 is four bytes and field 0 is one.
+        let ir = "define void @f() {\n  %s = alloca { i8, i32 }\n  %f0 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 0\n  %f1 = getelementptr inbounds { i8, i32 }, ptr %s, i64 0, i32 1\n  store i8 1, ptr %f0\n  store i32 2, ptr %f1\n  store i64 3, ptr %f0\n  ret void\n}";
+        let error = check_store_widths(&module(ir)).expect_err("a word into a one-byte field must be refused");
+        assert!(error.contains("(%f0)"), "{error}");
+    }
+}
+
 // ================= per-function lowering =================
 pub struct LoweredFn { pub code: Vec<u8>, pub relocs: Vec<Reloc>, pub func_size: u64 }
 
