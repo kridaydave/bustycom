@@ -3902,18 +3902,71 @@ pub fn every_fragment() -> impl Iterator<Item = &'static str> {
 /// public type without the demand rule learning its name.
 pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
+    let mut push = |name: &'static str, out: &mut Vec<&'static str>| {
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    };
     for line in body.lines() {
         let line = line.trim_start();
+        // A fragment whose public face is a re-export (`pub use
+        // self::core::marker::PhantomData;`) offers the name the re-export
+        // *binds*, not the path it names. Reading only `pub struct`-shaped lines
+        // missed every one of those, so a fragment could be declared, demanded
+        // and dropped by the same scan that was supposed to see what it offers.
+        for name in re_exported_names(line) {
+            push(name, &mut out);
+        }
         let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub fn ", "pub const ", "pub mod "]
             .iter()
             .find_map(|head| line.strip_prefix(head));
         let Some(rest) = rest else { continue };
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if len > 0 {
-            let name = &rest[..len];
-            if !out.contains(&name) {
-                out.push(name);
-            }
+            push(&rest[..len], &mut out);
+        }
+    }
+    out
+}
+
+/// The names one `pub use` line binds, read from the line alone: a fragment's
+/// text is spliced whole or not at all, so this has to be true of a head with no
+/// optional half as much as of the full text, and it must not care about a
+/// `//@optional` comment beside the statement.
+///
+/// Three shapes, which are the three the floor and serde's crate root write: a
+/// bare path (`pub use crate::core::fmt;` declares `fmt`), a brace list
+/// (`pub use crate::core::mem::{size_of, ManuallyDrop};` declares both, and
+/// `{self, X}` declares the module the path names as well), and an alias
+/// (`pub use crate::std::option::Option as UpgradeResult;` declares the alias,
+/// which is the name a crate can actually write).
+fn re_exported_names(line: &'static str) -> Vec<&'static str> {
+    let Some(rest) = line.strip_prefix("pub use ") else { return Vec::new() };
+    let rest = rest.split(';').next().unwrap_or(rest).trim_end();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    let last_segment = |path: &'static str| -> &'static str { path.trim().rsplit("::").next().unwrap_or(path).trim() };
+    if let Some((_, alias)) = rest.rsplit_once(" as ") {
+        let alias = alias.trim();
+        return if alias.is_empty() { Vec::new() } else { vec![alias] };
+    }
+    let Some(open) = rest.find('{') else {
+        return vec![last_segment(rest)];
+    };
+    let Some(close) = rest.rfind('}') else { return Vec::new() };
+    let prefix = rest[..open].trim_end().trim_end_matches("::");
+    let mut out: Vec<&'static str> = Vec::new();
+    for item in rest[open + 1..close].split(',') {
+        let item = item.trim();
+        let named = match item.rsplit_once(" as ") {
+            Some((_, alias)) => alias.trim(),
+            None => item,
+        };
+        // `self` in a brace list is the module the path before the braces names.
+        let name = if named == "self" { last_segment(prefix) } else { last_segment(named) };
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
         }
     }
     out
@@ -5394,6 +5447,45 @@ mod tests {
         // A `'` that opens a lifetime is not a character literal, so the code after
         // it is still read: over-keeping costs bytes, under-keeping refuses a program.
         assert!(names_debug(std::iter::once("fn f<'a>(x: &'a str) -> core::fmt::Debug { }\n")));
+    }
+
+    /// A fragment offers what a `pub use` binds, not the path it names. Read only
+    /// through `pub struct`-shaped lines, a fragment whose public face is
+    /// re-exports declared nothing, so the demand scan that keeps or drops it could
+    /// not see the one name a crate writes.
+    #[test]
+    fn a_re_export_declares_the_name_it_binds() {
+        // The shapes the floor writes: a bare path, a brace list (with `self`), an
+        // alias, and a path with no braces at all.
+        let text: &'static str = "pub use crate::core::marker::PhantomData;\n\
+             pub use crate::core::mem::{align_of, ManuallyDrop, MaybeUninit};\n\
+             pub use crate::std::option::Option as UpgradeResult;\n\
+             pub use crate::core::marker::{self, Copy};\n";
+        let names = declared_names(text);
+        for expected in ["PhantomData", "align_of", "ManuallyDrop", "MaybeUninit", "UpgradeResult", "marker", "Copy"] {
+            assert!(names.contains(&expected), "`{expected}` is bound by the text but not declared: {names:?}");
+        }
+        // A comment is not a declaration, and a `//@optional` marker beside a
+        // statement changes nothing about what that statement binds.
+        let commented: &'static str = "// pub use crate::core::path::Path;\n\
+             pub use crate::core::fmt::Debug; //@optional\n";
+        let names = declared_names(commented);
+        assert!(names.contains(&"Debug"), "a `//@optional` marker hid the statement beside it: {names:?}");
+        assert!(!names.contains(&"Path"), "a commented-out re-export was read as a declaration");
+    }
+
+    /// The demand scan is what the test above protects, in the direction that
+    /// matters: a crate that writes a re-exported name keeps the fragment, and a
+    /// crate that writes something else does not.
+    #[test]
+    fn a_crate_naming_a_re_export_keeps_its_fragment() {
+        let fragment: &'static str = "pub use crate::core::marker::PhantomData;\n";
+        let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        words.insert("PhantomData");
+        assert!(declared_names(fragment).iter().any(|declared| words.contains(declared)));
+        let mut other: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        other.insert("println");
+        assert!(!declared_names(fragment).iter().any(|declared| other.contains(declared)));
     }
 
     /// A path written in prose is not a reference. The floor explains its
