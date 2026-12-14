@@ -5642,6 +5642,35 @@ pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Whether one spliced floor body reaches a name the scalar `Clone`/`Default`/`Hash`
+/// rows define.
+///
+/// The floor's own bodies are written in this build's Rust and call these rows:
+/// `Cell::take` is `self.replace(T::default())`. A crate that never writes
+/// `default` still type-checks that body when it calls `take`, so the demand for the
+/// rows has to flow from the *spliced text*, not only from the crate's words.
+pub fn floor_body_reaches_scalar_rows(body: &str) -> bool {
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    if keys.is_empty() {
+        return false;
+    }
+    // The spliced text has no comment lines, so a demand cannot come from prose: a
+    // doc comment mentioning `u8::default()` ships nowhere and must not turn the
+    // rows on for every crate.
+    let mut hit = false;
+    for_each_kept_line(body, |line| {
+        if hit {
+            return;
+        }
+        let mut words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        collect_words(line, &mut words);
+        if keys.iter().any(|key| words.contains(key)) {
+            hit = true;
+        }
+    });
+    hit
+}
+
 /// Whether the crate writes a name the scalar rows answer.
 ///
 /// The rows are 70 lines of `impl Clone`/`Default`/`Hash` over the primitives, and

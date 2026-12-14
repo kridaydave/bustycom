@@ -3585,7 +3585,7 @@ const CORE_ATOMIC: &str = r#"
 /// Every field is a demand-only part of the floor whose import somebody has to
 /// decide for: the floor may not name a module the demand rule can elide, so each
 /// of these is spliced exactly when the crate's own words say it is wanted.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Floor {
     pub alloc_rc: bool,
     pub atomic: bool,
@@ -3615,6 +3615,94 @@ pub(crate) struct Floor {
 }
 
 impl Floor {
+    /// The blocks this floor is built from, in splice order.
+    ///
+    /// One list, used by both the splice and the demand closure: a block that is
+    /// spliced is a block whose bodies can be reached, and the two questions have
+    /// to be asked of the same set or the closure protects a text nobody parsed.
+    fn blocks(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(24);
+        out.push(CORE_PRELUDE);
+        if self.arch {
+            out.push(CORE_ARCH);
+        }
+        out.push(CORE_PRELUDE_AFTER_ARCH);
+        if self.casemap {
+            out.push(CORE_CASEMAP);
+        }
+        out.push(CORE_PRELUDE_AFTER_CASEMAP);
+        if self.builders {
+            out.push(CORE_FMT_BUILDERS);
+        }
+        out.push(CORE_PRELUDE_AFTER_FMT);
+        if self.text {
+            out.push(CORE_STR);
+        }
+        out.push(CORE_PRELUDE_AFTER_STR);
+        if self.exact_size {
+            out.push(CORE_EXACT_SIZE_ITER);
+        }
+        out.push(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER);
+        if self.hash {
+            out.push(CORE_HASHERS);
+        }
+        out.push(CORE_PRELUDE_AFTER_HASHES);
+        if self.scalar_rows {
+            out.push(CORE_SCALAR_ROWS);
+        }
+        out.push(CORE_PRELUDE_AFTER_SCALARS);
+        if self.atomic {
+            out.push(CORE_ATOMIC);
+        }
+        out.push(CORE_PRELUDE_AFTER_SYNC);
+        if self.vec_into_iter {
+            out.push(ALLOC_VEC_INTO_ITER);
+        } else {
+            out.push(ALLOC_VEC_MODULE);
+        }
+        out.push(CORE_PRELUDE_AFTER_ALLOC_VEC);
+        if self.alloc_rc {
+            out.push(ALLOC_CRATE_RC);
+        }
+        if self.alloc.sync {
+            out.push(ALLOC_CRATE_SYNC);
+        }
+        if self.alloc.collections {
+            out.push(ALLOC_CRATE_COLLECTIONS);
+        }
+        if self.alloc.ffi {
+            out.push(ALLOC_CRATE_FFI);
+        }
+        out.push(CORE_PRELUDE_TAIL);
+        if self.proc_macro {
+            out.push(crate::prelude::PROC_MACRO_CRATE);
+        }
+        out
+    }
+
+    /// The demand set closed over the floor's own bodies.
+    ///
+    /// A spliced body imposes what its text calls: `Cell::take` is
+    /// `self.replace(T::default())`, so a crate that writes `Cell` and `take` and
+    /// never writes `Default` still needs the scalar `Default` rows — without them
+    /// the body is checked against a floor that has no `u8: Default` and refuses a
+    /// program rustc runs. Each landing that gives a floor method a real body can
+    /// add a demand like this, so the closure is a fixed point over whatever is
+    /// spliced, not a list of callees somebody keeps by hand.
+    fn close(mut self) -> Floor {
+        loop {
+            let before = self;
+            for body in self.blocks() {
+                if crate::prelude::floor_body_reaches_scalar_rows(body) {
+                    self.scalar_rows = true;
+                }
+            }
+            if self == before {
+                return self;
+            }
+        }
+    }
+
     /// Every part, for a crate whose text can no longer be scanned: the superset is
     /// what such a crate is given rather than a surface an unread file halves.
     fn every() -> Floor {
@@ -3665,95 +3753,11 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
 }
 
 pub(crate) fn core_prelude(wants: Floor) -> String {
+    let blocks = wants.close().blocks();
     let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
-    let mut text = String::with_capacity(
-        stripped(CORE_PRELUDE)
-            + stripped(CORE_PRELUDE_AFTER_ARCH)
-            + stripped(CORE_PRELUDE_AFTER_CASEMAP)
-            + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
-            + stripped(CORE_PRELUDE_AFTER_FMT)
-            + stripped(CORE_PRELUDE_AFTER_STR)
-            + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
-            + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
-            + if wants.text { stripped(CORE_STR) } else { 0 }
-            + stripped(CORE_PRELUDE_AFTER_HASHES)
-            + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
-            + stripped(CORE_PRELUDE_AFTER_SCALARS)
-            + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
-            + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
-            + stripped(CORE_PRELUDE_AFTER_SYNC)
-            + if wants.vec_into_iter { stripped(ALLOC_VEC_INTO_ITER) } else { stripped(ALLOC_VEC_MODULE) }
-            + stripped(CORE_PRELUDE_AFTER_ALLOC_VEC)
-            + if wants.arch { stripped(CORE_ARCH) } else { 0 }
-            + if wants.alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
-            + if wants.atomic { stripped(CORE_ATOMIC) } else { 0 }
-            + if wants.alloc.sync { stripped(ALLOC_CRATE_SYNC) } else { 0 }
-            + if wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
-            + if wants.alloc.ffi { stripped(ALLOC_CRATE_FFI) } else { 0 }
-            + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 }
-            + stripped(CORE_PRELUDE_TAIL),
-    );
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
-    if wants.arch {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_ARCH);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ARCH);
-    if wants.casemap {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_CASEMAP);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_CASEMAP);
-    if wants.builders {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_FMT_BUILDERS);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
-    if wants.text {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_STR);
-    if wants.exact_size {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_EXACT_SIZE_ITER);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_EXACT_SIZE_ITER);
-    if wants.hash {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
-    // The scalar rows sit where the one floor text had them, between the trait and
-    // `str` impl above and the rest of the floor below, so the splice order is the
-    // text order a crate saw before the split. They go through the same
-    // comment-stripping push every other block does: a block spliced with its
-    // comments costs the pages the strip was landed to save.
-    if wants.scalar_rows {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_SCALAR_ROWS);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SCALARS);
-    if wants.atomic {
-        crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
-    if wants.vec_into_iter {
-        crate::prelude::push_without_comment_lines(&mut text, ALLOC_VEC_INTO_ITER);
-    } else {
-        crate::prelude::push_without_comment_lines(&mut text, ALLOC_VEC_MODULE);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ALLOC_VEC);
-    if wants.alloc_rc {
-        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
-    }
-    if wants.alloc.sync {
-        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_SYNC);
-    }
-    if wants.alloc.collections {
-        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_COLLECTIONS);
-    }
-    if wants.alloc.ffi {
-        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_FFI);
-    }
-    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_TAIL);
-    // After the tail, because the tail's last line closes `__busty_alloc_crate`:
-    // this module is a root of the crate, not a member of the `alloc` surface.
-    if wants.proc_macro {
-        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
+    let mut text = String::with_capacity(blocks.iter().map(|body| stripped(body)).sum());
+    for body in blocks {
+        crate::prelude::push_without_comment_lines(&mut text, body);
     }
     text
 }
@@ -11391,17 +11395,35 @@ mod tests {
     /// imported anything at all.
     #[test]
     fn the_scalar_rows_are_spliced_only_when_the_crate_names_one() {
-        let with = core_prelude(Floor { scalar_rows: true, ..Floor::default() });
-        let without = core_prelude(Floor::default());
-        assert_eq!(with.len(), without.len() + crate::prelude::without_comment_lines_len(CORE_SCALAR_ROWS));
-        // The rest of the floor is the same text on both sides: the rows are one
-        // contiguous block, so removing them cannot have shifted anything else.
-        // (Both sides push with their comment lines stripped, so the comparison is
-        // against content, not against the raw const.)
-        assert!(with.contains("impl Clone for i8") && !without.contains("impl Clone for i8"));
-        assert!(with.contains("pub trait Hash") == without.contains("pub trait Hash"));
-        assert!(!without.contains("impl Clone for i8"));
-        assert!(!without.contains("impl crate::core::hash::Hash for u8"));
+        // `blocks()` is the one list the splice and the demand closure both read, so
+        // the flag decides the text directly.
+        let with = Floor { scalar_rows: true, ..Floor::default() }.blocks();
+        let without = Floor { scalar_rows: false, ..Floor::default() }.blocks();
+        assert!(with.contains(&CORE_SCALAR_ROWS) && !without.contains(&CORE_SCALAR_ROWS));
+        assert_eq!(with.len(), without.len() + 1);
+    }
+
+    #[test]
+    fn the_floor_demand_closes_over_its_own_bodies() {
+        // `Cell::take` is `replace(T::default())`: a body the floor splices, whose
+        // call is a row the crate may never name. A crate that writes `Cell` and
+        // `take` and never writes `Default` still type-checks that body, so the
+        // demand has to flow from the spliced text — and a floor that names the key
+        // anywhere in the blocks it splices must therefore carry the rows, whatever
+        // the crate's own words said.
+        let bare = Floor { scalar_rows: false, ..Floor::default() };
+        assert!(!bare.blocks().contains(&CORE_SCALAR_ROWS));
+        assert!(bare.close().scalar_rows, "the closure did not see `default` in the floor's own bodies");
+        assert!(core_prelude(bare).contains("impl Default for u8"));
+        // The predicate is about the floor's code, not its prose: a doc comment that
+        // mentions `default` must not turn the rows on.
+        assert!(crate::prelude::floor_body_reaches_scalar_rows(
+            "fn take(&self) -> T { self.replace(T::default()) }"
+        ));
+        assert!(crate::prelude::floor_body_reaches_scalar_rows("fn clone(&self) -> S { self.start.clone() }"));
+        assert!(!crate::prelude::floor_body_reaches_scalar_rows(
+            "fn get(&self) -> T { self.value }\n/// `default` is named here, in prose only\n"
+        ));
     }
 
     #[test]
