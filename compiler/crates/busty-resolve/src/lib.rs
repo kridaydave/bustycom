@@ -4506,6 +4506,47 @@ impl Resolution {
         self.bound_answer(arg, bound, bound_args, subst) == BoundAnswer::Holds
     }
 
+    /// [`Resolution::bound_holds_in`] with the tuple table in reach, the same way
+    /// [`Resolution::is_copy_with`] reaches it for `Copy`.
+    ///
+    /// A tuple's or a container's comparison traits are its members' own: rustc's
+    /// builtin impls are elementwise, so `(A, B): Ord` holds exactly when `A: Ord`
+    /// and `B: Ord`, and `Option<A>`, `Vec<A>`, `[A; N]` and `[A]` answer the same
+    /// way (§`Vec<T>: Ord` is what `BTreeMap<Vec<T>, _>` needs). The recursion
+    /// answers a nested tuple and a container of a container by the same walk. No
+    /// other trait is elementwise, so everything else is the plain question.
+    ///
+    /// The elements of a `Ty::Tuple` live only in the store's interned table, which
+    /// is why the ground [`Resolution::bound_holds_in`] cannot see them: a caller
+    /// that holds the store asks this one.
+    pub fn bound_holds_in_with(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        let matched = ty_matched(self, arg);
+        let elementwise = self
+            .trait_of(bound)
+            .filter(|decl| decl.builtin)
+            .is_some_and(|decl| matches!(decl.name.as_str(), "PartialEq" | "PartialOrd" | "Eq" | "Ord"));
+        // A tuple and a container both answer their comparison traits from their
+        // members: rustc's builtin impls are elementwise for a tuple, a `Vec`, an
+        // array, a slice and an `Option`, so one recursion over the members answers
+        // every one of them and a container of a container answers by the same walk.
+        // The member list is the only thing the ground predicate cannot see, which
+        // is what this variant exists for.
+        if elementwise {
+            let members: Option<Vec<Ty>> = match matched {
+                Ty::Tuple(index) => store.tuple_of(index).map(|elements| elements.to_vec()),
+                Ty::Option { elem } | Ty::Vec { elem } => Some(vec![elem.ty(store)]),
+                Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Some(vec![elem.ty(store)]),
+                _ => None,
+            };
+            if let Some(members) = members {
+                return members
+                    .iter()
+                    .all(|member| self.bound_holds_in_with(store, *member, bound, bound_args, subst));
+            }
+        }
+        self.bound_holds_in(arg, bound, bound_args, subst)
+    }
+
     /// The same question, with a third answer: a bound that re-asks itself runs
     /// out of depth rather than being refuted, which is rustc's E0275 and not its
     /// E0277. A caller with diagnostics in hand names the difference; every other
@@ -5104,6 +5145,27 @@ impl Resolution {
                 // the source did not make.
                 let rank_broken = param.higher_ranked.contains(&bound) && !self.higher_ranked_holds(*arg, bound);
                 if rank_broken || !self.bound_holds_in(*arg, bound, bound_args, args) {
+                    broken.push((*arg, bound, bound_args.to_vec()));
+                }
+            }
+        }
+        broken
+    }
+
+    /// [`Resolution::broken_bounds`] with the tuple table in reach, for the same
+    /// reason [`Resolution::bound_holds_in_with`] takes it: a tuple's comparison
+    /// traits are its members' own, and a caller holding the store asks the
+    /// question this way so `fn pick<T: Ord>(a: T, b: T)` may be instantiated at a
+    /// tuple.
+    pub fn broken_bounds_with(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
+        let mut broken = Vec::new();
+        for (param, arg) in self.params(template).iter().zip(args.iter()) {
+            if !self.is_closed(*arg) {
+                continue;
+            }
+            for (bound, bound_args) in self.param_bounds(param) {
+                let rank_broken = param.higher_ranked.contains(&bound) && !self.higher_ranked_holds(*arg, bound);
+                if rank_broken || !self.bound_holds_in_with(store, *arg, bound, bound_args, args) {
                     broken.push((*arg, bound, bound_args.to_vec()));
                 }
             }
