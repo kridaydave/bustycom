@@ -3940,6 +3940,29 @@ impl Resolution {
     /// other arguments does not answer it. `subst` is the argument list of the item
     /// that wrote the bound, applying to the bound's own `Ty::Param`s.
     pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+        // An obligation can re-ask itself: `impl<T: Copy + Show> Show for T`
+        // answers `u8: Show` by asking its own parameter for `u8: Show`, and
+        // nothing in the question ever becomes smaller. rustc reports that as
+        // E0275 (overflow evaluating the requirement) rather than recursing, and
+        // so does this: past the depth limit the answer is "not proved" and the
+        // flag says why, which is what lets the call site print rustc's code
+        // instead of the process aborting on the stack.
+        let depth = ENTER.with(|cell| {
+            let depth = cell.get();
+            cell.set(depth + 1);
+            depth
+        });
+        if depth >= OBLIGATION_DEPTH_LIMIT {
+            OVERFLOWED.with(|flag| flag.set(true));
+            ENTER.with(|cell| cell.set(depth));
+            return false;
+        }
+        let answer = self.implements_args_inner(ty, trait_def, args, own, subst);
+        ENTER.with(|cell| cell.set(depth));
+        answer
+    }
+
+    fn implements_args_inner(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         let ty = ty_matched(self, ty);
         // A bare marker bound on a scalar, which is a builtin impl rustc ships and
         // this build has no row for: `&str: Copy`, `u8: Send`, `char: Sized`.
@@ -4217,6 +4240,32 @@ impl Resolution {
     /// Whether a type satisfies one bound, at the arguments that bound wrote, with
     /// the bound's own parameters read through `subst`.
     pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        self.bound_answer(arg, bound, bound_args, subst) == BoundAnswer::Holds
+    }
+
+    /// The same question, with a third answer: a bound that re-asks itself runs
+    /// out of depth rather than being refuted, which is rustc's E0275 and not its
+    /// E0277. A caller with diagnostics in hand names the difference; every other
+    /// caller reads [`Resolution::bound_holds_in`], where only a proof holds.
+    pub fn bound_answer(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> BoundAnswer {
+        // Only the outermost question owns the flag: a nested one — an impl's own
+        // bound asking the next question — would otherwise clear the record on its
+        // way out and the cycle would read as a plain failure at the top.
+        let outermost = ENTER.with(|cell| cell.get()) == 0;
+        if outermost {
+            OVERFLOWED.with(|flag| flag.set(false));
+        }
+        let holds = self.bound_holds_args(arg, bound, bound_args, subst);
+        if holds {
+            BoundAnswer::Holds
+        } else if outermost && OVERFLOWED.with(|flag| flag.replace(false)) {
+            BoundAnswer::Overflow
+        } else {
+            BoundAnswer::No
+        }
+    }
+
+    fn bound_holds_args(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
         // The bound's own arguments are written in the item's parameter space: one
         // that is not a settled type here says nothing decidable, and judging it
         // would refuse `T: Into<U>` for a `U` the instantiation has not named yet.
@@ -4238,7 +4287,15 @@ impl Resolution {
         if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.auto) {
             return true;
         }
-        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin && marker_on_text(&decl.name, arg));
+        // The marker shortcut is for the *markers* by name, as `implements_args`
+        // spells it: `Neg` and the operator traits are builtin rows too, and a
+        // scalar does not satisfy one of those just by being a scalar — rustc's
+        // `u8: Neg` is E0277, which `primitive_operator` answers below.
+        let marker = self.trait_of(bound).is_some_and(|decl| {
+            decl.builtin
+                && matches!(decl.name.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Unpin")
+                && marker_on_text(&decl.name, arg)
+        });
         // The scalar shortcut answers a bare marker bound only: an applied
         // one (`T: Into<U>`, `T: AsRef<str>`) is a real question about the
         // argued types, and `implements_args` answers it below.
@@ -10197,6 +10254,30 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
             _ => FieldCopy::NotCopy,
         },
     }
+}
+
+/// The answer to one bound, where "cannot be proved" and "re-asked itself" are
+/// two different facts: rustc reports the second as E0275 rather than E0277.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoundAnswer {
+    Holds,
+    No,
+    Overflow,
+}
+
+/// How many obligations may nest inside one another before a question is called
+/// a cycle. rustc's `recursion_limit` is 128 and the sentence at that depth is
+/// E0275; each nested obligation costs this build a deeper Rust frame than it
+/// costs rustc, so the number is smaller and the answer is the same one.
+const OBLIGATION_DEPTH_LIMIT: u32 = 48;
+
+thread_local! {
+    /// The obligation depth of the question being answered on this thread. The
+    /// compiler resolves one crate at a time, so a thread local is the whole of
+    /// the state this needs; every frame that enters restores the depth it found.
+    static ENTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the question in progress ran past that depth.
+    static OVERFLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One item's shape before its field types are resolved.
