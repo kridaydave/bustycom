@@ -166,7 +166,10 @@ const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`,
     pub use crate::core::hash;
     pub use crate::core::marker;
     pub use crate::core::iter;
-    pub use crate::core::ptr;
+    // `std::ptr`'s re-export goes in the `"ptr"` fragment's decision with the
+    // floor's `CORE_PTR`, for the reason `std::arch`'s does: an always-present
+    // `pub use crate::core::ptr;` is an import no crate asked for, and it keeps the
+    // non-null wrapper and the module's free functions in every crate's parse.
     // `std::arch` is the path a crate spells the vector modules by, and rustc's
     // `std` carries it as a re-export of `core::arch` — one declaration reached by
     // two names, not two copies of it. It is not spliced here: it goes in the
@@ -1302,18 +1305,6 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     /// zero-sized payload in a `Result` is a shape this build refuses, and nothing in
     /// a program can observe the difference (both are matched as `Err(_)`).
 "#),
-    // num
-    //
-    // `std::num` re-exports `core::num`, and that floor module is demand-only: a crate
-    // that names none of these pays for neither. The `pub use` is one line because
-    // `declared_names` reads a re-export from the line it is written on — a brace list
-    // wrapped across two declares nothing, and the fragment is then kept only by the
-    // word `num` rather than by every name it serves.
-    ("num", r#"    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
-    pub mod num {
-        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
-    }
-"#),
     // cell
     ("cell", r#"    pub mod cell {
         pub struct UnsafeCell<T> {
@@ -1874,6 +1865,21 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub use crate::__busty_alloc_crate::string::ToString;
     }
 
+"#),
+    // num
+    //
+    // `std::num` re-exports `core::num`, and that floor module is demand-only: a crate
+    // that names none of these pays for neither. The `pub use` is one line because
+    // `declared_names` reads a re-export from the line it is written on — a brace list
+    // wrapped across two declares nothing, and the fragment is then kept only by the
+    // word `num` rather than by every name it serves.
+    ("num", r#"    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
+    /// wrappers through whichever of the two paths it writes. The items stay
+    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
+    /// are one type rather than two that happen to share a shape.
+    pub mod num {
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+    }
 "#),
     // rc
     ("rc", r#"
@@ -5304,6 +5310,13 @@ const STD_CLOSE: &str = "}\n";
 const STD_ARCH: &str = r#"    pub use crate::core::arch;
 "#;
 
+/// `std::ptr`'s re-export, spliced exactly when the floor carries `CORE_PTR` (see
+/// [`names_ptr`] and `splice_text`'s `with_ptr`): rustc's `std` carries the module as
+/// a re-export of `core::ptr`, so a crate that names it reaches the same declaration
+/// by either path, and a crate that never does pays for neither.
+const STD_PTR: &str = r#"    pub use crate::core::ptr;
+"#;
+
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
 pub const DEMANDED: [&str; 20] = [
@@ -5317,7 +5330,7 @@ pub const DEMANDED: [&str; 20] = [
 /// ends up: assembling an owned string and adding it copied the surface twice at
 /// once and took the peak *up* by 150 kB, which is the whole point of the split
 /// spent in the wrong direction.
-pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
+pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_ptr: bool) {
     // The whole surface's length, summed from the fragments rather than written
     // down: a hand-maintained byte count of a UTF-8 text goes stale the moment
     // someone adds a declaration (and one did, within the hour, on a merge), and a
@@ -5330,6 +5343,7 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
     let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
         + if with_arch { without_comment_lines_len(STD_ARCH) } else { 0 }
+        + if with_ptr { without_comment_lines_len(STD_PTR) } else { 0 }
         + without_comment_lines_len(STD_CLOSE);
     into.reserve(total);
     for (name, body) in FRAGMENTS {
@@ -5340,6 +5354,9 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
     if with_arch {
         push_without_comment_lines(into, STD_ARCH);
     }
+    if with_ptr {
+        push_without_comment_lines(into, STD_PTR);
+    }
     push_without_comment_lines(into, STD_CLOSE);
 }
 
@@ -5349,7 +5366,7 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool) {
 /// the surface without it.
 pub fn source(demanded: &[&str]) -> String {
     let mut text = String::new();
-    splice_text(&mut text, demanded, false);
+    splice_text(&mut text, demanded, false, false);
     text
 }
 
@@ -5767,6 +5784,26 @@ pub fn names_arch<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     })
 }
 
+/// Whether the crate reaches `core::ptr`: the non-null wrapper and the module's free
+/// functions, `std::ptr`'s re-export of it, and the `addr_of!`/`addr_of_mut!` folds.
+///
+/// The words are the module and the one type it declares. Everything else in the
+/// module answers to a name a crate reaches only through those: `ptr::read(…)` and
+/// `use core::ptr;` write `ptr`, and `NonNull::from(…)` writes `NonNull`. A raw
+/// pointer's own methods — `add`, `offset`, `is_null`, `addr`, `cast_const`,
+/// `read`, `write` — are the checker's arms and need no floor text, so a crate that
+/// writes one and never names `ptr` or `NonNull` keeps nothing, which is the point.
+/// The macro's path writes `ptr` too (`ptr::addr_of!`), so a crate whose only use is
+/// the fold keeps the module as well — over-keeping by a compile's parse and never
+/// under-keeping a name resolution.
+pub fn names_ptr<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("ptr") || words.contains("NonNull")
+}
+
 /// Whether the crate reaches the case-mapping table: `char::to_uppercase`,
 /// `char::to_lowercase`, or the `CaseMap` value they answer.
 ///
@@ -5914,15 +5951,6 @@ pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
 }
 
-/// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
-///
-/// The name is rustc's type, which this build states as an alias to the `Vec` it
-/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
-/// module `use alloc::vec::Vec;` still needs and nothing else.
-pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    texts.into_iter().any(|text| code_names(text, "IntoIter"))
-}
-
 /// Whether the crate names an item `core::num` declares.
 ///
 /// The module is the two wrappers, the twelve `NonZero` members, the float kinds and
@@ -5971,6 +5999,16 @@ pub const NUM_NAMES: &[&str] = &[
     "classify",
     "from_str_radix",
 ];
+
+
+/// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
+///
+/// The name is rustc's type, which this build states as an alias to the `Vec` it
+/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
+/// module `use alloc::vec::Vec;` still needs and nothing else.
+pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "IntoIter"))
+}
 
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
@@ -6647,6 +6685,7 @@ pub fn splice(
     items: &mut Vec<ItemTree>,
     demanded: Vec<&'static str>,
     with_arch: bool,
+    with_ptr: bool,
 ) -> Option<(busty_span::FileId, Vec<&'static str>)> {
     // The demand set arrives from the caller: it is computed before the floor is built,
     // because the floor's `core::str` and the surface's `std::str` are one decision and the
@@ -6658,7 +6697,7 @@ pub fn splice(
     let report = std::env::var_os("BUSTY_PRELUDE_REPORT").is_some();
     let t_splice = std::time::Instant::now();
     let Some(held) = sources.get_mut(file) else { return None };
-    splice_text(&mut held.src, &demanded, with_arch);
+    splice_text(&mut held.src, &demanded, with_arch, with_ptr);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
     let ParsedFile { items: mut declared, .. } = match frontend.parse_file(file, text, diags) {
         Some(parsed) => parsed,
@@ -7129,7 +7168,7 @@ mod tests {
     fn the_splice_reserves_exactly_the_text_it_writes() {
         for demanded in [&DEMANDED[..], &DEMANDED[..0], &DEMANDED[..3]] {
             let mut text = String::new();
-            splice_text(&mut text, demanded, false);
+            splice_text(&mut text, demanded, false, false);
             assert_eq!(text.capacity(), text.len(), "the splice reserved {} bytes for {} of text", text.capacity(), text.len());
         }
     }
