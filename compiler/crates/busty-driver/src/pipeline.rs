@@ -1956,13 +1956,18 @@ const ALLOC_CRATE_FFI: &str = r#"
 /// whether or not a program wrote it — so the re-export and the module it
 /// reaches have to be decided together, by the same word scan that decides the
 /// `"rc"` fragment. A crate that never names `Rc` or `Weak` pays for neither.
-pub(crate) fn core_prelude(with_alloc_rc: bool, alloc: crate::prelude::AllocModules) -> String {
+pub(crate) fn core_prelude(
+    with_alloc_rc: bool,
+    alloc: crate::prelude::AllocModules,
+    with_proc_macro: bool,
+) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
             + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
             + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
             + if alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
             + if alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
+            + if with_proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 }
             + CORE_PRELUDE_TAIL.len(),
     );
     text.push_str(CORE_PRELUDE);
@@ -1979,6 +1984,11 @@ pub(crate) fn core_prelude(with_alloc_rc: bool, alloc: crate::prelude::AllocModu
         text.push_str(ALLOC_CRATE_FFI);
     }
     text.push_str(CORE_PRELUDE_TAIL);
+    // After the tail, because the tail's last line closes `__busty_alloc_crate`:
+    // this module is a root of the crate, not a member of the `alloc` surface.
+    if with_proc_macro {
+        text.push_str(crate::prelude::PROC_MACRO_CRATE);
+    }
     text
 }
 
@@ -3338,15 +3348,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let (alloc_rc, alloc_modules) = match crate_texts(s) {
+        let (alloc_rc, alloc_modules, proc_macro) = match crate_texts(s) {
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 let rc = crate::prelude::names_rc(texts.clone());
-                (rc, crate::prelude::alloc_modules(texts))
+                let proc_macro = crate::prelude::names_proc_macro(texts.clone());
+                (rc, crate::prelude::alloc_modules(texts), proc_macro)
             }
-            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }),
+            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true),
         };
-        let floor = core_prelude(alloc_rc, alloc_modules);
+        let floor = core_prelude(alloc_rc, alloc_modules, proc_macro);
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -7634,8 +7645,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true, crate::prelude::AllocModules::default());
-        let without = core_prelude(false, crate::prelude::AllocModules::default());
+        let with = core_prelude(true, crate::prelude::AllocModules::default(), false);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -7646,7 +7657,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default())).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false)).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -7655,7 +7666,33 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default())).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false)).contains(&"rc"));
+    }
+
+    /// The `proc_macro` crate is spliced only for a crate that names it, and the
+    /// decision is one word scan: `extern crate proc_macro;` is the only item that
+    /// binds the crate, so a crate that names the word is the crate that needs the
+    /// surface, and every other crate pays nothing for it.
+    #[test]
+    fn the_proc_macro_crate_is_spliced_only_when_a_crate_names_it() {
+        let with = core_prelude(false, crate::prelude::AllocModules::default(), true);
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false);
+        assert!(with.contains("pub mod __busty_proc_macro_crate"), "the demanded floor lacks the `proc_macro` crate");
+        assert!(with.contains("pub fn is_available() -> bool"), "the `proc_macro` crate lacks `is_available`");
+        assert!(!without.contains("__busty_proc_macro_crate"), "the elided floor still declares `proc_macro`");
+
+        // The module is a root of the crate and not a member of `alloc`: the tail's
+        // last line closes `__busty_alloc_crate`, and a `proc_macro` spliced before
+        // it would only be reachable as `alloc::__busty_proc_macro_crate`.
+        let tail = with.find("pub mod __busty_proc_macro_crate").expect("the module is spliced");
+        let alloc_close = with.rfind("pub mod __busty_alloc_crate").expect("the alloc crate is spliced");
+        assert!(tail > alloc_close, "the `proc_macro` crate is spliced inside the `alloc` crate");
+
+        // proc-macro2's own item, and the word `proc_macro2` is a different word: a
+        // scan that matched a prefix would splice this crate into every dependency
+        // that only mentions `proc-macro2`.
+        assert!(crate::prelude::names_proc_macro(std::iter::once("extern crate proc_macro;\n")));
+        assert!(!crate::prelude::names_proc_macro(std::iter::once("use proc_macro2::TokenStream;\n")));
     }
 
     /// Three more re-exports that name a demand-only `std` fragment, under the same
@@ -7672,12 +7709,12 @@ mod tests {
             "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
-        let floor = core_prelude(false, none);
+        let floor = core_prelude(false, none, false);
         for line in elided {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true });
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false);
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -7691,7 +7728,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, wanted)).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false)).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";
