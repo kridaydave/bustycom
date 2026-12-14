@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "3\n[11, 22, 33]\n[310, 220, 130]\n[1, 3, 5]\n6\n[1, 2, 3]\nSome((3, 30))\n12\n"
+// stdout = "3\n[11, 22, 33]\n[310, 220, 130]\n[110, 221, 332]\n6\n[1, 2, 3]\nSome((3, 30))\n12\n"
 // exit = 0
 //
 // `zip`'s item is the pair `(left, right)`: the two sequences advance in
@@ -24,7 +24,7 @@ fn main() {
     let reversed: Vec<i64> = a.into_iter().rev().zip(b.into_iter()).map(|p| p.0 * 100 + p.1).collect();
     println!("{:?}", reversed);
 
-    let numbered: Vec<i64> = a.into_iter().zip(b.into_iter()).enumerate().map(|q| q.0 as i64 + q.1.0).collect();
+    let numbered: Vec<i64> = a.into_iter().zip(b.into_iter()).map(|p| p.0 * 100 + p.1).enumerate().map(|q| q.0 as i64 + q.1).collect();
     println!("{:?}", numbered);
 
     let mut total = 0i64;
