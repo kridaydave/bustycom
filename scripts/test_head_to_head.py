@@ -170,6 +170,31 @@ class StopClassification(unittest.TestCase):
         self.assertEqual(rows[0]["refused"]["busty_codes"], ["BUSTY002"])
         self.assertEqual(h2h.gate(rows), [])
 
+    def test_no_time_ratio_leaves_the_instrument(self):
+        """A measured row carries the arms' own milliseconds and no ratio of them.
+
+        The sampler reads the peak by stopping the child, so the elapsed time it records
+        is the compile plus the stops: on `tier:10k` one medium box that is 740 ms plain
+        against 1,742-2,308 ms here. A ratio of those numbers is a claim about page-table
+        size, and it read 1.645x where a timer read 0.904x -- so both time fields are
+        refusals that name the freeze and the arms keep the raw readings.
+        """
+        rows = self.measure([_case(self.tmp, "time-case")], self.ok)
+        row = rows[0]
+        self.assertEqual(row["status"], "measured")
+        for key in ("wall_ratio", "cpu_ratio"):
+            field = row[key]
+            self.assertIsNone(field["value"], field)
+            self.assertFalse(field["claimable"])
+            self.assertEqual(field["publishing"], "refused")
+            self.assertIn("freezes the child", field["refused"])
+        self.assertTrue(row["arms"]["bustc"]["wall_ms"], "the raw reading stays on the arm")
+        self.assertTrue(row["arms"]["rustc"]["wall_median_ms"])
+        self.assertFalse(h2h.summary_of(rows)["time_published"])
+        text = self.text_of(rows)
+        self.assertIn("cpu/wall: not published", text)
+        self.assertNotIn("cpu 1.0", text)
+
     def test_an_empty_plan_is_a_failure(self):
         self.assertEqual(h2h.gate([]), ["no input resolved: nothing was measured"])
 

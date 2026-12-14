@@ -47,8 +47,18 @@ Per arm and rep:
                  sampler. It counts a backend the compiler spawns; on a single
                  process it reads at or just under the process peak.
   tree PSS       the same tree, Pss, so a shared page is not counted per process.
-  wall           recorded on every row and never gated: a shared runner cannot
-                 claim it, and RSS and byte counts survive one.
+  wall, CPU      recorded per arm and **not turned into a ratio by this file**, because
+                 this file cannot read a clock honestly. The peak above is read by
+                 freezing the child (`SIGSTOP`), walking its page tables and resuming it,
+                 on every new high-water mark -- and on a 222 MB `rustc` that is hundreds
+                 of stops in one compile. The same `tier:10k` compile takes 740 ms through
+                 plain fork/exec and 1,742-2,308 ms here, at 832 -> 1,274 ms of its own
+                 CPU; a 12 MB `bustc` loses about 150 ms to the same treatment, so a ratio
+                 of the two is mostly the difference in their sizes. `wall_ms` and
+                 `cpu_ms` stay on each arm as what this instrument saw under sampling;
+                 `wall_ratio` and `cpu_ratio` are refusals that say so, and a time claim
+                 comes from a timer that reads nothing of the target's `/proc`
+                 (`reports/BUST-383.md` is the measurement that found this).
 
 A measured row has to carry a reading of the child's own peak, and **every** one of
 its reps has to clear `MIN_PEAK_KB`. With no reading at all there is nothing a
@@ -719,6 +729,35 @@ def _suffix(unit):
     return {"kB": "kb", "ms": "ms"}.get(unit, unit.lower())
 
 
+def time_refusal():
+    """Why **no** time ratio leaves this file, whatever the row measured.
+
+    The memory peak here is only readable by freezing the child: `HwmSampler` stops it
+    on every new `VmHWM` high to walk `smaps_rollup` and its mapping classes. That is the
+    right price for a peak and a fatal one for a clock -- measured on `tier:10k`, one
+    medium cloud box, the same argv both arms, 5 interleaved reps: `rustc` took 740 ms
+    through plain fork/exec and 1,742-2,308 ms through this harness, at 832 -> 1,274 ms
+    of the child's own CPU, while a 12 MB `bustc` lost ~150 ms to the same stops. A
+    ratio of those two numbers is a ratio of how much page table each compiler has, and
+    it read 1.645x where a timer that reads nothing of the target read 0.904x.
+
+    So the two mutating fields are refusals, not gates: there is no threshold at which a
+    stopped process's elapsed time becomes a claim. `wall_ms`/`cpu_ms` stay on each arm
+    as what this instrument saw, and `pr_memory_comment.py` renders this sentence
+    instead of a table.
+    """
+    return {
+        "value": None,
+        "claimable": False,
+        "resolved": False,
+        "publishing": "refused",
+        "refused": ("this instrument freezes the child to read its page tables, so its "
+                    "clock is not the compiler's: a 740 ms `tier:10k` compile reads "
+                    "1,742-2,308 ms here. No time ratio is published -- a time claim "
+                    "belongs to a timer that reads nothing of the target's /proc"),
+    }
+
+
 def ratio_of(rustc_peaks, bustc_peaks, unit="kB"):
     """The paired ratio, refused when it sits inside the instrument's own noise.
 
@@ -904,15 +943,12 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             # and one of them has to be the number the verdict uses.
             row["own_ratio"] = ratio_of(*_peaks(row["arms"], "page"))
             row["own_ratio_hwm"] = ratio_of(*_peaks(row["arms"], "process"))
-            # The same two bases for time. `cpu_ratio` is the compilers' own CPU against
-            # each other; `wall_ratio` is spawn-to-exit, which on a rung that links
-            # carries the system linker both arms run. Neither is gated: a shared runner's
-            # wall moves by several percent between reps, and this file's job is to
-            # publish what it measured with the spread beside it.
-            row["cpu_ratio"] = ratio_of(row["arms"]["rustc"]["cpu_ms"],
-                                        row["arms"]["bustc"]["cpu_ms"], unit="ms")
-            row["wall_ratio"] = ratio_of(row["arms"]["rustc"]["wall_ms"],
-                                         row["arms"]["bustc"]["wall_ms"], unit="ms")
+            # Time is recorded per arm and never turned into a ratio here: the sampler
+            # that makes the peak readable stops the child, and a stopped process's
+            # elapsed time belongs to the sampler. `time_refusal` carries the measured
+            # size of that effect; the arms keep `wall_ms`/`cpu_ms` as what was seen.
+            row["cpu_ratio"] = time_refusal()
+            row["wall_ratio"] = time_refusal()
             if attribute:
                 row["attribution"] = attribution(entry, bustc,
                                                  os.path.join(sub, "attribution"), timeout)
@@ -1299,6 +1335,7 @@ def summary_of(rows):
         "ten_x": verdict,
         "detail": detail,
         "wall_gated": False,
+        "time_published": False,
     }
 
 
@@ -1477,8 +1514,8 @@ def render(payload):
     lines.extend(_scaling_lines(payload))
     lines.append("")
     if s.get("ten_x"):
-        lines.append("**%s**: %s. Wall is recorded and never gated."
-                     % (s.get("ten_x"), s.get("detail")))
+        lines.append("**%s**: %s. No time ratio is published: %s."
+                     % (s.get("ten_x"), s.get("detail"), time_refusal()["refused"]))
     if payload.get("error") and not rows:
         lines.append("")
         lines.append("**error** %s" % payload["error"])
@@ -1530,6 +1567,7 @@ def _text(payload):
             out.append("               tree ratio refused: %s" % row["ratio"]["refused"])
     s = payload.get("summary") or {}
     out.append("%s: %s" % (s.get("ten_x"), s.get("detail")))
+    out.append("cpu/wall: not published -- %s" % time_refusal()["refused"])
     scaling = payload.get("scaling")
     if scaling and not scaling.get("refused"):
         out.append("")
