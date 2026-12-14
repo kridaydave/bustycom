@@ -1253,20 +1253,6 @@ pub mod core {
         }
     }
 
-    /// `core::convert`: the infallible conversion's empty type.
-    ///
-    /// `Infallible` has no values, so it is declared as an empty enum and nothing
-    /// else: a crate names it as a type and never matches on one. `anyhow` is the
-    /// demand — `src/context.rs: use core::convert::Infallible;` and
-    /// `impl<T> Context<T, Infallible> for Option<T>` — and that impl reads the
-    /// type and no trait of it. rustc's own `Display`, `Debug`, `Ord` and `Error`
-    /// impls are not declared, because no crate in the tree reaches one and an
-    /// unimplemented trait is a `E0277` this build would have to answer for a
-    /// method it had invented rather than one it had not built.
-    pub mod convert {
-        pub enum Infallible {}
-    }
-
     /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
     /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
     /// paths. This build declares the trait once in the `alloc` crate's `borrow`
