@@ -1236,7 +1236,7 @@ impl LlvmBackend {
             // own type. `[N x i8]` is that type, and it is what makes the layout
             // the type declaration says out loud the layout the checker computed.
             if layout.union {
-                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples);
+                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples, item.pointees);
                 ir.push_str("%adt");
                 irwrite::dec(&mut ir, def as u64);
                 ir.push_str(" = type [");

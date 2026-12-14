@@ -1785,8 +1785,8 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
                 let mut size = 0u64;
                 let mut align = layout.align.max(1);
                 for member in layout.members() {
-                    align = align.max(align_of(member, layouts, tuples).max(1));
-                    size = size.max(size_of(member, layouts, tuples));
+                    align = align.max(align_of(member, layouts, tuples, pointees).max(1));
+                    size = size.max(size_of(member, layouts, tuples, pointees));
                 }
                 size.next_multiple_of(align)
             }
@@ -1859,7 +1859,7 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], po
             Some(layout) if layout.union => layout
                 .members()
                 .iter()
-                .map(|member| align_of(*member, layouts, tuples).max(1))
+                .map(|member| align_of(*member, layouts, tuples, pointees).max(1))
                 .max()
                 .unwrap_or(1)
                 .max(layout.align),
