@@ -1,20 +1,19 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "ok\n"
 // exit = 0
 //
 // One type, two `AsRef` impls whose arguments are trait objects: rustc accepts
 // both — `AsRef<dyn Error>` and `AsRef<dyn Error + Send + Sync>` are two trait
-// arguments — and this build refuses the `&dyn` a method returns, which is the
-// unimplemented surface `BUSTY002` names. It must refuse *only* that: the pair
-// used to report `E0119` as well, because an argument written in an `impl`
-// header that this build cannot spell left the header argument-less, so the two
-// impls described one type. `anyhow`'s `Error` is this exact pair
+// arguments — and the two impls do not collide, because an argument written in an
+// `impl` header is compared as written rather than dropped, so the header of each
+// impl still names its own object. `anyhow`'s `Error` is this exact pair
 // (`src/error.rs:1055` and `:1062` in 1.0.105).
 //
-// The corpus's verdict reads the first diagnostic, so the absence of `E0119` is
-// held by `compiler/crates/busty-driver/tests/asref_dyn_arguments.rs`, which
-// reads the whole stderr.
+// `rustc 1.99.0` answers exit 0 and prints `ok`: `impl StdError for Wrap {}`
+// writes no `description`, and rustc's `Error` provides one, so the coercion to
+// `&dyn Error` has a table entry to point at. This row was written as a refusal
+// when this build declared `description` required; the trait's body is now
+// provided here too, so the row pins what rustc actually answers.
 // ---
 use std::error::Error as StdError;
 use std::fmt;
