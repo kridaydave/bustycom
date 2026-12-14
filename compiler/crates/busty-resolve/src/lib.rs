@@ -6473,6 +6473,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 },
             );
         }
+        // A private field whose type the image could not name arrives as its
+        // layout; the defs those make are registered once these loops are done,
+        // because registering one borrows the resolver this walk is reading.
+        let mut opaques = Opaques::default();
         for structure in &krate.structs {
             let Some(def) = adts.get(&structure.path).copied() else { continue };
             let mut variants: Vec<VariantDef> = Vec::new();
@@ -6480,7 +6484,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 let mut fields: Vec<FieldDef> = Vec::new();
                 let mut failed = None;
                 for field in &variant.fields {
-                    match resolve_meta_ty(store, &field.ty, &adts) {
+                    match resolve_meta_ty(store, &field.ty, &adts, &mut opaques) {
                         Some(ty) => fields.push(FieldDef {
                             name: match structure.kind {
                                 busty_meta::MetaKind::Struct if !variant.tuple => Some(field.name.clone()),
@@ -6549,7 +6553,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(function.params.len());
             let mut failed = None;
             for param in &function.params {
-                match resolve_meta_ty(store, param, &adts) {
+                match resolve_meta_ty(store, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -6557,7 +6561,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &function.ret, &adts);
+            let ret = resolve_meta_ty(store, &function.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6606,7 +6610,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut params = Vec::with_capacity(method.params.len());
             let mut failed = None;
             for param in &method.params {
-                match resolve_meta_ty(store, param, &adts) {
+                match resolve_meta_ty(store, param, &adts, &mut opaques) {
                     Some(ty) => params.push(ty),
                     None => {
                         failed = Some(param.encode());
@@ -6614,7 +6618,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     }
                 }
             }
-            let ret = resolve_meta_ty(store, &method.ret, &adts);
+            let ret = resolve_meta_ty(store, &method.ret, &adts, &mut opaques);
             if failed.is_some() || ret.is_none() {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -6673,7 +6677,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 );
                 continue;
             };
-            let Some(ty) = resolve_meta_ty(store, &constant.ty, &adts) else {
+            let Some(ty) = resolve_meta_ty(store, &constant.ty, &adts, &mut opaques) else {
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
@@ -6768,6 +6772,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
             }
+        }
+        for (def, adt) in opaques.pending {
+            res.set_adt(def, adt);
         }
         // The names the dependency re-exported under a second path. They are bound
         // after the items they name exist, in a fixpoint because one re-export may
@@ -6910,7 +6917,12 @@ fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
 }
 
 /// One image type as a local type. `None` is a type this build cannot represent.
-fn resolve_meta_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<Ty> {
+fn resolve_meta_ty(
+    store: &mut Store,
+    ty: &busty_meta::MetaTy,
+    adts: &HashMap<String, DefId>,
+    opaques: &mut Opaques,
+) -> Option<Ty> {
     use busty_meta::MetaTy;
     match ty {
         MetaTy::Unit => Some(Ty::Unit),
@@ -6924,15 +6936,71 @@ fn resolve_meta_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<St
         },
         MetaTy::Adt(path) => adts.get(path).copied().map(Ty::Adt),
         MetaTy::Ref { path, mutable } => adts.get(path).copied().map(|def| Ty::Ref { def, mutable: *mutable }),
-        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts)?, mutable: *mutable }),
-        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts)?, len: *len }),
-        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts)? }),
-        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts)? }),
+        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(store, elem, adts, opaques)?, mutable: *mutable }),
+        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, elem, adts, opaques)?, len: *len }),
+        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
+        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, elem, adts, opaques)? }),
+        // A type the image could not name, carried as its layout: a private field's
+        // shape. The def made here is a placeholder nobody writes — its name is not
+        // a path, and it never appears in a signature — but it has the size and
+        // alignment the writer measured, which is the whole of what a dependent
+        // needs to lay the struct that holds it out.
+        MetaTy::Opaque { size, align } => opaque_def(store, opaques, *size, *align).map(Ty::Adt),
     }
 }
 
-fn resolve_elem_ty(store: &mut Store, ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<ElemTy> {
-    let ty = resolve_meta_ty(store, ty, adts)?;
+/// The placeholder a `MetaTy::Opaque` resolves to: a one-field struct whose field
+/// is `[u8; size]`, laid out at `align`. Named for its shape, so two private
+/// fields of one layout are one def.
+///
+/// It is registered by the caller, which holds the resolver: this is a def no
+/// source writes, and a struct's row is only needed once the reader has stopped
+/// borrowing the resolver mutably.
+fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -> Option<DefId> {
+    if let Some(def) = opaques.known.get(&(size, align)) {
+        return Some(*def);
+    }
+    let name = format!("__busty_opaque_{size}_{align}");
+    let def = push_extern_def(store, &name, def_kind::STRUCT);
+    opaques.pending.push((
+        def,
+        AdtDef {
+            name,
+            kind: AdtKind::Struct,
+            variants: vec![VariantDef {
+                name: String::new(),
+                fields: vec![FieldDef {
+                    name: None,
+                    ty: Ty::Array { elem: ElemTy::Int(IntTy::U8), len: size.max(1) },
+                    span: Span::DUMMY,
+                    vis: FieldVis::Private,
+                }],
+                tuple: true,
+                named: false,
+            }],
+            transparent: false,
+            align,
+        },
+    ));
+    opaques.known.insert((size, align), def);
+    Some(def)
+}
+
+/// The placeholders an image asked for, by layout, and the struct rows they still
+/// owe the resolver.
+#[derive(Default)]
+struct Opaques {
+    known: HashMap<(u64, u64), DefId>,
+    pending: Vec<(DefId, AdtDef)>,
+}
+
+fn resolve_elem_ty(
+    store: &mut Store,
+    ty: &busty_meta::MetaTy,
+    adts: &HashMap<String, DefId>,
+    opaques: &mut Opaques,
+) -> Option<ElemTy> {
+    let ty = resolve_meta_ty(store, ty, adts, opaques)?;
     ElemTy::of(store, ty)
 }
 

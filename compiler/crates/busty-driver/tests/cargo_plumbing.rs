@@ -559,11 +559,18 @@ fn a_struct_with_a_private_field_type_does_not_poison_the_image() {
         dir.join("dep.rs").as_os_str(),
     ]);
     assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    // The struct crosses: a dependent cannot read the private field or construct
+    // one, but it can name the type and place it, which needs the layout and not
+    // the field's name. `Helper { x: i64 }` beside a public `x: i64` is 16 bytes.
     assert!(
-        stderr.contains("the public type `Pub` is not in this crate's metadata image"),
-        "the withheld type is said out loud in the crate's own build:\n{stderr}"
+        !stderr.contains("the public type `Pub` is not in this crate's metadata image"),
+        "a private field's type no longer withholds the type that holds it:\n{stderr}"
     );
-    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", dep::ok()); }\n").expect("the dependent");
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn main() {\n    println!(\"{}\", dep::ok());\n    println!(\"{}\", core::mem::size_of::<dep::Pub>());\n}\n",
+    )
+    .expect("the dependent");
     let extern_arg = format!("dep={}", out.join("libdep.rlib").display());
     let (code, _, stderr) = run(&[
         "--crate-name".as_ref(),
@@ -578,7 +585,7 @@ fn a_struct_with_a_private_field_type_does_not_poison_the_image() {
     ]);
     assert_eq!(code, Some(0), "a private field type does not make the image unreadable:\n{stderr}");
     let output = Command::new(out.join("app")).output().expect("the program runs");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n16\n", "the dependent lays the type out");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

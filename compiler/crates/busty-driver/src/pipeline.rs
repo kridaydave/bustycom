@@ -4834,10 +4834,18 @@ fn metadata_image(
         let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
         let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
         for (def, _) in &kept {
+            // A **private** field is representable however its type is spelled: what
+            // a dependent needs from it is the layout, not the name (`ryu::Buffer`'s
+            // `[MaybeUninit<u8>; 24]`), and `meta_struct_of` writes that instead. A
+            // public field is a name a dependent could write, so an unspellable one
+            // still takes the whole type out.
             let representable = res.adt(*def).is_some_and(|adt| {
-                adt.variants
-                    .iter()
-                    .all(|variant| variant.fields.iter().all(|field| ty_to_meta(field.ty, &name).is_some()))
+                adt.variants.iter().all(|variant| {
+                    variant.fields.iter().all(|field| {
+                        ty_to_meta(field.ty, &name).is_some()
+                            || !matches!(field.vis, busty_store::FieldVis::Public)
+                    })
+                })
             });
             keep.push(representable);
         }
@@ -4894,7 +4902,7 @@ fn metadata_image(
     }
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name) {
+        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name, &*store) {
             index.structs.push(structure);
         }
     }
@@ -5180,7 +5188,14 @@ fn metadata_image(
     // canonical path cannot answer: the item is published under the public path
     // instead, because a `reexport` record pointing at a path the image does not
     // carry would hand a dependent a name that resolves to nothing.
-    publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
+    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
+    // A type's inherent methods come last, and cover every type the image ended up
+    // carrying: a type published under a `pub use` path is reachable exactly like
+    // one declared in a public module, and `ryu`'s `Buffer` is one. The walk reads
+    // the types, so it runs once both lists are known.
+    let mut method_types: Vec<(DefId, String)> = kept.clone();
+    method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
+    publish_methods(&mut index, &*store, &*res, &prefix, &method_types, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
@@ -5204,7 +5219,7 @@ fn publish_reexports(
     public_module: &[bool],
     preludes: &[FileId],
     prefix: &str,
-) {
+) -> Vec<(busty_store::DefId, String)> {
     // Collected before anything is written: resolving a re-export borrows the
     // resolver, and publishing to it borrows the store mutably.
     let mut written: Vec<(Vec<String>, busty_resolve::Reexport)> = Vec::new();
@@ -5319,7 +5334,7 @@ fn publish_reexports(
                         published.push((*def, path));
                     }
                     busty_store::def_kind::STRUCT | busty_store::def_kind::ENUM => {
-                        match meta_struct_of(res, *def, &path, &published_name) {
+                        match meta_struct_of(res, *def, &path, &published_name, store) {
                             Some(structure) => {
                                 published.push((*def, path));
                                 new_structs.push(structure);
@@ -5400,6 +5415,79 @@ fn publish_reexports(
     index.traits.extend(new_traits);
     index.fns.extend(new_fns);
     index.consts.extend(new_consts);
+    published
+}
+
+/// One carried type's inherent methods and associated functions.
+///
+/// A type is reached through its own name rather than through a module:
+/// `Buffer::new` is no entry in any module's value namespace, so the function
+/// walk cannot see it however public it is. Each row names the type it hangs from
+/// and the symbol this crate emitted for it, and its signature is written
+/// receiver-first, the way a call lowers the receiver into argument zero.
+///
+/// Two shapes are left out and said out loud: a method that declares type
+/// parameters of its own (or sits in an `impl` that does — the image carries no
+/// generics), and one whose signature names a type the image cannot spell. Both
+/// are what a free function with the same shape is refused by.
+fn publish_methods(
+    index: &mut busty_meta::MetaIndex,
+    store: &Store,
+    res: &busty_resolve::Resolution,
+    prefix: &str,
+    types: &[(DefId, String)],
+    diags: &mut Diags,
+) {
+    let published_name = |def: DefId| types.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+    for (def, type_path) in types {
+        let self_ty = Ty::Adt(*def);
+        for method in res.methods.with_head(self_ty) {
+            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
+                continue;
+            }
+            let item_path = format!("{type_path}::{}", method.name);
+            if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: it or its `impl` declares type parameters, and this image carries no generics, so a dependent cannot call it"
+                    ),
+                ));
+                index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::Generic });
+                continue;
+            }
+            let spell = |ty: Ty| ty_to_meta(ty, &published_name);
+            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
+            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
+                index.opaque.push(busty_meta::MetaOpaque {
+                    path: item_path.clone(),
+                    shape: busty_meta::MetaShape::Unspellable,
+                });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public method `{item_path}` is not in this crate's metadata image: a parameter's or the return type is not a type this image can spell, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
+            index.methods.push(busty_meta::MetaMethod {
+                ty: type_path.clone(),
+                name: method.name.clone(),
+                symbol: busty_codegen::item_symbol(prefix, method.def),
+                receiver: match method.receiver {
+                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                    None => busty_meta::MetaReceiver::None,
+                },
+                params,
+                ret,
+            });
+        }
+    }
 }
 
 /// One struct or enum as the image spells it, under `path`. `None` is a type with
@@ -5410,6 +5498,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     def: DefId,
     path: &str,
     adt_name: &F,
+    store: &Store,
 ) -> Option<busty_meta::MetaStruct> {
     let adt = res.adt(def)?;
     let mut structure = busty_meta::MetaStruct {
@@ -5423,11 +5512,22 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     for variant in &adt.variants {
         let mut fields: Vec<busty_meta::MetaField> = Vec::new();
         for field in &variant.fields {
-            fields.push(busty_meta::MetaField {
-                name: field.name.clone().unwrap_or_default(),
-                ty: ty_to_meta(field.ty, adt_name)?,
-                public: matches!(field.vis, busty_store::FieldVis::Public),
-            });
+            let public = matches!(field.vis, busty_store::FieldVis::Public);
+            // A private field's *type* is not something a dependent may write —
+            // it may not read the field, nor construct one — so a type this image
+            // cannot spell is carried as the layout it gives the struct. A public
+            // field is a different question and still withholds the type: a
+            // dependent could have written that name, and answering it with a
+            // shape that has no name would be an answer to something else.
+            let ty = match ty_to_meta(field.ty, adt_name) {
+                Some(ty) => ty,
+                None if !public => busty_meta::MetaTy::Opaque {
+                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples),
+                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples),
+                },
+                None => return None,
+            };
+            fields.push(busty_meta::MetaField { name: field.name.clone().unwrap_or_default(), ty, public });
         }
         structure.variants.push(busty_meta::MetaVariant {
             name: variant.name.clone(),
