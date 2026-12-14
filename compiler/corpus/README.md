@@ -743,7 +743,21 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`conformance/corpus/fmt/write_fmt_methods.rs`); a fully-qualified
   `Write::write_fmt(&mut w, args)` — serde_core's spelling inside a trait default
   body — still fails to link, because a provided body reached that way is never
-  instantiated.
+  instantiated. `write!(w, …)` itself takes a crate's own `fmt::Write` sink, not
+  only a `&mut Formatter`: each piece is formatted into a buffer of its own and
+  handed to the sink's own `write_str`, at the granularity rustc's adapter writes
+  at, with the sink borrowed rather than moved
+  (`conformance/corpus/fmt/write_to_sink.rs`). The divergence there is rustc's
+  constant folding: a placeholder whose argument is a literal is folded into the
+  text before the call (`write!(s, "n={}", 7)` is one `write_str("n=7")` under
+  rustc and two pieces here) and a literal `char` reaches `write_char` there and
+  `write_str` here. A variable argument — every call site in the reference tree —
+  agrees byte for byte. A sink whose type carries a generic parameter
+  (`fn f<W: Write>(w: &mut W)`, anyhow's `Indented<'_, D>`) is refused by name:
+  its `write_str` is reached through the bound, and the call this build emits
+  names a body monomorphisation never instantiates, so the program used to
+  type-check and then fail to link
+  (`conformance/corpus/fmt/write_to_generic_sink_refused.rs`).
   `Formatter::debug_struct`, `debug_tuple` and `debug_list` ship with
   `DebugStruct`, `DebugTuple` and `DebugList` (`field`, `entry`, `entries`,
   `finish`) and `Formatter::pad`, so a `Debug` body that fills a builder prints
