@@ -174,12 +174,9 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 18] = [
     "copied",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 16] = [
-    "insert",
-    "remove",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 11] = [
     "retain",
     "resize",
-    "truncate",
     "drain",
     "split_off",
     "get_mut",
@@ -187,20 +184,15 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 16] = [
     "sort_by",
     "reverse",
     "dedup",
+    "contains",
     // The buffer-to-box handover: `Vec`'s three words are already the block, the
     // length and the capacity, so this is a reallocation to the length and a
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
     // from a borrowed slice.
     "into_boxed_slice",
-    // `contains` is `[T]`'s, and its answer is an element comparison this build
-    // makes per element type rather than a byte scan: the next unit, beside
-    // `sort`/`sort_by`/`swap` on a slice.
-    "contains",
-    // The names that are `[T]`'s own and are answered on the slice path:
-    // `first`, `as_slice` and `to_vec` are registered there and reach a `Vec`
-    // through the same call.
-    "first",
-    "as_slice",
+    // Of the names that are `[T]`'s own, `get`, `first`, `last`, `as_slice` and
+    // `to_vec` are answered on the sequence path and are absent here on purpose:
+    // they reach a `Vec` through that same call.
 ];
 
 /// The `[T]` methods rustc has and this build does not: a call is `BUSTY002`,
@@ -586,6 +578,23 @@ pub enum TExprKind {
     /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked the
     /// way an index read is.
     VecSwap { base: TPlace, i: Box<TExpr>, j: Box<TExpr> },
+    /// `v.insert(i, x)`: every element from `i` on moves up one slot, `x` is
+    /// written where `i` was, and the length grows. The bound is `i <= len`,
+    /// which is what makes a length-long index an append; the buffer grows first,
+    /// through `push`'s policy, when the length has caught the capacity.
+    VecInsert { base: TPlace, index: Box<TExpr>, value: Box<TExpr>, elem: ElemTy },
+    /// `v.remove(i)`: the element at `i` is moved out and handed back, every
+    /// element after it moves down one slot, and the length shrinks. The bound is
+    /// `i < len`; the answer is the element itself, which the binding it lands in
+    /// owns from then on.
+    VecRemove { base: TPlace, index: Box<TExpr>, elem: ElemTy },
+    /// `v.truncate(n)`: the elements from `n` on are released and the length
+    /// becomes `n`. An `n` at or past the length changes nothing.
+    VecTruncate { base: TPlace, len: Box<TExpr>, elem: ElemTy },
+    /// `v.dedup()`: neighbouring equal elements collapsed in place — the first of
+    /// each run stays, and every element a run drops is released where it was.
+    /// The element's equality is the one `v == w` uses.
+    VecDedup { base: TPlace, elem: ElemTy },
     /// `Some(value)`: the tag set and the payload written.
     Some(Box<TExpr>),
     /// `None`: the tag alone. The payload's type is the option's.
@@ -1850,6 +1859,20 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(i);
             shift_expr(j);
         }
+        TExprKind::VecInsert { base, index, value, .. } => {
+            shift_place(base);
+            shift_expr(index);
+            shift_expr(value);
+        }
+        TExprKind::VecRemove { base, index, .. } => {
+            shift_place(base);
+            shift_expr(index);
+        }
+        TExprKind::VecTruncate { base, len, .. } => {
+            shift_place(base);
+            shift_expr(len);
+        }
+        TExprKind::VecDedup { base, .. } => shift_place(base),
         TExprKind::OptionTag { value, .. } => shift_expr(value),
         TExprKind::StrSplit { value, sep } => {
             shift_expr(value);
@@ -13038,15 +13061,16 @@ self.is_place(base)
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
                 let arity = match name {
                     "push" => 1,
-                    "len" | "capacity" | "pop" | "clear" | "is_empty" => 0,
-                    "reserve" => 1,
-                    "swap" => 2,
+                    "len" | "capacity" | "pop" | "clear" | "is_empty" | "dedup" => 0,
+                    "reserve" | "truncate" | "remove" => 1,
+                    "swap" | "insert" => 2,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
                     let arguments = match arity {
-                        1 => "1 argument",
-                        _ => "0 arguments",
+                        1 => "1 argument".to_owned(),
+                        0 => "0 arguments".to_owned(),
+                        n => format!("{n} arguments"),
                     };
                     self.diags.error(
                         Code::WRONG_ARG_COUNT,
@@ -13139,6 +13163,74 @@ self.is_place(base)
                             span,
                             kind: TExprKind::VecSwap { base: place, i: Box::new(i), j: Box::new(j) },
                         });
+                    }
+                    // `v.insert(i, x)` and `v.remove(i)` differ by one statement
+                    // each — an element written up into a hole the length grew for,
+                    // or read out of a hole the length shrank past — but both are a
+                    // shift of every element's bytes through the vector's own
+                    // element type, bounds-checked against the length. `remove`
+                    // hands the element back, so it is a value the binding it lands
+                    // in owns; nothing else holds it once the tail has moved over it.
+                    "insert" => {
+                        writer(self)?;
+                        let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                        let (value, elem) = if elem.is_open() {
+                            let value = self.check_expr(&args[1], None)?;
+                            let represented = self.representative(value.ty);
+                            let settled = ElemTy::of(self.store, represented)
+                                .and_then(|argument| self.unify_elem(elem, argument))
+                                .unwrap_or(elem);
+                            let value = self.coerce(span, settled.ty(self.store), value)?;
+                            (value, settled)
+                        } else {
+                            let value = self.check_expr(&args[1], Some(elem.ty(self.store)))?;
+                            let value = self.coerce(span, elem.ty(self.store), value)?;
+                            (value, elem)
+                        };
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecInsert { base: place, index: Box::new(index), value: Box::new(value), elem },
+                        });
+                    }
+                    "remove" => {
+                        writer(self)?;
+                        let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                        return Ok(TExpr {
+                            ty: elem.ty(self.store),
+                            span,
+                            kind: TExprKind::VecRemove { base: place, index: Box::new(index), elem },
+                        });
+                    }
+                    "truncate" => {
+                        writer(self)?;
+                        let len = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let len = self.coerce(span, Ty::Int(IntTy::Usize), len)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecTruncate { base: place, len: Box::new(len), elem } });
+                    }
+                    // `v.dedup()` compares neighbours, so it needs the element's
+                    // equality. The kinds this build's `v == w` already compares
+                    // element by element are the ones it has; an element with a
+                    // derived `PartialEq` of its own has no rule here, and is
+                    // refused by name rather than compared by its bytes.
+                    "dedup" => {
+                        writer(self)?;
+                        let comparable =
+                            matches!(elem.ty(self.store), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String | Ty::Float(_));
+                        if !comparable {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "`dedup` on a `Vec` of `{}` (this build compares numbers, `bool`, `char`, text and floats element by element, and an element's own `PartialEq` is not reached here)",
+                                    self.shown(elem.ty(self.store))
+                                ),
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecDedup { base: place, elem } });
                     }
                     // `first`, `last`, `as_slice` and `to_vec` are `[T]`'s own
                     // methods, which a `Vec` reaches by deref: the three words it
@@ -29002,6 +29094,13 @@ impl Finalize<'_> {
                 self.expr(i, false);
                 self.expr(j, false);
             }
+            TExprKind::VecInsert { index, value, .. } => {
+                self.expr(index, false);
+                self.expr(value, false);
+            }
+            TExprKind::VecRemove { index, .. } => self.expr(index, false),
+            TExprKind::VecTruncate { len, .. } => self.expr(len, false),
+            TExprKind::VecDedup { .. } => {}
             TExprKind::DequeNew { capacity, .. } => {
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
