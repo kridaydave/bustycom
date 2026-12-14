@@ -3295,6 +3295,36 @@ impl Builder<'_> {
             // The closure is built where the argument is written — rustc evaluates
             // it before the call decides which arm to take — and called only where
             // there is no payload.
+            // `o.or_else(|| ..)`: the option itself when its tag is set, the
+            // closure's answer otherwise. Nothing is read out of the payload —
+            // the branch that keeps the option hands the whole value over — so
+            // this is the one adapter that needs no codegen of its own.
+            TExprKind::OptionOrElse { option, closure } => {
+                let value = self.lower_expr(option)?;
+                let held = self.temp(option.ty);
+                self.assign(held, Rvalue::Use(value));
+                let callee = self.lower_expr(closure)?;
+                let callee_ty = closure.ty;
+                let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+                let dest = self.temp(expr.ty);
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                self.assign(dest, Rvalue::Use(Operand::Copy(held)));
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                let callee = match callee_ty {
+                    Ty::FnItem(def) => Callee::Func(def),
+                    Ty::FnPtr(_) => Callee::Ptr(callee),
+                    Ty::Closure(_) => Callee::Closure(callee),
+                    _ => return Err(()),
+                };
+                self.assign(dest, Rvalue::Call { callee, args: Vec::new() });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::OptionUnwrapOrElse { option, closure } => {
                 let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
