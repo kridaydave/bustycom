@@ -33,5 +33,6 @@ compiler/corpus/refusals/refcell_replace_refused.rs	compiler/corpus/src/bin/p_re
 compiler/corpus/refusals/refcell_into_inner_refused.rs	compiler/corpus/src/bin/p_refcell_counter.rs
 compiler/corpus/refusals/guard_deref_refused.rs	compiler/corpus/src/bin/p_refcell_counter.rs
 compiler/corpus/refusals/option_type_parameter.rs	compiler/corpus/src/bin/p_option_of_parameter.rs
+compiler/corpus/refusals/match_guard.rs	compiler/corpus/src/bin/p_match_guard.rs
 compiler/corpus/refusals/duration_checked_add_refused.rs	compiler/corpus/src/bin/duration_arithmetic.rs
 compiler/corpus/refusals/system_time_now_refused.rs	compiler/corpus/src/bin/system_time_reading.rs

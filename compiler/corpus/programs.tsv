@@ -186,3 +186,4 @@ p_option_of_parameter	`Option<T>` whose `T` is the function's own type parameter
 p_refcell_counter	`RefCell`: the borrow count enforced at run time — two shared borrows, `borrow_mut` and `try_borrow_mut` refused while one is alive and taken after, the write through the guard, `replace` and `into_inner`
 duration_arithmetic	`Duration`: the subtraction that underflows answering `None`, the saturating floor, the nanosecond carry, the `u128` readings and the `f64` one
 system_time_reading	`SystemTime` read from the machine: epoch arithmetic, a moment before the epoch, and `elapsed` over a reading this process took
+p_match_guard	`match` arms with a guard: `pattern if condition => …` over a binding (`b if b.is_ascii()`), three guarded arms in a row on one `Option`, a variant payload the guard reads and a second arm that binds it again when the guard is false, and a guard on a nested pattern's own binding — the program `refusals/match_guard.rs` became
