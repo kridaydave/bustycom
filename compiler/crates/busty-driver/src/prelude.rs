@@ -5185,6 +5185,8 @@ pub fn splice(
         diags.error(busty_diag::Code::UNSUPPORTED, busty_span::Span::DUMMY, "more than 65,535 source files");
         return None;
     };
+    let report = std::env::var_os("BUSTY_PRELUDE_REPORT").is_some();
+    let t_splice = std::time::Instant::now();
     let Some(held) = sources.get_mut(file) else { return None };
     splice_text(&mut held.src, &demanded, with_arch);
     let Some(text) = sources.get(file).map(|held| held.src.as_str()) else { return None };
@@ -5192,6 +5194,16 @@ pub fn splice(
         Some(parsed) => parsed,
         None => return None,
     };
+    if report {
+        // Assembled and parsed, not one of them: the clock starts before `splice_text`,
+        // and a number that measured only the assembly read 11 µs for 256 lines.
+        eprintln!(
+            "busty-prelude: surface {} bytes {} lines assemble+parse {:?}",
+            text.len(),
+            text.lines().count(),
+            t_splice.elapsed()
+        );
+    }
     declared.append(items);
     *items = declared;
     // The demand set travels back with the file: the driver records the modules it
