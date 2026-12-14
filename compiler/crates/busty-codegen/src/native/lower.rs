@@ -1073,7 +1073,7 @@ pub struct FnCtx<'a> {
     // varargs/external knowledge
     pub declares: &'a FxHashMap<&'a str, &'a Declare>,
     pub defines_sig: &'a FxHashMap<&'a str, (&'a Ty, Vec<&'a Ty>, bool)>, // name -> (ret, params, variadic)
-    pub globals_set: &'a FxHashSet<String>,
+    pub globals_set: &'a FxHashSet<&'a str>,
     pub phi_map: FxHashMap<String, Vec<(String, Ty, Vec<(Operand,String)>)>>,
     pub cur_block: String,
     pub alloca_vars: FxHashSet<&'a str>,
@@ -1726,7 +1726,7 @@ mod store_width_tests {
 // ================= per-function lowering =================
 pub struct LoweredFn { pub code: Vec<u8>, pub relocs: Vec<Reloc>, pub func_size: u64 }
 
-pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>) -> Result<LoweredFn, String> {
+pub fn lower_define(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>) -> Result<LoweredFn, String> {
     // The temp pool's shape is only known once the body has been lowered — how
     // many temps it asks for and how wide each one is — and a body that outgrows
     // its pool would write past the frame into the saved registers. So lay the
@@ -1811,7 +1811,7 @@ fn pool_bytes(pool: usize, widths: &[u64]) -> u64 {
     (0..pool).map(|i| slot_bytes(widths.get(i).copied().unwrap_or(0))).sum()
 }
 
-fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<String>, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
+fn lower_define_pass(def: &Define, layouts: &Layouts, declares: &FxHashMap<&str, &Declare>, defines_sig: &FxHashMap<&str,(&Ty,Vec<&Ty>,bool)>, globals_set: &FxHashSet<&str>, pool: usize, tmp_sizes: &[u64]) -> Result<(LoweredFn, u32, Vec<u64>), String> {
     let mut asm = Asm::new();
     // Prepass: collect slots for params, allocas and SSA dests, then the
     // reserved prologue region, then the `__ntmpN` temp pool. The pool's
@@ -3153,7 +3153,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
     match callee {
         Callee::Sym(name) => {
             // in-module defines: call internal label (same section, rel32 local fixup via label resolution at link within object: emit PLT32 reloc to symbol name? For internal (STB_LOCAL) symbols, object-local call: use label fixup to .text offset if defined here, else PLT32 sym reloc.
-            if ctx.defines_sig.contains_key(name.as_str()) && !ctx.globals_set.contains(name) {
+            if ctx.defines_sig.contains_key(name.as_str()) && !ctx.globals_set.contains(name.as_str()) {
                 // same .text: use label name = sanitize? labels are per-block within fn; cross-fn labels collide. Use sym reloc PLT32 to function symbol (linker resolves locally). Correct & simple.
                 ctx.asm.call_sym(name);
             } else {
