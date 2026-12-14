@@ -5008,6 +5008,17 @@ impl<'a> Checker<'a> {
                 decl.moved = true;
                 was
             }
+            // An `Option` over a payload that owns a *buffer* — `Option<String>`,
+            // `Option<Vec<T>>` — is move-only for exactly the reason the payload
+            // is: a whole-value read hands the payload's words to a new owner, and
+            // a second read hands them to a second one, which frees the same block
+            // twice. `Option<Adt>` is the arm above; this is the buffer half.
+            Ty::Option { elem } if elem.owns_a_block() => {
+                let decl = &mut self.locals[local as usize];
+                let was = decl.moved;
+                decl.moved = true;
+                was
+            }
             // A box owns its allocation: moving the value out of it, or passing it
             // by value, consumes the binding, and a second use is E0382.
             Ty::Box(_) => {
@@ -14097,6 +14108,18 @@ self.is_place(base)
                 }
             }
             Ty::Option { elem } => {
+                // A binding that gave its `Option` away — `o.unwrap()` earlier in
+                // the body — holds no tag to read and no payload to borrow: rustc's
+                // `E0382` is this second call however the method takes its receiver.
+                // A `Copy` payload's option is never marked moved, so a legal repeat
+                // (`Option<i32>` twice) does not reach here.
+                if let Some(local) = receiver_local {
+                    if self.locals[local as usize].moved {
+                        let name = self.locals[local as usize].name.clone();
+                        self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
+                        return Err(());
+                    }
+                }
                 if let ("is_some" | "is_none", 0) = (name, args.len()) {
                     return Ok(TExpr {
                         ty: Ty::Bool,
@@ -14126,6 +14149,7 @@ self.is_place(base)
                     });
                 }
                 if let ("unwrap", 0) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     return Ok(TExpr {
                         ty: elem.ty(self.store),
                         span,
@@ -14133,6 +14157,7 @@ self.is_place(base)
                     });
                 }
                 if let ("unwrap_or", 1) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let default = self.check_expr_temp_ok(&args[0], Some(elem_ty))?;
                     let default = self.coerce(span, elem_ty, default)?;
@@ -14148,6 +14173,7 @@ self.is_place(base)
                 // written out; a payload whose default is a body this build cannot
                 // run is refused by name instead.
                 if let ("unwrap_or_default", 0) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let Some(default) = self.default_value(elem_ty, span) else {
                         refusal(
@@ -14168,6 +14194,7 @@ self.is_place(base)
                 }
                 // `o.map(f)`: `Some(f(payload))` where there is a payload.
                 if let ("map", 1) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
@@ -14217,6 +14244,7 @@ self.is_place(base)
                 // `o.and_then(f)`: `f(payload)` where there is a payload — the
                 // closure answers an `Option`, and that option is the result.
                 if let ("and_then", 1) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
@@ -14292,6 +14320,7 @@ self.is_place(base)
                 // `FnOnce(&T) -> bool`, and a closure written in place is checked
                 // against exactly that.
                 if let ("filter", 1) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     let seen = match elem {
                         ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
                         other => Ty::PrimRef { elem: other, mutable: false },
@@ -14340,6 +14369,7 @@ self.is_place(base)
                 // through `expected`; anything left open falls back when the body is
                 // done, like every other element this build materialises.
                 if let ("into_iter", 0) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
                         let _ = self.unify(elem.ty(self.store), want.ty(self.store));
                     }
@@ -14353,6 +14383,7 @@ self.is_place(base)
                 // and a closure whose body cannot return is the other way to write it
                 // — `|| process::exit(1)` answers nothing at all.
                 if let ("unwrap_or_else", 1) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     // A closure written in place is checked against the signature
                     // rustc's bound gives it, which is where its return type comes
@@ -16655,6 +16686,27 @@ self.is_place(base)
             })),
         };
         Ok(Some(self.check_expr(&call, expected)?))
+    }
+
+    /// A method that takes `self` — not `&self` — takes the binding's *value*: a
+    /// second whole-value use of it is rustc's `E0382`, and here the move record
+    /// is the only thing standing between `o.unwrap()` written twice and one
+    /// buffer handed to two owners and freed twice. An `Option` whose payload is
+    /// `Copy` is itself `Copy`, and such a binding is read again legally, so only
+    /// a non-`Copy` option records the move.
+    fn consume_option_receiver(&mut self, local: Option<LocalId>, ty: Ty, span: Span) -> Result<(), ()> {
+        let Some(local) = local else { return Ok(()) };
+        if self.copies_by_read(ty) {
+            return Ok(());
+        }
+        let decl = &mut self.locals[local as usize];
+        if decl.moved {
+            let name = decl.name.clone();
+            self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
+            return Err(());
+        }
+        decl.moved = true;
+        Ok(())
     }
 
     fn as_ref_call(
