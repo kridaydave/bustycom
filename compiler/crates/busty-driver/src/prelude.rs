@@ -40,27 +40,37 @@ pub const FILE_NAME: &str = "<std>";
 /// text is the same text one string used to hold: joined in this order it is the
 /// surface this build shipped before the split, so a fragment boundary is a place
 /// the splice may cut, never a change of what a crate sees.
-const FRAGMENTS: &[(&str, &str)] = &[
-    // always
-    ("", r#"
+const ALWAYS_0: &str = r#"
 pub mod std {
     // The `core::fmt` floor is its own synthesised source; a program reaches it
     // through `std::fmt` exactly as it reaches rustc's.
     pub use crate::core::fmt;
-    pub use crate::core::cmp;
-    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
+"#;
+
+const CMP_REEXPORT: &str = r#"    pub use crate::core::cmp;
+"#;
+
+const ALWAYS_1: &str = r#"    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
     // `Bound` live there: without it `std::ops::Range` resolved to a floor module
     // with nothing in it while `core::ops::Range` worked, which is a wall no
     // crate can see the shape of (`serde_core` asks for `Bound` through it).
-    pub use crate::core::ops;
-    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
+"#;
+
+const OPS_REEXPORT: &str = r#"    pub use crate::core::ops;
+"#;
+
+const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
     // `core::any::TypeId` are one type at two spellings. The module is declared in
     // `core`'s own source; re-exporting it keeps the two paths one def.
     pub use crate::core::any;
     pub use crate::core::hash;
     pub use crate::core::marker;
-    pub use crate::core::iter;
-    pub use crate::core::ptr;
+"#;
+
+const ITER_REEXPORT: &str = r#"    pub use crate::core::iter;
+"#;
+
+const ALWAYS_3: &str = r#"    pub use crate::core::ptr;
     // `std::arch` is the path a crate spells the vector modules by, and rustc's
     // `std` carries it as a re-export of `core::arch` — one declaration reached by
     // two names, not two copies of it. (`std::ffi` already exists below, beside the
@@ -141,13 +151,28 @@ pub mod std {
         // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
         // the same function. `drop` stays declared above rather than re-exported
         // because its body is this module's own.
-        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
-    }
+"#;
+
+const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
+"#;
+
+const ALWAYS_4: &str = r#"    }
     /// `std::hint`: rustc re-exports `core::hint`, which is where this build
     /// declares `unreachable_unchecked`.
     pub use crate::core::hint;
 
-"#),
+"#;
+
+const FRAGMENTS: &[(&str, &str)] = &[
+    ("", ALWAYS_0),
+    ("cmp", CMP_REEXPORT),
+    ("", ALWAYS_1),
+    ("ops", OPS_REEXPORT),
+    ("", ALWAYS_2),
+    ("", ITER_REEXPORT),
+    ("", ALWAYS_3),
+    ("mem", MEM_REEXPORT),
+    ("", ALWAYS_4),
     // sync
     ("sync", r#"    pub mod sync {
         /// The shipped `Option`, under a name that is not the word `Option`, for
@@ -3750,8 +3775,10 @@ pub mod time {
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 13] =
-    ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace"];
+pub const DEMANDED: [&str; 16] = [
+    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc",
+    "backtrace", "mem", "cmp", "ops",
+];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
@@ -3839,6 +3866,27 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
             kept.push(module);
         }
     }
+    // The three elidable modules have no text of their own here — it lives in
+    // `pipeline`'s floor — so the names that keep them are read from that text.
+    for (module, body) in SMALL_MODULE_ITEMS {
+        if !kept.contains(module) && declared_names(body).iter().any(|declared| words.contains(declared)) {
+            kept.push(module);
+        }
+    }
+    // A kept text that names one of them keeps it too, the rule above: `ffi`'s
+    // `OsString::cmp` answers `core::cmp::Ordering`.
+    for (module, _) in SMALL_MODULE_ITEMS {
+        if kept.contains(module) {
+            continue;
+        }
+        let named = FRAGMENTS
+            .iter()
+            .filter(|(name, _)| name.is_empty() || kept.contains(name))
+            .any(|(_, body)| names_module(body, module));
+        if named {
+            kept.push(module);
+        }
+    }
     loop {
         let mut grew = false;
         for (name, body) in FRAGMENTS {
@@ -3881,10 +3929,23 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
     out
 }
 
-/// The module a fragment's text declares: the first `pub mod` in it.
+/// The module a fragment's text declares: the first `pub mod` in it, or — for a
+/// fragment that is a path re-export rather than a declaration, which is how
+/// `std::mem`'s `core::mem` names are reached — the last segment of the path.
+///
+/// A re-exported module is a module this fragment's absence leaves without a
+/// node, and the resolver has to answer that as "the surface does not carry it"
+/// rather than as "no such name": `pub use crate::core::mem::{size_of}` with no
+/// `core::mem` behind it is the shape that made every crate fail with "the
+/// prelude item `MaybeUninit` did not register" instead of eliding the module.
 fn declared_module(body: &'static str) -> Option<&'static str> {
     body.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("pub mod ")?;
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("pub mod ") {
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            return (len > 0).then(|| &rest[..len]);
+        }
+        let rest = line.strip_prefix("pub use crate::core::")?;
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         (len > 0).then(|| &rest[..len])
     })
@@ -3987,6 +4048,86 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
 /// program wrote, not of every file the source map holds. A file's *name* is not a
 /// crate, and the stdin root is named `<stdin>`, so a scan that skipped names
 /// starting with `<` read nothing at all for a crate piped in on standard input.
+/// The four small `core` modules the floor used to splice into every parse:
+/// `core::{mem, cmp, ops, iter}`. Each is ~3-5 kB of source, and a `fn main()`
+/// names none of them — the last four always-spliced modules the demand split
+/// had not reached.
+///
+/// A module is kept when the crate writes one of the names its text declares
+/// (`size_of`, `Ordering`, `Range`, `Iterator`) or when a fragment the crate
+/// keeps names it (`OsString`'s `cmp` returns `core::cmp::Ordering`, so `ffi`
+/// keeps `cmp`), which is the same rule [`demanded_by`] applies to the `std`
+/// fragments. The `std` facade's re-exports of these modules are fragments keyed
+/// by these same names, so the module and the re-export are one decision: an
+/// always-present `pub use crate::core::cmp;` of a module that was elided is an
+/// import no program wrote, and resolution refuses it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmallModules {
+    pub mem: bool,
+    pub cmp: bool,
+    pub ops: bool,
+}
+
+impl SmallModules {
+    /// None kept: the floor assembled with all four elided.
+    pub const NONE: SmallModules = SmallModules { mem: false, cmp: false, ops: false };
+    /// All kept: the answer when the crate's text cannot be read at all, which is
+    /// the superset a splice must never shrink.
+    pub const ALL: SmallModules = SmallModules { mem: true, cmp: true, ops: true };
+
+    /// The texts of the modules this crate keeps, in declaration order.
+    pub fn each(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.mem, crate::pipeline::CORE_MEM),
+            (self.cmp, crate::pipeline::CORE_CMP),
+            (self.ops, crate::pipeline::CORE_OPS),
+        ]
+        .into_iter()
+        .filter(|(kept, _)| *kept)
+        .map(|(_, text)| text)
+    }
+
+    /// The bytes the kept modules add to the floor.
+    pub fn bytes(&self) -> usize {
+        self.each().map(str::len).sum()
+    }
+
+    /// Whether the floor is assembled with nothing elided.
+    pub fn none(&self) -> bool {
+        self.each().next().is_none()
+    }
+}
+
+/// The four small modules' declared names, read from `pipeline`'s copy of each
+/// module: the same rule the fragments above follow — a name a crate writes keeps
+/// the module that declares it — applied to text that lives in the `core` floor
+/// rather than in a fragment here.
+const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
+    ("mem", crate::pipeline::CORE_MEM),
+    ("cmp", crate::pipeline::CORE_CMP),
+    ("ops", crate::pipeline::CORE_OPS),
+];
+
+/// Which of the four small `core` modules this crate reaches, decided by
+/// [`demanded_by`] over the crate's own words and the floor it will be spliced
+/// with.
+pub fn small_modules<'a>(texts: impl Iterator<Item = &'a str>, floor: &str) -> SmallModules {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    let kept = demanded_by(&words, floor);
+    // Synthesised code is not in the crate's text: `#[derive(Ord)]` writes a `cmp`
+    // whose return type the checker reads as `Ordering` in the crate's scope, so a
+    // crate that derives an ordering keeps `cmp` whether or not it spells the type.
+    let derived_order = words.contains("Ord") || words.contains("PartialOrd");
+    SmallModules {
+        mem: kept.contains(&"mem"),
+        cmp: kept.contains(&"cmp") || derived_order,
+        ops: kept.contains(&"ops"),
+    }
+}
+
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
@@ -4685,17 +4826,16 @@ pub fn classify(
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
-    let maybe_uninit = module(0, "core")
-        .and_then(|core| module(core, "mem"))
-        .map(|mem_mod| item(Some(mem_mod), "MaybeUninit", true))
-        .unwrap_or(0);
+    // `core::mem` is spliced only when the crate reaches it (see
+    // [`SmallModules`]), so the module node can exist and hold nothing: a name
+    // looked up in it then answers the same as a module the splice never stood up,
+    // which is what `spliced` above does for the `std` modules.
+    let mem_mod = module(0, "core").and_then(|core| module(core, "mem")).filter(|found| !res.is_unspliced(*found));
+    let maybe_uninit = item(mem_mod, "MaybeUninit", true);
     // `core::mem::ManuallyDrop` is a declared type the backend gives one rule to —
     // no release through it, whatever the payload owns — and the one method it does
     // not build is named in the table below.
-    let manually_drop = module(0, "core")
-        .and_then(|core| module(core, "mem"))
-        .map(|mem_mod| item(Some(mem_mod), "ManuallyDrop", true))
-        .unwrap_or(0);
+    let manually_drop = item(mem_mod, "ManuallyDrop", true);
     // `core::num::FpCategory`: declared under `core::num` and re-exported at
     // `std::num`, so the two spellings are one enum. `classify` answers it, which
     // is why the checker needs the def and not just the name.

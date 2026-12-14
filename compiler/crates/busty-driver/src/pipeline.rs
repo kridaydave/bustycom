@@ -74,154 +74,6 @@ pub mod core {
     /// names the backend matches, like every other intrinsic in the prelude.
     /// `forget` is a marker too, and the marker is an empty emission on purpose:
     /// the value left its scope by being passed here.
-    pub mod mem {
-        pub fn size_of<T>() -> usize {
-            __busty_size_of::<T>()
-        }
-
-        pub fn size_of_val<T>(value: &T) -> usize {
-            __busty_size_of_val(value)
-        }
-
-        pub fn align_of<T>() -> usize {
-            __busty_align_of::<T>()
-        }
-
-        pub fn swap<T>(a: &mut T, b: &mut T) {
-            __busty_swap(a, b)
-        }
-
-        pub fn replace<T>(dest: &mut T, src: T) -> T {
-            __busty_replace(dest, src)
-        }
-
-        pub fn take<T>(dest: &mut T) -> T {
-            __busty_take(dest)
-        }
-
-        pub fn forget<T>(value: T) {
-            __busty_forget(value)
-        }
-
-        /// `mem::drop` runs the destructor a scope's end would have run. The value
-        /// moves into `__busty_release`, which is where this build emits it: an
-        /// empty body would drop it as a live local of *this* frame, one call too
-        /// late for the caller to have given it up.
-        pub fn drop<T>(value: T) {
-            __busty_release(value)
-        }
-
-        /// A slot a value is written into after the slot itself exists, which is
-        /// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
-        /// program owns and has not written yet.
-        ///
-        /// The field is a plain `T` because this build has no union and no
-        /// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
-        /// field out. Nothing here suppresses a drop that rustc would too — this
-        /// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
-        /// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
-        /// does not. `compiler/corpus/README.md` names that divergence; no case
-        /// depends on it.
-        pub struct MaybeUninit<T> {
-            value: T,
-        }
-
-        // `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
-        // the bound rustc's own impl carries: itoa's `Buffer` holds
-        // `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
-        // the field is not copyable and the impl is `E0204`.
-        impl<T: Copy> Copy for MaybeUninit<T> {}
-
-        impl<T: Copy> Clone for MaybeUninit<T> {
-            fn clone(&self) -> MaybeUninit<T> {
-                MaybeUninit { value: self.value }
-            }
-        }
-
-        impl<T> MaybeUninit<T> {
-            pub fn uninit() -> Self {
-                __busty_uninit()
-            }
-
-            pub fn write(&mut self, value: T) {
-                self.value = value;
-            }
-
-            pub fn assume_init(self) -> T {
-                self.value
-            }
-        }
-
-        /// `core::mem::ManuallyDrop`: a `T` that is never dropped.
-        ///
-        /// The type is one field and its size and alignment are the payload's, which
-        /// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
-        /// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
-        /// the payload leaves by a move out of `into_inner` or by being read through
-        /// a pointer, and the owner releases it itself, so the end of a scope must
-        /// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
-        /// the payload owns, which is the one rule the field's own type cannot state.
-        pub struct ManuallyDrop<T> {
-            value: T,
-        }
-
-        impl<T> ManuallyDrop<T> {
-            pub fn new(value: T) -> Self {
-                ManuallyDrop { value }
-            }
-
-            /// Declared with rustc's own signature — the payload by value and not
-            /// `self`, which is why `m.into_inner()` is a miss in rustc too — and
-            /// not built: handing the field out by value is the one move this build
-            /// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
-            /// read and is here; a non-`Copy` one is refused the same way). The
-            /// registrar names the call in its table, so a program that makes it
-            /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
-            pub fn into_inner(slot: ManuallyDrop<T>) -> T {
-                __busty_manually_drop_into_inner_not_built()
-            }
-        }
-
-        fn __busty_manually_drop_into_inner_not_built<T>() -> T {
-            loop {}
-        }
-
-        fn __busty_size_of<T>() -> usize {
-            loop {}
-        }
-
-        fn __busty_size_of_val<T>(value: &T) -> usize {
-            loop {}
-        }
-
-        fn __busty_align_of<T>() -> usize {
-            loop {}
-        }
-
-        fn __busty_swap<T>(a: &mut T, b: &mut T) {
-            loop {}
-        }
-
-        fn __busty_replace<T>(dest: &mut T, src: T) -> T {
-            loop {}
-        }
-
-        fn __busty_take<T>(dest: &mut T) -> T {
-            loop {}
-        }
-
-        fn __busty_forget<T>(value: T) {
-            loop {}
-        }
-
-        fn __busty_release<T>(value: T) {
-            loop {}
-        }
-
-        fn __busty_uninit<T>() -> T {
-            loop {}
-        }
-    }
 
     /// `core::any`: the one name in this module a crate reaches for, which is
     /// `TypeId`.
@@ -1993,88 +1845,6 @@ pub mod core {
     // `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
     // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
     // declares them — so a `match` over one is a `match` over an ordinary enum.
-    pub mod cmp {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum Ordering {
-            Less,
-            Equal,
-            Greater,
-        }
-
-        /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
-        /// **opposite** of its payload's, which is the whole of what it is for —
-        /// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
-        /// written out rather than derived on purpose: a derived `PartialOrd`
-        /// would compile and compare forwards, which is a silent wrong answer
-        /// where a missing type is a refusal. The four comparisons are what this
-        /// build's `PartialOrd` requires of an impl (`partial_cmp`'s
-        /// `Option<Ordering>` is not the shape a trait here asks for).
-        #[repr(transparent)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct Reverse<T>(pub T);
-
-        impl<T: PartialOrd> PartialOrd for Reverse<T> {
-            fn lt(&self, other: &Reverse<T>) -> bool {
-                other.0 < self.0
-            }
-            fn le(&self, other: &Reverse<T>) -> bool {
-                other.0 <= self.0
-            }
-            fn gt(&self, other: &Reverse<T>) -> bool {
-                other.0 > self.0
-            }
-            fn ge(&self, other: &Reverse<T>) -> bool {
-                other.0 >= self.0
-            }
-        }
-
-        impl<T: Ord> Ord for Reverse<T> {
-            // The three answers from the two comparisons rather than from
-            // `T::cmp`: a builtin `Ord` here is materialised per type and the
-            // method is not callable on a parameter (`no method named `cmp` found
-            // for u8` was the first shape tried), while `<` and `>` are.
-            fn cmp(&self, other: &Reverse<T>) -> Ordering {
-                if other.0 < self.0 {
-                    Ordering::Less
-                } else if other.0 > self.0 {
-                    Ordering::Greater
-                } else {
-                    Ordering::Equal
-                }
-            }
-        }
-
-    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
-    /// is rustc's own — the second one is answered when it is strictly less
-    /// than the first, so two equal values give back the *first* — because a
-    /// caller can observe which of two equal-but-not-identical values it got
-    /// (`min(&a, &b)` on two equal strings hands back `a`).
-    ///
-    /// The comparison is a borrow, which is what makes this body expressible
-    /// at all: both parameters are read and one of them is returned, and `T`
-    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
-    /// not here — each takes a closure through a `FnMut` bound whose shape
-    /// this build has no row for, and a name it cannot answer is refused
-    /// rather than approximated.
-    pub fn min<T: Ord>(v1: T, v2: T) -> T {
-        if v2 < v1 {
-            v2
-        } else {
-            v1
-        }
-    }
-
-    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
-    /// is answered unless it is strictly less than the second, so two equal
-    /// values give back the *first* here too.
-    pub fn max<T: Ord>(v1: T, v2: T) -> T {
-        if v1 < v2 {
-            v2
-        } else {
-            v1
-        }
-    }
-}
 
     // `core::ops`: the range types and the bound that describes them.
     //
@@ -2092,145 +1862,6 @@ pub mod core {
     // fields: a `for` loop over one toggles that flag in rustc, and this build
     // never iterates a range *value*, so the field is declared to make the layout
     // and the constructor's shape the same and is never read.
-    pub mod ops {
-        pub enum Bound<T> {
-            Included(T),
-            Excluded(T),
-            Unbounded,
-        }
-
-        pub trait RangeBounds<T> {
-            fn start_bound(&self) -> Bound<&T>;
-            fn end_bound(&self) -> Bound<&T>;
-        }
-
-        pub struct Range<T> {
-            pub start: T,
-            pub end: T,
-        }
-
-        pub struct RangeFrom<T> {
-            pub start: T,
-        }
-
-        pub struct RangeTo<T> {
-            pub end: T,
-        }
-
-        pub struct RangeToInclusive<T> {
-            pub end: T,
-        }
-
-        pub struct RangeInclusive<T> {
-            start: T,
-            end: T,
-            exhausted: bool,
-        }
-
-        // The value half of `RangeInclusive`: rustc's own methods, over rustc's
-        // own three fields. `start`/`end` answer the endpoints the literal was
-        // written with, `is_empty` is rustc's `!(start <= end)` (not `start >
-        // end`, because the two differ for a `NaN` and rustc's is the first), and
-        // `contains` is the range check a kernel writes against a const bound —
-        // `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
-        //
-        // The bound is `PartialOrd + Copy` where rustc's `contains` is generic
-        // over the item's type too: this build has no generic comparison across
-        // two different types, so `contains` takes `&T` and a range over a type
-        // that is not `Copy` refuses at the bound rather than answering.
-        //
-        // `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
-        // generic parameter comes back from an inherent method unsubstituted in
-        // this build (`a` prints as `{type parameter}`), so declaring it would be
-        // a method that type-checks and answers the wrong type. It stays absent
-        // and is refused by its own name, which is the honest half of a
-        // `RangeInclusive`.
-        impl<T: PartialOrd + Copy> RangeInclusive<T> {
-            pub fn start(&self) -> &T {
-                &self.start
-            }
-
-            pub fn end(&self) -> &T {
-                &self.end
-            }
-
-            pub fn is_empty(&self) -> bool {
-                !(self.start <= self.end)
-            }
-
-            pub fn contains(&self, item: &T) -> bool {
-                !self.is_empty() && self.start <= *item && *item <= self.end
-            }
-        }
-
-        impl<T: Clone> Clone for RangeInclusive<T> {
-            fn clone(&self) -> RangeInclusive<T> {
-                RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
-            }
-        }
-
-        pub struct RangeFull {}
-
-        impl<T> RangeBounds<T> for Range<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Excluded(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeFrom<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeTo<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Excluded(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeToInclusive<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeInclusive<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeFull {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-        }
-    }
 
     // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
     // derives both for every type whose fields are likewise, so an `unsafe impl`
@@ -2274,90 +1905,6 @@ pub mod core {
     // loop here is the lowering, not a call through the trait. A `&[T]`'s item is a
     // `&T`, which is not what this build's slice iteration binds, so that impl is
     // not claimed.
-    pub mod iter {
-        /// `core::iter::Iterator`: the trait `next` walks by. Its return type
-        /// is `Option<Self::Item>` — the shape `ElemTy::Assoc` exists for, so
-        /// the declaration registers without a `<core>` diagnostic (the
-        /// BUST-166 lesson: check the type shapes a declaration mentions
-        /// before writing the trait).
-        pub trait Iterator {
-            type Item;
-            fn next(&mut self) -> Option<Self::Item>;
-        }
-
-        pub trait IntoIterator {
-            type Item;
-            type IntoIter;
-            fn into_iter(self) -> Self::IntoIter;
-        }
-
-        /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
-        /// is the item and the method is generic over the source iterator, which
-        /// is rustc's own shape — so an `impl FromIterator<T> for Local` written
-        /// against rustc is the impl this build checks, and the required set is
-        /// the single `from_iter`.
-        pub trait FromIterator<A> {
-            fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
-        }
-
-        /// `core::iter::Extend`: how a collection absorbs a walk in place — the
-        /// same generic-over-the-source shape and the single required `extend`.
-        /// `proc-macro2` writes six of these on `TokenStream`, one per member
-        /// type, and each hands its walk to the container's own `extend`.
-        pub trait Extend<A> {
-            fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
-        }
-
-        /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
-        /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
-        /// as rustc declares it, so `Self::Item` is the iterator's own item and an
-        /// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
-        /// bound failure rustc reports.
-        pub trait DoubleEndedIterator: Iterator {
-            fn next_back(&mut self) -> Option<Self::Item>;
-        }
-
-        /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
-        /// that a spent iterator keeps answering `None`; this build makes no use of
-        /// the promise, and a bound on it is satisfied by an `impl` that writes
-        /// nothing — which is exactly what rustc's own `impl`s write.
-        pub trait FusedIterator: Iterator {}
-
-        /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
-        /// iterator it reverses. It is a declaration and not a lowering of its own —
-        /// `Rev<I>` is walked from the end by calling `I::next_back`, which the
-        /// checker does when a `for` loop's iterable is one, and `.rev()` over a type
-        /// with its own `impl DoubleEndedIterator` is the checker building this value.
-        ///
-        /// `into_inner` is public because the checker's desugaring names it: a `for`
-        /// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
-        /// place through `Rev`'s own `impl Iterator`, whose body this build cannot
-        /// write — a generic impl's signature may not mention `I::Item` (see the
-        /// refusal for a projection over a type the instantiation does not settle).
-        pub struct Rev<I> {
-            iter: I,
-        }
-
-        impl<I> Rev<I> {
-            pub fn into_inner(self) -> I {
-                self.iter
-            }
-        }
-
-
-        /// One value, as a vector of one — rustc's `iter::once` in the materialised
-        /// model this build's adapters use: a build script chains it with the
-        /// `Vec`s it already has rather than over an iterator protocol.
-        ///
-        /// The declared return type is the argument's own and the body hands it back
-        /// untouched, because every call is rewritten by the checker into the
-        /// one-element vector it builds, so neither is ever reached. They cannot be
-        /// written honestly: a `Vec` of a bare type parameter is not a type this
-        /// build has.
-        pub fn once<T>(value: T) -> T {
-            value
-        }
-    }
 
     // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
     // trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
@@ -3002,6 +2549,479 @@ const CORE_ATOMIC: &str = r#"
 
 "#;
 
+/// `core::mem`, spliced only when the crate reaches it: 5067 bytes of floor that a
+/// program naming none of it should not parse. Extracted from `CORE_PRELUDE` by
+/// the demand split; the text is unchanged.
+pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
+        pub fn size_of<T>() -> usize {
+            __busty_size_of::<T>()
+        }
+
+        pub fn size_of_val<T>(value: &T) -> usize {
+            __busty_size_of_val(value)
+        }
+
+        pub fn align_of<T>() -> usize {
+            __busty_align_of::<T>()
+        }
+
+        pub fn swap<T>(a: &mut T, b: &mut T) {
+            __busty_swap(a, b)
+        }
+
+        pub fn replace<T>(dest: &mut T, src: T) -> T {
+            __busty_replace(dest, src)
+        }
+
+        pub fn take<T>(dest: &mut T) -> T {
+            __busty_take(dest)
+        }
+
+        pub fn forget<T>(value: T) {
+            __busty_forget(value)
+        }
+
+        /// `mem::drop` runs the destructor a scope's end would have run. The value
+        /// moves into `__busty_release`, which is where this build emits it: an
+        /// empty body would drop it as a live local of *this* frame, one call too
+        /// late for the caller to have given it up.
+        pub fn drop<T>(value: T) {
+            __busty_release(value)
+        }
+
+        /// A slot a value is written into after the slot itself exists, which is
+        /// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
+        /// program owns and has not written yet.
+        ///
+        /// The field is a plain `T` because this build has no union and no
+        /// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
+        /// field out. Nothing here suppresses a drop that rustc would too — this
+        /// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
+        /// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
+        /// does not. `compiler/corpus/README.md` names that divergence; no case
+        /// depends on it.
+        pub struct MaybeUninit<T> {
+            value: T,
+        }
+
+        // `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
+        // the bound rustc's own impl carries: itoa's `Buffer` holds
+        // `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
+        // the field is not copyable and the impl is `E0204`.
+        impl<T: Copy> Copy for MaybeUninit<T> {}
+
+        impl<T: Copy> Clone for MaybeUninit<T> {
+            fn clone(&self) -> MaybeUninit<T> {
+                MaybeUninit { value: self.value }
+            }
+        }
+
+        impl<T> MaybeUninit<T> {
+            pub fn uninit() -> Self {
+                __busty_uninit()
+            }
+
+            pub fn write(&mut self, value: T) {
+                self.value = value;
+            }
+
+            pub fn assume_init(self) -> T {
+                self.value
+            }
+        }
+
+        /// `core::mem::ManuallyDrop`: a `T` that is never dropped.
+        ///
+        /// The type is one field and its size and alignment are the payload's, which
+        /// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
+        /// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
+        /// the payload leaves by a move out of `into_inner` or by being read through
+        /// a pointer, and the owner releases it itself, so the end of a scope must
+        /// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
+        /// the payload owns, which is the one rule the field's own type cannot state.
+        pub struct ManuallyDrop<T> {
+            value: T,
+        }
+
+        impl<T> ManuallyDrop<T> {
+            pub fn new(value: T) -> Self {
+                ManuallyDrop { value }
+            }
+
+            /// Declared with rustc's own signature — the payload by value and not
+            /// `self`, which is why `m.into_inner()` is a miss in rustc too — and
+            /// not built: handing the field out by value is the one move this build
+            /// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
+            /// read and is here; a non-`Copy` one is refused the same way). The
+            /// registrar names the call in its table, so a program that makes it
+            /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
+            pub fn into_inner(slot: ManuallyDrop<T>) -> T {
+                __busty_manually_drop_into_inner_not_built()
+            }
+        }
+
+        fn __busty_manually_drop_into_inner_not_built<T>() -> T {
+            loop {}
+        }
+
+        fn __busty_size_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_size_of_val<T>(value: &T) -> usize {
+            loop {}
+        }
+
+        fn __busty_align_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_swap<T>(a: &mut T, b: &mut T) {
+            loop {}
+        }
+
+        fn __busty_replace<T>(dest: &mut T, src: T) -> T {
+            loop {}
+        }
+
+        fn __busty_take<T>(dest: &mut T) -> T {
+            loop {}
+        }
+
+        fn __busty_forget<T>(value: T) {
+            loop {}
+        }
+
+        fn __busty_release<T>(value: T) {
+            loop {}
+        }
+
+        fn __busty_uninit<T>() -> T {
+            loop {}
+        }
+    }
+"#;
+
+/// `core::cmp`, spliced only when the crate reaches it: 3351 bytes of floor that a
+/// program naming none of it should not parse. Extracted from `CORE_PRELUDE` by
+/// the demand split; the text is unchanged.
+pub(crate) const CORE_CMP: &str = r#"    pub mod cmp {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Ordering {
+            Less,
+            Equal,
+            Greater,
+        }
+
+        /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
+        /// **opposite** of its payload's, which is the whole of what it is for —
+        /// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
+        /// written out rather than derived on purpose: a derived `PartialOrd`
+        /// would compile and compare forwards, which is a silent wrong answer
+        /// where a missing type is a refusal. The four comparisons are what this
+        /// build's `PartialOrd` requires of an impl (`partial_cmp`'s
+        /// `Option<Ordering>` is not the shape a trait here asks for).
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct Reverse<T>(pub T);
+
+        impl<T: PartialOrd> PartialOrd for Reverse<T> {
+            fn lt(&self, other: &Reverse<T>) -> bool {
+                other.0 < self.0
+            }
+            fn le(&self, other: &Reverse<T>) -> bool {
+                other.0 <= self.0
+            }
+            fn gt(&self, other: &Reverse<T>) -> bool {
+                other.0 > self.0
+            }
+            fn ge(&self, other: &Reverse<T>) -> bool {
+                other.0 >= self.0
+            }
+        }
+
+        impl<T: Ord> Ord for Reverse<T> {
+            // The three answers from the two comparisons rather than from
+            // `T::cmp`: a builtin `Ord` here is materialised per type and the
+            // method is not callable on a parameter (`no method named `cmp` found
+            // for u8` was the first shape tried), while `<` and `>` are.
+            fn cmp(&self, other: &Reverse<T>) -> Ordering {
+                if other.0 < self.0 {
+                    Ordering::Less
+                } else if other.0 > self.0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+        }
+
+    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
+    /// is rustc's own — the second one is answered when it is strictly less
+    /// than the first, so two equal values give back the *first* — because a
+    /// caller can observe which of two equal-but-not-identical values it got
+    /// (`min(&a, &b)` on two equal strings hands back `a`).
+    ///
+    /// The comparison is a borrow, which is what makes this body expressible
+    /// at all: both parameters are read and one of them is returned, and `T`
+    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
+    /// not here — each takes a closure through a `FnMut` bound whose shape
+    /// this build has no row for, and a name it cannot answer is refused
+    /// rather than approximated.
+    pub fn min<T: Ord>(v1: T, v2: T) -> T {
+        if v2 < v1 {
+            v2
+        } else {
+            v1
+        }
+    }
+
+    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
+    /// is answered unless it is strictly less than the second, so two equal
+    /// values give back the *first* here too.
+    pub fn max<T: Ord>(v1: T, v2: T) -> T {
+        if v1 < v2 {
+            v2
+        } else {
+            v1
+        }
+    }
+}
+"#;
+
+/// `core::ops`, spliced only when the crate reaches it: 4288 bytes of floor that a
+/// program naming none of it should not parse. Extracted from `CORE_PRELUDE` by
+/// the demand split; the text is unchanged.
+pub(crate) const CORE_OPS: &str = r#"    pub mod ops {
+        pub enum Bound<T> {
+            Included(T),
+            Excluded(T),
+            Unbounded,
+        }
+
+        pub trait RangeBounds<T> {
+            fn start_bound(&self) -> Bound<&T>;
+            fn end_bound(&self) -> Bound<&T>;
+        }
+
+        pub struct Range<T> {
+            pub start: T,
+            pub end: T,
+        }
+
+        pub struct RangeFrom<T> {
+            pub start: T,
+        }
+
+        pub struct RangeTo<T> {
+            pub end: T,
+        }
+
+        pub struct RangeToInclusive<T> {
+            pub end: T,
+        }
+
+        pub struct RangeInclusive<T> {
+            start: T,
+            end: T,
+            exhausted: bool,
+        }
+
+        // The value half of `RangeInclusive`: rustc's own methods, over rustc's
+        // own three fields. `start`/`end` answer the endpoints the literal was
+        // written with, `is_empty` is rustc's `!(start <= end)` (not `start >
+        // end`, because the two differ for a `NaN` and rustc's is the first), and
+        // `contains` is the range check a kernel writes against a const bound —
+        // `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
+        //
+        // The bound is `PartialOrd + Copy` where rustc's `contains` is generic
+        // over the item's type too: this build has no generic comparison across
+        // two different types, so `contains` takes `&T` and a range over a type
+        // that is not `Copy` refuses at the bound rather than answering.
+        //
+        // `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
+        // generic parameter comes back from an inherent method unsubstituted in
+        // this build (`a` prints as `{type parameter}`), so declaring it would be
+        // a method that type-checks and answers the wrong type. It stays absent
+        // and is refused by its own name, which is the honest half of a
+        // `RangeInclusive`.
+        impl<T: PartialOrd + Copy> RangeInclusive<T> {
+            pub fn start(&self) -> &T {
+                &self.start
+            }
+
+            pub fn end(&self) -> &T {
+                &self.end
+            }
+
+            pub fn is_empty(&self) -> bool {
+                !(self.start <= self.end)
+            }
+
+            pub fn contains(&self, item: &T) -> bool {
+                !self.is_empty() && self.start <= *item && *item <= self.end
+            }
+        }
+
+        impl<T: Clone> Clone for RangeInclusive<T> {
+            fn clone(&self) -> RangeInclusive<T> {
+                RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
+            }
+        }
+
+        pub struct RangeFull {}
+
+        impl<T> RangeBounds<T> for Range<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFrom<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeTo<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Excluded(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeToInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeInclusive<T> {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.start)
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Included(&self.end)
+            }
+        }
+
+        impl<T> RangeBounds<T> for RangeFull {
+            fn start_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+
+            fn end_bound(&self) -> Bound<&T> {
+                Bound::Unbounded
+            }
+        }
+    }
+"#;
+
+/// `core::iter`, spliced only when the crate reaches it: 4115 bytes of floor that a
+/// program naming none of it should not parse. Extracted from `CORE_PRELUDE` by
+/// the demand split; the text is unchanged.
+pub(crate) const CORE_ITER: &str = r#"    pub mod iter {
+        /// `core::iter::Iterator`: the trait `next` walks by. Its return type
+        /// is `Option<Self::Item>` — the shape `ElemTy::Assoc` exists for, so
+        /// the declaration registers without a `<core>` diagnostic (the
+        /// BUST-166 lesson: check the type shapes a declaration mentions
+        /// before writing the trait).
+        pub trait Iterator {
+            type Item;
+            fn next(&mut self) -> Option<Self::Item>;
+        }
+
+        pub trait IntoIterator {
+            type Item;
+            type IntoIter;
+            fn into_iter(self) -> Self::IntoIter;
+        }
+
+        /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
+        /// is the item and the method is generic over the source iterator, which
+        /// is rustc's own shape — so an `impl FromIterator<T> for Local` written
+        /// against rustc is the impl this build checks, and the required set is
+        /// the single `from_iter`.
+        pub trait FromIterator<A> {
+            fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+        }
+
+        /// `core::iter::Extend`: how a collection absorbs a walk in place — the
+        /// same generic-over-the-source shape and the single required `extend`.
+        /// `proc-macro2` writes six of these on `TokenStream`, one per member
+        /// type, and each hands its walk to the container's own `extend`.
+        pub trait Extend<A> {
+            fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+        }
+
+        /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
+        /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
+        /// as rustc declares it, so `Self::Item` is the iterator's own item and an
+        /// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
+        /// bound failure rustc reports.
+        pub trait DoubleEndedIterator: Iterator {
+            fn next_back(&mut self) -> Option<Self::Item>;
+        }
+
+        /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
+        /// that a spent iterator keeps answering `None`; this build makes no use of
+        /// the promise, and a bound on it is satisfied by an `impl` that writes
+        /// nothing — which is exactly what rustc's own `impl`s write.
+        pub trait FusedIterator: Iterator {}
+
+        /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
+        /// iterator it reverses. It is a declaration and not a lowering of its own —
+        /// `Rev<I>` is walked from the end by calling `I::next_back`, which the
+        /// checker does when a `for` loop's iterable is one, and `.rev()` over a type
+        /// with its own `impl DoubleEndedIterator` is the checker building this value.
+        ///
+        /// `into_inner` is public because the checker's desugaring names it: a `for`
+        /// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
+        /// place through `Rev`'s own `impl Iterator`, whose body this build cannot
+        /// write — a generic impl's signature may not mention `I::Item` (see the
+        /// refusal for a projection over a type the instantiation does not settle).
+        pub struct Rev<I> {
+            iter: I,
+        }
+
+        impl<I> Rev<I> {
+            pub fn into_inner(self) -> I {
+                self.iter
+            }
+        }
+
+
+        /// One value, as a vector of one — rustc's `iter::once` in the materialised
+        /// model this build's adapters use: a build script chains it with the
+        /// `Vec`s it already has rather than over an iterator protocol.
+        ///
+        /// The declared return type is the argument's own and the body hands it back
+        /// untouched, because every call is rewritten by the checker into the
+        /// one-element vector it builds, so neither is ever reached. They cannot be
+        /// written honestly: a `Vec` of a bare type parameter is not a type this
+        /// build has.
+        pub fn once<T>(value: T) -> T {
+            value
+        }
+    }
+"#;
+
 /// The floor text this crate is built with: the `alloc` crate's `rc` module is
 /// spliced only when the crate reaches `std::rc`.
 ///
@@ -3016,10 +3036,12 @@ pub(crate) fn core_prelude(
     alloc: crate::prelude::AllocModules,
     with_atomic: bool,
     with_proc_macro: bool,
+    small: crate::prelude::SmallModules,
 ) -> String {
     let mut text = String::with_capacity(
         CORE_PRELUDE.len()
             + CORE_PRELUDE_AFTER_SYNC.len()
+            + small.bytes()
             + if with_alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
             + if with_atomic { CORE_ATOMIC.len() } else { 0 }
             + if alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
@@ -3029,6 +3051,16 @@ pub(crate) fn core_prelude(
             + CORE_PRELUDE_TAIL.len(),
     );
     text.push_str(CORE_PRELUDE);
+    // `core::{mem, cmp, ops}`: three small modules a `fn main()` that names none
+    // of them should not parse. They sit inside `pub mod core`, so their text goes
+    // before `CORE_PRELUDE_AFTER_SYNC`, whose last line closes that module.
+    // `core::iter` is not one of them: `core::fmt`'s `DebugList::entries` bounds
+    // `I: IntoIterator`, and `core::fmt` is always spliced, so `iter` is always on
+    // and its text goes here unconditionally.
+    text.push_str(CORE_ITER);
+    for block in small.each() {
+        text.push_str(block);
+    }
     if with_atomic {
         text.push_str(CORE_ATOMIC);
     }
@@ -4427,17 +4459,41 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // which is what this conditional takes away. What the conditional must not do
         // is decide from a file's name — the stdin root is `<stdin>`, and a scan that
         // filtered names read no text at all for a crate piped in.
-        let (alloc_rc, alloc_modules, atomic, proc_macro) = match crate_texts(s) {
+        let (alloc_rc, alloc_modules, atomic, proc_macro, texts) = match crate_texts(s) {
             Some(texts) => {
-                let mut texts = texts.into_iter();
-                let rc = crate::prelude::names_rc(texts.clone());
-                let atomic = crate::prelude::names_atomic(texts.clone());
-                let proc_macro = crate::prelude::names_proc_macro(texts.clone());
-                (rc, crate::prelude::alloc_modules(texts), atomic, proc_macro)
+                let mut it = texts.clone().into_iter();
+                let rc = crate::prelude::names_rc(it.clone());
+                let atomic = crate::prelude::names_atomic(it.clone());
+                let proc_macro = crate::prelude::names_proc_macro(it.clone());
+                (rc, crate::prelude::alloc_modules(it), atomic, proc_macro, Some(texts))
             }
-            None => (true, crate::prelude::AllocModules { sync: true, collections: true, ffi: true }, true, true),
+            None => (
+                true,
+                crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
+                true,
+                true,
+                None,
+            ),
         };
-        let floor = core_prelude(alloc_rc, alloc_modules, atomic, proc_macro);
+        // `core::{mem, cmp, ops, iter}` are four small modules every parse used to
+        // carry. Whether this crate reaches one is read by the same demand rule the
+        // `std` fragments follow — from the crate's own words and, for a module a
+        // spliced fragment names (`core::cmp::Ordering` in `OsString`'s `cmp`), from
+        // the fragments the crate keeps — so the floor is assembled once with them
+        // elided, asked, and assembled again only when one is kept.
+        let bare = core_prelude(alloc_rc, alloc_modules, atomic, proc_macro, crate::prelude::SmallModules::NONE);
+        // A test build wraps the crate in a harness this compiler writes, and a
+        // `#[derive]` synthesises code no crate text holds: neither is in the scan
+        // below, so both keep everything.
+        let small = match (&texts, inv.test) {
+            (_, true) => crate::prelude::SmallModules::ALL,
+            (Some(texts), false) => crate::prelude::small_modules(texts.clone().into_iter(), &bare),
+            (None, false) => crate::prelude::SmallModules::ALL,
+        };
+        let floor = match small.none() {
+            true => bare,
+            false => core_prelude(alloc_rc, alloc_modules, atomic, proc_macro, small),
+        };
         if let Some(prelude_file) = s.sources.add("<core>".to_owned(), floor.clone()) {
             s.core_file = Some(prelude_file);
             let before_prelude = crate::accounting::live();
@@ -9175,8 +9231,8 @@ mod tests {
     /// keep the module it names, and a crate that names neither pays for neither.
     #[test]
     fn the_rc_re_export_and_the_rc_module_are_spliced_together() {
-        let with = core_prelude(true, crate::prelude::AllocModules::default(), false, false);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
+        let with = core_prelude(true, crate::prelude::AllocModules::default(), false, false, crate::prelude::SmallModules::default());
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false, crate::prelude::SmallModules::default());
         assert!(with.contains("pub use crate::std::rc::Rc"), "the demanded floor lacks the `alloc::rc` re-export");
         assert!(!without.contains("crate::std::rc"), "the elided floor still names `std::rc`");
 
@@ -9187,7 +9243,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"),
+            crate::prelude::demanded_by(&words, &core_prelude(true, crate::prelude::AllocModules::default(), false, false, crate::prelude::SmallModules::default())).contains(&"rc"),
             "the floor re-exports `crate::std::rc` but `rc` was demanded away"
         );
 
@@ -9196,7 +9252,7 @@ mod tests {
         assert!(!crate::prelude::names_rc(std::iter::once(plain)));
         let mut none = std::collections::HashSet::new();
         crate::prelude::collect_words(plain, &mut none);
-        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false, false)).contains(&"rc"));
+        assert!(!crate::prelude::demanded_by(&none, &core_prelude(false, crate::prelude::AllocModules::default(), false, false, crate::prelude::SmallModules::default())).contains(&"rc"));
     }
 
     /// The `core::sync::atomic` re-export and the `"sync"` fragment are one
@@ -9208,8 +9264,8 @@ mod tests {
     #[test]
     fn the_atomic_re_export_and_the_sync_module_are_spliced_together() {
         let none = crate::prelude::AllocModules::default();
-        let with = core_prelude(false, none, true, false);
-        let without = core_prelude(false, none, false, false);
+        let with = core_prelude(false, none, true, false, crate::prelude::SmallModules::default());
+        let without = core_prelude(false, none, false, false, crate::prelude::SmallModules::default());
         assert!(with.contains("pub use crate::std::sync::atomic::{"), "the demanded floor lacks the atomic re-export");
         assert!(!without.contains("crate::std::sync"), "the elided floor still names `std::sync`");
 
@@ -9224,7 +9280,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words("use std::sync::atomic::AtomicUsize;\n", &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, crate::prelude::AllocModules::default(), true, false))
+            crate::prelude::demanded_by(&words, &core_prelude(false, crate::prelude::AllocModules::default(), true, false, crate::prelude::SmallModules::default()))
                 .contains(&"sync"),
             "the floor re-exports `crate::std::sync::atomic` but `sync` was demanded away"
         );
@@ -9242,7 +9298,7 @@ mod tests {
         crate::prelude::collect_words(plain, &mut words);
         let demanded = crate::prelude::demanded_by(
             &words,
-            &core_prelude(false, crate::prelude::AllocModules::default(), false, false),
+            &core_prelude(false, crate::prelude::AllocModules::default(), false, false, crate::prelude::SmallModules::default()),
         );
         assert_eq!(demanded, vec!["io"], "`hello` keeps more than the `io` its `println!` reaches");
         let text = crate::prelude::source(&demanded);
@@ -9257,8 +9313,8 @@ mod tests {
     /// surface, and every other crate pays nothing for it.
     #[test]
     fn the_proc_macro_crate_is_spliced_only_when_a_crate_names_it() {
-        let with = core_prelude(false, crate::prelude::AllocModules::default(), false, true);
-        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false);
+        let with = core_prelude(false, crate::prelude::AllocModules::default(), false, true, crate::prelude::SmallModules::default());
+        let without = core_prelude(false, crate::prelude::AllocModules::default(), false, false, crate::prelude::SmallModules::default());
         assert!(with.contains("pub mod __busty_proc_macro_crate"), "the demanded floor lacks the `proc_macro` crate");
         assert!(with.contains("pub fn is_available() -> bool"), "the `proc_macro` crate lacks `is_available`");
         assert!(!without.contains("__busty_proc_macro_crate"), "the elided floor still declares `proc_macro`");
@@ -9291,12 +9347,12 @@ mod tests {
             "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
-        let floor = core_prelude(false, none, false, false);
+        let floor = core_prelude(false, none, false, false, crate::prelude::SmallModules::default());
         for line in elided {
             assert!(!floor.contains(line), "the elided floor still carries `{line}`");
         }
 
-        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false, false);
+        let floor = core_prelude(false, AllocModules { sync: true, collections: true, ffi: true }, false, false, crate::prelude::SmallModules::default());
         for line in elided {
             assert!(floor.contains(line), "the demanded floor lacks `{line}`");
         }
@@ -9310,7 +9366,7 @@ mod tests {
         let mut words = std::collections::HashSet::new();
         crate::prelude::collect_words(crate_text, &mut words);
         assert!(
-            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false, false)).contains(&"sync"),
+            crate::prelude::demanded_by(&words, &core_prelude(false, wanted, false, false, crate::prelude::SmallModules::default())).contains(&"sync"),
             "the floor re-exports `crate::std::sync` but `sync` was demanded away"
         );
         let plain = "fn main() { println!(\"hi\"); }\n";
