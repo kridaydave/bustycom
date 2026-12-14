@@ -95,14 +95,20 @@ fn main() {
     );
 }
 
-/// A generic `Option` in the return position of a trait method stops the
-/// declaration at that method, after one method has already been read.
+/// An `Option` in the return position of a trait method whose payload this build
+/// cannot spell stops the declaration at that method, after one method has already
+/// been read.
+///
+/// The payload used to be the method's own parameter — `Option<T>` — and that is a
+/// type the build reads now, so the case is the one step out: an option of an
+/// option has no element row and is still refused. What the test is about is the
+/// declaration stopping mid-way, not the shape that stops it.
 #[test]
 fn an_unread_method_stops_the_declaration_at_that_method() {
     let stderr = refuse(
         r#"
 trait Seq {
-    fn next<T>(&mut self) -> Option<T>;
+    fn next<T>(&mut self) -> Option<Option<T>>;
     fn len(&self) -> u64;
 }
 
@@ -111,7 +117,7 @@ struct S {
 }
 
 impl Seq for S {
-    fn next<T>(&mut self) -> Option<T> {
+    fn next<T>(&mut self) -> Option<Option<T>> {
         None
     }
     fn len(&self) -> u64 {
