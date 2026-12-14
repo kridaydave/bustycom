@@ -5161,7 +5161,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             .collect();
         for table in tables {
             let Some(row) = s.store.vtables.get(table as usize) else { continue };
-            reached.extend(row.methods.iter().copied());
+            // An intrinsic has no body to emit — its call site is the code — so a
+            // table entry that names one keeps the link failure it always had rather
+            // than being given the placeholder body the prelude declares it with.
+            reached.extend(row.methods.iter().copied().filter(|method| s.store.intrinsic_code(*method).is_none()));
         }
         for callee in reached {
             if scheduled.contains(&callee) {

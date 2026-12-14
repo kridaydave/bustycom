@@ -598,6 +598,15 @@ pub enum Intrinsic {
     /// `s.len()`.
     SetLen,
     /// `s.clear()`: the keys given back, the table's buffers kept.
+    /// `io::__busty_read_fd(fd, buf)`: one `read` of a descriptor the crate holds
+    /// — the standard input, or a file's. It takes the descriptor as a value, so a
+    /// handle whose `read` is a body of its own reaches it the way `fs::File`'s
+    /// intrinsic-backed `read` cannot (an intrinsic is inlined at its call site and
+    /// has no symbol a table or an address can name).
+    FdRead,
+    /// `io::__busty_write_fd(fd, buf)`: one `write` of a descriptor, the other half
+    /// of `FdRead`.
+    FdWrite,
     SetClear,
 }
 
@@ -791,6 +800,8 @@ impl Intrinsic {
             // the method the checker found rather than decoded from a registered
             // code. An arm here for a newly appended variant would hand those two
             // positions to it, which is how a `Cell::get` became a float write.
+            code if code == Intrinsic::FdRead as u8 => Intrinsic::FdRead,
+            code if code == Intrinsic::FdWrite as u8 => Intrinsic::FdWrite,
             _ => return None,
         })
     }

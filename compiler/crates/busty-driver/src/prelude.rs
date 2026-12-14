@@ -2328,76 +2328,82 @@ pub mod std {
             }
         }
 
-        /// `Stdin`: the standard input stream. It wraps the handle over descriptor
-        /// `0`, so its `read` is the `File` read an ordinary file takes and a
-        /// `Box<dyn Read>` can hold it.
+        /// One `read` of a descriptor, which is the whole of a standard stream's
+        /// body and the one kernel call behind it.
+        pub fn __busty_read_fd(fd: i64, buf: &mut [u8]) -> Result<usize> {
+            loop {}
+        }
+
+        /// One `write` of a descriptor, the other half of [`__busty_read_fd`].
+        pub fn __busty_write_fd(fd: i64, buf: &[u8]) -> Result<usize> {
+            loop {}
+        }
+
+        /// `Stdin`: the standard input stream. It carries the descriptor it reads,
+        /// which is what makes it a value a `Box<dyn Read>` can hold.
         pub struct Stdin {
-            inner: crate::std::fs::File,
+            fd: i64,
         }
 
         pub struct StdinLock {
-            inner: crate::std::fs::File,
+            fd: i64,
         }
 
         pub struct Stdout {
-            inner: crate::std::fs::File,
+            fd: i64,
         }
 
         pub struct StdoutLock {
-            inner: crate::std::fs::File,
+            fd: i64,
         }
 
         pub struct Stderr {
-            inner: crate::std::fs::File,
+            fd: i64,
+        }
+
+        pub struct StderrLock {
+            fd: i64,
         }
 
         pub fn stdin() -> Stdin {
-            Stdin { inner: crate::std::fs::File::from_fd(0) }
+            Stdin { fd: 0 }
         }
 
         pub fn stdout() -> Stdout {
-            Stdout { inner: crate::std::fs::File::from_fd(1) }
+            Stdout { fd: 1 }
         }
 
         pub fn stderr() -> Stderr {
-            Stderr { inner: crate::std::fs::File::from_fd(2) }
+            Stderr { fd: 2 }
         }
 
         impl Stdin {
-            fn from_fd(fd: i64) -> Stdin {
-                Stdin { inner: crate::std::fs::File::from_fd(fd) }
-            }
-
             pub fn lock(&self) -> StdinLock {
-                StdinLock { inner: crate::std::fs::File::from_fd(0) }
+                StdinLock { fd: self.fd }
             }
         }
 
         impl Stdout {
             pub fn lock(&self) -> StdoutLock {
-                StdoutLock { inner: crate::std::fs::File::from_fd(1) }
+                StdoutLock { fd: self.fd }
             }
         }
 
         impl Stderr {
             pub fn lock(&self) -> StderrLock {
-                StderrLock { inner: crate::std::fs::File::from_fd(2) }
+                StderrLock { fd: self.fd }
             }
-        }
-
-        pub struct StderrLock {
-            inner: crate::std::fs::File,
         }
 
         impl Read for Stdin {
             fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-                self.inner.read(buf)
+                __busty_read_fd(self.fd, buf)
             }
         }
 
         impl Read for StdinLock {
             fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-                self.inner.read(buf)
+                __busty_read_fd(self.fd, buf)
             }
         }
 
@@ -2405,7 +2411,7 @@ pub mod std {
         // descriptor before the call returns, and a flush has nothing left to do.
         impl Write for Stdout {
             fn write(&mut self, buf: &[u8]) -> Result<usize> {
-                self.inner.write(buf)
+                __busty_write_fd(self.fd, buf)
             }
 
             fn flush(&mut self) -> Result<()> {
@@ -2415,7 +2421,7 @@ pub mod std {
 
         impl Write for StdoutLock {
             fn write(&mut self, buf: &[u8]) -> Result<usize> {
-                self.inner.write(buf)
+                __busty_write_fd(self.fd, buf)
             }
 
             fn flush(&mut self) -> Result<()> {
@@ -2425,7 +2431,7 @@ pub mod std {
 
         impl Write for Stderr {
             fn write(&mut self, buf: &[u8]) -> Result<usize> {
-                self.inner.write(buf)
+                __busty_write_fd(self.fd, buf)
             }
 
             fn flush(&mut self) -> Result<()> {
@@ -2435,7 +2441,7 @@ pub mod std {
 
         impl Write for StderrLock {
             fn write(&mut self, buf: &[u8]) -> Result<usize> {
-                self.inner.write(buf)
+                __busty_write_fd(self.fd, buf)
             }
 
             fn flush(&mut self) -> Result<()> {
@@ -2465,16 +2471,6 @@ pub mod std {
 
             pub fn create(path: &str) -> Result<File, Error> {
                 loop {}
-            }
-
-            /// The handle over a descriptor this process already holds: the
-            /// standard streams wrap `0`, `1` and `2` with it. rustc's spelling is
-            /// `FromRawFd::from_raw_fd`, an unsafe trait this build has no row for,
-            /// so the floor carries this constructor of its own — the same kind of
-            /// extra name as `Error::write_zero`, and reachable only through the
-            /// module path a program writes.
-            pub fn from_fd(fd: i64) -> File {
-                File { fd: fd }
             }
         }
 
@@ -5081,6 +5077,8 @@ pub fn classify(
     let error_kind = item(io, "ErrorKind", true);
     let seek_from = item(io, "SeekFrom", true);
     let utf8_error = item(io, "Utf8Error", true);
+    let read_fd = item(io, "__busty_read_fd", false);
+    let write_fd = item(io, "__busty_write_fd", false);
     let fs_metadata = item(fs, "metadata", false);
     let fs_create_dir = item(fs, "create_dir", false);
     let fs_remove_dir = item(fs, "remove_dir", false);
@@ -5333,6 +5331,8 @@ pub fn classify(
         (fs_create_dir_all, Intrinsic::FsCreateDirAll.code()),
         (fs_remove_file, Intrinsic::FsRemoveFile.code()),
         (fs_write, Intrinsic::FsWrite.code()),
+        (read_fd, Intrinsic::FdRead.code()),
+        (write_fd, Intrinsic::FdWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),

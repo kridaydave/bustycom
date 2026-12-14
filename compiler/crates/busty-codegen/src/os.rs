@@ -93,8 +93,8 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::FsWrite => &["open", "write", "close", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsReadDir => &["opendir", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FileOpen | Intrinsic::FileCreate => &["open", "llvm.memcpy", "llvm.umin"],
-        Intrinsic::FileRead => &["read"],
-        Intrinsic::FileWrite => &["write"],
+        Intrinsic::FileRead | Intrinsic::FdRead => &["read"],
+        Intrinsic::FileWrite | Intrinsic::FdWrite => &["write"],
         Intrinsic::FileSeek => &["lseek"],
         Intrinsic::MetadataLen | Intrinsic::MetadataIsFile | Intrinsic::MetadataIsDir => &[],
         Intrinsic::DirEntryFileName => &["strlen"],
@@ -488,6 +488,18 @@ pub fn emit(
             let (data, len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
             let call = match intrinsic {
                 Intrinsic::FileRead => "read",
+                _ => "write",
+            };
+            let count = temps.next();
+            ir.push_str(&format!("  %{count} = call i64 @{call}(i32 {fd}, ptr {data}, i64 {len})\n"));
+            store_raw(item, dest, dest_ty, &count, ir);
+            Ok(())
+        }
+        Intrinsic::FdRead | Intrinsic::FdWrite => {
+            let (fd, _) = value_of(item, &args[0].clone(), temps, ir)?;
+            let (data, len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let call = match intrinsic {
+                Intrinsic::FdRead => "read",
                 _ => "write",
             };
             let count = temps.next();
