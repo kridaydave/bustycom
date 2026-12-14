@@ -5180,6 +5180,142 @@ fn metadata_image(
     // canonical path cannot answer: the item is published under the public path
     // instead, because a `reexport` record pointing at a path the image does not
     // carry would hand a dependent a name that resolves to nothing.
+    // The methods of the crate's own `impl`s of the traits it publishes, because a
+    // trait impl is what makes a call through the trait answerable: `impl
+    // ToKebabCase for str` in a dependency is the body `"FooBar".to_kebab_case()`
+    // runs, and the image carries no impls at all, so without these rows the call
+    // is refused as the cross-crate call it is. The self type is a token rather
+    // than a `MetaTy` (a bare `str` is no `MetaTy`), and the receiver's type is
+    // written into the first parameter the way a call lowers it.
+    //
+    // What is left out is what a free function of the same shape is left out for:
+    // an `impl` or a method that declares type parameters of its own (the image
+    // carries no generics), and a signature that names a type it cannot spell,
+    // including an associated type the floor cannot answer. A trait's *provided*
+    // method is left out too: its body is the declaration's, and a dependent that
+    // needs one keeps the refusal it has.
+    // The public path each item of this crate answers to: its own module when that
+    // module is public, and the path a `pub use` gave it when it is not — a trait
+    // written in a private module and re-exported (`mod kebab; pub use
+    // kebab::ToKebabCase;`) has no path of its own a dependent may name, so the
+    // re-export is the only one its impl can be carried under.
+    let mut public_paths: Vec<(busty_store::DefId, String)> = Vec::new();
+    for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
+        let Some(module_path) = path else { continue };
+        let spliced = match module.def {
+            Some(def) => shipped_def(store, preludes, def),
+            None => id != 0,
+        };
+        if !public_module[id] || spliced {
+            continue;
+        }
+        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+            let mut published_path = module_path.clone();
+            published_path.push(reexport.name.clone());
+            let published_path = published_path.join("::");
+            for def in &reexport.defs {
+                if !public_paths.iter().any(|(id, _)| id == def) {
+                    public_paths.push((*def, published_path.clone()));
+                }
+            }
+        }
+    }
+    let public_path = |def: busty_store::DefId| -> Option<String> {
+        let module = res.module_of(def);
+        let path = module_paths.get(module as usize).cloned().flatten();
+        let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
+        match path.filter(|_| public_module.get(module as usize).copied().unwrap_or(false)) {
+            Some(mut inner) if public_module[module as usize] && !shipped_def(store, preludes, def) => {
+                inner.push(name.to_owned());
+                Some(inner.join("::"))
+            }
+            _ => public_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()),
+        }
+    };
+    let self_token = |ty: Ty| -> Option<String> {
+        match ty {
+            Ty::StrPointee => Some("str".to_owned()),
+            Ty::String => Some("String".to_owned()),
+            Ty::Bool => Some("bool".to_owned()),
+            Ty::Char => Some("char".to_owned()),
+            Ty::Int(int) => Some(int.name().to_owned()),
+            Ty::Float(float) => Some(float.name().to_owned()),
+            Ty::Adt(def) => published_name(def),
+            _ => None,
+        }
+    };
+    // Read before the rows are spelled: naming a trait and reading a method's
+    // signature borrow the resolver one way, and normalising a projection borrows
+    // it another.
+    let spelled_traits: Vec<(busty_store::DefId, busty_store::DefId, Ty, String, String)> = res
+        .impls
+        .iter()
+        .filter(|header| res.params(header.def).is_empty())
+        .filter(|header| header.trait_def.is_some_and(|trait_def| !shipped_def(store, preludes, trait_def)))
+        .filter_map(|header| {
+            let trait_def = header.trait_def?;
+            Some((header.def, trait_def, header.self_ty, public_path(trait_def)?, self_token(header.self_ty)?))
+        })
+        .collect();
+    for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
+        let rows: Vec<busty_resolve::Method> = res
+            .methods
+            .with_head(self_ty)
+            .filter(|method| method.impl_def == impl_def && method.trait_def == Some(trait_def) && method.provided.is_none())
+            .cloned()
+            .collect();
+        for method in rows {
+            if !res.params(method.def).is_empty() {
+                continue;
+            }
+            // An associated type in the signature — `fn to_kebab_case(&self) ->
+            // Self::Owned` — is the impl's own binding where the floor answers it:
+            // `<str as ToOwned>::Owned` is `String`, and a projection nothing
+            // answers keeps the method out rather than writing a type it guessed.
+            let mut normalize = |res: &mut busty_resolve::Resolution, store: &mut Store, ty: Ty| -> Option<Ty> {
+                let Ty::Assoc(id) = ty else { return Some(ty) };
+                let row = res.projection_row(id)?;
+                let name = store.get_str(row.name)?.to_owned();
+                let bound = res.assoc_bindings(store, row.self_ty, Some(row.trait_def), &name);
+                match bound.as_slice() {
+                    [one] => Some(*one),
+                    _ => None,
+                }
+            };
+            // The receiver's own type is not written: `&self` on `u32` is a
+            // `&u32` this image has no spelling for, and the receiver is the self
+            // type under a kind the record already carries — the reader rebuilds
+            // it, so the two spellings cannot disagree.
+            let written = method.sig.params.iter().skip(usize::from(method.receiver.is_some()));
+            let mut params = Vec::with_capacity(method.sig.params.len());
+            let mut spelled = true;
+            for param in written {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name)) {
+                    Some(meta) => params.push(meta),
+                    None => {
+                        spelled = false;
+                        break;
+                    }
+                }
+            }
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name));
+            let Some(ret) = ret.filter(|_| spelled) else { continue };
+            index.trait_methods.push(busty_meta::MetaTraitMethod {
+                trait_path: trait_path.clone(),
+                self_ty: self_name.clone(),
+                name: method.name.clone(),
+                symbol: busty_codegen::item_symbol(&prefix, method.def),
+                receiver: match method.receiver {
+                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                    None => busty_meta::MetaReceiver::None,
+                },
+                params,
+                ret,
+            });
+        }
+    }
     publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &prefix);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index

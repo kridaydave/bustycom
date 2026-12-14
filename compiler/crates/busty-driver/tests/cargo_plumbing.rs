@@ -1190,32 +1190,89 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A call to a method of a trait the dependency declares: the impl the call would
-/// run is that crate's own, so the refusal names the trait instead of claiming no
-/// method of that name exists.
+/// A call to a method of a trait the dependency declares: the impl the call runs is
+/// that crate's own body, which the image carries as a `trait-method` record, so the
+/// call resolves through the trait the dependent imported and prints what rustc
+/// prints.
 #[test]
-fn a_trait_method_of_a_dependency_is_refused_by_name() {
+fn a_trait_method_of_a_dependency_runs_through_its_impl() {
     let dir = scratch("trait-method");
     compile_dependency(
         &dir,
         "pub struct Point { pub x: i64 }\n\
          pub trait Named {\n\
              fn name(&self) -> &'static str;\n\
+             fn tag() -> i64;\n\
          }\n\
          impl Named for Point {\n\
              fn name(&self) -> &'static str { \"point\" }\n\
+             fn tag() -> i64 { 7 }\n\
          }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "use dep::{Named, Point};\nfn main() { let p = Point { x: 1 }; println!(\"{} {}\", p.name(), Point::tag()); }\n",
+    );
+    assert_eq!(code, Some(0), "a trait impl crosses the image:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "point 7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same call where no record covers the impl: a **blanket** `impl<T>` is a
+/// generic the image does not carry, so the refusal still names the trait and the
+/// crate rather than claiming no method of that name exists.
+#[test]
+fn a_generic_trait_impl_of_a_dependency_is_refused_by_name() {
+    let dir = scratch("trait-method-generic");
+    compile_dependency(
+        &dir,
+        "pub trait Named {\n\
+             fn name(&self) -> i64;\n\
+         }\n\
+         impl<T> Named for T {\n\
+             fn name(&self) -> i64 { 1 }\n\
+         }\n\
+         pub struct Point { pub x: i64 }\n",
     );
     let (code, stderr) = compile_dependent(
         &dir,
         "use dep::{Named, Point};\nfn main() { let p = Point { x: 1 }; println!(\"{}\", p.name()); }\n",
     );
-    assert_ne!(code, Some(0), "the impl is not in the image:\n{stderr}");
+    assert_ne!(code, Some(0), "a blanket impl is not in the image:\n{stderr}");
     assert!(
         stderr.contains("a call to `name`, a method of the trait `Named` that `dep` declares and implements"),
         "the refusal names the method, the trait and the crate:\n{stderr}"
     );
     assert!(!stderr.contains("no method named"), "and not rustc's E0599, which would be false:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The gap beside the last one, pinned rather than assumed: an `impl` of a
+/// **shipped** trait (`Clone`, and a `#[derive(Clone)]` that writes one) is not in
+/// the image, because the writer has no path to spell `core::clone::Clone`. So the
+/// call answers rustc's bare `E0599` — no trait, no crate, no cause — where rustc
+/// compiles and prints. This test exists so the gap is measured and fails the day a
+/// shipped-trait path lands, which is the signal to promote it.
+#[test]
+fn a_derived_impl_of_a_shipped_trait_answers_e0599() {
+    let dir = scratch("shipped-trait");
+    compile_dependency(&dir, "#[derive(Clone)]\npub struct S { pub x: i64 }\npub struct H { pub y: i64 }\nimpl Clone for H { fn clone(&self) -> Self { H { y: self.y } } }\n");
+    for (what, source) in [
+        ("a `#[derive(Clone)]` impl", "use dep::S;\nfn main() { let s = S { x: 1 }; let t = s.clone(); println!(\"{}\", t.x); }\n"),
+        ("a hand-written `impl Clone`", "use dep::H;\nfn main() { let h = H { y: 2 }; let g = h.clone(); println!(\"{}\", g.y); }\n"),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_ne!(code, Some(0), "{what} is not in the image yet:\n{stderr}");
+        assert!(
+            stderr.contains("no method named `clone`"),
+            "the call answers rustc's E0599 for {what}, with no cause named:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("declares and implements"),
+            "and it does not name the trait, which no record carries for {what}:\n{stderr}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

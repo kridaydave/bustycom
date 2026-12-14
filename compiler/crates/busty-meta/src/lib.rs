@@ -42,6 +42,12 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA6` is the first that carries a **trait impl's** methods (`trait-method`
+/// records). It is a version of its own rather than v5 with one more record kind:
+/// a `BUSTYMETA5` reader meets `trait-method` and answers `MetaError::Record`, so a
+/// v5 image and a v6 image would be "corrupt" to each other instead of a version
+/// refusal and a rebuild, which is the whole point of the number.
+///
 /// `BUSTYMETA5` is the first that carries a type's inherent methods, and the
 /// first whose records a `BUSTYMETA4` reader would refuse as unknown rather than
 /// answer — so an older image is a version refusal here and a newer one is one
@@ -54,7 +60,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA5";
+pub const MAGIC: &str = "BUSTYMETA6";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -278,6 +284,39 @@ impl MetaReceiver {
     }
 }
 
+/// One method of a *trait impl* the image carries: `impl ToKebabCase for str` in a
+/// dependency is what makes `"FooBar".to_kebab_case()` answerable in a dependent,
+/// and the impl's body is already in the dependency's object, so this record names
+/// the trait, the self type, and the method's own symbol.
+///
+/// A method of an impl is not a `method` record: that record hangs a name off a
+/// *type* the image publishes, and a trait impl can hang one off `str` or a
+/// primitive, which no `struct` record names. The two are carried separately for
+/// that reason, and a reader binds this one to the trait's def so the ordinary
+/// trait-method lookup (which checks that the trait is in scope) finds it.
+///
+/// `self_ty` is a token rather than a [`MetaTy`], because a [`MetaTy`] spells the
+/// shapes a signature mentions and never the bare unsized `str` an `impl … for str`
+/// names: `str`, a primitive's own name, `String`, `bool`, `char`, or a path this
+/// image's `struct` records carry.
+///
+/// `params` are the parameters the method wrote *after* its receiver, because the
+/// receiver is the self type under a kind this record already carries and its
+/// reference spelling — `&u32`, `&String` — is one [`MetaTy`] does not have. A
+/// reader rebuilds the receiver from `self_ty` and `receiver` and puts it first,
+/// where a call lowers it into argument zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaTraitMethod {
+    /// The trait's public path, spelled exactly as its `trait` record spells it.
+    pub trait_path: String,
+    pub self_ty: String,
+    pub name: String,
+    pub symbol: String,
+    pub receiver: MetaReceiver,
+    pub params: Vec<MetaTy>,
+    pub ret: MetaTy,
+}
+
 /// One public struct field's shape; `pub` decides whether a dependent may read
 /// it, which is the privacy check a field access runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,6 +500,9 @@ pub struct MetaIndex {
     /// The inherent methods and associated functions of the types this image
     /// carries, by the type each hangs from.
     pub methods: Vec<MetaMethod>,
+    /// The methods of the `impl`s of traits this image publishes, so a dependent
+    /// resolves a call through the impl the dependency already compiled.
+    pub trait_methods: Vec<MetaTraitMethod>,
     pub consts: Vec<MetaConst>,
     pub structs: Vec<MetaStruct>,
     pub modules: Vec<MetaModule>,
@@ -487,6 +529,12 @@ impl MetaIndex {
     /// The methods `path`'s type carries, in the order the crate declares them.
     pub fn methods_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a MetaMethod> + 'a {
         self.methods.iter().filter(move |method| method.ty == path)
+    }
+
+    /// The trait-impl methods that hang off the type token `self_ty`, in the order
+    /// the crate declares them.
+    pub fn trait_methods_of<'a>(&'a self, self_ty: &'a str) -> impl Iterator<Item = &'a MetaTraitMethod> + 'a {
+        self.trait_methods.iter().filter(move |method| method.self_ty == self_ty)
     }
 
     pub fn constant(&self, path: &str) -> Option<&MetaConst> {
@@ -533,6 +581,16 @@ impl Footprint for MetaIndex {
                 .methods
                 .iter()
                 .map(|method| 80 + method.ty.len() as u64 + method.name.len() as u64 + method.symbol.len() as u64)
+                .sum::<u64>()
+            + self
+                .trait_methods
+                .iter()
+                .map(|method| {
+                    96 + method.trait_path.len() as u64
+                        + method.self_ty.len() as u64
+                        + method.name.len() as u64
+                        + method.symbol.len() as u64
+                })
                 .sum::<u64>()
             + self
                 .consts
@@ -592,6 +650,23 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
     for method in &index.methods {
         out.push_str("method\t");
         out.push_str(&method.ty);
+        out.push('\t');
+        out.push_str(&method.name);
+        out.push('\t');
+        out.push_str(&method.symbol);
+        out.push('\t');
+        out.push_str(method.receiver.encode());
+        out.push('\t');
+        out.push_str(&method.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
+        out.push('\t');
+        out.push_str(&method.ret.encode());
+        out.push('\n');
+    }
+    for method in &index.trait_methods {
+        out.push_str("trait-method\t");
+        out.push_str(&method.trait_path);
+        out.push('\t');
+        out.push_str(&method.self_ty);
         out.push('\t');
         out.push_str(&method.name);
         out.push('\t');
@@ -777,6 +852,31 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
             }
+            Some("trait-method") => {
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let self_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let receiver = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = parts.next().unwrap_or("");
+                let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = match params.is_empty() {
+                    true => Vec::new(),
+                    false => params
+                        .split(',')
+                        .map(|param| MetaTy::decode(param).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                index.trait_methods.push(MetaTraitMethod {
+                    trait_path: trait_path.to_owned(),
+                    self_ty: self_ty.to_owned(),
+                    name: name.to_owned(),
+                    symbol: symbol.to_owned(),
+                    receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    params,
+                    ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                });
+            }
             Some("const") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -944,6 +1044,37 @@ mod tests {
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Str, MetaTy::Slice { elem: Box::new(MetaTy::Primitive("u8".to_owned())), mutable: true }],
             ret: MetaTy::Adt("Point".to_owned()),
         }
+    }
+
+    /// A trait impl's method crosses beside the impl it came from: the trait's
+    /// path, a self type that is a bare `str` (which no `MetaTy` spells), and the
+    /// receiver written into the first parameter, so a dependent that imports the
+    /// trait resolves the call through the dependency's own body.
+    #[test]
+    fn trait_methods_round_trip_under_their_trait() {
+        let mut index = MetaIndex { name: "heck".to_owned(), ..MetaIndex::default() };
+        index.trait_methods.push(MetaTraitMethod {
+            trait_path: "ToKebabCase".to_owned(),
+            self_ty: "str".to_owned(),
+            name: "to_kebab_case".to_owned(),
+            symbol: "busty_heck_12".to_owned(),
+            receiver: MetaReceiver::Ref,
+            params: vec![MetaTy::Str],
+            ret: MetaTy::String,
+        });
+        index.trait_methods.push(MetaTraitMethod {
+            trait_path: "Doubling".to_owned(),
+            self_ty: "u32".to_owned(),
+            name: "doubled".to_owned(),
+            symbol: "busty_heck_13".to_owned(),
+            receiver: MetaReceiver::Ref,
+            params: vec![MetaTy::Str],
+            ret: MetaTy::Primitive("u32".to_owned()),
+        });
+        let bytes = write_meta(&index);
+        let read = read_meta(&bytes).unwrap();
+        assert_eq!(read, index);
+        assert_eq!(read.trait_methods_of("str").map(|row| row.name.as_str()).collect::<Vec<_>>(), ["to_kebab_case"]);
     }
 
     #[test]
