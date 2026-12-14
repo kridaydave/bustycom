@@ -1513,6 +1513,17 @@ pub mod std {
                 }
             }
 
+            /// The payload of an `Ok`, with the caller's promise that it is one:
+            /// no `Err` arm is compiled into it, so an `Err` reads the payload of
+            /// a variant that holds none — rustc's own undefined behaviour for
+            /// this method, and why asking for it takes an `unsafe` block.
+            pub unsafe fn unwrap_unchecked(self) -> T {
+                match self {
+                    Result::Ok(value) => value,
+                    Result::Err(_) => loop {},
+                }
+            }
+
         }
 
         fn __busty_panic<T>() -> T {

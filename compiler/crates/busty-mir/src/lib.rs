@@ -3857,6 +3857,7 @@ impl Builder<'_> {
             TExprKind::TryOption { operand } => self.lower_try_option(expr, operand),
             TExprKind::Ok { value } => self.lower_result_ok(expr, value),
             TExprKind::OptionUnwrap { value } => self.lower_option_unwrap(expr, value),
+            TExprKind::OptionUnwrapUnchecked { value } => self.lower_option_unwrap_unchecked(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
             TExprKind::OptionOrd { left, right, op } => self.lower_option_ord(expr, left, right, *op),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
@@ -4447,6 +4448,18 @@ impl Builder<'_> {
     /// this body — the point of the operator.
     /// `o.unwrap()`: the payload, or the panic rustc ends the program with. The
     /// payload is read only on the path that proved the tag is set.
+    /// `o.unwrap_unchecked()`: the payload and nothing else. No tag read, no
+    /// branch, no panic — the caller's `unsafe` block is the promise that the tag
+    /// says `Some`, and reading the payload of a `None` is the undefined behaviour
+    /// rustc's own lowering leaves in place.
+    fn lower_option_unwrap_unchecked(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+        let held = self.lower_expr(value)?;
+        let local = self.materialise(held, value.ty);
+        let dest = self.temp(expr.ty);
+        self.assign(dest, Rvalue::OptionPayload(Operand::Copy(local)));
+        Ok(Operand::Copy(dest))
+    }
+
     fn lower_option_unwrap(&mut self, expr: &TExpr, value: &TExpr) -> Result<Operand, ()> {
         let held = self.lower_expr(value)?;
         let local = self.materialise(held, value.ty);

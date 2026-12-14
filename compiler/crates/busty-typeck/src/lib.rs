@@ -803,6 +803,11 @@ pub enum TExprKind {
     /// `o.unwrap()` on this build's `Option`: the payload, or the panic a `None`
     /// ends the process with.
     OptionUnwrap { value: Box<TExpr> },
+    /// `o.unwrap_unchecked()`: the payload read without the tag check. The payload
+    /// is the value at the same place `unwrap` reads it from; what is missing is
+    /// the branch and the panic, which is what the caller's `unsafe` block promised
+    /// was unnecessary.
+    OptionUnwrapUnchecked { value: Box<TExpr> },
     /// `o?` where `o` is an `Option`: its payload, or the `None` this body
     /// returns. rustc reaches this through `FromResidual`; here it is the one
     /// shape, and the residual never carries a payload in either.
@@ -2084,7 +2089,8 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StrParse { value, .. }
         | TExprKind::TryOption { operand: value }
         | TExprKind::Ok { value }
-        | TExprKind::OptionUnwrap { value } => shift_expr(value),
+        | TExprKind::OptionUnwrap { value }
+        | TExprKind::OptionUnwrapUnchecked { value } => shift_expr(value),
         TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
             shift_expr(left);
             shift_expr(right);
@@ -14987,6 +14993,20 @@ self.is_place(base)
                         ty: elem.ty(self.store),
                         span,
                         kind: TExprKind::OptionUnwrap { value: Box::new(receiver_expr) },
+                    });
+                }
+                // `o.unwrap_unchecked()`: the payload with the tag's promise taken
+                // on trust. The caller has asserted the option is `Some`, so no
+                // branch is lowered and a `None` reads the payload bytes as rustc's
+                // undefined behaviour does — but the promise is an unsafe one, and
+                // asking for it is `E0133` outside an `unsafe` block.
+                if let ("unwrap_unchecked", 0) = (name, args.len()) {
+                    self.require_unsafe(span, "a call to `Option::unwrap_unchecked`")?;
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    return Ok(TExpr {
+                        ty: elem.ty(self.store),
+                        span,
+                        kind: TExprKind::OptionUnwrapUnchecked { value: Box::new(receiver_expr) },
                     });
                 }
                 if let ("unwrap_or", 1) = (name, args.len()) {
@@ -32178,7 +32198,8 @@ impl Finalize<'_> {
             }
             TExprKind::TryOption { operand: value }
             | TExprKind::Ok { value }
-            | TExprKind::OptionUnwrap { value } => self.expr(value, false),
+            | TExprKind::OptionUnwrap { value }
+            | TExprKind::OptionUnwrapUnchecked { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
                 self.expr(left, false);
                 self.expr(right, false);
