@@ -1755,19 +1755,12 @@ impl<'a> Parser<'a> {
         let scrutinee = self.without_struct(|p| p.expr())?;
         self.expect_open(Delim::Brace)?;
         let mut arms = Vec::new();
-        let mut guard_text: Option<String> = None;
         while !self.at_close(Delim::Brace) && !self.at_eof() {
             let arm_start = self.pos;
             let pattern = self.pattern()?;
             let guard = if self.at_kw("if") {
                 self.bump();
-                let lo = self.tok(0).lo;
-                let parsed = self.expr()?;
-                let hi = self.cur().lo;
-                if guard_text.is_none() {
-                    guard_text = Some(self.text_between(lo, hi).trim().to_owned());
-                }
-                Some(parsed)
+                Some(self.expr()?)
             } else {
                 None
             };
@@ -1779,14 +1772,6 @@ impl<'a> Parser<'a> {
         }
         self.expect_close(Delim::Brace)?;
         let span = self.span_from(start);
-        // A guarded arm is a shape this parser does not rebuild: the `syn` front
-        // end turns the whole `match` into an `Unsupported` node, and the two
-        // trees must agree node for node. The arms are still consumed here, so
-        // the refusal covers the `match` and not the statement around it, and the
-        // message carries the guard's own text — the sentence a reader acts on.
-        if let Some(guard) = guard_text {
-            return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("a `match` arm with a guard (`if {}`)", guard)) });
-        }
         Ok(ExprTree { span, kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
     }
 
