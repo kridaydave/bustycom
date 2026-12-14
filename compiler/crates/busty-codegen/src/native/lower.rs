@@ -366,6 +366,14 @@ fn parse_global(line: &str) -> Result<Option<Global>, String> {
     // ty then init: init is last token(s). Find by scanning: type parser consumes prefix.
     let (ty, rest2) = parse_type_prefix(after)?;
     let init_str = rest2.trim_ascii();
+    // An `external` global with no initialiser is a symbol this module names and
+    // does not own, whatever its type — not a zero of that type. Reading it as a
+    // zero definition was the `ptr`-only special case above leaking into every
+    // other type: two modules naming `@busty_argc = external global i32` then both
+    // defined it and the link refused the program.
+    if init_str.is_empty() && linkage == "external" {
+        return Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty, init: Init::External }));
+    }
     let init = parse_init(&ty, init_str)?;
     Ok(Some(Global{ name, linkage, kind: kind.to_string(), ty, init }))
 }

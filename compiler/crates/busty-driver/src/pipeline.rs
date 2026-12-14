@@ -294,10 +294,14 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
     /// ones included (`_mm_shuffle_epi8`, `_mm_insert_epi64`, `_mm_mullo_epi32`,
     /// `_mm_srli_epi32`, `_mm_storeu_si128`).
     ///
-    /// The set is closed over what an sse2 vector kernel calls when sse4.1 is not
-    /// advertised — the sixteen-op path `zmij` takes at its `src/lib.rs:1042..1340`
-    /// — and nothing more, so it is a subset that can be read in one screen and
-    /// checked lane by lane. `#[target_feature(enable = "sse2")]` is still
+    /// The set is closed over what two vector kernels call when sse4.1 is not
+    /// advertised: the sixteen-op sse2 path `zmij` takes at its
+    /// `src/lib.rs:1042..1340`, and the eleven operations `memchr`'s `Vector` and
+    /// `CmpEq` traits name — `set1_epi8`, `cmpeq_epi8`, `and_si128` and
+    /// `loadu_si128` at sixteen bytes, and `set1_epi8`, `cmpeq_epi8`, `and_si256`,
+    /// `or_si256`, `loadu_si256`, `load_si256` and `movemask_epi8` at thirty-two.
+    /// Nothing more, so the subset can be read in one screen and checked lane by
+    /// lane. `#[target_feature(enable = "sse2")]` is still
     /// refused by name: the attribute promises the *code generator* will use the
     /// feature and this one does not, so a crate that owns an sse2 kernel gate is
     /// a wall at the attribute until the backend does.
@@ -305,8 +309,11 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
     /// Each type is what rustc's `#[repr(simd)]` version is: the same width and
     /// the same alignment, from the same fields, so `size_of` and `align_of` answer
     /// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
-    /// and aligned identically. `__m128i` is `Copy`, as rustc's is, because every
-    /// operation below takes and returns one by value, and every operation is
+    /// and aligned identically. `__m128i` and `__m256i` are `Copy`, as rustc's are,
+    /// because every operation below takes and returns one by value — and because a
+    /// wrapper over one is `Copy` only when its argument is: memchr derives `Copy`
+    /// on `struct One<V>` and on the sse2/avx2 pairs built from it, so a missing
+    /// marker here is `E0204` for a struct that holds the wrapper. Every operation is
     /// declared `unsafe fn` as rustc's is. The signature is the faithful part: this
     /// build's checker enforces `unsafe` at the operation — a raw read, a
     /// `get_unchecked` — and not at the call, so a call written outside an
@@ -321,7 +328,10 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
                 hi: i64,
             }
 
+            /// Four 64-bit quarters, `a` the lowest: `movemask_epi8` numbers its
+            /// thirty-two byte lanes from the same end, and so does `{:?}`.
             #[repr(C, align(32))]
+            #[derive(Clone, Copy)]
             pub struct __m256i {
                 a: i64,
                 b: i64,
@@ -566,6 +576,109 @@ const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one mo
             /// rustc: this build reads the two halves and checks no alignment.
             pub unsafe fn _mm_load_si128(p: *const __m128i) -> __m128i {
                 *p
+            }
+
+            // ---- what a 256-bit value is made of -------------------------------
+
+            /// A byte repeated into all sixty-four bits of one 64-bit word.
+            fn splat_byte(byte: u8) -> u64 {
+                (byte as u64) * 0x0101010101010101
+            }
+
+            /// Each byte of one 64-bit word is `0xFF` where the two words' bytes
+            /// are equal and `0x00` where they differ: the eight byte lanes
+            /// `_mm_cmpeq_epi8` writes for one half of a value.
+            fn bytes_cmpeq(x: u64, y: u64) -> u64 {
+                let mut out = 0u64;
+                let mut k: u64 = 0;
+                while k < 8 {
+                    let shift = 8 * k;
+                    if ((x >> shift) & 255) == ((y >> shift) & 255) {
+                        out = out | (255u64 << shift);
+                    }
+                    k += 1;
+                }
+                out
+            }
+
+            /// One bit per byte of one 64-bit word, bit `k` set when byte `k`'s top
+            /// bit is: the eight bits one half contributes to `movemask_epi8`.
+            fn bytes_movemask(word: u64) -> i32 {
+                let mut mask = 0i32;
+                let mut k: u64 = 0;
+                while k < 8 {
+                    mask = mask | ((((word >> (8 * k + 7)) & 1) as i32) << k);
+                    k += 1;
+                }
+                mask
+            }
+
+            // ---- the eleven ops memchr's vector trait needs --------------------
+            //
+            // Each is the instruction's own lane arithmetic over the halves the
+            // value is declared with, so the answer is the sixteen or thirty-two
+            // bytes the hardware answers: an integer op has no rounding and no lane
+            // undefined.
+
+            /// `a`'s low byte repeated into all sixteen: msb of each lane is `a`'s
+            /// top bit, and the sign is the caller's — this is a byte, not an `i8`.
+            pub unsafe fn _mm_set1_epi8(a: i8) -> __m128i {
+                let word = splat_byte(a as u8);
+                __m128i { lo: word as i64, hi: word as i64 }
+            }
+
+            /// `0xFF` in a byte lane where the two values' bytes are equal.
+            pub unsafe fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
+                __m128i { lo: bytes_cmpeq(a.lo as u64, b.lo as u64) as i64, hi: bytes_cmpeq(a.hi as u64, b.hi as u64) as i64 }
+            }
+
+            pub unsafe fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
+                __m128i { lo: a.lo & b.lo, hi: a.hi & b.hi }
+            }
+
+            /// An unaligned load: the pointer's alignment is the caller's promise,
+            /// as in rustc, and a read of the pointee copies its two fields.
+            pub unsafe fn _mm_loadu_si128(p: *const __m128i) -> __m128i {
+                *p
+            }
+
+            pub unsafe fn _mm256_set1_epi8(a: i8) -> __m256i {
+                let word = splat_byte(a as u8) as i64;
+                __m256i { a: word, b: word, c: word, d: word }
+            }
+
+            pub unsafe fn _mm256_cmpeq_epi8(a: __m256i, b: __m256i) -> __m256i {
+                __m256i {
+                    a: bytes_cmpeq(a.a as u64, b.a as u64) as i64,
+                    b: bytes_cmpeq(a.b as u64, b.b as u64) as i64,
+                    c: bytes_cmpeq(a.c as u64, b.c as u64) as i64,
+                    d: bytes_cmpeq(a.d as u64, b.d as u64) as i64,
+                }
+            }
+
+            pub unsafe fn _mm256_and_si256(a: __m256i, b: __m256i) -> __m256i {
+                __m256i { a: a.a & b.a, b: a.b & b.b, c: a.c & b.c, d: a.d & b.d }
+            }
+
+            pub unsafe fn _mm256_or_si256(a: __m256i, b: __m256i) -> __m256i {
+                __m256i { a: a.a | b.a, b: a.b | b.b, c: a.c | b.c, d: a.d | b.d }
+            }
+
+            pub unsafe fn _mm256_loadu_si256(p: *const __m256i) -> __m256i {
+                *p
+            }
+
+            /// A 32-byte aligned load; the pointer is the caller's promise, as in
+            /// rustc, and this build reads the four quarters and checks nothing.
+            pub unsafe fn _mm256_load_si256(p: *const __m256i) -> __m256i {
+                *p
+            }
+
+            /// One bit per byte of all thirty-two, in lane order: bit `8 · q + k` is
+            /// the top bit of byte `k` of quarter `q`.
+            pub unsafe fn _mm256_movemask_epi8(a: __m256i) -> i32 {
+                let low = bytes_movemask(a.a as u64) | (bytes_movemask(a.b as u64) << 8);
+                low | (bytes_movemask(a.c as u64) << 16) | (bytes_movemask(a.d as u64) << 24)
             }
         }
     }"#;
@@ -1256,7 +1369,7 @@ const CORE_FMT_BUILDERS: &str = r#"
                 }
                 self.f.write_str(name);
                 self.f.write_str(": ");
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -1289,7 +1402,7 @@ const CORE_FMT_BUILDERS: &str = r#"
                     self.f.write_str(", ");
                 }
                 self.fields = self.fields + 1;
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -1317,7 +1430,7 @@ const CORE_FMT_BUILDERS: &str = r#"
                 } else {
                     self.f.write_str(", ");
                 }
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -6949,6 +7062,13 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
+            // A union does not cross this boundary. The image carries a struct's
+            // member list and an enum's tag, and a union is neither: its readers
+            // need "every field at offset 0" and the rule that reading one is
+            // unsafe, so a dependent that found it here would lay it out as a
+            // struct. Withholding it makes a use of the type a `cannot find type`,
+            // which is this build's word for a surface it does not have.
+            busty_store::AdtKind::Union => return None,
         },
         variants: Vec::new(),
     };
@@ -7280,6 +7400,7 @@ struct Pending {
 enum PendingShape {
     Struct(Box<busty_syntax::StructTree>),
     Enum(Box<busty_syntax::EnumTree>),
+    Union(Box<busty_syntax::StructTree>),
 }
 
 impl PendingShape {
@@ -7287,6 +7408,7 @@ impl PendingShape {
         match self {
             PendingShape::Struct(structure) => crate::derive::Shape::Struct(structure),
             PendingShape::Enum(enumeration) => crate::derive::Shape::Enum(enumeration),
+            PendingShape::Union(structure) => crate::derive::Shape::Union(structure),
         }
     }
 }
@@ -7317,6 +7439,17 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 derives: structure.derives.clone(),
                 input: Some(structure.input.clone()),
                 shape: PendingShape::Struct(Box::new(structure.clone())),
+                depth: 0,
+            }),
+            // A union carries derives like a struct, and its `Clone`/`Copy` pair
+            // is what memchr's `SearcherKind` writes. `input` is left empty so a
+            // proc-macro derive on a union is refused by name: this build's own
+            // derives read the shape, and a foreign expander is handed a struct's
+            // tokens only.
+            ItemData::Union(structure) if !structure.derives.is_empty() => Some(Pending {
+                derives: structure.derives.clone(),
+                input: None,
+                shape: PendingShape::Union(Box::new(structure.clone())),
                 depth: 0,
             }),
             ItemData::Enum(enumeration) if !enumeration.derives.is_empty() => Some(Pending {
@@ -7532,6 +7665,7 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     match item.kind {
         busty_syntax::ItemKind::Fn
         | busty_syntax::ItemKind::Struct
+        | busty_syntax::ItemKind::Union
         | busty_syntax::ItemKind::Enum
         | busty_syntax::ItemKind::Trait
         | busty_syntax::ItemKind::Impl
@@ -7548,10 +7682,10 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, enums, modules, imports and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
         ),
     };
     Some((item.span, refused))
@@ -7717,6 +7851,20 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
             }
+            // A union's row is a struct's: registration pairs the two walks by the
+            // item's span, and its def kind is what says the fields share offset 0.
+            ItemData::Union(structure) => {
+                let name = s.store.intern_str(&structure.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::UNION,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
+            }
             ItemData::Enum(enumeration) => {
                 let name = s.store.intern_str(&enumeration.name);
                 let def = s.store.add_def(DefRow {
@@ -7838,6 +7986,17 @@ fn compact_tree(items: &mut Vec<ItemTree>) {
                 compact_attrs(&mut structure.attrs);
                 // What a derive macro was handed, and which derives asked for it:
                 // expansion has already produced their items.
+                structure.derives = Vec::new();
+                structure.input = String::new();
+            }
+            ItemData::Union(structure) => {
+                structure.name.shrink_to_fit();
+                structure.fields.shrink_to_fit();
+                for field in &mut structure.fields {
+                    compact_field(field);
+                }
+                compact_generics(&mut structure.generics);
+                compact_attrs(&mut structure.attrs);
                 structure.derives = Vec::new();
                 structure.input = String::new();
             }
@@ -9047,6 +9206,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => def_kind::FN,
         busty_syntax::ItemKind::Struct => def_kind::STRUCT,
+        busty_syntax::ItemKind::Union => def_kind::UNION,
         _ => def_kind::OTHER,
     }
 }
@@ -9054,7 +9214,7 @@ fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
 fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
     match kind {
         busty_syntax::ItemKind::Fn => hir_kind::FN_ITEM,
-        busty_syntax::ItemKind::Struct => hir_kind::STRUCT_ITEM,
+        busty_syntax::ItemKind::Struct | busty_syntax::ItemKind::Union => hir_kind::STRUCT_ITEM,
         _ => hir_kind::OTHER_ITEM,
     }
 }
@@ -10249,8 +10409,11 @@ mod tests {
 
     /// A refusal about an item a macro produced names the macro and its crate. The
     /// item's span is the invocation's, so the origin is the only record of who
-    /// wrote it — and a program whose refusal says "a `union` item" and nothing
-    /// else sends its reader looking for a `union` in a file that has none.
+    /// wrote it — and a program whose refusal says "an item of a kind this front
+    /// end does not name" and nothing else sends its reader looking for a shape in
+    /// a file that has none. A `union` was the example this was written on; it is a
+    /// surface this build now compiles, so the example is the one kind left that no
+    /// reader can act on without the origin.
     #[test]
     fn a_derive_that_writes_a_module_stamps_the_items_inside_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
@@ -10295,21 +10458,21 @@ mod tests {
             attrs: Default::default(),
             dir: None,
             span: at,
-            kind: busty_syntax::ItemKind::Union,
+            kind: busty_syntax::ItemKind::Opaque,
             tokens: Default::default(),
             data: ItemData::Other,
             origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
             scope: None,
         };
-        let (span, message) = refuse_item(&produced).expect("a `union` item is refused");
+        let (span, message) = refuse_item(&produced).expect("an item of no named kind is refused");
         assert_eq!(span, at);
         assert!(message.contains("`#[derive(Unsupported)]` from crate `mymac`"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
 
         let written = ItemTree { origin: None, ..produced };
-        let (_, message) = refuse_item(&written).expect("a `union` item is refused");
+        let (_, message) = refuse_item(&written).expect("an item of no named kind is refused");
         assert!(!message.contains("produced"), "{message}");
-        assert!(message.contains("a `union` item"), "{message}");
+        assert!(message.contains("an item of a kind this front end does not name"), "{message}");
     }
 
     /// A signature qualifier is carried from the source and refused by name.
