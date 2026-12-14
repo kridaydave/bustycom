@@ -41,7 +41,7 @@ use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
 };
 use busty_syntax::{
-    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ExprKind, ExprTree, FieldExpr, FmtExpr,
+    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, DynBound, ExprKind, ExprTree, FieldExpr, FmtExpr,
     FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
     MethodCallExpr, PatTree, PlaceTree,
     PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
@@ -3910,6 +3910,36 @@ impl<'a> Checker<'a> {
         Some(def)
     }
 
+    /// The auto-trait bounds written beside a `dyn` object's own trait, as part of
+    /// its type. A lifetime bound is erased; a trait bound that is not one of the
+    /// three markers asks the object for a second table's methods, which is refused
+    /// here in the same words resolution uses.
+    fn dyn_markers(&mut self, path: &[String], bounds: &[DynBound], span: Span) -> Option<busty_store::AutoTraits> {
+        let mut markers = busty_store::AutoTraits::default();
+        for bound in bounds {
+            let DynBound::Trait(segments) = bound else { continue };
+            match busty_store::AutoTraits::named(&segments.join("::")) {
+                Some(named) => markers = markers.union(named),
+                None => {
+                    let mut written = format!("dyn {}", path.join("::"));
+                    for bound in bounds {
+                        written.push_str(" + ");
+                        written.push_str(&bound.spelling());
+                    }
+                    self.diags.error(
+                        Code::NON_AUTO_TRAIT_BOUND,
+                        span,
+                        format!(
+                            "the type `{written}`: only an auto trait (`Send`, `Sync`, `Unpin`) can stand beside the object's own, and this build's trait object carries one trait's vtable"
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(markers)
+    }
+
     /// The same resolution with nothing printed: a path is read one way and then
     /// another — `m::P` is a module's type, `E::V` an enum's variant — and a
     /// reading that fails is not an error until both have.
@@ -6830,10 +6860,11 @@ self.is_place(base)
             }
             // `Box<T>` is a type of the language, not of a declared item: a `let`
             // annotation names it here, and a signature names it in registration.
-            TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
-                let Some(TySrc::Dyn(path)) = args.first() else { unreachable!("guarded above") };
+            TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn { .. }]) => {
+                let Some(TySrc::Dyn { path, bounds }) = args.first() else { unreachable!("guarded above") };
                 let def = self.dyn_trait_of(path, span)?;
-                Some(Ty::Dyn { def, mutable: false, owned: true })
+                let markers = self.dyn_markers(path, bounds, span)?;
+                Some(Ty::Dyn { def, mutable: false, owned: true, markers })
             }
             TySrc::App { name, args } if name == "Box" => {
                 if args.len() != 1 {
@@ -6982,19 +7013,24 @@ self.is_place(base)
             }
             // A trait object behind `&` or `&mut`: two words, and the same shape
             // however the things it points at differ.
-            TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
-                let TySrc::Dyn(path) = of.as_ref() else { unreachable!("guarded above") };
+            TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
+                let TySrc::Dyn { path, bounds } = of.as_ref() else { unreachable!("guarded above") };
                 let def = self.dyn_trait_of(path, span)?;
-                Some(Ty::Dyn { def, mutable: *mutable, owned: false })
+                let markers = self.dyn_markers(path, bounds, span)?;
+                Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
             }
             // `dyn Trait` by value has no size, so it has no place.
-            TySrc::Dyn(path) => {
+            TySrc::Dyn { path, bounds } => {
+                let mut spelling = format!("dyn {}", path.join("::"));
+                for bound in bounds {
+                    spelling.push_str(" + ");
+                    spelling.push_str(&bound.spelling());
+                }
                 self.diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
                     format!(
-                        "the size for values of type `dyn {}` cannot be known at compilation time: it is only nameable behind `&`, `&mut` or `Box`",
-                        path.join("::")
+                        "the size for values of type `{spelling}` cannot be known at compilation time: it is only nameable behind `&`, `&mut` or `Box`"
                     ),
                 );
                 None
@@ -10781,7 +10817,7 @@ self.is_place(base)
             // table the value gets is the finaliser's choice, made once the
             // instantiation settles what `C` is.
             (
-                Ty::Dyn { def: trait_def, mutable: want_mut, owned: want_owned },
+                Ty::Dyn { def: trait_def, mutable: want_mut, owned: want_owned, .. },
                 Ty::Ref { def: concrete, mutable: got_mut },
             ) if !want_owned && (!want_mut || got_mut) => {
                 self.unsize(found, trait_def, Ty::Adt(concrete), expected, span)
@@ -14973,7 +15009,7 @@ self.is_place(base)
             // names a concrete type. The table's order is the resolver's
             // `vtable_methods`, which is the same order the backend emits, so the
             // slot number is the whole contract.
-            Ty::Dyn { def: trait_def, mutable, owned } => {
+            Ty::Dyn { def: trait_def, mutable, owned, .. } => {
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             _ => {}

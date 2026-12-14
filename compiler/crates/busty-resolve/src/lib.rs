@@ -62,8 +62,8 @@ use busty_store::{
     TyData, TyId, TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
-    BoundTree, ConstTree, EnumTree, ExprKind, ExprTree, FieldsStyle, FnTree, ImplTree, ItemData, ItemTree, ModTree,
-    ParsedFile, ReceiverKind, StructTree, TraitTree, TySrc, TypeAliasTree, UseLeaf, Vis,
+    BoundTree, ConstTree, DynBound, EnumTree, ExprKind, ExprTree, FieldsStyle, FnTree, ImplTree, ItemData, ItemTree,
+    ModTree, ParsedFile, ReceiverKind, StructTree, TraitTree, TySrc, TypeAliasTree, UseLeaf, Vis,
 };
 
 /// The dependencies this compilation can name, in `--extern` order: the name
@@ -1939,12 +1939,13 @@ impl Resolution {
             // A trait object is named by the trait it carries: `&dyn Error`, not
             // `&dyn {trait}`, because the trait is the whole of what the diagnostic
             // is telling a reader about.
-            Ty::Dyn { def, mutable, owned } => {
+            Ty::Dyn { def, mutable, owned, markers } => {
                 let trait_name = self.trait_name_of(def);
+                let markers = markers.suffix();
                 match (owned, mutable) {
-                    (true, _) => format!("Box<dyn {trait_name}>"),
-                    (false, false) => format!("&dyn {trait_name}"),
-                    (false, true) => format!("&mut dyn {trait_name}"),
+                    (true, _) => format!("Box<dyn {trait_name}{markers}>"),
+                    (false, false) => format!("&dyn {trait_name}{markers}"),
+                    (false, true) => format!("&mut dyn {trait_name}{markers}"),
                 }
             }
             // A container is named by its element under this module's own spelling,
@@ -5265,11 +5266,60 @@ impl Resolution {
     }
 }
 
-/// Whether a type names the trait's own type: `Self` is [`Ty::Param`] 0 in the
-/// signature a `trait` declaration carries, and rustc's rule is about `Self` in
-/// any position of a method's parameter or return type, not only bare — a
-/// `&Self`, a `&mut Self` or a `Box<Self>` is the same value of unknown size at
-/// a call through a table, so each is the same E0038 violation.
+/// One `dyn Trait + …` bound list, as the source wrote it. The refusal that names
+/// the type quotes this rather than the object trait alone, so a reader compares
+/// the whole type they wrote against the message.
+fn dyn_spelling(path: &[String], bounds: &[DynBound]) -> String {
+    let mut text = format!("dyn {}", path.join("::"));
+    for bound in bounds {
+        text.push_str(" + ");
+        text.push_str(&bound.spelling());
+    }
+    text
+}
+
+/// The trait a `dyn Trait + …` names, with the bounds written beside it checked.
+///
+/// A lifetime bound (`+ 'a`, `+ 'static`) says how long the object lives, which
+/// this build erases everywhere; an auto-trait bound (`+ Send`, `+ Sync`) asks for
+/// nothing a vtable can answer, and every type this build names holds all three
+/// (`AutoTraits`). So neither changes the object's shape: it is one trait's table
+/// either way, and the markers are carried in the type's identity because rustc
+/// tells those types apart. A second *trait* in that position asks the object to
+/// carry that trait's methods too, which is a second vtable this build does not
+/// build — refused by name, and naming the whole type, rather than dispatched
+/// through the first trait's table alone.
+fn dyn_object(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    path: &[String],
+    bounds: &[DynBound],
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<(DefId, busty_store::AutoTraits)> {
+    let mut markers = busty_store::AutoTraits::default();
+    for bound in bounds {
+        let DynBound::Trait(segments) = bound else { continue };
+        match busty_store::AutoTraits::named(&segments.join("::")) {
+            Some(named) => markers = markers.union(named),
+            None => {
+                diags.error(
+                    Code::NON_AUTO_TRAIT_BOUND,
+                    span,
+                    format!(
+                        "{what} is the type `{}`: only an auto trait (`Send`, `Sync`, `Unpin`) can stand beside the object's own, and this build's trait object carries one trait's vtable",
+                        dyn_spelling(path, bounds)
+                    ),
+                );
+                return None;
+            }
+        }
+    }
+    object_trait(store, res, module, path, what, span, diags).map(|def| (def, markers))
+}
+
 /// The trait a `dyn Trait` names, checked in the one place every spelling of a
 /// trait object passes through: it must be a trait this build declares, and it
 /// must be one a vtable can be built for.
@@ -5456,6 +5506,11 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
             Ty::Option { .. } => None,
             other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
         },
+        // `Option<&dyn Trait>`, `Option<Box<dyn Trait + Send + Sync>>`: the payload
+        // is the object's own two words beside the tag, so it is `Ty::Option` and
+        // never the one-word `OptRef` a `Box`-shaped payload is. This is the shape
+        // an error chain's `next` field holds.
+        Ty::Dyn { def, mutable, owned, markers } => Some(Ty::Option { elem: ElemTy::Dyn { def, mutable, owned, markers } }),
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),
@@ -5515,6 +5570,10 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
         ElemTy::Vec(_) => false,
+        // A trait object names an object trait and nothing the two sides could
+        // compare: every object of `dyn Tr` is that shape, so it compares as
+        // itself.
+        ElemTy::Dyn { .. } => true,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
@@ -9207,6 +9266,24 @@ pub fn register(
                 .get(def as usize)
                 .map(|row| Span::new(row.file, row.span_lo, 0))
                 .unwrap_or(Span::DUMMY);
+            // `type Target = dyn StdError + Send + Sync;`: an alias naming the
+            // unsized object type itself. rustc has that type; this build's
+            // `Ty::Dyn` is always a pointer *beside* an object, so there is no row
+            // for the object alone. Refused at the alias, naming it, rather than
+            // reaching the reader as a value that has no size — nothing here is a
+            // value.
+            if let TySrc::Dyn { path, bounds } = &tree.rhs {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    span,
+                    format!(
+                        "`type {} = {};` is an alias for a trait object itself, and this build names one only behind `&`, `&mut` or `Box`: write the reference or the `Box` in the alias",
+                        tree.name,
+                        dyn_spelling(path, bounds)
+                    ),
+                );
+                continue;
+            }
             let mut scratch = Diags::new();
             match ty_of(store, &mut res, module, &tree.rhs, &scope, "a type alias", span, &mut scratch) {
                 Some(rhs) => {
@@ -12704,10 +12781,10 @@ fn ty_of(
         // words are the allocation's address and its vtable, so a box of one is
         // the same value shape a `&dyn Trait` is and differs only in who releases
         // it — the same distinction `Box<T>` and `&T` already have.
-        TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
-            let [TySrc::Dyn(segments)] = args.as_slice() else { unreachable!("guarded above") };
-            let def = object_trait(store, res, module, segments, what, span, diags)?;
-            Some(Ty::Dyn { def, mutable: false, owned: true })
+        TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn { .. }]) => {
+            let [TySrc::Dyn { path, bounds }] = args.as_slice() else { unreachable!("guarded above") };
+            let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
+            Some(Ty::Dyn { def, mutable: false, owned: true, markers })
         }
         // `Box<T>`: one heap address owning a `T`. It is a type of the language
         // rather than of a prelude module, so the name is recognised here before a
@@ -12951,10 +13028,10 @@ fn ty_of(
         // `&dyn Trait` / `&mut dyn Trait`: a trait object borrowed, which is the
         // only way an unsized type can be named. The pointee's size is the
         // vtable's business, so nothing here has to know it.
-        TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
-            let TySrc::Dyn(segments) = of.as_ref() else { unreachable!("guarded above") };
-            let def = object_trait(store, res, module, segments, what, span, diags)?;
-            Some(Ty::Dyn { def, mutable: *mutable, owned: false })
+        TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
+            let TySrc::Dyn { path, bounds } = of.as_ref() else { unreachable!("guarded above") };
+            let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
+            Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
         }
         TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => {
             Some(Ty::Str)
@@ -13115,13 +13192,13 @@ fn ty_of(
         // `dyn Trait` on its own is unsized: there is no storage for a value whose
         // size the vtable owns, and rustc refuses it for the same reason. It is
         // nameable only behind a `&`, a `&mut` or a `Box`.
-        TySrc::Dyn(segments) => {
+        TySrc::Dyn { path, bounds } => {
             diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 span,
                 format!(
-                    "the size for values of type `dyn {}` cannot be known at compilation time: {what} is a trait object by value, and one is only nameable behind `&`, `&mut` or `Box`",
-                    segments.join("::")
+                    "the size for values of type `{}` cannot be known at compilation time: {what} is a trait object by value, and one is only nameable behind `&`, `&mut` or `Box`",
+                    dyn_spelling(path, bounds)
                 ),
             );
             None
