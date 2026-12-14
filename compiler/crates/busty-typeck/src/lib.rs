@@ -18811,6 +18811,18 @@ self.is_place(base)
         }
     }
 
+    /// The binding a callee's place is rooted in: `f` for `f`, `w` for `w.body`,
+    /// `w` for `w.body.0`. `None` when the callee names no binding at all — a
+    /// temporary, a call's answer — where there is no `mut` any source could write.
+    fn callee_place_binding(&self, kind: &ExprKind) -> Option<LocalId> {
+        match kind {
+            ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
+            ExprKind::Field(payload) => self.callee_place_binding(&payload.base.kind),
+            ExprKind::Index { base, .. } => self.callee_place_binding(&base.kind),
+            _ => None,
+        }
+    }
+
     /// `f(…)` where `f` is a binding rather than a name: a closure, a function
     /// pointer, or a function item held in a local.
     fn check_value_call(&mut self, callee: &ExprTree, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
@@ -18905,20 +18917,32 @@ self.is_place(base)
         // A `FnMut` callee is called through a mutable borrow of the binding: rustc
         // says E0596 when the binding is not `mut`. A `FnOnce` one is consumed instead,
         // and reading the callee already moved it.
-        if declared_kind == Some(CallKind::FnMut) {
-            if let ExprKind::Path(payload) = &callee.kind {
-                let segments = &payload.segments;
-                if let Some(name) = segments.first().filter(|_| segments.len() == 1) {
-                    if let Some(local) = self.lookup_local(name) {
-                        if !self.locals[local as usize].mutable {
-                            self.diags.error(
-                                Code::BORROW_AS_MUTABLE,
-                                span,
-                                format!("cannot borrow `{name}` as mutable, as it is not declared as mutable"),
-                            );
-                            return Err(());
-                        }
-                    }
+        // The callee is a place, and the binding that owns it is the one that has
+        // to be `mut`: `(w.body)(x)` borrows a field of `w`, so `w` is what rustc
+        // refuses, not `body`. A field's call kind comes from the closure the
+        // field holds, since no declaration sits between the two.
+        let instantiated_kind = match ty {
+            Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.kind),
+            _ => None,
+        };
+        if declared_kind.or(instantiated_kind) == Some(CallKind::FnMut) {
+            if let Some(local) = self.callee_place_binding(&callee.kind) {
+                let root = &self.locals[local as usize];
+                // A receiver is behind a reference: whether the call may write is
+                // the reference's question, not the binding's.
+                let behind_a_reference = matches!(
+                    self.representative(root.ty),
+                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }
+                );
+                if !root.mutable && !behind_a_reference {
+                    let name = root.name.clone();
+                    let place = callee_place_text(callee);
+                    self.diags.error(
+                        Code::BORROW_AS_MUTABLE,
+                        span,
+                        format!("cannot borrow `{place}` as mutable, as `{name}` is not declared as mutable"),
+                    );
+                    return Err(());
                 }
             }
         }
@@ -24562,7 +24586,9 @@ self.is_place(base)
         // bound to a closure or a function pointer takes, without a name.
         if let ExprKind::CallValue(payload) = &expr.kind {
             let CallValueExpr { callee, args } = &**payload;
-            return self.check_value_call(callee, args, span);
+            let call = self.check_value_call(callee, args, span)?;
+            let ty = self.expect(span, call.ty, expected)?;
+            return Ok(TExpr { ty, ..call });
         }
         if let ExprKind::Call(payload) = &expr.kind {
             let CallExpr { callee, callee_span, type_args, args } = &**payload;
@@ -29506,6 +29532,16 @@ fn borrowed_pointee(ty: Ty) -> Option<DefId> {
 
 /// How a field read reads in a diagnostic: `b.inner`, or `….inner` when the base
 /// is not a plain path.
+/// How a callee's place reads in a diagnostic: `f`, `w.body`, `w[…].
+fn callee_place_text(expr: &ExprTree) -> String {
+    match &expr.kind {
+        ExprKind::Path(payload) if payload.segments.len() == 1 => payload.segments[0].clone(),
+        ExprKind::Field(payload) => field_text(&payload.base, &payload.field),
+        ExprKind::Index { base, .. } => format!("{}[…]", callee_place_text(base)),
+        _ => "…".to_owned(),
+    }
+}
+
 fn field_text(base: &ExprTree, field: &FieldName) -> String {
     let base_text = match &base.kind {
         ExprKind::Path(payload) => {
