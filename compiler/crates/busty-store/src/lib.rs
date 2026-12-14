@@ -1770,6 +1770,12 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// Whether the pointer was written `unsafe fn(..)`. It is part of the type:
+    /// a call through one needs a block, a safe function pointer coerces into it,
+    /// and it does not coerce back. A function *item*'s registered signature is
+    /// never unsafe — its own def row carries that bit — so only a pointer's
+    /// signature reports `true` here.
+    pub unsafety: bool,
 }
 
 /// Which of the three call traits a closure implements. It is inferred from what

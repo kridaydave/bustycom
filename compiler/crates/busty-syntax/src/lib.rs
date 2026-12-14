@@ -1142,7 +1142,10 @@ pub enum TySrc {
     Ptr { mutable: bool, of: Box<TySrc> },
     /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
     /// call through one is checked against.
-    Fn { params: Vec<TySrc>, ret: Box<TySrc> },
+    ///
+    /// `unsafety` is the written `unsafe fn(..)`: it is a different type from
+    /// `fn(..)`, whose call needs no block and which an `unsafe fn` may not back.
+    Fn { unsafety: bool, params: Vec<TySrc>, ret: Box<TySrc> },
     /// `<T as Trait>::Item`: an associated type named through the trait that
     /// declares it, which is how a crate disambiguates one and how `itoa` writes
     /// the buffer it reads through. The type is resolved like `T::Item`, with the
@@ -1185,9 +1188,9 @@ impl TySrc {
                 format!("the type `{name}<{}>`", args.join(", "))
             }
             TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
-            TySrc::Fn { params, ret } => {
+            TySrc::Fn { unsafety, params, ret } => {
                 let params: Vec<String> = params.iter().map(|param| param.describe()).collect();
-                format!("the type `fn({}) -> {}`", params.join(", "), ret.describe())
+                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
             TySrc::Qualified { self_ty, trait_path, name } => {
@@ -1362,9 +1365,9 @@ impl TySrc {
             TySrc::Slice { mutable: true, of } => format!("&mut [{}]", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("*const {}", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("*mut {}", of.spelling()),
-            TySrc::Fn { params, ret } => {
+            TySrc::Fn { unsafety, params, ret } => {
                 let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
-                format!("fn({}) -> {}", params.join(", "), ret.spelling())
+                format!("{}fn({}) -> {}", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.spelling())
             }
             TySrc::Array { elem, len } => format!("[{}; {}]", elem.spelling(), len.describe()),
             // rustc writes a one-element tuple with the trailing comma that makes
@@ -6927,15 +6930,17 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             };
             TySrc::Array { elem: Box::new(ty_src(&array.elem)), len }
         }
-        // `fn(A, B) -> C`. An `unsafe`, `extern "…"` or variadic function pointer is
-        // a different ABI or a different contract, so it is refused by name.
-        syn::Type::BareFn(function) if function.unsafety.is_none() && function.abi.is_none() && function.variadic.is_none() => {
+        // `fn(A, B) -> C` and `unsafe fn(A, B) -> C`. The safety is part of the
+        // type: an `unsafe fn(..)` pointer's call needs a block, and an `unsafe fn`
+        // item may not back a safe one. An `extern "…"` or variadic function
+        // pointer is a different ABI, so it is refused by name.
+        syn::Type::BareFn(function) if function.abi.is_none() && function.variadic.is_none() => {
             let params = function.inputs.iter().map(|input| ty_src(&input.ty)).collect();
             let ret = match &function.output {
                 syn::ReturnType::Default => Box::new(TySrc::Unit),
                 syn::ReturnType::Type(_, ty) => Box::new(ty_src(ty)),
             };
-            TySrc::Fn { params, ret }
+            TySrc::Fn { unsafety: function.unsafety.is_some(), params, ret }
         }
         // `dyn Trait`: one trait and nothing else. An object naming two bounds
         // (`dyn Trait + Send`) is a promise about thread safety this build has no

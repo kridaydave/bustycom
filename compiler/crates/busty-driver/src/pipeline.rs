@@ -6299,7 +6299,7 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
                 ArrayLen::Lit(_) | ArrayLen::Expr(_) => {}
             }
         }
-        TySrc::Fn { params, ret } => {
+        TySrc::Fn { params, ret, .. } => {
             params.shrink_to_fit();
             for param in params.iter_mut() {
                 compact_ty(param);
