@@ -5719,7 +5719,9 @@ pub fn alloc_crate_forced() -> Option<bool> {
 }
 
 /// The identifiers that keep the `alloc` crate's surface: the names its text
-/// declares and the methods its impls answer. One list, read by both the floor's
+/// declares and the methods its impls answer. `to_string_lossy` is the second of
+/// those that build a `Cow` a crate never spells by name — `OsString`/`Path` answer
+/// it, and the value it hands back is this surface's `Cow`. One list, read by both the floor's
 /// assembly ([`names_alloc_crate`], over the crate's texts) and the fragment's
 /// demand ([`demanded_by`], over the same words), so the two can never disagree
 /// about whether a crate reaches it.
@@ -5731,6 +5733,7 @@ pub const ALLOC_CRATE_WORDS: &[&str] = &[
     "Borrow",
     "to_owned",
     "to_string",
+    "to_string_lossy",
     "borrow",
     "from_size_align_unchecked",
     "handle_alloc_error",
