@@ -5450,6 +5450,11 @@ impl Footprint for Resolution {
 pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
         Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
+        // `Option<&'a T>`: the pointee is a parameter, so a template keeps it in the
+        // element slot exactly as `Option<__ptr<T>>` does below, and instantiation
+        // substitutes the argument. It is what a borrowing iterator answers, and the
+        // shape `Option<&T>` already is for a concrete `T`.
+        Ty::ParamRef { index, mutable } => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
         Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
         // `Option<__ptr<T>>`: the payload is an address, which is the one-word
         // shape `Ty::OptRef` is. The pointee's own type is what the reference
@@ -5477,6 +5482,9 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
             Ty::Option { .. } => None,
             other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
         },
+        // `Option<T>` in a template: the tag and the payload keep the parameter and
+        // instantiation substitutes it. It is what an owning iterator's `next` answers.
+        Ty::Param(index) => Some(Ty::Option { elem: ElemTy::Param(index) }),
         other => match ElemTy::of(store, other) {
             Some(ElemTy::Param(_)) | None => None,
             Some(elem) => Some(Ty::Option { elem }),

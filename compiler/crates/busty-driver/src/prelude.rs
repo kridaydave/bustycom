@@ -4208,6 +4208,31 @@ pub fn names_hasher<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
             .any(|name| words.contains(name))
 }
 
+/// The names the sequence walks answer to: the two iterator types this build
+/// declares, and the module the free functions `slice::iter`/`slice::iter_mut`
+/// name without the type.
+const ITER_TYPE_WORDS: [&str; 3] = ["Iter", "IntoIter", "slice"];
+
+/// Whether the crate reaches `core::slice::Iter` or `alloc::vec::IntoIter` — the
+/// borrowed and the owned walk of a sequence, which a crate names in a field, a
+/// return type or an annotated binding when it wants one.
+///
+/// The demand is the *name*, not the method: `.iter()` and `.into_iter()` written
+/// in an expression keep the materialised lowering they had, and only a position
+/// whose type names one of these two builds it (`typeck`'s `slice_iter_value` and
+/// `vec_into_iter_value` are gated on the expected type for exactly that reason).
+/// `slice` is in the list because `core::slice::iter(&v)` names the module and not
+/// the type; a crate that says the word keeps 85 lines it may not use, and that is
+/// the safe direction — dropping a declaration a program names is a refusal, and
+/// keeping one it does not is a cost.
+pub fn names_iter_types<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    ITER_TYPE_WORDS.iter().any(|name| words.contains(name))
+}
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path

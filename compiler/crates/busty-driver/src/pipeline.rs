@@ -2954,6 +2954,108 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
     }
 "#;
 
+/// `core::slice`, spliced only for a crate that names the borrowed walk.
+///
+/// `hello` iterates nothing by name and paid for these 48 lines on every compile.
+/// The module is declared here rather than in the always-spliced text because the
+/// only thing in it is the iterator: `core::slice` itself is stood up by the floor
+/// table, so a crate that never names `Iter` loses the type and nothing else.
+const CORE_SLICE_ITER: &str = r#"
+    /// `core::slice`: the borrowed walk of a slice, as a value a program can
+    /// name, hold in a field and step.
+    ///
+    /// `Iter<'a, T>` is the cursor `str::Chars` already is for text — a view and
+    /// an offset — and its `next` is source rather than a lowering, so a `for`
+    /// loop over one is the same call a hand-written `loop { match it.next() }`
+    /// makes. The item is `&'a T`, which is what rustc's answers: a slice's
+    /// iterator copies nothing. `as_slice` and `len` are the two reads
+    /// `proc-macro2`'s `RcVec::iter` and syn's `Punctuated` make of one after
+    /// stepping it; `next_back` needs an end cursor and is not here yet.
+    ///
+    /// The checker builds this value where a sequence's own `.iter()` is written
+    /// (`iter.rs`'s `slice_iter_value`), so `.iter()` on a place names this type
+    /// instead of materialising a copy of the sequence.
+    pub mod slice {
+        /// `core::slice::Iter`: a slice and the offset the next `&T` sits at.
+        pub struct Iter<'a, T> {
+            data: &'a [T],
+            at: usize,
+        }
+
+        impl<'a, T> Iter<'a, T> {
+            /// The rest of the slice: what `as_str` is to `Chars`.
+            pub fn as_slice(&self) -> &'a [T] {
+                &self.data[self.at..]
+            }
+
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.data.len() - self.at
+            }
+        }
+
+        /// The walk a `for` loop drives: each turn is one `next`, and the item is
+        /// the element where it sits rather than a copy.
+        impl<'a, T> core::iter::Iterator for Iter<'a, T> {
+            type Item = &'a T;
+
+            fn next(&mut self) -> Option<&'a T> {
+                if self.at >= self.data.len() {
+                    return None;
+                }
+                let item = &self.data[self.at];
+                self.at += 1;
+                Some(item)
+            }
+        }
+    }
+"#;
+
+/// `alloc::vec::IntoIter`, spliced only for a crate that names the owned walk.
+///
+/// The `Vec` type is a compiler builtin and stays; what is gated is the iterator a
+/// crate spells when it writes `vec::IntoIter<T>` in a field or a return type.
+const ALLOC_VEC_INTO_ITER: &str = r#"
+    pub mod vec {
+        /// `alloc::vec::IntoIter`: a vector taken by value, and the walk that
+        /// empties it from the front.
+        ///
+        /// The representation is the vector itself rather than rustc's two raw
+        /// pointers and their bounds: a program can hold one, name it in a field
+        /// and step it, and the buffer is released where the last element leaves —
+        /// which is `Vec`'s own rule. `next` takes the front element with
+        /// `Vec::remove`, so a walk over `n` elements shifts the tail `n` times;
+        /// that is a cost this build pays for having no `Drain`, and the vector a
+        /// caller hands over is the one whose buffer it already allocated.
+        pub struct IntoIter<T> {
+            inner: Vec<T>,
+        }
+
+        impl<T> IntoIter<T> {
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.inner.len()
+            }
+
+            /// The elements left, as the view a caller reads them through.
+            pub fn as_slice(&self) -> &[T] {
+                &self.inner[..]
+            }
+        }
+
+        impl<T> core::iter::Iterator for IntoIter<T> {
+            type Item = T;
+
+            fn next(&mut self) -> Option<T> {
+                if self.inner.len() == 0 {
+                    return None;
+                }
+                Some(self.inner.remove(0))
+            }
+        }
+    }
+"#;
+
 /// The rest of `core`, from the item after the demand-only `sync` re-export.
 ///
 /// Split here rather than at the end of the module so the re-export stays the item
@@ -2979,8 +3081,10 @@ pub mod __busty_alloc_crate {
     /// `String` and `Box` are imported from. The three types are builtins of this
     /// compiler rather than declarations here, so a `use` of one binds the name the
     /// prelude already provides.
-    pub mod vec {}
+"#;
 
+/// The rest of `__busty_alloc_crate` after the demand-only `vec` module.
+const ALLOC_CRATE_AFTER_VEC: &str = r#"
     pub mod string {
         /// `alloc::string::ToString`: declared so the import resolves; the
         /// blanket `Display` impl rustc gives it is not written here, because
@@ -3091,6 +3195,9 @@ pub(crate) struct Floor {
     pub builders: bool,
     /// The concrete hashers `core::hash` carries.
     pub hash: bool,
+    /// `core::slice::Iter` and `alloc::vec::IntoIter`: the two sequence walks a
+    /// program can name, hold in a field and step.
+    pub iter_types: bool,
     pub proc_macro: bool,
     pub alloc: crate::prelude::AllocModules,
 }
@@ -3106,6 +3213,7 @@ impl Floor {
             casemap: true,
             builders: true,
             hash: true,
+            iter_types: true,
             proc_macro: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
@@ -3128,9 +3236,11 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
             + CORE_PRELUDE_AFTER_CASEMAP.len()
             + CORE_PRELUDE_AFTER_FMT.len()
             + CORE_PRELUDE_AFTER_HASHES.len()
+            + if wants.iter_types { CORE_SLICE_ITER.len() + ALLOC_VEC_INTO_ITER.len() } else { 0 }
             + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
             + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
             + if wants.hash { CORE_HASHERS.len() } else { 0 }
+            + ALLOC_CRATE_AFTER_VEC.len()
             + CORE_PRELUDE_AFTER_SYNC.len()
             + if wants.arch { CORE_ARCH.len() } else { 0 }
             + if wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
@@ -3158,10 +3268,17 @@ pub(crate) fn core_prelude(wants: Floor) -> String {
         text.push_str(CORE_HASHERS);
     }
     text.push_str(CORE_PRELUDE_AFTER_HASHES);
+    if wants.iter_types {
+        text.push_str(CORE_SLICE_ITER);
+    }
     if wants.atomic {
         text.push_str(CORE_ATOMIC);
     }
     text.push_str(CORE_PRELUDE_AFTER_SYNC);
+    if wants.iter_types {
+        text.push_str(ALLOC_VEC_INTO_ITER);
+    }
+    text.push_str(ALLOC_CRATE_AFTER_VEC);
     if wants.alloc_rc {
         text.push_str(ALLOC_CRATE_RC);
     }
@@ -4566,6 +4683,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     casemap: crate::prelude::names_casemap(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
                     hash: crate::prelude::names_hasher(texts.clone()),
+                    iter_types: crate::prelude::names_iter_types(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
@@ -9448,6 +9566,39 @@ mod tests {
         // fragment names `RandomState` in its defaults.
         assert!(crate::prelude::names_hasher(std::iter::once("let mut m: HashMap<String, u32> = HashMap::new();\n")));
         assert!(!crate::prelude::names_hasher(std::iter::once("fn main() { println!(\"hi\"); }\n")));
+    }
+
+    /// The two sequence walks are declarations a program has to name as a type to
+    /// reach; `hello` names neither, and the `vec` module it does not reach is the
+    /// empty one the floor always had.
+    #[test]
+    fn the_iterator_declarations_are_spliced_only_when_a_crate_names_one() {
+        let with = core_prelude(Floor { iter_types: true, ..Floor::default() });
+        let without = core_prelude(Floor::default());
+        assert!(with.contains("pub struct Iter<'a, T> {"), "the demanded floor lacks `slice::Iter`");
+        assert!(with.contains("core::iter::Iterator for Iter<'a, T>"), "the borrowed walk is missing");
+        assert!(with.contains("pub struct IntoIter<T> {"), "the demanded floor lacks `vec::IntoIter`");
+        assert!(with.contains("Some(self.inner.remove(0))"), "the owned walk is missing");
+        assert!(!without.contains("pub mod slice {"), "the elided floor still declares `core::slice`");
+        assert!(!without.contains("pub struct IntoIter<T> {"), "the elided floor still declares `vec::IntoIter`");
+        // The `vec` module exists for the walk and nothing else: a crate that names
+        // one gets it, and every other crate gets the rest of `alloc` without it.
+        assert!(!without.contains("pub mod vec"), "the elided floor still declares `alloc::vec`");
+        assert!(with.contains("    pub mod vec {"), "the demanded floor lacks the `vec` module");
+        assert!(without.contains("pub mod string {"), "the elided floor lost the rest of `alloc`");
+
+        assert!(crate::prelude::names_iter_types(std::iter::once(
+            "fn it(&self) -> core::slice::Iter<'_, u8> { loop {} }\n"
+        )));
+        assert!(crate::prelude::names_iter_types(std::iter::once(
+            "fn f(v: Vec<u8>) -> alloc::vec::IntoIter<u8> { loop {} }\n"
+        )));
+        // `IntoIterator` is a different word: a bound on the trait is answered by
+        // the floor's trait declaration and is not a demand for a concrete walk.
+        assert!(!crate::prelude::names_iter_types(std::iter::once(
+            "fn f<I: IntoIterator<Item = u8>>(i: I) {}\n"
+        )));
+        assert!(!crate::prelude::names_iter_types(std::iter::once("fn main() { println!(\"hi\"); }\n")));
     }
 
     /// The `proc_macro` crate is spliced only for a crate that names it, and the
