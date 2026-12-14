@@ -2,13 +2,15 @@
 // stdout = "borrowed\ncloned\ndone\n"
 // exit = 0
 //
-// `RefCell` exists and its **shared** borrow is checked by what this build can prove
-// rather than by a run-time flag: `borrow_mut` is the only way to get a `&mut` out of
-// a `&RefCell`, it is refused at its call, so no second borrower can exist and both
-// `borrow` and `try_borrow` are sound without counting anything. `guard.clone()` is
-// declared as an inherent method — a copy of one reference is still one borrow — and
-// the guard's *value* is not readable here: `*g` is a place use through a `Deref`,
-// refused by name (see `errors/guard_deref_refused`).
+// Two shared borrows and a copy of one of them. `RefCell` carries rustc's borrow
+// count and `borrow` raises it, so the second `try_borrow` answers `Ok` for the same
+// reason rustc's does — a shared borrow may coexist with a shared borrow — and the
+// guards give their count back at the end of the block. `guard.clone()` is declared
+// as an inherent method, the copy rustc's `Clone` is: a copy of one reference whose
+// end raises and lowers the count the same way.
+//
+// This case is the *legal* side; `refcell_counter` is the counter's refusals and
+// `refcell_counter_violation` is the panic.
 // ---
 use std::cell::RefCell;
 
