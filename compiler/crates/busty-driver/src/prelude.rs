@@ -3586,13 +3586,94 @@ pub mod time {
     }
 }
 "#),
+    // backtrace
+    ("backtrace", r#"    /// `std::backtrace`: the handle rustc hands out for a call stack, declared here
+    /// and never captured.
+    ///
+    /// The handle is honest about it rather than empty. `status()` answers
+    /// `Disabled` for every one this build hands out, which is rustc's own answer
+    /// when neither `RUST_BACKTRACE` nor `RUST_LIB_BACKTRACE` is set, and `Display`
+    /// and `Debug` print rustc's placeholders for that state. A formatter that
+    /// prints a backtrace only when the status is `Captured` — anyhow's `Debug` for
+    /// its error is — therefore prints nothing, which is byte-identical to a build
+    /// with no backtrace at all.
+    ///
+    /// Two divergences are stated rather than papered over. A program that sets
+    /// `RUST_BACKTRACE=1` gets frames from rustc and `Disabled` here; and
+    /// `force_capture` asks for frames this build cannot walk, so it answers the
+    /// same `Disabled` handle instead of a `Captured` status it did not earn.
+    pub mod backtrace {
+        use crate::core::fmt::{Debug, Display};
+
+        pub enum BacktraceStatus {
+            Unsupported,
+            Disabled,
+            Captured,
+        }
+
+        // A status is a tag and nothing else, which is what rustc's is too.
+        impl Copy for BacktraceStatus {}
+
+        impl Clone for BacktraceStatus {
+            fn clone(&self) -> BacktraceStatus {
+                *self
+            }
+        }
+
+        impl Debug for BacktraceStatus {
+            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                match *self {
+                    BacktraceStatus::Unsupported => f.write_str("Unsupported"),
+                    BacktraceStatus::Disabled => f.write_str("Disabled"),
+                    BacktraceStatus::Captured => f.write_str("Captured"),
+                }
+            }
+        }
+
+        /// A handle with nothing behind it: the frames rustc would walk are the
+        /// operating system's stack and this build's own, and a walk of them is a
+        /// table lookup through a symbol map nothing here carries.
+        pub struct Backtrace;
+
+        impl Backtrace {
+            pub fn capture() -> Backtrace {
+                Backtrace
+            }
+
+            pub fn force_capture() -> Backtrace {
+                Backtrace
+            }
+
+            pub fn disabled() -> Backtrace {
+                Backtrace
+            }
+
+            pub fn status(&self) -> BacktraceStatus {
+                BacktraceStatus::Disabled
+            }
+        }
+
+        impl Debug for Backtrace {
+            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                f.write_str("<disabled>")
+            }
+        }
+
+        impl Display for Backtrace {
+            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                f.write_str("disabled backtrace")
+            }
+        }
+    }
+"#),
     ("", "}"),
 
 ];
 
-/// Every module a crate may reach without needing: the ten `std` modules this
-/// build declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 12] = ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc"];
+/// Every module a crate may reach without needing: the `std` modules this build
+/// declares that a program which never names them pays nothing for.
+pub const DEMANDED: [&str; 13] =
+    ["sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "time", "rc", "backtrace"];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
 /// plus the ones the crate was found to reach.
