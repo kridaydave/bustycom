@@ -1721,7 +1721,38 @@ pub mod core {
                 }
             }
         }
+
+    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
+    /// is rustc's own — the second one is answered when it is strictly less
+    /// than the first, so two equal values give back the *first* — because a
+    /// caller can observe which of two equal-but-not-identical values it got
+    /// (`min(&a, &b)` on two equal strings hands back `a`).
+    ///
+    /// The comparison is a borrow, which is what makes this body expressible
+    /// at all: both parameters are read and one of them is returned, and `T`
+    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
+    /// not here — each takes a closure through a `FnMut` bound whose shape
+    /// this build has no row for, and a name it cannot answer is refused
+    /// rather than approximated.
+    pub fn min<T: Ord>(v1: T, v2: T) -> T {
+        if v2 < v1 {
+            v2
+        } else {
+            v1
+        }
     }
+
+    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
+    /// is answered unless it is strictly less than the second, so two equal
+    /// values give back the *first* here too.
+    pub fn max<T: Ord>(v1: T, v2: T) -> T {
+        if v1 < v2 {
+            v2
+        } else {
+            v1
+        }
+    }
+}
 
     // `core::ops`: the range types and the bound that describes them.
     //

@@ -8444,13 +8444,17 @@ self.is_place(base)
         Ok(out)
     }
 
-    /// `a == b` on two tuples: rustc's builtin `PartialEq` compares the fields in
-    /// declaration order and stops at the first difference, which is the `&&` this
-    /// builds. Each side is read once into a slot of its own unless it is already
-    /// a place, so a call on either side runs exactly once.
+    /// `a == b` and `a < b` on two tuples: rustc's builtin `PartialEq` and
+    /// `PartialOrd`, which compare the fields in declaration order. Equality is
+    /// the `&&` of the fields' own, and an order is lexicographic — the first
+    /// field that differs decides, so the answer is `lt₀ || (eq₀ && (lt₁ ||
+    /// (eq₁ && …)))`, built here from the end backwards. Each side is read once
+    /// into a slot of its own unless it is already a place, so a call on either
+    /// side runs exactly once.
     ///
-    /// An ordering of two tuples is rustc's `PartialOrd`, and this build does not
-    /// lower one: refused by name rather than answered with an equality.
+    /// `<=` is `lt || eq` and `>` is `!(lt || eq)`, which is rustc's derivation:
+    /// the four operators are the two comparisons the fields already answer, so a
+    /// tuple whose element orders compares without an impl anywhere.
     fn tuple_comparison(
         &mut self,
         op: BinOp,
@@ -8464,57 +8468,71 @@ self.is_place(base)
         if a != b {
             return None;
         }
-        if !matches!(op, BinOp::Eq | BinOp::Ne) {
-            refusal(self.diags, span, "an ordering comparison (`<`, `<=`, `>`, `>=`) between two tuples");
-            return Some(Err(()));
-        }
         let members = self.store.tuple_of(a).map(|row| row.to_vec()).unwrap_or_default();
         let mut stmts = Vec::new();
         let left_place = self.materialise_operand(left, left_ty, span, &mut stmts);
         let right_place = self.materialise_operand(right, right_ty, span, &mut stmts);
-        let mut combined: Option<TExpr> = None;
-        for (at, member) in members.iter().enumerate() {
-            let pair = |place: &TPlace| TExpr {
-                ty: *member,
-                span,
-                kind: TExprKind::Read {
-                    place: TPlace {
-                        local: place.local,
-                        projections: [place.projections.clone(), vec![TProjection::Field(at as u32)]].concat(),
-                    },
-                },
-            };
-            let one = match self.element_eq(*member, left_place.clone(), right_place.clone(), at as u32, span) {
-                Ok(one) => one,
+        let combine = |left: TExpr, op: BinOp, right: TExpr| TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
+        };
+        // The suffix past the field that decides: every field equal so far
+        // (`equal`) and the order those already compare in (`less`). Walked from
+        // the last field, which is a field's own two comparisons and nothing else.
+        let mut equal: Option<TExpr> = None;
+        let mut less: Option<TExpr> = None;
+        for (at, member) in members.iter().enumerate().rev() {
+            let at = at as u32;
+            let same = match self.element_comparison(BinOp::Eq, *member, left_place.clone(), right_place.clone(), at, span) {
+                Ok(same) => same,
                 Err(()) => return Some(Err(())),
             };
-            let _ = pair;
-            combined = Some(match combined {
-                None => one,
-                Some(previous) => TExpr {
-                    ty: Ty::Bool,
-                    span,
-                    kind: TExprKind::Binary(BinOp::And, Box::new(previous), Box::new(one)),
-                },
+            if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                let order = match self.element_comparison(BinOp::Lt, *member, left_place.clone(), right_place.clone(), at, span) {
+                    Ok(order) => order,
+                    Err(()) => return Some(Err(())),
+                };
+                less = Some(match less {
+                    None => order,
+                    Some(rest) => combine(order, BinOp::Or, combine(same.clone(), BinOp::And, rest)),
+                });
+            }
+            equal = Some(match equal {
+                None => same,
+                Some(rest) => combine(same, BinOp::And, rest),
             });
         }
-        let tail = combined.unwrap_or(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(true) });
-        let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
-        let call = TExpr { ty: Ty::Bool, span, kind: TExprKind::Block(block) };
-        let kind = match op {
-            BinOp::Ne => TExprKind::Binary(
-                BinOp::Eq,
-                Box::new(call),
-                Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
-            ),
-            _ => call.kind,
+        let trivia = |value: bool| TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(value) };
+        let equal = equal.unwrap_or_else(|| trivia(true));
+        let tail = match op {
+            BinOp::Eq | BinOp::Ne => equal,
+            _ => {
+                let less = less.unwrap_or_else(|| trivia(false));
+                match op {
+                    BinOp::Lt => less,
+                    BinOp::Le => combine(less, BinOp::Or, equal.clone()),
+                    // `a > b` is `!(a <= b)`, and `a >= b` is `!(a < b)`.
+                    BinOp::Gt => combine(less, BinOp::Or, equal.clone()),
+                    _ => less,
+                }
+            }
         };
-        Some(Ok((Ty::Bool, kind)))
+        let negated = matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Ne);
+        let tail = match (negated, op) {
+            (true, BinOp::Ne) => combine(tail, BinOp::Eq, trivia(false)),
+            (true, _) => TExpr { ty: Ty::Bool, span, kind: TExprKind::Unary(UnOp::Not, Box::new(tail)) },
+            (false, _) => tail,
+        };
+        let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
+        Some(Ok((Ty::Bool, TExprKind::Block(block))))
     }
 
-    /// One element of a tuple comparison, read from the two places' `at`-th field.
-    fn element_eq(
+    /// One field of a tuple comparison — `left.at <op> right.at` — where both
+    /// sides are the two places the tuple's own operands were materialised into.
+    fn element_comparison(
         &mut self,
+        op: BinOp,
         member: Ty,
         left: TPlace,
         right: TPlace,
@@ -8530,7 +8548,7 @@ self.is_place(base)
         match seen {
             // A nested tuple compares the same way, through the two fields.
             Ty::Tuple(_) => match self.tuple_comparison(
-                BinOp::Eq,
+                op,
                 ComparisonOperand::Place(left, seen),
                 ComparisonOperand::Place(right, seen),
                 span,
@@ -8544,7 +8562,7 @@ self.is_place(base)
                 ty: Ty::Bool,
                 span,
                 kind: TExprKind::Binary(
-                    BinOp::Eq,
+                    op,
                     Box::new(TExpr { ty: seen, span, kind: TExprKind::Read { place: left } }),
                     Box::new(TExpr { ty: seen, span, kind: TExprKind::Read { place: right } }),
                 ),
@@ -8553,7 +8571,7 @@ self.is_place(base)
             // `PartialEq`, which the ordinary comparison path answers by borrowing
             // the two fields as places.
             other => match self.comparison_call(
-                BinOp::Eq,
+                op,
                 ComparisonOperand::Place(left, other),
                 ComparisonOperand::Place(right, other),
                 span,
@@ -8561,12 +8579,12 @@ self.is_place(base)
                 Some(Ok((_, kind))) => Ok(TExpr { ty: Ty::Bool, span, kind }),
                 Some(Err(())) => Err(()),
                 None => {
-                    // An element with no equality this build lowers — a slice, a
+                    // An element with no comparison this build lowers — a slice, a
                     // `String` — is named rather than compared by its address.
                     refusal(
                         self.diags,
                         span,
-                        &format!("an equality comparison between two `{}`s", self.shown(other)),
+                        &format!("a `{}` comparison between two `{}`s", op.symbol(), self.shown(other)),
                     );
                     Err(())
                 }
@@ -8641,6 +8659,13 @@ self.is_place(base)
         // the shapes below is put back the way it was, so comparing two structs
         // does not move either of them.
         let saved_moves = op.is_comparison().then(|| self.move_flags());
+        // The same for a by-value type parameter, which is counted on the source
+        // rather than on a local: rustc's `a < b` is `PartialOrd::lt(&a, &b)`, so
+        // the comparison borrows and neither occurrence is a use of a moved
+        // value. Without this, `fn min<T: Ord>(a: T, b: T) -> T { if b < a { b }
+        // else { a } }` — rustc's own body for `core::cmp::min` — was E0382
+        // against the parameter it returned.
+        let saved_reads = op.is_comparison().then(|| self.param_reads.clone());
         // An arithmetic result is its operands' type, so the position's
         // expectation names the left operand's literals: `(1 << EXP) / 100 + 1`
         // under a `u32` annotation is `u32` all the way down, where the shift's
@@ -8698,6 +8723,13 @@ self.is_place(base)
             }
             _ => self.check_expr(right, None)?,
         };
+        // Both operands are read, and a comparison borrowed both: the occurrences
+        // it counted go back, so the value it looked at is still there to be
+        // moved. The reads that were already there stand, so `let _ = a; a < b`
+        // is still rustc's E0382.
+        if let Some(saved) = saved_reads {
+            self.param_reads = saved;
+        }
         let right_ty = self.representative(right.ty);
         // A literal nothing has constrained yet falls back to `i32`, which is rustc's
         // rule and the reason `M { v: 1 } + 2` beside `Add<u8>` and `Add<i64>` is
