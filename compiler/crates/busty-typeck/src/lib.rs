@@ -11356,8 +11356,8 @@ self.is_place(base)
         span: Span,
     ) -> Option<u64> {
         let candidates: Vec<(Option<DefId>, Ty, ModuleId, busty_resolve::ConstInit)> = match trait_def {
-            Some(trait_def) => self.res.const_in_trait(base, trait_def, name),
-            None => self.res.const_candidates(base, name),
+            Some(trait_def) => self.res.const_in_trait(self.store, base, trait_def, name),
+            None => self.res.const_candidates(self.store, base, name),
         }
         .into_iter()
         .map(|constant| (constant.trait_def, constant.ty, constant.module, constant.init.clone()))
@@ -11471,8 +11471,8 @@ self.is_place(base)
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
         let candidates: Vec<(Option<DefId>, Ty, ModuleId, busty_resolve::ConstInit)> = match trait_def {
-            Some(trait_def) => self.res.const_in_trait(base, trait_def, name),
-            None => self.res.const_candidates(base, name),
+            Some(trait_def) => self.res.const_in_trait(self.store, base, trait_def, name),
+            None => self.res.const_candidates(self.store, base, name),
         }
         .into_iter()
         .map(|constant| (constant.trait_def, constant.ty, constant.module, constant.init.clone()))
@@ -12157,7 +12157,7 @@ self.is_place(base)
             }
             return false;
         }
-        if self.res.bounds_hold(&method.impl_params(), &resolved) {
+        if self.res.bounds_hold(self.store, &method.impl_params(), &resolved) {
             return true;
         }
         // The receiver is one this impl's own self type is for — the method
@@ -12368,12 +12368,12 @@ self.is_place(base)
         if !self.report_subject_bounds_in(&method.own_params(), &settled, span) {
             return Err(());
         }
-        if self.res.bounds_hold(&method.own_params(), &settled) {
+        if self.res.bounds_hold(self.store, &method.own_params(), &settled) {
             return Ok(());
         }
         for (param, arg) in method.own_params().iter().zip(settled.iter()) {
             for bound in &param.bounds {
-                if !self.res.bounds_hold(std::slice::from_ref(param), &[*arg]) {
+                if !self.res.bounds_hold(self.store, std::slice::from_ref(param), &[*arg]) {
                     let trait_name = self.res.trait_name(self.store, *bound);
                     self.diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
@@ -15639,7 +15639,7 @@ self.is_place(base)
                         _ => None,
                     };
                     match referent {
-                        Some(referent) if self.res.is_copy_with(self.store, referent) => (
+                        Some(referent) if self.res.is_copy(self.store, referent) => (
                             TExpr { ty: referent, span, kind: TExprKind::Deref(Box::new(receiver_expr)) },
                             None,
                         ),
@@ -15730,7 +15730,7 @@ self.is_place(base)
                         // move the field read refuses — this build copies fields, so
                         // there the callee would own a copy the caller still drops.
                         None if self.is_place(receiver) => {
-                            if !self.res.copy_holds(self.store, receiver_ty) {
+                            if !self.res.is_copy(self.store, receiver_ty) {
                                 refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
                                 return Err(());
                             }
@@ -21659,7 +21659,7 @@ self.is_place(base)
                 continue;
             }
             let ty = self.locals.get(local as usize).map(|decl| decl.ty);
-            if let Some(ty) = ty.filter(|ty| !self.is_copy_ty(*ty)) {
+            if let Some(ty) = ty.filter(|ty| !self.res.is_copy(self.store, self.representative(*ty))) {
                 let _ = ty;
                 if let Some(decl) = self.locals.get_mut(local as usize) {
                     decl.moved = true;
@@ -21940,78 +21940,30 @@ self.is_place(base)
         None
     }
 
-    fn is_copy_ty(&self, ty: Ty) -> bool {
-        match self.representative(ty) {
-            // A box owns an allocation: a copy would free it twice. An object that
-            // owns its value is the same box behind two words.
-            Ty::Box(_) | Ty::Dyn { owned: true, .. } => false,
-            // A struct or an enum is copyable when an `impl Copy` of it exists —
-            // the marker a `#[derive(Copy)]` writes.
-            Ty::Adt(_) | Ty::App(_) => self.res.is_copy_with(self.store, ty),
-            // A tuple is `Copy` exactly when each of its elements is, which is
-            // rustc's builtin impl for a tuple of `Copy` types.
-            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
-                Some(elements) => elements.iter().all(|element| self.is_copy_ty(*element)),
-                None => false,
-            },
-            // A written capture makes the closure a thing with state: copying it
-            // would give two values one environment, so it is moved like a struct.
-            Ty::Closure(id) => self
-                .store
-                .closures
-                .get(id as usize)
-                .map(|row| {
-                    row.captures
-                        .iter()
-                        .all(|capture| !capture.mutable && (capture.by_ref || self.is_copy_ty(capture.ty)))
-                })
-                .unwrap_or(false),
-            _ => true,
-        }
-    }
-
-    /// Whether reading a value of `ty` copies it rather than moving it, answered
-    /// from the whole type rather than from a list of the shapes this build
-    /// happens to know: a container that owns a buffer is not `Copy` whatever it
-    /// holds, an array, an `Option` or a tuple is `Copy` exactly when its members
-    /// are, and a struct or an enum is `Copy` when the impl that covers its
-    /// instantiation exists.
+    /// Whether reading a value of `ty` copies it rather than moving it.
     ///
-    /// The instantiation is the point of the settling. An aggregate literal's row
-    /// is an open application — `One<?0>` — until inference fills the arguments in
-    /// beside it, and asking the impl table about the open row is not the question
-    /// the program asked: `let a = One { s1: 3, v1: 7u8 }` read twice was `E0382`
-    /// where rustc copies, because `One<?0>: Copy` had no impl to name. Every
-    /// argument is followed first, which is what makes this one answer for a
-    /// literal, an annotated binding and a call's return type at once.
+    /// Every shape decision here is [`Resolution::is_copy`]'s — one predicate over
+    /// `Ty`, shared with every caller outside the checker that asks the same
+    /// question. What this walk adds is the checker's own two inputs, and one of
+    /// them has to be applied at every level rather than once at the top:
+    ///
+    /// - the *instantiation*: an aggregate literal's row holds inference variables
+    ///   until they are filled in beside it, and the impl table cannot see a
+    ///   variable's binding. `let arr = [One { v1: 7u8 }; 2]` read twice was E0382
+    ///   where rustc copies, because the element arrived here as `One<?0>`: the
+    ///   members of an array, an `Option` and a tuple are settled and asked again,
+    ///   and a closure's captures likewise.
+    /// - a generic parameter, whose answer is the body's own declaration —
+    ///   `fn f<T: Copy>` reads a `T` twice and `fn f<T>` does not.
+    ///
+    /// `&mut str` is the one shape where a *read* copies and the type is still not
+    /// `Copy`: the two words are copied out of the place, while `T: Copy` given a
+    /// `&mut str` is the E0277 rustc reports, which is why that answer stays here.
     fn copy_on_read(&mut self, ty: Ty) -> bool {
         let ty = self.settled(self.representative(ty));
         match ty {
-            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never => true,
-            // An unsuffixed literal is open, and it settles on a scalar: `[0; 4]`
-            // is `[i32; 4]` whatever the later use names, and both copy.
-            Ty::IntVar(_) | Ty::FloatVar(_) => true,
-            // A reference, a raw pointer and a slice are a word or a pair of them:
-            // copying one copies the address, not what it points at.
-            Ty::Str
-            | Ty::StrMut
-            | Ty::Ref { .. }
-            | Ty::PrimRef { .. }
-            | Ty::RawPtr { .. }
-            | Ty::OptRef { .. }
-            | Ty::ParamRef { .. }
-            | Ty::GenRef { .. }
-            | Ty::RefTo { .. }
-            | Ty::AssocRef { .. }
-            | Ty::AppRef { .. }
-            | Ty::Slice { .. }
-            | Ty::FnPtr(_)
-            | Ty::FnItem(_)
-            | Ty::Ptr(_) => true,
-            // A trait object is two pointers; the one that owns its value is the
-            // box behind them and moves like a box.
-            Ty::Dyn { owned, .. } => !owned,
-            Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => false,
+            Ty::Param(index) => self.param_copies(index),
+            Ty::StrMut => true,
             Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => {
                 self.copy_on_read(elem.ty(self.store))
             }
@@ -22019,18 +21971,13 @@ self.is_place(base)
                 Some(members) => members.iter().all(|member| self.copy_on_read(*member)),
                 None => false,
             },
-            Ty::Adt(_) | Ty::App(_) => self.res.is_copy_with(self.store, ty),
-            // A generic parameter copies when the body's own bound list says so:
-            // `fn f<T: Copy>` reads a `T` twice and `fn f<T>` does not, which is
-            // rustc's rule read off the declaration rather than off a call site.
-            Ty::Param(index) => self.param_copies(index),
             Ty::Closure(id) => match self.store.closures.get(id as usize).map(|row| row.captures.clone()) {
                 Some(captures) => {
                     captures.iter().all(|capture| !capture.mutable && (capture.by_ref || self.copy_on_read(capture.ty)))
                 }
                 None => false,
             },
-            _ => false,
+            other => self.res.is_copy(self.store, other),
         }
     }
 
@@ -23686,26 +23633,33 @@ self.is_place(base)
         Ok((ty, TExprKind::Match { scrutinee: Box::new(scrutinee), arms: checked_arms }))
     }
 
+    /// Whether the value a binding names is copied out of the scrutinee rather
+    /// than moved: the store holds the local's own type and
+    /// [`Resolution::is_copy`] answers for it, so a pattern and a place read agree.
+    fn local_copies(&self, local: LocalId) -> bool {
+        self.res.is_copy(self.store, self.representative(self.locals[local as usize].ty))
+    }
+
     /// Whether binding this pattern moves anything out of the scrutinee. A scalar
     /// is copied into the binding; a struct or enum value is moved.
     fn pattern_moves(&self, pattern: &TPat) -> bool {
         match pattern {
             TPat::Wild => false,
-            TPat::Bind(local) => !self.is_copy(*local),
+            TPat::Bind(local) => !self.local_copies(*local),
             TPat::Bool(_) | TPat::Int { .. } => false,
             // A binding written `ref` takes a borrow of the field and leaves the
             // field its owner's, so the value is still there to be dropped.
             TPat::Variant { bindings, .. } => {
-                bindings.iter().any(|(_, local, by_ref)| !*by_ref && !self.is_copy(*local))
+                bindings.iter().any(|(_, local, by_ref)| !*by_ref && !self.local_copies(*local))
             }
             // A slice pattern's elements are scalars (anything else is refused
             // above), so binding one copies instead of moving.
             TPat::Slice { .. } => false,
             // A binding filled with the payload's address holds a borrow and
             // leaves the payload where it is, the same as a written `ref` below.
-            TPat::OptionSome { local, by_ref } => !*by_ref && !self.is_copy(*local),
+            TPat::OptionSome { local, by_ref } => !*by_ref && !self.local_copies(*local),
             TPat::OptionTuple { elements, .. } => {
-                elements.iter().any(|(local, by_ref)| !*by_ref && !self.is_copy(*local))
+                elements.iter().any(|(local, by_ref)| !*by_ref && !self.local_copies(*local))
             }
             TPat::OptionNone => false,
             // Whichever alternative matched, the same locals were assigned out of
@@ -23713,7 +23667,7 @@ self.is_place(base)
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_moves(alternative)),
             // The payload is moved out of the option whatever it holds, as
             // `Some(x)` moves it; the nested pattern binds no names.
-            TPat::OptionNested { payload, .. } => !self.is_copy(*payload),
+            TPat::OptionNested { payload, .. } => !self.local_copies(*payload),
         }
     }
 
@@ -23776,62 +23730,8 @@ self.is_place(base)
         })
     }
 
-    fn is_copy(&self, local: LocalId) -> bool {
-        match self.representative(self.locals[local as usize].ty) {
-
-            Ty::Int(_)
-        | Ty::Float(_)
-        | Ty::Bool
-        | Ty::Char
-        // `&str` is a pointer and a length: copying it copies the pair.
-        | Ty::Str
-        | Ty::Ref { .. }
-        | Ty::AppRef { .. }
-        | Ty::PrimRef { .. }
-        | Ty::RefTo { .. }
-        | Ty::GenRef { .. } => true,
-            // A slice is a pointer and a length: copying it copies the pair.
-            Ty::Slice { .. } => true,
-            // An array of scalars is `Copy`, as rustc's `[i32; N]` is. An array of
-            // a struct moves with the struct, which is this build's rule for one.
-            Ty::Array { elem, .. } => !matches!(elem, ElemTy::Adt(_) | ElemTy::String),
-            _ => false,
-        }
-    }
-
     fn is_scalar(&self, ty: Ty) -> bool {
         matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
-    }
-
-    /// Whether a payload of this type is copied into a pattern binding, which is
-    /// what rustc does for a `Copy` type read through a reference: a scalar, a
-    /// frozen pair (`&str`, `&T`, a slice), a tuple or array of copied elements,
-    /// or an ADT with a `Copy` impl. Anything else — a `String`, a `Vec`, a
-    /// `Box`, a struct without `Copy` — is bound by reference instead, by
-    /// [`pattern_binding_ty`](Self::pattern_binding_ty).
-    fn payload_copyable(&self, ty: Ty) -> bool {
-        match self.representative(ty) {
-            Ty::Int(_)
-            | Ty::Float(_)
-            | Ty::Bool
-            | Ty::Char
-            | Ty::Str
-            | Ty::Ref { .. }
-            | Ty::AppRef { .. }
-            | Ty::PrimRef { .. }
-            | Ty::RefTo { .. }
-            | Ty::GenRef { .. }
-            | Ty::Slice { .. }
-            | Ty::RawPtr { .. }
-            | Ty::Ptr(_) => true,
-            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
-                Some(elements) => elements.iter().all(|element| self.payload_copyable(*element)),
-                None => false,
-            },
-            Ty::Array { elem, .. } => self.payload_copyable(elem.ty(self.store)),
-            Ty::Adt(_) | Ty::App(_) => self.res.is_copy_with(self.store, ty),
-            _ => false,
-        }
     }
 
     /// The type a pattern binding for one payload gets, and whether MIR fills it
@@ -23865,7 +23765,7 @@ self.is_place(base)
             Some(false) => return self.borrowed_payload_ty(ty, span),
             None => {}
         }
-        if !deref || self.payload_copyable(ty) {
+        if !deref || self.res.is_copy(self.store, self.representative(ty)) {
             return Some((ty, false));
         }
         self.borrowed_payload_ty(ty, span)
@@ -24860,7 +24760,7 @@ self.is_place(base)
                                 refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
                                 return Err(());
                             }
-                            if deref && !self.payload_copyable(elem_ty) {
+                            if deref && !self.res.is_copy(self.store, elem_ty) {
                                 refusal(self.diags, *span, "a payload bound through a reference");
                                 return Err(());
                             }
@@ -29352,8 +29252,19 @@ self.function_item_of(segments)
                                 refusal(self.diags, span, "a read through a user `Deref` whose target is unsized");
                                 return Err(());
                             };
-                            if !self.is_copy_ty(target) {
-                                refusal(self.diags, span, "a value read through a user `Deref` whose target is not `Copy`");
+                            if !self.res.is_copy(self.store, self.representative(target)) {
+                                // rustc's E0507: the `deref` call lends the pointee, so a
+                                // read of it by value copies an owner the borrower still
+                                // holds — a `String` target freed the text twice.
+                                let wrapper = self.shown(inner_ty);
+                                let pointee = self.shown(target);
+                                self.diags.error(
+                                    Code::MOVE_OUT_OF_REF,
+                                    span,
+                                    format!(
+                                        "cannot move out of dereference of `{wrapper}`: a value of type `{pointee}` is not `Copy`"
+                                    ),
+                                );
                                 return Err(());
                             }
                             let ty = self.expect(span, target, expected)?;
@@ -29365,11 +29276,10 @@ self.function_item_of(segments)
                     let (place, ty) = self.check_place(expr)?;
                     // A container read whole out of a borrow — `let w = *x;` where
                     // `x: &Vec<u8>` — is rustc's E0507: the borrower still owns the
-                    // buffer, so the value cannot move. `is_copy_ty` answers
-                    // "copyable" for a container (its buffer is
-                    // `owns_a_read_value`'s question), so the two owners a copy
-                    // would create are caught here, with the sentence a struct
-                    // behind a reference already gets.
+                    // buffer, so the value cannot move. A container is not `Copy`
+                    // (`Resolution::is_copy` answers that by the buffer's own
+                    // shape), so this arm catches what the answer alone cannot see:
+                    // the place is behind a borrow *this* read is not the owner of.
                     let starred_borrow = self.place_type_before_last_deref(&place).is_some_and(|held| {
                         matches!(
                             self.representative(held),
@@ -29409,13 +29319,11 @@ self.function_item_of(segments)
                     // the pointee's glue. Anything `Copy` is an ordinary copy and
                     // the box keeps its value.
                     //
-                    // "Copy" is asked of the type *and* of what it holds: `String`
-                    // and `Vec` read by value everywhere else in this build, so the
-                    // type-level question alone calls them copyable, and copying a
-                    // header out of the allocation while the box still drops the
-                    // pointee is one buffer with two owners — `fn f(b:
-                    // Box<String>) -> String { *b }` freed the text, printed it and
-                    // freed it again.
+                    // `String` and `Vec` own their buffer, so they answer "not
+                    // `Copy`" here and the read takes the pointee: copying a header
+                    // out of the allocation while the box still drops the pointee is
+                    // one buffer with two owners — `fn f(b: Box<String>) -> String
+                    // { *b }` freed the text, printed it and freed it again.
                     //
                     // Only a box can give its value away. The box is the type the
                     // star is applied *to*, which is the whole place only when the
@@ -29423,7 +29331,20 @@ self.function_item_of(segments)
                     // stars another box.
                     let starred = self.place_type_before_last_deref(&place);
                     let starred_is_box = starred.is_some_and(|ty| matches!(self.representative(ty), Ty::Box(_)));
-                    if !self.is_copy_ty(ty) || (starred_is_box && self.owns_a_read_value(ty)) {
+                    // A word this build has no name for — the pointer `Arc`'s and a
+                    // `Mutex` guard's value sits behind — names storage the holder
+                    // shares, so a read of it is a borrow and never this body's to
+                    // move. `*s` on an `Arc<String>` is `&*s` in rustc.
+                    let starred_is_word = starred.is_some_and(|ty| matches!(self.representative(ty), Ty::Ptr(_)));
+                    // The question is not "is this `Copy`" but "would a copy leave two
+                    // owners of one allocation": `let p = *c.v` on a `Box<P>` of two
+                    // `i64`s copies harmlessly even though `P` has no `Copy` impl, and
+                    // rustc's own answer there is a move, which for a pointee that
+                    // owns nothing reads the same. `representative` is asked first
+                    // because `*n` on an `Arc<i64>` arrives here as an open variable
+                    // whose pointee row the `Deref` binds.
+                    let reads = self.representative(ty);
+                    if !self.res.is_copy(self.store, reads) && !starred_is_word {
                         // A smart pointer hands out a copy through its own `Deref`,
                         // which is a read and not a move, so it falls through to
                         // the copy below.
@@ -29438,11 +29359,13 @@ self.function_item_of(segments)
                                 refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
                                 return Err(());
                             }
-                            if starred_is_box {
-                                // A box reached through a field (`*h.b`) or another
-                                // box (`**b`): the box belongs to its own owner, so
-                                // taking the pointee out leaves that owner freeing
-                                // and dropping again.
+                            // A box reached through a field (`*c.v`) or another box
+                            // (`**b`): the box belongs to its own owner, so taking
+                            // the pointee out leaves that owner freeing and dropping
+                            // again. A copy is what this build does instead, and it
+                            // is harmless exactly when the pointee owns nothing —
+                            // `Box<P>` of two `i64`s reads as rustc's move does.
+                            if starred_is_box && self.owns_a_read_value(reads) {
                                 refusal(
                                     self.diags,
                                     span,
@@ -29450,7 +29373,13 @@ self.function_item_of(segments)
                                 );
                                 return Err(());
                             }
-                            refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                            // Nothing here can give the value away — an unnamed word
+                            // and a `Copy` pointee are handled above — so a pointee
+                            // that owns a buffer still has to be refused by name.
+                            if self.owns_a_read_value(reads) {
+                                refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                                return Err(());
+                            }
                         }
                     }
                     (ty, TExprKind::Read { place })
@@ -32580,5 +32509,5 @@ fn report_unmet_bound(
 /// those two has a row a lookup could find.
 fn bound_really_broken(res: &busty_resolve::Resolution, store: &busty_store::Store, arg: Ty, bound: DefId) -> bool {
     let copy = res.trait_of(bound).is_some_and(|decl| decl.builtin && decl.name == "Copy");
-    !copy || !res.copy_holds(store, arg)
+    !copy || !res.is_copy(store, arg)
 }
