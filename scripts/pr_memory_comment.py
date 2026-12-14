@@ -227,8 +227,12 @@ def _facts(payload, command):
     sources = {}
     for entry in payload.get("inputs") or []:
         sources[entry.get("name")] = entry
+    host = payload.get("host") or {}
+    noise = (host.get("noise") or {}).get("level")
     return {"md5": md5, "sha256": sha256, "profile": bustc.get("profile"),
             "rust_version": rust_version, "host_line": host_line,
+            "cpu": host.get("cpu"), "kernel": host.get("kernel"), "noise": noise,
+            "hostname": host.get("hostname"),
             "sources": sources, "command": command}
 
 
@@ -450,6 +454,16 @@ def _dependencies(facts, payload, sha, run_url):
                 a = (row.get("arms") or {}).get(arm) or {}
                 loads.append("%s %s %s" % (_rung_name(row), arm, _load(a)))
         lines.append("- 1-minute load as each arm started: " + ", ".join(loads))
+        # The CPU model is part of the claim. Two hosted runs of this job in one hour
+        # read 3,096 kB and 4,592 kB of bustc's own text on `hello` -- an EPYC and a
+        # Xeon -- so a ratio from this row is a claim about that class, and a
+        # before/after pair is only a pair when the CPU model matches.
+        lines.append("- measured on `%s`, kernel `%s`, noise `%s`: a ratio here is a claim "
+                     "about that host class, and a before/after pair is only a pair when "
+                     "`host.cpu` matches on both sides"
+                     % (facts.get("cpu") or "an unnamed CPU",
+                        facts.get("kernel") or "unrecorded",
+                        facts.get("noise") or "unstated"))
         noise = (payload.get("host") or {}).get("noise") or {}
         before = noise.get("before") or {}
         after = ("after it `%s`" % (noise.get("level") or "unstated"))

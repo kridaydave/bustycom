@@ -44,9 +44,10 @@ def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
     return row
 
 
-def _payload(rows):
+def _payload(rows, cpu="AMD EPYC 9V74 80-Core Processor", noise="quiet"):
     return {"ok": True, "reps": 5, "warmup": 1, "rows": rows,
-            "host": {"hostname": "here", "kernel": "6.1.0"},
+            "host": {"hostname": "here", "kernel": "6.1.0", "cpu": cpu,
+                     "noise": {"level": noise}},
             "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52"},
             "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}}
 
@@ -726,6 +727,63 @@ class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
         # number is asserted where it is written.
         src = open(os.path.join(HERE, "check_bar.py")).read()
         self.assertIn('ap.add_argument("--reps", type=int, default=10)', src)
+
+
+class HostClassTests(unittest.TestCase):
+    """A ratio carries the machine it was taken on, and the fleet is two machines.
+
+    Measured on the hosted runners in one hour: the same job on an AMD EPYC 9V74 read
+    3,096 kB of the compiler's own text on `hello` and on an Intel Xeon 6975P-C read
+    4,592 kB. A before/after pair straddling those is a delta between CPU classes, so
+    the gate refuses it by name instead of subtracting it.
+    """
+
+    def test_a_failing_row_names_the_class_it_was_measured_on(self):
+        verdict = check_bar.judge(_payload([_row(own=9.48)]))
+        problem = " ".join(verdict["problems"])
+        self.assertIn("AMD EPYC 9V74 80-Core Processor", problem)
+        self.assertIn("noise quiet", problem)
+
+    def test_a_pair_across_two_cpu_classes_is_refused_by_name(self):
+        change = _change(ratio=0.99, claimable=False, delta=-80.0)
+        change["host"] = {"cpu": "Intel(R) Xeon(R) 6975P-C"}
+        verdict = check_bar.judge(_payload([_row(own=9.48)]),
+                                  against={"bin:hello": change})
+        refused = " ".join(verdict.get("refused_pairs") or [])
+        self.assertIn("not attributable", refused)
+        self.assertIn("AMD EPYC 9V74 80-Core Processor", refused)
+        self.assertIn("Intel(R) Xeon(R) 6975P-C", refused)
+        # The pair is dropped, not subtracted: the row is decided by its own reading,
+        # exactly as it would be with no pair at all, which here is a real shortfall.
+        row = (verdict.get("rows") or [{}])[0]
+        self.assertIsNone(row.get("against"))
+        self.assertEqual(row.get("clause"), "own")
+        self.assertEqual(row.get("verdict"), "failed")
+        self.assertIn("under", row.get("rule") or "")
+
+    def test_a_refused_pair_cannot_excuse_a_shortfall(self):
+        # The same shape as the inheritance clause, but with the base read on another
+        # CPU: an excusing base from a different class must not rescue the row.
+        change = _change(ratio=1.000, claimable=False, delta=0.0, absolute=9.2,
+                         base_kb=8_400)
+        change["host"] = {"cpu": "Intel(R) Xeon(R) 6975P-C"}
+        verdict = check_bar.judge(_payload([_row(own=9.48)]),
+                                  against={"bin:hello": change})
+        self.assertIn("not attributable", " ".join(verdict.get("refused_pairs") or []))
+        self.assertEqual((verdict.get("rows") or [{}])[0].get("clause"), "own")
+
+    def test_a_pair_on_one_class_still_reads(self):
+        change = _change(ratio=0.99, claimable=True, increases=False, delta=-80.0,
+                         absolute=10.4)
+        change["host"] = {"cpu": "AMD EPYC 9V74 80-Core Processor"}
+        verdict = check_bar.judge(_payload([_row(own=10.81)]),
+                                  against={"bin:hello": change})
+        self.assertEqual(verdict.get("refused_pairs"), [])
+        self.assertTrue(verdict["ok"])
+
+    def test_the_class_is_missing_from_an_old_artifact_and_reads_as_unrecorded(self):
+        self.assertEqual(check_bar.class_sentence(check_bar.host_class({})),
+                         "an unnamed CPU, kernel unrecorded, noise unstated")
 
 
 if __name__ == "__main__":
