@@ -5354,13 +5354,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // thread-local map to answer `start()` for each of those files goes back
         // here, rather than staying resident for the rest of the compile.
         busty_syntax::release_parsed_spans();
-        // The parser is not called again: its text pages go back here, before the
-        // phase whose peak dominates the compile.
-        if std::env::var_os("BUSTY_TEXT_DROP").is_some()
-            && std::env::var("BUSTY_TEXT_DROP_AT").map(|v| v == "after-expand").unwrap_or(true)
-        {
-            drop_own_text_pages("after-expand");
-        }
+        // Expansion is the last phase that parses the crate, so the text pages the
+        // parse faulted in go back here rather than staying resident through the
+        // phases that follow. It is a release, not an avoidance: the pages were
+        // already touched, and the phases still to run fault back only the code
+        // they call.
+        drop_own_text_pages();
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
@@ -5689,11 +5688,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // The parsed trees of the last few deferred bodies: a template's
     // instantiations are queued together and each one used to parse the same
     // text off the source again.
-    if std::env::var_os("BUSTY_TEXT_DROP").is_some()
-        && std::env::var("BUSTY_TEXT_DROP_AT").map(|v| v == "pass-start").unwrap_or(false)
-    {
-        drop_own_text_pages("pass-start");
-    }
     let mut body_cache = BodyCache::new();
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
@@ -9312,7 +9306,7 @@ fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
 /// mapping is the whole compiler, so this drops all of it and lets the phases
 /// still to run fault back only what they touch.
 #[cfg(target_os = "linux")]
-fn drop_own_text_pages(label: &str) {
+fn drop_own_text_pages() {
     unsafe extern "C" {
         fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
     }
@@ -9342,13 +9336,11 @@ fn drop_own_text_pages(label: &str) {
             dropped += len as u64;
         }
     }
-    if std::env::var_os("BUSTY_TEXT_DROP_LOG").is_some() {
-        eprintln!("TEXTDROP {label} kB={}", dropped / 1024);
-    }
+    let _ = dropped;
 }
 
 #[cfg(not(target_os = "linux"))]
-fn drop_own_text_pages(_label: &str) {}
+fn drop_own_text_pages() {}
 
 /// One body's rows and its statement tree: the part of lowering that a function
 /// and a method share.
