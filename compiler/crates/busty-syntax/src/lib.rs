@@ -6860,10 +6860,24 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             // does not have (`<T as A>::B::C`).
             let position = qself.position;
             // `<T as Carrier<K>>::Item` names a trait the projection has to match
-            // against *that* instantiation: an argument list here is carried by no
-            // row this build keys a projection on, so it is refused by name rather
-            // than dropped and resolved against the bare trait.
-            if segments.iter().take(position).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+            // against *that* instantiation: a *type* argument list here is carried by
+            // no row this build keys a projection on, so it is refused by name rather
+            // than dropped and resolved against the bare trait. A *lifetime*
+            // argument is the exception the build can read: it erases lifetimes
+            // everywhere, and the projection keys on the trait's def and the `Self`
+            // type, not on the lifetime — so `<Self as Deserializer<'de>>::Error` is
+            // the bare-trait projection `Self::Error`, which is exactly what serde's
+            // `Deserializer`/`Visitor` signatures write. Refusing the lifetime too
+            // left every method of a lifetime-generic trait unable to name its own
+            // associated type, which is the whole of `de::mod`'s signature block.
+            let lifetime_only = |segment: &syn::PathSegment| match &segment.arguments {
+                syn::PathArguments::None => true,
+                syn::PathArguments::AngleBracketed(args) => {
+                    args.args.iter().all(|arg| matches!(arg, syn::GenericArgument::Lifetime(_)))
+                }
+                syn::PathArguments::Parenthesized(_) => false,
+            };
+            if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
             }
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();

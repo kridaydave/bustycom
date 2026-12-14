@@ -1691,15 +1691,16 @@ fn hash_value(
             describe(ty)
         ))
     };
-    match ty {
-        TySrc::Int(_) | TySrc::Char => lines.push(format!("{pad}state.write_u64({value} as u64);")),
-        TySrc::Bool => lines.push(format!(
-            "{pad}if {value} {{ state.write_u64(1); }} else {{ state.write_u64(0); }}"
-        )),
-        TySrc::Ref { of, .. } if matches!(**of, TySrc::Str) => lines.push(format!("{pad}state.write_str({value});")),
-        _ if is_string(ty) => lines.push(format!("{pad}state.write_str({value}.as_str());")),
-        TySrc::Named(_) | TySrc::Path(_) => lines.push(format!("{pad}{value}.hash(state);")),
-        _ => return Err(unsupported()),
+    // Each leaf mixes through its own `Hash`: a `u8` writes one byte and a `u64`
+    // eight, a `bool` one, a `char` four, a `&str` its bytes and then `0xff` —
+    // the bytes rustc's derive writes, so a printed hash is the same number under
+    // both compilers.
+    let leaf = matches!(ty, TySrc::Int(_) | TySrc::Char | TySrc::Bool | TySrc::Named(_) | TySrc::Path(_))
+        || matches!(ty, TySrc::Ref { of, .. } if matches!(**of, TySrc::Str))
+        || is_string(ty);
+    if !leaf {
+        return Err(unsupported());
     }
+    lines.push(format!("{pad}{value}.hash(state);"));
     Ok(())
 }
