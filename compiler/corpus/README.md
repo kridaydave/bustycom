@@ -272,9 +272,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   `Layout` is a `(size, align)` pair, `alloc`/`dealloc` are one `malloc`/`free`,
   and `handle_alloc_error` ends the process at 101 where rustc aborts.
   `core::fmt::Alignment` is an ordinary three-variant enum and `core::fmt::Write`
-  declares `write_str`/`write_char`; `write!` still lowers to a `&mut Formatter`,
-  so `write!` on a crate's own `Write` impl is refused where rustc accepts it, and
-  `p43_alloc_surface` sinks through the trait's methods directly.
+  declares `write_str`/`write_char`, with `String` implementing it; `write!` still
+  lowers to a `&mut Formatter`, so `write!` on a crate's own `Write` impl is
+  refused where rustc accepts it, and `p43_alloc_surface` sinks through the
+  trait's methods directly.
   `core::str::FromStr` declares `type Err` and `from_str` returns
   `Result<Self, Self::Err>`, so an `impl FromStr` binds its own error type; the
   integer and `String` impls bind the floor's nominal `ParseError` and delegate to
@@ -730,9 +731,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   program cannot write. `write!` and `writeln!` answer `fmt::Result`, as rustc's
   do — the writes this build lowers cannot fail, so the value is always
   `Ok(())`, but its type is the one a `fmt` body returns, and `write!(f, …)?`
-  propagates it through that body. A `&mut String` is not a writer here: this
-  build has no reference to a `String`, so `writeln!(&mut s, …)` is the named
-  refusal the borrow already was rather than rustc's `String: fmt::Write`. The
+  propagates it through that body. `String` is a `core::fmt::Write` sink, rustc's
+  own: `buf.write_str(x)?` and `buf.write_char(c)?` append through `push_str`/`push`
+  and answer the trait's `fmt::Result`, which is what lets a `Display` body buffer
+  its text before handing it on. `writeln!(&mut s, …)` is still refused, for the
+  macro's reason rather than the trait's — `write!` lowers to a `&mut Formatter`,
+  and this build has no reference to a `String` to make that borrow. The
   `fmt::Result` this
   build declares is its own nominal enum, `Ok(()) | Err(Error)`, not the generic
   `core::result::Result`: a `std::io::Result` is a differently-declared type with
