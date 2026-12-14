@@ -21413,9 +21413,13 @@ self.is_place(base)
                 sources: Vec::new(),
             }),
             inner_closures: Vec::new(),
-            // An `unsafe` block does not reach inside a closure: the closure is a
-            // body of its own, and rustc asks it for its own `unsafe`.
-            unsafe_depth: 0,
+            // An `unsafe` block is a scope and a closure written inside it is
+            // written inside that scope, so the closure's body is in the same
+            // unsafe context: `unsafe { take(|| self.raw(s, e)) }` is a program
+            // rustc accepts, and asking the closure for its own `unsafe` refused
+            // it. A closure written outside the block keeps depth 0, which is the
+            // `E0133` rustc gives a body calling an unsafe function from there.
+            unsafe_depth: self.unsafe_depth,
             opaque_needed: false,
             temp_ref_ok: false,
             bytes_view_param: false,
