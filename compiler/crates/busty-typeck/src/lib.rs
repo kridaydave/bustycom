@@ -232,7 +232,7 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 10] = [
 /// which would say no such method exists on a type that has it. `first`, `last`,
 /// `get`, `as_slice` and `to_vec` are registered; these are the rest of the
 /// slice surface a distance-tree crate reaches for.
-const UNIMPLEMENTED_SLICE_METHODS: [&str; 16] = [
+const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
     "windows",
     "chunks",
     "chunks_mut",
@@ -241,7 +241,6 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 16] = [
     "sort_by",
     "sort_unstable",
     "swap",
-    "copy_from_slice",
     "binary_search",
     "contains",
     "iter",
@@ -434,11 +433,9 @@ pub enum TExprKind {
     /// out of it.
     ReadField { base: Box<TExpr>, deref: bool, index: u32 },
     /// `*expr` where the expression is a value rather than a place:
-    /// `*m.lock().unwrap()`. The base is materialised into a temporary, and
-    /// `via_field` says the value is one of the standard library's smart pointers
-    /// — one word holding the address of what it points at — so the read steps
-    /// through the pointer word first.
-    DerefRead { base: Box<TExpr>, via_field: bool },
+    /// `*m.lock().unwrap()`. The base is materialised into a temporary and the
+    /// read steps through the address it holds.
+    DerefRead { base: Box<TExpr> },
     /// `&place` / `&mut place`.
     Borrow { place: TPlace, mutable: bool },
     /// `*p`: the value at an address. Over a reference it is the pointee; over a
@@ -2870,6 +2867,12 @@ struct Checker<'a> {
     /// printed through `&self` stays a read there, and every other read behind a
     /// reference is a move this build refuses.
     in_format_arg: bool,
+    /// Set while the receiver of a method call is being checked. A field of a
+    /// temporary is a *borrow* there whenever the method autorefs its receiver —
+    /// `cell.borrow_mut().files.len()` reads the field through the guard and never
+    /// copies it — so the read is lowered as a place walk rather than refused as
+    /// the copy a value use would make. A by-value receiver is refused below.
+    receiver_borrow: u32,
     /// How many field reads are currently checking their base because the base is
     /// a place they will project into. An index of a container whose element owns
     /// a buffer is not a value to copy there — rustc projects it in place — and
@@ -3531,6 +3534,7 @@ impl<'a> Checker<'a> {
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             in_format_arg: false,
+            receiver_borrow: 0,
             place_base: 0,
             closure: None,
             inner_closures: Vec::new(),
@@ -8402,16 +8406,31 @@ self.is_place(base)
                 return Err(());
             };
             let Some((slot, index)) = self.res.vtable_slot_of(object, trait_def, "fmt") else {
-                let trait_name = match debug { true => "Debug", false => "Display" };
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    arg.span,
-                    format!(
-                        "`dyn {}` doesn't implement `{trait_name}`",
-                        self.res.trait_name(self.store, object)
-                    ),
-                );
-                return Err(());
+                // The object's table carries its trait's methods and its
+                // supertraits', so a formatter with no slot here has no
+                // `Display` (or `Debug`) in the object. It may still be written
+                // *for* the object — `impl Display for dyn Expected` — which is
+                // the one impl this `&dyn Trait` value reaches through rustc's
+                // blanket `impl<T: ?Sized + Display> Display for &T`.
+                let ret = self
+                    .res
+                    .trait_of(trait_def)
+                    .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+                    .map(|method| method.ret)
+                    .unwrap_or(Ty::Unit);
+                let Some((callee, inst)) = self.res.impl_method(ty, trait_def, "fmt") else {
+                    let trait_name = match debug { true => "Debug", false => "Display" };
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        arg.span,
+                        format!(
+                            "`dyn {}` doesn't implement `{trait_name}`",
+                            self.res.trait_name(self.store, object)
+                        ),
+                    );
+                    return Err(());
+                };
+                return Ok(vec![TFmtPart::Call { callee, inst, expr: Box::new(arg), ret }]);
             };
             let Some(method) = self.res.trait_method(trait_def, index).cloned() else {
                 refusal(self.diags, arg.span, "a trait object formatted with no `fmt` to dispatch");
@@ -11599,6 +11618,21 @@ self.is_place(base)
         };
         let receiver_expr = self.check_expr(receiver_arg, None)?;
         let receiver_ty = self.representative(receiver_expr.ty);
+        // A receiver that is already an object of this trait dispatches through
+        // its table, exactly as a method call on it does. In `Expected::fmt(self,
+        // f)` with `self: &dyn Expected` the name is the object's own method, not
+        // an impl for `&dyn Expected` — the impl the block around the call is
+        // itself writing is for `dyn Expected` — so asking the impl table for
+        // `&dyn Expected: Expected` finds nothing and refuses a program rustc runs.
+        if let Ty::Dyn { def, mutable, owned } = receiver_ty {
+            if def == trait_def {
+                let local = match &receiver_arg.kind {
+                    ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
+                    _ => None,
+                };
+                return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
+            }
+        }
         let Some((callee, inst)) = self.res.impl_method(receiver_ty, trait_def, item) else {
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
@@ -13476,6 +13510,12 @@ self.is_place(base)
         // them and no trait provides them.
         match base_ty {
             Ty::Vec { elem } => {
+                // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
+                // through the same deref `get` and `first` take, so the vector's
+                // buffer is written where it is.
+                if name == "copy_from_slice" && args.len() == 1 && type_args.is_empty() {
+                    return self.copy_from_slice_call(receiver_expr, &args[0], span);
+                }
                 // `v.split_at(k)`: rustc reaches `[T]::split_at` through
                 // `Deref<Target = [T]>`, so the vector's own buffer is the base and
                 // the halves are the slice views the cut composes. The view is
@@ -13629,8 +13669,17 @@ self.is_place(base)
                             return Err(());
                         }
                         writer(self)?;
-                        let other = self.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem }))?;
-                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
+                        // rustc's `Extend<T> for Vec<T>` takes any
+                        // `IntoIterator<Item = T>`, and the shape every caller writes is
+                        // a walk: another vector is the append `VecExtend` already
+                        // emits, and everything else — a range, a slice's borrow, an
+                        // iterator chain, a generic `I` — is that walk pushed element by
+                        // element. Probing the append first keeps the memcpy path for
+                        // the argument it was written for.
+                        if let Ok(other) = self.probe_rolled_back(|checked| checked.check_expr_temp_ok(&args[0], Some(Ty::Vec { elem }))) {
+                            return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
+                        }
+                        return self.absorb_walk(receiver, &args[0], "push", span);
                     }
                     "sort" => {
                         if !args.is_empty() {
@@ -14068,6 +14117,8 @@ self.is_place(base)
                     let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
                     let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
                     return self.split_at_slice(receiver_expr, index, span);
+                } else if name == "copy_from_slice" && args.len() == 1 && type_args.is_empty() {
+                    return self.copy_from_slice_call(receiver_expr, &args[0], span);
                 } else if matches!(name, "chunks" | "chunks_exact" | "windows") && args.len() == 1 && type_args.is_empty() {
                     // The walk exists, as a loop's head: a chain here would need an
                     // iterator of slices, and this build's iterator is a
@@ -14472,6 +14523,18 @@ self.is_place(base)
                             span,
                             kind: TExprKind::StrFind { base: Box::new(view), pat: Box::new(pat) },
                         });
+                    }
+                    // rustc's `Extend<char> for String` (and its `&char` twin): the
+                    // string absorbs any walk of chars in place. The string's own
+                    // `push` is that absorb, per item, so the loop is the walk pushed
+                    // — the same shape `Vec::extend` writes.
+                    ("extend", 1) => {
+                        let place = match view_of(&receiver_expr) {
+                            Some(place) => place,
+                            None => self.check_place(receiver)?.0,
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        return self.absorb_walk(receiver, &args[0], "push", span);
                     }
                     ("push_str", 1) | ("push", 1) => {
                         // A write through the three words: the receiver has to be a
@@ -15368,13 +15431,10 @@ self.is_place(base)
                     // read is the one `(*p).len()` already builds, and the pair is
                     // the compiler's own rather than a declared method, so it is
                     // answered here rather than looked up.
-                    if args.is_empty() && self.smart_pointer_argument(base_ty).is_some() {
-                        if let Ok((via_field, target)) = self.smart_deref_target(base_ty, span) {
-                            let value = TExpr {
-                                ty: target,
-                                span,
-                                kind: TExprKind::DerefRead { base: Box::new(receiver_expr.clone()), via_field },
-                            };
+                    if args.is_empty() && self.smart_pointer_word(base_ty).is_some() {
+                        if let Ok((_, target)) = self.smart_deref_target(base_ty, span) {
+                            let address = self.smart_pointer_address(receiver_expr.clone(), span)?;
+                            let value = TExpr { ty: target, span, kind: TExprKind::DerefRead { base: Box::new(address) } };
                             if let Some(answered) = self.sequence_len_call(value, name, span) {
                                 return Ok(answered);
                             }
@@ -15449,7 +15509,7 @@ self.is_place(base)
                             // build walks it; a user `Deref` is the one level the
                             // method lookup lowers, and a second wrapper under it
                             // is the surface this build names instead.
-                            walked_user_deref |= self.smart_pointer_argument(base_ty).is_none();
+                            walked_user_deref |= self.smart_pointer_word(base_ty).is_none();
                             receiver_ty = call.ty;
                             receiver_expr = call;
                             receiver_local = None;
@@ -15697,6 +15757,16 @@ self.is_place(base)
                                 refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
                                 return Err(());
                             }
+                        }
+                        // A field of a temporary is copied out of it, and a copy of
+                        // a field read through an address is a move out of a borrow
+                        // rustc refuses (E0507): the guard's pointee still owns what
+                        // the copy would free.
+                        None if matches!(receiver_expr.kind, TExprKind::ReadField { deref: true, .. })
+                            && self.owns_a_read_value(receiver_ty) =>
+                        {
+                            refusal(self.diags, span, &format!("a by-value method receiver on a field read through a reference (`{name}`)"));
+                            return Err(());
                         }
                         // A temporary — `cell.lock().unwrap()` — owns nothing the
                         // caller drops, so the callee takes it as it stands.
@@ -16023,16 +16093,45 @@ self.is_place(base)
         adt.field_index(0, field).is_some()
     }
 
+    /// The address word a smart pointer keeps its value in, read out of the
+    /// pointer's own value: `arc.p` for an `Arc<T>`, and `g.p` for `RefCell`'s two
+    /// guards. A value that *is* its own address — a `&T`, a box — is handed back
+    /// unchanged, so a caller composes the same walk for either shape. A value
+    /// read this way is the address, not the pointee: whatever reads through it
+    /// adds its own `Deref`.
+    fn smart_pointer_address(&mut self, value: TExpr, span: Span) -> Result<TExpr, ()> {
+        let Some((word, _)) = self.smart_pointer_word(self.representative(value.ty)) else {
+            return Ok(value);
+        };
+        let ty = value.ty;
+        let Some((def, args)) = self.decompose(self.representative(ty)) else { return Ok(value) };
+        let Some(adt) = self.adt(def) else { return Ok(value) };
+        let Some(slot) = self.layout_index(def, 0, word) else {
+            self.diags.error(Code::NOT_ASSIGNABLE, span, "a smart pointer whose value has no storage to read");
+            return Err(());
+        };
+        // The template's own field holds the open parameter (`__ptr<T>`), so the
+        // instantiation the value was written at is substituted in, exactly as
+        // `field_of` does for a named field.
+        let field_ty = self.res.subst_shape(&mut *self.store, adt.variants[0].fields[word as usize].ty, &args);
+        Ok(TExpr {
+            ty: field_ty,
+            span: value.span,
+            kind: TExprKind::ReadField { base: Box::new(value), deref: false, index: slot },
+        })
+    }
+
     /// A field a smart pointer does not have itself, read through the word that
     /// holds its value: `arc.x` is `(*arc).x`, so a walk gains the two projections
     /// a written `(*arc).x` builds and the field is the pointee's. `None` when the
     /// pointer's own type is where the field lives.
     fn through_smart_pointer(&mut self, ty: Ty, field: &FieldName, projections: &mut Vec<TProjection>) -> Option<Ty> {
-        let target = self.settled(self.smart_pointer_argument(self.representative(ty))?);
+        let (word, target) = self.smart_pointer_word(self.representative(ty))?;
+        let target = self.settled(target);
         if !self.field_reaches(target, field) {
             return None;
         }
-        projections.push(TProjection::Field(0));
+        projections.push(TProjection::Field(word));
         projections.push(TProjection::Deref);
         Some(target)
     }
@@ -16150,7 +16249,7 @@ self.is_place(base)
         ) {
             return false;
         }
-        if self.smart_pointer_argument(base).is_some() {
+        if self.smart_pointer_word(base).is_some() {
             return false;
         }
         self.res.deref_impl(base, mutable).is_some()
@@ -16768,18 +16867,16 @@ self.is_place(base)
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
                 // projections the written form builds.
-                if let Some(target) = self.smart_pointer_argument(other) {
+                if let Some((word, target)) = self.smart_pointer_word(other) {
                     let target = self.settled(target);
                     let sequence = match self.representative(target) {
                         Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Some(elem),
                         _ => None,
                     };
                     if let Some(elem) = sequence {
-                        {
-                            place.projections.push(TProjection::Field(0));
-                            place.projections.push(TProjection::Deref);
-                            return Ok((place, elem, self.representative(target)));
-                        }
+                        place.projections.push(TProjection::Field(word));
+                        place.projections.push(TProjection::Deref);
+                        return Ok((place, elem, self.representative(target)));
                     }
                 }
                 refusal(
@@ -16906,6 +17003,163 @@ self.is_place(base)
             span,
             kind: TExprKind::If { cond: Box::new(cond), then, otherwise: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::Block(otherwise) })) },
         })
+    }
+
+    /// `dst.copy_from_slice(src)`: `[T]::copy_from_slice`, which rustc writes as a
+    /// length check and a `ptr::copy_nonoverlapping`. Both sides are slices of one
+    /// element type, so the guard compares the two lengths and the copy is the
+    /// `PtrCopy` rvalue `ptr::copy_nonoverlapping` already lowers to — no shape
+    /// reaches MIR or either backend that they did not already carry.
+    fn copy_from_slice_call(&mut self, receiver: TExpr, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let Some((dst, elem)) = self.copy_view(receiver, true, span)? else {
+            refusal(self.diags, span, "a `copy_from_slice` on a sequence this build does not hold as a slice");
+            return Err(());
+        };
+        // rustc's bound here is `T: Copy`, and the question that bound exists to
+        // answer is whether the copy may be a memcpy of the elements' bytes. That is
+        // the ownership question every read in this build asks — `owns_a_read_value`
+        // — not `is_copy`, which answers `true` for `String` and `Vec` because a
+        // builtin carries no `Copy` row to fail. An element that owns a buffer would
+        // be handed to two owners by a memcpy, which is the shape that frees one
+        // allocation twice. It is asked before the argument is read, because the
+        // destination's element type is what the argument is coerced to: a
+        // `Vec<String>` source is this refusal, not a shape that is not a slice.
+        if self.owns_a_read_value(elem.ty(self.store)) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `copy_from_slice` of `{}`, which owns a buffer (the copy would duplicate what each element owns, and only a `Copy` element may be copied)",
+                    self.shown(elem.ty(self.store))
+                ),
+            );
+            return Err(());
+        }
+        // The argument is coerced to `&[T]` — rustc's signature — so `&v`, `&arr`
+        // and a borrowed array literal all arrive as the slice view they are.
+        let source = self.check_expr(arg, Some(Ty::Slice { elem, mutable: false }))?;
+        let source = match self.representative(source.ty) {
+            Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. } => source,
+            _ => match self.coerce(span, Ty::Slice { elem, mutable: false }, source) {
+                Ok(coerced) => coerced,
+                Err(()) => {
+                    refusal(self.diags, span, "a `copy_from_slice` from a value that is not a slice, an array or a vector");
+                    return Err(());
+                }
+            },
+        };
+        let Some((src, src_elem)) = self.copy_view(source, false, arg.span)? else {
+            refusal(self.diags, span, "a `copy_from_slice` from a value this build does not hold as a slice");
+            return Err(());
+        };
+        if elem != src_elem {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected `&[{}]`, found `&[{}]`",
+                    elem.ty(self.store).name(),
+                    src_elem.ty(self.store).name()
+                ),
+            );
+            return Err(());
+        }
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let len_of = |view: &TExpr| TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(view.clone())) };
+        let equal = TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::Binary(BinOp::Eq, Box::new(len_of(&dst)), Box::new(len_of(&src))),
+        };
+        let data = |view: &TExpr, mutable: bool| TExpr {
+            ty: Ty::RawPtr { elem, mutable },
+            span,
+            kind: TExprKind::SliceDataPtr { value: Box::new(view.clone()) },
+        };
+        let count = len_of(&dst);
+        let copy = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::PtrCopy {
+                src: Box::new(data(&src, false)),
+                dst: Box::new(data(&dst, true)),
+                count: Box::new(count),
+                overlapping: false,
+            },
+        };
+        // rustc's own panic, without its two numbers: the message shape this build
+        // panics with is a constant.
+        let panic = TExpr {
+            ty: Ty::Never,
+            span,
+            kind: TExprKind::Panic { message: "source slice length does not match destination slice length".to_owned() },
+        };
+        Ok(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(equal),
+                then: TBlock { stmts: Vec::new(), tail: Some(Box::new(copy)), ty: Ty::Unit, diverges: false },
+                otherwise: Some(Box::new(panic)),
+            },
+        })
+    }
+
+    /// One side of a `copy_from_slice`: the slice view it names — the destination
+    /// written, the source read — from a slice, an array or a vector, with the
+    /// element type the two sides have to agree on.
+    ///
+    /// Writability is a property of the *place*, not of the spelling: a subslice
+    /// of a `&mut [T]` is typed as a slice here and is still writable, so the
+    /// destination asks `check_place_can_write` rather than reading a mutability
+    /// bit, and the view it builds is the one this build's writes go through.
+    fn copy_view(&mut self, value: TExpr, mutable: bool, span: Span) -> Result<Option<(TExpr, ElemTy)>, ()> {
+        let sequence = self.representative(value.ty);
+        let elem = match sequence {
+            Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Vec { elem } => elem,
+            _ => return Ok(None),
+        };
+        if let Ty::Vec { elem } = sequence {
+            let Some(place) = crate::iter::sequence_place(&value) else {
+                refusal(
+                    self.diags,
+                    span,
+                    "a `copy_from_slice` on a vector that is not a name (bind it to a `let` first, because the view borrows it)",
+                );
+                return Err(());
+            };
+            if mutable {
+                self.check_place_can_write(&place, span, false)?;
+            }
+            return Ok(Some((
+                TExpr { ty: Ty::Slice { elem, mutable }, span, kind: TExprKind::MakeSlice { place, mutable, elem, len: 0 } },
+                elem,
+            )));
+        }
+        // The source is only ever read, and both `Len` and `SliceDataPtr` read a
+        // slice *value*: a borrowed array literal (`&[7, 8, 9]`) has no place of
+        // its own and needs none. The destination is written, so it needs the
+        // place the write goes through.
+        if !mutable {
+            return Ok(Some((TExpr { ty: Ty::Slice { elem, mutable: false }, ..value }, elem)));
+        }
+        let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&value) else {
+            refusal(
+                self.diags,
+                span,
+                "a `copy_from_slice` on a sequence that is not a name (bind it to a `let` first, because the view borrows it)",
+            );
+            return Err(());
+        };
+        self.check_place_can_write(&place, span, false)?;
+        Ok(Some((
+            TExpr {
+                ty: Ty::Slice { elem, mutable },
+                span,
+                kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem },
+            },
+            elem,
+        )))
     }
 
     /// `split_at(index)`: the two subslices at the cut, as a tuple.
@@ -19231,6 +19485,47 @@ self.is_place(base)
         Ok(None)
     }
 
+    /// `c.extend(walk)` where `walk` is any `IntoIterator`: every item of the walk
+    /// goes through the container's own `method` (`push` on a `Vec` or a `String`),
+    /// which is rustc's `Extend<A> for C` written as the loop it is.
+    ///
+    /// The tree is checked as source, so the walk lowers through the same `for` this
+    /// build already walks — a `Vec`, a range, a slice's borrow, a chain or a
+    /// generic `I: IntoIterator` all arrive here, and the item's type is whatever
+    /// that walk binds. The receiver is written again in the body rather than held
+    /// in a temporary: it is a place the caller already proved writable, and a
+    /// second copy of a `Vec` would be a second owner.
+    fn absorb_walk(&mut self, receiver: &ExprTree, walk: &ExprTree, method: &str, span: Span) -> Result<TExpr, ()> {
+        let item = "<the item this extend absorbs>";
+        let read_item = ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+        };
+        let pushed = ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(receiver.clone()),
+                name: method.to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: vec![read_item],
+            })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::For(Box::new(ForExpr {
+                binding: Some((item.to_owned(), span, false)),
+                second: None,
+                iter: Box::new(walk.clone()),
+                body: BodyTree {
+                    stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
+                    tail: None,
+                },
+            })),
+        };
+        self.check_expr(&desugared, Some(Ty::Unit))
+    }
+
     /// One expression read and thrown away: the diagnostics, the locals, the move and
     /// init flags, the occurrences of a `Copy`-less type parameter and the generic
     /// arguments all come back as they were, so a shape that is only being *probed*
@@ -21080,6 +21375,7 @@ self.is_place(base)
             frozen_roots: Vec::new(),
             borrows: Vec::new(),
             in_format_arg: false,
+            receiver_borrow: 0,
             place_base: 0,
             suppressed: false,
             bound_failure: None,
@@ -21462,7 +21758,7 @@ self.is_place(base)
             // A smart pointer's value is one word behind its own field, so the
             // step the `Deref` takes is through the handle when the place just
             // walked that handle's pointer field.
-            if matches!(next, Ty::Ptr(_)) && self.smart_pointer_argument(holder).is_some() {
+            if matches!(next, Ty::Ptr(_)) && self.smart_pointer_word(holder).is_some() {
                 return Some(holder);
             }
             ty = next;
@@ -21591,11 +21887,27 @@ self.is_place(base)
     /// block's own promise, and a closure's environment holds the capture.
     fn place_behind_ref(&self, place: &TPlace) -> Option<Ty> {
         let mut ty = self.locals.get(place.local as usize)?.ty;
+        // A smart pointer's address word is read out of a field of the handle, and
+        // the value behind it belongs to what the handle points at: `guard.field`
+        // is a borrow even though the word itself is a raw address.
+        let mut handle = None;
         for projection in &place.projections {
-            if matches!(projection, TProjection::Deref) {
-                let holder = self.representative(ty);
-                if !matches!(holder, Ty::Box(_) | Ty::RawPtr { .. } | Ty::Ptr(_)) {
-                    return Some(holder);
+            match projection {
+                TProjection::Field(_) => {
+                    if handle.is_none() && self.smart_pointer_word(self.representative(ty)).is_some() {
+                        handle = Some(self.representative(ty));
+                    }
+                }
+                TProjection::Deref => {
+                    let holder = self.representative(ty);
+                    if !matches!(holder, Ty::Box(_) | Ty::RawPtr { .. } | Ty::Ptr(_)) {
+                        return Some(holder);
+                    }
+                    if matches!(holder, Ty::Ptr(_)) {
+                        if let Some(handle) = handle {
+                            return Some(handle);
+                        }
+                    }
                 }
             }
             ty = self.project_type(ty, projection.clone())?;
@@ -21608,6 +21920,12 @@ self.is_place(base)
     /// address, so a field moved out of one is still the environment's to release
     /// and the buffer would be freed twice.
     fn place_through_env(&self, place: &TPlace) -> bool {
+        // Only a place rooted at the closure's own environment pointer is one: a
+        // smart pointer's word has the same shape and is caught by
+        // [`Self::place_behind_ref`] as the borrow it is.
+        if self.closure.as_ref().map(|closure| closure.env_local) != Some(place.local) {
+            return false;
+        }
         let Some(mut ty) = self.locals.get(place.local as usize).map(|local| local.ty) else { return false };
         for projection in &place.projections {
             if matches!(projection, TProjection::Deref) && matches!(self.representative(ty), Ty::Ptr(_)) {
@@ -21696,54 +22014,73 @@ self.is_place(base)
     }
 
     /// Whether a store through `ty`'s dereference has a `DerefMut` behind it. A
-    /// `MutexGuard` borrows its value exclusively and is written through; an
-    /// `Arc` hands out a shared block with no `DerefMut` to modify it with.
+    /// `MutexGuard` borrows its value exclusively and is written through, and so
+    /// does `RefCell`'s `RefMut`; an `Arc`, an `Rc` and a `Ref` hand out a block
+    /// with no `DerefMut` to modify it with.
     fn smart_pointer_writes(&self, ty: Ty) -> bool {
-        let template = match ty {
-            Ty::App(app) => self.res.apps.get(app as usize).map(|(def, _)| *def),
-            Ty::Adt(def) => Some(self.res.instance(def).map_or(def, |row| row.template)),
-            _ => None,
-        };
-        template.is_some_and(|template| self.res.builtins.mutex_guard == Some(template))
+        let Some(template) = self.smart_pointer_template(ty) else { return false };
+        self.res.builtins.mutex_guard == Some(template) || self.res.builtins.ref_mut_guard == Some(template)
     }
 
-    /// The argument a standard library smart pointer is of, for a type that may
-    /// still be an open application inside a body: `Arc<Point>` answers with
-    /// `Point`, and every other type with `None`.
-    fn smart_pointer_argument(&self, ty: Ty) -> Option<Ty> {
-        let (template, args) = match ty {
-            Ty::App(app) => {
-                let (def, args) = self.res.apps.get(app as usize)?;
-                (*def, args.to_vec())
-            }
-            Ty::Adt(def) => match self.res.instance(def) {
-                Some(row) => (row.template, row.args.to_vec()),
-                None => (def, Vec::new()),
-            },
-            _ => return None,
-        };
-        let smart = self.res.builtins.arc == Some(template) || self.res.builtins.mutex_guard == Some(template);
-        match smart {
-            true => args.first().copied(),
-            false => None,
+    /// A smart pointer's own name for a diagnostic: `Arc`, `RefMut` — the
+    /// instantiation's arguments are noise there, and rustc names the type alone.
+    fn smart_pointer_name(&self, ty: Ty) -> String {
+        match self.smart_pointer_template(ty) {
+            Some(template) => self.res.ty_name(Ty::Adt(template)),
+            None => self.shown(ty),
         }
     }
 
-    /// What a dereference reads, and whether it has to step through a smart
-    /// pointer's word first: a `&T` and a captured address are already the address
-    /// of the value, while `Arc<T>` and the guard a `Mutex` hands out are one word
-    /// holding it.
-    fn smart_deref_target(&mut self, ty: Ty, span: Span) -> Result<(bool, Ty), ()> {
+    /// The template a standard library smart pointer is an instantiation of, for a
+    /// type that may still be an open application inside a body.
+    fn smart_pointer_template(&self, ty: Ty) -> Option<busty_store::DefId> {
+        match ty {
+            Ty::App(app) => self.res.apps.get(app as usize).map(|(def, _)| *def),
+            Ty::Adt(def) => Some(self.res.instance(def).map_or(def, |row| row.template)),
+            _ => None,
+        }
+    }
+
+    /// The field a standard library smart pointer keeps its value in, and the
+    /// argument it is of, for a type that may still be an open application inside
+    /// a body: `Arc<Point>` answers `(0, Point)`. `Arc`, `Rc` and a `MutexGuard`
+    /// hold one address word; `RefCell`'s `Ref` and `RefMut` keep the borrow count
+    /// beside it, so their value is field one. Every other type answers `None` —
+    /// the two spellings are one walk, and every reader of a smart pointer's word
+    /// asks this one question.
+    fn smart_pointer_word(&self, ty: Ty) -> Option<(u32, Ty)> {
+        let template = self.smart_pointer_template(ty)?;
+        let args = match ty {
+            Ty::App(app) => self.res.apps.get(app as usize).map(|(_, args)| args.to_vec()),
+            Ty::Adt(def) => self.res.instance(def).map(|row| row.args.to_vec()),
+            _ => None,
+        }?;
+        let word = match () {
+            _ if self.res.builtins.arc == Some(template)
+                || self.res.builtins.rc == Some(template)
+                || self.res.builtins.mutex_guard == Some(template) => 0,
+            _ if self.res.builtins.ref_guard == Some(template)
+                || self.res.builtins.ref_mut_guard == Some(template) => 1,
+            _ => return None,
+        };
+        Some((word, args.first().copied()?))
+    }
+
+    /// What a dereference reads, and which field of a smart pointer the step goes
+    /// through first: a `&T` and a captured address are already the address of the
+    /// value (`None`), while `Arc<T>`, `Rc<T>`, a `MutexGuard` and `RefCell`'s two
+    /// guards keep theirs in a field of the handle (`Some(word)`).
+    fn smart_deref_target(&mut self, ty: Ty, span: Span) -> Result<(Option<u32>, Ty), ()> {
         match self.representative(ty) {
-            Ty::Ref { def, .. } => Ok((false, Ty::Adt(def))),
-            Ty::AppRef { app, .. } => Ok((false, Ty::App(app))),
+            Ty::Ref { def, .. } => Ok((None, Ty::Adt(def))),
+            Ty::AppRef { app, .. } => Ok((None, Ty::App(app))),
             // `*x` through a `&String`/`&Vec<T>`/`&Option<T>`: the reference this
             // build spells a written `&Container` with, whose pointee is the
             // container itself. The projection is the one MIR already carries for
             // it — `TProjection::Deref` over a `RefTo` names this same type — so
             // the star is a read of the caller's value and not a copy of the word.
             Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                Some(target) => Ok((false, target)),
+                Some(target) => Ok((None, target)),
                 None => {
                     refusal(self.diags, span, "a dereference of an address this build has no type for");
                     Err(())
@@ -21751,31 +22088,31 @@ self.is_place(base)
             },
             // A thin raw pointer dereferences to its element: `&mut *buf_ptr`
             // over a `*mut [MaybeUninit<u8>; N]` cast is the array's place.
-            Ty::RawPtr { elem, .. } => Ok((false, elem.ty(self.store))),
+            Ty::RawPtr { elem, .. } => Ok((None, elem.ty(self.store))),
             // `&(u64, u64)` is the `PrimRef` row, because a tuple is an element
             // type here: the star's place is the tuple itself, which is what lets a
             // read of it be refused as a move when it holds a buffer rather than
             // reported as a type that cannot be dereferenced at all.
-            Ty::PrimRef { elem, .. } => Ok((false, elem.ty(self.store))),
+            Ty::PrimRef { elem, .. } => Ok((None, elem.ty(self.store))),
             // `*box` where the box is a boxed string: rustc's `Deref<Target = str>`.
             // The two words are the view's own — an address beside a byte length —
             // so the star is the text place and nothing is loaded first.
-            Ty::BoxStr => Ok((false, Ty::Str)),
+            Ty::BoxStr => Ok((None, Ty::Str)),
             // `*x` where `x: &str`: this build spells the `&str` *as* the two-word
             // text view, so the star removes a borrow it never had a separate type
             // for and the place stays the same text. Nothing can observe the
             // difference — a `str` has no size to take and no value to move — and
             // `*self.sym == *other` is the shape `proc-macro2`'s `Ident` writes.
-            Ty::Str => Ok((false, Ty::Str)),
+            Ty::Str => Ok((None, Ty::Str)),
             Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
-                Some(target) => Ok((false, target)),
+                Some(target) => Ok((None, target)),
                 None => {
                     refusal(self.diags, span, "a dereference of an address this build has no type for");
                     Err(())
                 }
             },
-            Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_argument(ty) {
-                Some(target) => Ok((true, target)),
+            Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_word(ty) {
+                Some((word, target)) => Ok((Some(word), target)),
                 None => {
                     self.diags.error(
                         Code::CANNOT_DEREF,
@@ -22569,15 +22906,15 @@ self.is_place(base)
                 // `*w` on a wrapper with a user `Deref`: rustc calls
                 // `Deref::deref` and yields a place inside the target, which this
                 // build lowers for method calls only.
-                if self.smart_pointer_argument(starred).is_none()
+                if self.smart_pointer_word(starred).is_none()
                     && self.res.deref_impl(starred, false).is_some()
                 {
                     refusal(self.diags, expr.span, "a place use of `*w` through a user `Deref` (`&*w`, `*w = v`)");
                     return Err(());
                 }
-                let (via_field, target) = self.smart_deref_target(ty, expr.span)?;
-                if via_field {
-                    place.projections.push(TProjection::Field(0));
+                let (word, target) = self.smart_deref_target(ty, expr.span)?;
+                if let Some(word) = word {
+                    place.projections.push(TProjection::Field(word));
                 }
                 place.projections.push(TProjection::Deref);
                 Ok((place, target))
@@ -22764,38 +23101,28 @@ self.is_place(base)
                         }
                     }
                 }
-                Ty::App(_) => {
-                    match self.smart_pointer_argument(ty) {
-                        Some(target) => {
-                            projections.push(TProjection::Field(0));
-                            projections.push(TProjection::Deref);
-                            ty = target;
-                        }
-                        None => {
-                            refusal(self.diags, place.span, "a write through a value that is not a pointer");
-                            return Err(());
-                        }
-                    }
-                }
-                Ty::Adt(def) => {
-                    let (via_field, target) = match self.res.builtin_kind(def) {
-                        Some((busty_store::BuiltinKind::Arc, args)) => {
-                            through_shared = true;
-                            (true, args.first().copied())
-                        }
-                        Some((busty_store::BuiltinKind::MutexGuard, args)) => (true, args.first().copied()),
-                        _ => {
-                            refusal(self.diags, place.span, "a write through a value that is not a pointer");
-                            return Err(());
-                        }
-                    };
-                    let Some(target) = target else {
-                        refusal(self.diags, place.span, "a write through a smart pointer with no argument");
+                // A standard smart pointer's word holds the value the store writes:
+                // `*guard = v` is one field of the handle and then the store. Only
+                // the two guards that impl `DerefMut` (`MutexGuard`, `RefCell`'s
+                // `RefMut`) are written through; an `Arc`, an `Rc` and a `Ref` share
+                // what they point at and have no `DerefMut` to modify it with.
+                Ty::App(_) | Ty::Adt(_) => {
+                    let Some((word, target)) = self.smart_pointer_word(ty) else {
+                        refusal(self.diags, place.span, "a write through a value that is not a pointer");
                         return Err(());
                     };
-                    if via_field {
-                        projections.push(TProjection::Field(0));
+                    if !self.smart_pointer_writes(ty) {
+                        self.diags.error(
+                            Code::ASSIGN_TO_FROZEN,
+                            place.span,
+                            format!(
+                                "cannot assign to data in `{}`: `DerefMut` is required to modify through a dereference, and it is not implemented for it",
+                                self.smart_pointer_name(ty)
+                            ),
+                        );
+                        return Err(());
                     }
+                    projections.push(TProjection::Field(word));
                     projections.push(TProjection::Deref);
                     ty = target;
                 }
@@ -22894,8 +23221,21 @@ self.is_place(base)
                 // A smart pointer's word holds its value, so a field it does not
                 // have itself is the pointee's field read through that word:
                 // `arc.x` is `(*arc).x`, and the walk's two projections are the
-                // pair a written `(*arc).x` already builds.
+                // pair a written `(*arc).x` already builds. A write needs the
+                // pointer's `DerefMut`, which only the two guards have: an `Arc`,
+                // an `Rc` and a `Ref` share what they point at.
                 if let Some(target) = self.through_smart_pointer(ty, field, &mut projections) {
+                    if !self.smart_pointer_writes(ty) {
+                        self.diags.error(
+                            Code::ASSIGN_TO_FROZEN,
+                            place.span,
+                            format!(
+                                "cannot assign to data in `{}`: `DerefMut` is required to modify through a dereference, and it is not implemented for it",
+                                self.smart_pointer_name(ty)
+                            ),
+                        );
+                        return Err(());
+                    }
                     ty = target;
                     let (llvm, field_ty) = self.field_of_written(self.representative(ty), field, place.span)?;
                     ty = field_ty;
@@ -27033,7 +27373,10 @@ self.is_place(base)
         }
         if let ExprKind::MethodCall(payload) = &expr.kind {
             let MethodCallExpr { receiver, name, name_span, type_args, args } = &**payload;
-            let call = self.check_method_call(receiver, name, *name_span, type_args, args, span, expected)?;
+            self.receiver_borrow += 1;
+            let call = self.check_method_call(receiver, name, *name_span, type_args, args, span, expected);
+            self.receiver_borrow -= 1;
+            let call = call?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }
@@ -27173,20 +27516,24 @@ self.function_item_of(segments)
                         // one field step and then the dereference — and the binding
                         // has to be `mut`, exactly as `*g = v` does in rustc.
                         // That store needs the pointer's `DerefMut`, which a
-                        // `MutexGuard` has and an `Arc` does not: an `Arc` shares
-                        // one block between its handles, so a write through it is
-                        // rustc's E0596 rather than a store into shared data.
-                        if let Some(pointee) = self.smart_pointer_argument(starred) {
+                        // `MutexGuard` and `RefMut` have and an `Arc`, an `Rc` and a
+                        // `Ref` do not: those share one block between their handles,
+                        // so a write through one is rustc's E0596 rather than a
+                        // store into shared data.
+                        if let Some((word, pointee)) = self.smart_pointer_word(starred) {
                             if !self.smart_pointer_writes(starred) {
                                 self.diags.error(
                                     Code::ASSIGN_TO_FROZEN,
                                     span,
-                                    "cannot assign to data in an `Arc`: `DerefMut` is required to modify through a dereference, and it is not implemented for it",
+                                    format!(
+                                        "cannot assign to data in `{}`: `DerefMut` is required to modify through a dereference, and it is not implemented for it",
+                                        self.smart_pointer_name(starred)
+                                    ),
                                 );
                                 return Err(());
                             }
                             self.check_place_can_write(&target, span, true)?;
-                            target.projections.push(TProjection::Field(0));
+                            target.projections.push(TProjection::Field(word));
                             target.projections.push(TProjection::Deref);
                             let value = self.check_expr(value, Some(pointee))?;
                             return Ok(TExpr {
@@ -27930,21 +28277,31 @@ self.function_item_of(segments)
                         checked?
                     };
                     self.refuse_opaque_field(base.ty, field, *field_span)?;
+                    // A standard smart pointer's value is behind its address word:
+                    // the word is read out of the handle and the field read through
+                    // it, which is the pair `(*handle).field` already builds. The
+                    // handle itself is a temporary of this statement, so its glue
+                    // runs at the statement's end.
                     let base_ty = self.representative(base.ty);
-                    let (base_ty, deref) = match self.pattern_pointee(base_ty) {
-                        Some(pointee) => (pointee, true),
-                        None => match base_ty {
-                            Ty::Box(id) => match self.store.pointee_of(id) {
-                                Some(pointee) => (pointee, true),
-                                None => (Ty::Unit, false),
+                    let smart = self.smart_pointer_word(base_ty);
+                    let base = self.smart_pointer_address(base, *field_span)?;
+                    let (base_ty, deref) = match smart {
+                        Some((_, target)) => (self.settled(target), true),
+                        None => match self.pattern_pointee(base_ty) {
+                            Some(pointee) => (pointee, true),
+                            None => match base_ty {
+                                Ty::Box(id) => match self.store.pointee_of(id) {
+                                    Some(pointee) => (pointee, true),
+                                    None => (Ty::Unit, false),
+                                },
+                                // `(&pair).0`: a tuple behind a reference, read
+                                // through a temporary rather than a place.
+                                Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                                    Some(pointee) => (pointee, true),
+                                    None => (base_ty, false),
+                                },
+                                other => (other, false),
                             },
-                            // `(&pair).0`: a tuple behind a reference, read
-                            // through a temporary rather than a place.
-                            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                                Some(pointee) => (pointee, true),
-                                None => (base_ty, false),
-                            },
-                            other => (other, false),
                         },
                     };
                     let (index, ty) = self.field_of(base_ty, field, *field_span)?;
@@ -27952,7 +28309,12 @@ self.function_item_of(segments)
                     // move the place case refuses: rustc's `W { n: N { .. } }.n`
                     // is E0509 and a `Box` field here would be freed twice (once
                     // by this read's copy, once by the base's glue).
-                    if self.owns_a_read_value(ty) {
+                    // A field read as a method call's receiver is a borrow of the
+                    // place, and MIR walks the guard's word to it, so nothing is
+                    // copied out of the temporary there. Every other use of it is
+                    // the copy rustc refuses (E0507), which is why the flag is the
+                    // receiver's and not the statement's.
+                    if self.owns_a_read_value(ty) && !(smart.is_some() && self.receiver_borrow > 0) {
                         refusal(
                             self.diags,
                             span,
@@ -29043,7 +29405,7 @@ self.function_item_of(segments)
                         // which is a read and not a move, so it falls through to
                         // the copy below.
                         let reads_smart_pointer = !starred_is_box
-                            && self.smart_pointer_argument(starred.unwrap_or(ty)).is_some();
+                            && self.smart_pointer_word(starred.unwrap_or(ty)).is_some();
                         if !reads_smart_pointer {
                             if let [TProjection::Deref] = place.projections.as_slice() {
                                 if starred_is_box {
@@ -29077,11 +29439,12 @@ self.function_item_of(segments)
                     // this build has no refusal for.
                     let base = self.check_expr(inner, None)?;
                     let base_ty = self.representative(base.ty);
-                    let through_word = self.smart_pointer_argument(base_ty).is_some()
+                    let through_word = self.smart_pointer_word(base_ty).is_some()
                         || matches!(base_ty, Ty::Ptr(_) | Ty::Ref { .. } | Ty::AppRef { .. });
                     if through_word {
-                        let (via_field, ty) = self.smart_deref_target(base_ty, span)?;
-                        (ty, TExprKind::DerefRead { base: Box::new(base), via_field })
+                        let (_, ty) = self.smart_deref_target(base_ty, span)?;
+                        let address = self.smart_pointer_address(base, span)?;
+                        (ty, TExprKind::DerefRead { base: Box::new(address) })
                     } else {
                         refusal(
                             self.diags,

@@ -3322,86 +3322,120 @@ impl Floor {
 /// program wrote them — so each re-export and the module it reaches have to be
 /// decided together, by the same word scan that decides the fragment. A crate that
 /// never names `Rc`, `Weak` or an atomic pays for none of them.
+/// Each part of the floor with its text and whether `wants` splices it, in the order
+/// [`core_prelude`] writes them: the report a floor landing reads its own cost from.
+fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
+    // The `alloc` crate's surface is one decision, and the parts inside it are only
+    // spliced when it is: `alloc_rc`, `alloc_sync`, `alloc_collections` and
+    // `alloc_ffi` all name `crate::__busty_alloc_crate`, which the elided arm
+    // replaces with an empty module. Reporting one of them as spliced for a crate
+    // that got `ALLOC_CRATE_EMPTY` would price text no crate parses.
+    let with_alloc = wants.alloc_crate;
+    vec![
+        ("core", CORE_PRELUDE, true),
+        ("arch", CORE_ARCH, wants.arch),
+        ("casemap", CORE_CASEMAP, wants.casemap),
+        ("builders", CORE_FMT_BUILDERS, wants.builders),
+        ("str", CORE_STR, wants.text),
+        ("hashers", CORE_HASHERS, wants.hash),
+        ("atomic", CORE_ATOMIC, wants.atomic),
+        ("alloc_reexports", CORE_ALLOC_REEXPORTS, with_alloc),
+        ("alloc_base", ALLOC_CRATE_BASE, with_alloc),
+        ("alloc_empty", ALLOC_CRATE_EMPTY, !with_alloc),
+        ("alloc_rc", ALLOC_CRATE_RC, with_alloc && wants.alloc_rc),
+        ("alloc_sync", ALLOC_CRATE_SYNC, with_alloc && wants.alloc.sync),
+        ("alloc_collections", ALLOC_CRATE_COLLECTIONS, with_alloc && wants.alloc.collections),
+        ("alloc_ffi", ALLOC_CRATE_FFI, with_alloc && wants.alloc.ffi),
+        ("alloc_members", ALLOC_CRATE_MEMBERS, with_alloc),
+        ("alloc_close", ALLOC_CRATE_CLOSE, with_alloc),
+        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+    ]
+}
+
 pub(crate) fn core_prelude(wants: Floor) -> String {
+    let stripped = |body: &str| crate::prelude::without_comment_lines_len(body);
     let mut text = String::with_capacity(
-        CORE_PRELUDE.len()
-            + CORE_PRELUDE_AFTER_ARCH.len()
-            + CORE_PRELUDE_AFTER_CASEMAP.len()
-            + if wants.builders { CORE_FMT_BUILDERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_FMT.len()
-            + CORE_PRELUDE_AFTER_STR.len()
-            + if wants.text { CORE_STR.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_HASHES.len()
-            + if wants.casemap { CORE_CASEMAP.len() } else { 0 }
-            + if wants.hash { CORE_HASHERS.len() } else { 0 }
-            + CORE_PRELUDE_AFTER_SYNC.len()
-            + if wants.arch { CORE_ARCH.len() } else { 0 }
+        stripped(CORE_PRELUDE)
+            + stripped(CORE_PRELUDE_AFTER_ARCH)
+            + stripped(CORE_PRELUDE_AFTER_CASEMAP)
+            + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_FMT)
+            + stripped(CORE_PRELUDE_AFTER_STR)
+            + if wants.text { stripped(CORE_STR) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_HASHES)
+            + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
+            + if wants.hash { stripped(CORE_HASHERS) } else { 0 }
+            + stripped(CORE_PRELUDE_AFTER_SYNC)
+            + if wants.arch { stripped(CORE_ARCH) } else { 0 }
             + if wants.alloc_crate {
-                CORE_ALLOC_REEXPORTS.len() + ALLOC_CRATE_BASE.len() + ALLOC_CRATE_MEMBERS.len() + ALLOC_CRATE_CLOSE.len()
+                stripped(CORE_ALLOC_REEXPORTS)
+                    + stripped(ALLOC_CRATE_BASE)
+                    + stripped(ALLOC_CRATE_MEMBERS)
+                    + stripped(ALLOC_CRATE_CLOSE)
             } else {
-                ALLOC_CRATE_EMPTY.len()
+                stripped(ALLOC_CRATE_EMPTY)
             }
-            + if wants.alloc_crate && wants.alloc_rc { ALLOC_CRATE_RC.len() } else { 0 }
-            + if wants.atomic { CORE_ATOMIC.len() } else { 0 }
-            + if wants.alloc_crate && wants.alloc.sync { ALLOC_CRATE_SYNC.len() } else { 0 }
-            + if wants.alloc_crate && wants.alloc.collections { ALLOC_CRATE_COLLECTIONS.len() } else { 0 }
-            + if wants.alloc_crate && wants.alloc.ffi { ALLOC_CRATE_FFI.len() } else { 0 }
-            + if wants.proc_macro { crate::prelude::PROC_MACRO_CRATE.len() } else { 0 },
+            + if wants.alloc_crate && wants.alloc_rc { stripped(ALLOC_CRATE_RC) } else { 0 }
+            + if wants.atomic { stripped(CORE_ATOMIC) } else { 0 }
+            + if wants.alloc_crate && wants.alloc.sync { stripped(ALLOC_CRATE_SYNC) } else { 0 }
+            + if wants.alloc_crate && wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS) } else { 0 }
+            + if wants.alloc_crate && wants.alloc.ffi { stripped(ALLOC_CRATE_FFI) } else { 0 }
+            + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE) } else { 0 },
     );
-    text.push_str(CORE_PRELUDE);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE);
     if wants.arch {
-        text.push_str(CORE_ARCH);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ARCH);
     }
-    text.push_str(CORE_PRELUDE_AFTER_ARCH);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_ARCH);
     if wants.casemap {
-        text.push_str(CORE_CASEMAP);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_CASEMAP);
     }
-    text.push_str(CORE_PRELUDE_AFTER_CASEMAP);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_CASEMAP);
     if wants.builders {
-        text.push_str(CORE_FMT_BUILDERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_FMT_BUILDERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_FMT);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_FMT);
     if wants.text {
-        text.push_str(CORE_STR);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_STR);
     }
-    text.push_str(CORE_PRELUDE_AFTER_STR);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_STR);
     if wants.hash {
-        text.push_str(CORE_HASHERS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_HASHERS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_HASHES);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_HASHES);
     if wants.atomic {
-        text.push_str(CORE_ATOMIC);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ATOMIC);
     }
     // `core::alloc` and `core::borrow` are the alloc crate's own declarations
     // re-exported, so they go with the alloc crate's text — before `core`'s
     // closing brace, which is where the modules sit.
     if wants.alloc_crate {
-        text.push_str(CORE_ALLOC_REEXPORTS);
+        crate::prelude::push_without_comment_lines(&mut text, CORE_ALLOC_REEXPORTS);
     }
-    text.push_str(CORE_PRELUDE_AFTER_SYNC);
+    crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_SYNC);
     if !wants.alloc_crate {
-        text.push_str(ALLOC_CRATE_EMPTY);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_EMPTY);
     } else {
-        text.push_str(ALLOC_CRATE_BASE);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_BASE);
         if wants.alloc_rc {
-            text.push_str(ALLOC_CRATE_RC);
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_RC);
         }
         if wants.alloc.sync {
-            text.push_str(ALLOC_CRATE_SYNC);
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_SYNC);
         }
         if wants.alloc.collections {
-            text.push_str(ALLOC_CRATE_COLLECTIONS);
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_COLLECTIONS);
         }
         if wants.alloc.ffi {
-            text.push_str(ALLOC_CRATE_FFI);
+            crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_FFI);
         }
-        text.push_str(ALLOC_CRATE_MEMBERS);
-        text.push_str(ALLOC_CRATE_CLOSE);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_MEMBERS);
+        crate::prelude::push_without_comment_lines(&mut text, ALLOC_CRATE_CLOSE);
     }
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
-        text.push_str(crate::prelude::PROC_MACRO_CRATE);
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
     }
     text
 }
@@ -4219,6 +4253,17 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// What the splice would cost this crate, taken out of the compile.
+    ///
+    /// `BUSTY_ABLATE_PRELUDE=1` splices neither synthesised source, so a crate
+    /// compiled twice in one interleaved session — once with this set and once
+    /// without — prices the prelude's own per-compile wall and pages as a paired
+    /// delta instead of an attribution model. A crate that names what the prelude
+    /// holds then refuses where it named it, which is the measurement's bound rather
+    /// than a defect: `hello` refuses at its formatting macro. Nothing in a build
+    /// sets it; it is the instrument `scripts/` reads, beside `BUSTY_PHASE_STAMPS`
+    /// and `BUSTY_STOP_AFTER`.
+    pub ablate_prelude: bool,
     /// The files the crate is made of — its root and every file a `mod name;`
     /// named — in the order they were read. A synthesised source is not one of
     /// them: this is the text `names_the_prelude` reads to decide whether the
@@ -4439,6 +4484,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -4771,7 +4817,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
-    if inv.test || (!parsed.items.is_empty() && names_the_prelude(s)) {
+    if !s.ablate_prelude && (inv.test || (!parsed.items.is_empty() && names_the_prelude(s))) {
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
@@ -4833,7 +4879,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // a prelude that fails to parse cannot leave the census paused for the rest
             // of the compile and halve every count after it.
             busty_syntax::census::pause();
+            let t_floor = std::time::Instant::now();
             let parsed_prelude = s.frontend.parse_file(prelude_file, &floor, &mut s.diags);
+            if std::env::var_os("BUSTY_PRELUDE_REPORT").is_some() {
+                eprintln!(
+                    "busty-prelude: floor {} bytes {} lines parse {:?}",
+                    floor.len(),
+                    floor.lines().count(),
+                    t_floor.elapsed()
+                );
+                // Per fragment, because the floor is the sum of its parts and a landing
+                // adds to one of them: a reader pricing a change needs the part that
+                // grew, not the total it was already paying.
+                for (name, body, spliced) in floor_parts(wants) {
+                    if spliced {
+                        eprintln!("busty-prelude: part {name} {} lines", body.lines().count());
+                    }
+                }
+            }
             busty_syntax::census::resume();
             s.account_parse(before_prelude);
             match parsed_prelude {
@@ -6078,16 +6141,26 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// type this image cannot spell is left out rather than written wrong, and its
 /// name is recorded as withheld with the shape that stopped it, so a dependent
 /// that reaches for it is told why instead of "cannot find".
-/// The defs a signature of this walk mentions that the **compiler ships**: the
-/// floor's own types, which the image spells by their canonical path rather than
-/// withholding the row. A signature here names a type or a reference to one, and a
-/// container of a shipped type is left to the ordinary spelling — it is the two
-/// shapes `Debug` needs (`&mut Formatter<'_>`, and `Result<(), Error>` by value)
-/// that this answers.
-fn shipped_defs_in(ty: Ty) -> Vec<busty_store::DefId> {
-    match ty {
-        Ty::Adt(def) | Ty::Ref { def, .. } => vec![def],
-        _ => Vec::new(),
+/// The path a program writes for a def the **compiler ships**: `core::any::TypeId`,
+/// `core::fmt::Formatter`.
+///
+/// A shipped type is the floor's, not this crate's, so the image publishes no
+/// record for it — but a signature may still name one, and the spelling a
+/// dependent can resolve is the path, not a def id. The dependent reads it through
+/// its own floor, so the two crates' `TypeId` is one type by construction rather
+/// than by agreement about a hash. That is the same rule `Debug::fmt`'s
+/// `&mut Formatter<'_>` already took (#688); this answers it for every signature
+/// walk, not the trait one alone.
+fn shipped_path(res: &busty_resolve::Resolution, store: &Store, def: DefId) -> Option<String> {
+    let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
+    // The path has to be one a *reader* can resolve from its own crate root, which
+    // means it has to name a module: a shipped item is declared inside one, and a
+    // def this build never placed in a module (`module_of` answers the crate root)
+    // has no path a reader could write. Answering `None` here leaves it withheld,
+    // which is what the image did for every shipped type before this unit.
+    match res.module_name(res.module_of(def)).as_str() {
+        "the crate root" => None,
+        path => Some(format!("{path}::{name}")),
     }
 }
 
@@ -6182,10 +6255,49 @@ fn metadata_image(
             .unwrap_or(1);
         layout.align > natural
     };
+    // The floor's own types, by the path a program writes them with. A signature or
+    // a public field may name one — this crate's `TypeId` is the floor's — and the
+    // dependent resolves the path through its own floor, so the row costs no new
+    // record kind. Read here, before any row is spelled: naming a def borrows the
+    // resolver and the store one way, spelling a row borrows them another.
+    // Answered on demand, per def, and never for a table of the whole floor: a crate
+    // that publishes nothing — `hello` — names no shipped type and so allocates no
+    // string here at all, which is what keeps this spelling off a graded row.
+    //
+    // A shipped instance — `MaybeUninit<u8>` — is not spelled by its template's
+    // path: the path carries no type arguments, so writing one down would say
+    // `MaybeUninit` of nothing. The image withholds it, exactly as it did before a
+    // shipped path could be written at all, and a private field of one is carried
+    // by its layout instead.
+    // Only a crate that publishes something can have a signature or a public field
+    // that names one of them, and the table costs a string per shipped struct — for
+    // a crate that publishes nothing (`hello`) it is pure weight on a graded row.
+    // So the scan below is skipped whole when no module entry is public, which is
+    // the same set of crates the walk below writes nothing for.
+    let publishes = !candidates.is_empty()
+        || modules.iter().any(|module| {
+            module.values.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+                || module.types.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+        });
+    let shipped_paths: Vec<(DefId, String)> = if !publishes {
+        Vec::new()
+    } else {
+        res.adts
+            .iter()
+            // A shipped instance — `MaybeUninit<u8>` — is not spelled by its
+            // template's path: the path carries no type arguments, so writing one
+            // down would say `MaybeUninit` of nothing. The image withholds it,
+            // exactly as it did before a shipped path could be written at all, and a
+            // private field of one is carried by its layout instead.
+            .filter(|(def, _)| shipped_def(store, preludes, *def) && res.instance(*def).is_none())
+            .filter_map(|(def, _)| shipped_path(res, store, *def).map(|path| (*def, path)))
+            .collect()
+    };
+    let shipped_name = |def: DefId| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
     let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
         let snapshot = kept.clone();
-        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()).or_else(|| shipped_name(def));
         let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
         for (def, _) in &kept {
             // A **private** field is representable however its type is spelled: what
@@ -6254,16 +6366,21 @@ fn metadata_image(
             ));
         }
     }
+    // Only a represented ADT, or a type the compiler ships, may appear in a
+    // published signature: a `pub fn` returning a type the image does not carry is
+    // left out, and a dependent sees "cannot find".
+    let published_name = |def: DefId| adt_name(def).or_else(|| shipped_name(def));
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name, &*store) {
+        if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
+            // The type's own symbol, which nothing links but a second crate cannot
+            // derive: `TypeId::of::<T>()` folds a type's identity from it in both
+            // crates, so a `TypeId` made here and one made where the type is
+            // declared answer one number.
+            structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
         }
     }
-    // Only a represented ADT may appear in a published signature: a `pub fn`
-    // returning a type the image does not carry is left out, and a dependent
-    // sees "cannot find".
-    let published_name = |def: DefId| adt_name(def);
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it
@@ -6657,34 +6774,8 @@ fn metadata_image(
         .collect();
     // A signature inside a trait impl may name a type the **compiler ships** —
     // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
-    // one that matters, and `Formatter` and `Result` are the floor's, not this
-    // crate's. The image spells such a type by the path a program writes
-    // (`core::fmt::Formatter`), which the dependent resolves through its own floor,
-    // so the row is one more `MetaTy::Adt` and no new record kind. Only this walk
-    // uses the fallback: a `fn` record's signatures keep to the surface this crate
-    // owns.
-    //
-    // Read before the rows are spelled: naming a shipped def borrows the resolver
-    // and the store one way, and spelling a row's signature borrows them another.
-    let mut shipped_paths: Vec<(busty_store::DefId, String)> = Vec::new();
-    for (impl_def, trait_def, self_ty, _, _) in &spelled_traits {
-        for method in res.methods.with_head(*self_ty) {
-            if method.impl_def != *impl_def || method.trait_def != Some(*trait_def) || method.provided.is_some() {
-                continue;
-            }
-            for ty in method.sig.params.iter().chain([&method.sig.ret]) {
-                for def in shipped_defs_in(*ty) {
-                    if !shipped_paths.iter().any(|(id, _)| *id == def) {
-                        let Some(path) = res.item_path_of(store, def) else { continue };
-                        shipped_paths.push((def, path));
-                    }
-                }
-            }
-        }
-    }
-    let name_of = |def: busty_store::DefId| {
-        published_name(def).or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
-    };
+    // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
+    // from `shipped_paths`, which every signature walk shares now.
     for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
@@ -6718,7 +6809,7 @@ fn metadata_image(
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &name_of, store)) {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -6726,7 +6817,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &name_of, store));
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 trait_path: trait_path.clone(),
@@ -7059,6 +7150,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     let adt = res.adt(def)?;
     let mut structure = busty_meta::MetaStruct {
         path: path.to_owned(),
+        symbol: String::new(),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
@@ -11695,5 +11787,28 @@ mod tests {
         assert!(cache.get(2).is_some(), "the body just parsed was dropped");
         assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
         assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");
+    }
+    /// The prelude's own per-compile cost is measurable as a paired delta, and the
+    /// ablation is the instrument that takes it: with it on, a crate that names
+    /// nothing the prelude holds still splices neither synthesised source and carries
+    /// no prelude rows, while a crate that names the formatting floor refuses where
+    /// it named it. Both halves are what a measurement needs — the bound, and the
+    /// refusal that says a `println!` cannot be priced this way.
+    #[test]
+    fn the_ablation_splices_nothing_and_a_crate_that_names_the_prelude_refuses() {
+        let plain = write_crate("fn main() { let mut x = 1u64; x = x.wrapping_add(2u64); if x == 0u64 { x = 1u64; } }\n");
+        let inv = inv_for(&plain, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{}", first_error(&s).message);
+        assert!(s.prelude_file.is_none() && s.core_file.is_none(), "an ablated run spliced a synthesised source");
+        assert!(s.store.prelude.is_none(), "an ablated run recorded a prelude table");
+
+        let hello = write_crate("fn main() { println!(\"hello, rustc\"); }\n");
+        let inv = inv_for(&hello, "--emit=metadata");
+        let mut s = session_with(&inv);
+        s.ablate_prelude = true;
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "a `println!` compiled with no formatting floor");
+        assert!(first_error(&s).message.contains("core::fmt"), "got: {}", first_error(&s).message);
     }
 }

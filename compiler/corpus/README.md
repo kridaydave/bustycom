@@ -1812,11 +1812,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   `BuiltinKind` beside substituted arguments for a prelude one — and rustc's is its
   own 128-bit hash. So the equality a program reads is the same and the bytes it
   would print are not: no case prints an id. A `T: 'static` bound is written and
-  nothing checks it, the lifetime divergence every reference here carries. And a
-  *public* signature that names `TypeId` has no spelling in the metadata image —
-  it is a prelude type, spliced per crate — so a dependency may compute and compare
-  ids but may not export one (`BUSTY002`; `crate/type_id_across_crate` passes the
-  `bool` and not the id).
+  nothing checks it, the lifetime divergence every reference here carries. A
+  *public* signature may name `TypeId`: the image spells a shipped type by the path
+  a program writes and carries the type's own symbol, so a `TypeId` crosses a crate
+  boundary as a value and `dep::e_id() == TypeId::of::<dep::E>()` is one number
+  computed in two crates (`crate/type_id_across_crate`).
 - **Trait objects are a fat pointer this backend defines, not rustc's.** A `dyn`
   value is two words — the value's address and its table's — which is the same
   shape rustc gives one, but the *table* is this compiler's own and is not rustc's

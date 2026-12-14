@@ -2651,18 +2651,22 @@ impl SynFrontend {
     /// item's at once.
     ///
     /// `None` means this source is not one to cut up: a shape the split does not
-    /// read, a macro anywhere in it (whose tokens are read back after the parse
-    /// and would carry the piece's positions rather than the file's), a piece
-    /// `syn` rejects, or an unreadable header. The caller then parses the file
-    /// whole. Nothing is reported from here, so a file that fails is diagnosed by
-    /// the whole-file path and its message cannot drift.
+    /// read, a piece `syn` rejects, or an unreadable header. The caller then
+    /// parses the file whole. Nothing is reported from here, so a file that fails
+    /// is diagnosed by the whole-file path and its message cannot drift.
+    ///
+    /// A source holding a macro is cut up like any other. It used to be the one
+    /// shape refused here, because a macro's tokens are read back after the parse
+    /// and were said to carry the piece's positions rather than the file's. Neither
+    /// half of that holds now: an invocation's stream is stamped at the call site
+    /// ([`retained`]) and an item's own stream is matched as token trees, never read
+    /// as source text. `tests/piece_parse_diff.rs` pins the tree and the spans of
+    /// every shipped source both ways, and the corpus's macro cases are where that
+    /// claim would fail first.
     fn parse_pieces(&self, file: FileId, src: &str) -> Option<ParsedFile> {
         let end = src.len() as u32;
         let (header, pieces) = {
             let lexed = fast::lex(src, file, 0).ok()?;
-            if carries_a_macro(&lexed) {
-                return None;
-            }
             let Region { header, items } = split_pieces(&lexed, end)?;
             (header, items)
         };
@@ -4491,22 +4495,6 @@ fn skip_group(tokens: &[fast::Token], mut i: usize) -> Option<usize> {
         }
         i += 1;
     }
-}
-
-/// Whether the region holds a macro invocation or a `macro_rules!` definition.
-///
-/// A macro's own token stream is read back as tokens after the parse, and those
-/// tokens' positions would be the piece's, not the file's. Nothing else in the
-/// tree carries a position that is not this front end's own, so a source with no
-/// macro in it is exactly the set the item-at-a-time parse cannot move, and a
-/// source with one is parsed whole.
-#[cfg(feature = "syn-frontend")]
-fn carries_a_macro(lexed: &fast::Lexed<'_>) -> bool {
-    lexed.tokens.windows(2).any(|pair| {
-        matches!(pair[0].kind, fast::Kind::Ident)
-            && matches!(pair[1].kind, fast::Kind::Punct)
-            && lexed.text(&pair[1]) == "!"
-    })
 }
 
 /// Where the item at token `i` stops, as far as its own keywords say.
@@ -7052,17 +7040,25 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         syn::Type::ImplTrait(written) => {
             TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
         }
-        syn::Type::TraitObject(object) => match object.bounds.first() {
-            Some(syn::TypeParamBound::Trait(bound))
-                if object.bounds.len() == 1
-                    && matches!(bound.modifier, syn::TraitBoundModifier::None)
-                    && bound.lifetimes.is_none()
-                    && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
-            {
-                TySrc::Dyn(path_segments(&bound.path))
+        // `dyn Expected + '_`: a lifetime bound beside the one trait bound is the
+        // same object. This build erases lifetimes (`&'a T` and a lifetime-generic
+        // trait's arguments are dropped the same way), and the lifetime in `dyn T +
+        // '_` says only how long a borrow of the object lives — nothing about the
+        // table or the value. Only lifetimes are read past: a second *trait* bound
+        // is still the promise about thread safety the arm below refuses.
+        syn::Type::TraitObject(object) => {
+            let mut traits = object.bounds.iter().filter(|bound| !matches!(bound, syn::TypeParamBound::Lifetime(_)));
+            match (traits.next(), traits.next()) {
+                (Some(syn::TypeParamBound::Trait(bound)), None)
+                    if matches!(bound.modifier, syn::TraitBoundModifier::None)
+                        && bound.lifetimes.is_none()
+                        && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
+                {
+                    TySrc::Dyn(path_segments(&bound.path))
+                }
+                _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             }
-            _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
-        },
+        }
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }

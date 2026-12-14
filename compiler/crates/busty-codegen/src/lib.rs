@@ -12531,7 +12531,13 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                 | Statement::Assign(_, Rvalue::StrRepeat { .. })
                 | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                 | Statement::Push { .. }
-                | Statement::Reserve { .. } => {
+                | Statement::Reserve { .. }
+                // `extend` grows the buffer one element at a time, and the byte count
+                // it asks for is checked for `isize::MAX` exactly as a `push`'s is: a
+                // body whose only vector statement is an `extend` reaches
+                // `busty_panic_capacity` too, and a module that left the helper out did
+                // not link.
+                | Statement::VecExtend { .. } => {
                     panics.push("capacity");
                 }
                 Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
