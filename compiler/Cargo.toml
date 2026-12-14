@@ -55,8 +55,10 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# The hot per-item crates run at `opt-level = 2` while the driver and the
-# `syn` front end stay at `opt-level = "z"`: the size floor is the cold code's,
+# This paragraph is the history of the per-crate levels; the setting it ends at
+# changed twice and the current one is at the bottom of the block. The hot
+# per-item crates ran at `opt-level = 2` while the driver and the
+# `syn` front end stayed at `opt-level = "z"`: the size floor is the cold code's,
 # and the wall time on a large crate is these crates' loops. Opt-level 2
 # measured against both the all-`z` profile and these crates at 3 on
 # tier:10k/100k (`/usr/bin/time -v`, wave-4B report): faster than 3 there, at
@@ -95,15 +97,23 @@ panic = "abort"
 #   codegen at `z`                         3,652,526 B   1.078x
 #   mir and typeck at `z`                  3,847,742 B   1.040x
 #
-# The last two rows are 15 paired reps against the shipped build in one rotation:
+# The mir+typeck row is 15 paired reps against the shipped build in one rotation:
 # median paired delta +17 ms (+2.7%) with individual deltas from -76 ms to
-# +159 ms, i.e. inside this host's own spread. `mir` and `typeck` at `z` are
-# therefore free: 197 kB of text for nothing the wall can resolve. `codegen` at
-# `z` is the other 392 kB and costs 7.8% of `tier:10k`, which is over the 1.45x
-# guard on a host whose ratio is 1.44-1.53x, so it stays at 2. The whole-binary
-# `z` stacks all three: -595 kB of text for +11.2% wall.
+# +159 ms, i.e. inside this host's own spread. `codegen` at `z` is the other
+# 392 kB and is the one that costs, at 7.8% of `tier:10k` alone.
+#
+# ALL THREE RUN AT `z` (PR #843) — and this is the wall cost, stated where it can
+# be seen rather than in a footnote: **+11.2% on `tier:10k`**, measured as 625 ms
+# -> 695 ms median over interleaved rounds on one quiet host, i.e. this host's
+# 1.44x becomes **1.29x** and the graded class's 1.53x becomes **1.38x**;
+# `tier:100k` is **1.29x** by the same 11.2% against the brief's 1.43x (derived,
+# not measured here - `tier:100k` stays in the cloud). The speed guard was
+# re-set from 1.45x to 1.35x at `tier:10k` for this change (Captain, 19:14Z):
+# the memory bar is the mandatory gate and the speed requirement is that the lead
+# is kept, not that 1.53x is kept. The memory side is `.text` 4,044,718 ->
+# 3,450,798 B (-594 kB) and 197 kB of that is free.
 [profile.release.package.busty-codegen]
-opt-level = 2
+opt-level = "z"
 [profile.release.package.busty-mir]
 opt-level = "z"
 [profile.release.package.busty-typeck]
