@@ -28653,6 +28653,32 @@ impl Finalize<'_> {
                     && otherwise.as_ref().is_none_or(|other| self.value_sourced(other, depth + 1))
             }
             TExprKind::Match { arms, .. } => arms.iter().all(|arm| self.value_sourced(&arm.body, depth + 1)),
+            // A lowering that hands back a view of its receiver *is* that borrow:
+            // `s.trim()` on a `String` local is a `StrTrim` over the string's own
+            // view, and a strip or a split is a view, an `Option` of one or a pair of
+            // them. Reading only the outer lowering would call the trimmed text a
+            // value this frame built and hand the caller a pointer into a buffer the
+            // frame frees — rustc's E0515, and the failure this check exists for. A
+            // lowering that copies into a buffer of its own — `StrToString`,
+            // `StrReplace`, `StrRepeat`, `StrAsciiCase`, `CowIntoOwned` — is not
+            // walked, because what it answers owns its bytes.
+            TExprKind::StrTrim(inner)
+            | TExprKind::StrAsBytes(inner)
+            | TExprKind::CowView { value: inner }
+            | TExprKind::StrSplit { value: inner, .. }
+            | TExprKind::StrSplitBy { value: inner, .. }
+            | TExprKind::Some(inner) => self.value_sourced(inner, depth + 1),
+            // A view of a *value* — `String::from("ab").trim()`, or the `&String`
+            // element a `StrViewOf` names — points into whichever of the two it was
+            // taken from: a place this frame may hand out, or a slot the frame built
+            // and frees. Only the first is sourced, so the place the value was read
+            // from answers here rather than the value itself.
+            TExprKind::StrViewOf { value, .. } | TExprKind::StringViewTemporary { value, .. } => match &value.kind {
+                TExprKind::Read { place } => self.place_sourced(place),
+                TExprKind::Local(local) => self.local_sourced(*local),
+                _ => false,
+            },
+            TExprKind::Tuple(elements) | TExprKind::Array(elements) => elements.iter().all(|element| self.value_sourced(element, depth + 1)),
             _ => true,
         }
     }
