@@ -83,12 +83,31 @@ panic = "abort"
 # taken; a run that only holds its own text can see the difference (own text at
 # the `hello` peak falls 3,372 -> 3,204 kB and the anonymous class does not
 # move at all).
+#
+# That table priced `s`; `z` was priced per crate on `6608b82` (BUST-434), because
+# a resident page is 1:1 with a byte of this image and none of the population-wide
+# levers left anything to take. `.text` on that tree, and `tier:10k` wall over 7
+# interleaved rounds (`tier:10k` 625 ms shipped, 574-724 ms spread):
+#
+#   shipped (codegen 2, mir 2, typeck s)   4,044,718 B   1.000x
+#   mir at `z`                             3,936,350 B   0.993x
+#   typeck at `z`                          3,956,382 B   0.959x
+#   codegen at `z`                         3,652,526 B   1.078x
+#   mir and typeck at `z`                  3,847,742 B   1.040x
+#
+# The last two rows are 15 paired reps against the shipped build in one rotation:
+# median paired delta +17 ms (+2.7%) with individual deltas from -76 ms to
+# +159 ms, i.e. inside this host's own spread. `mir` and `typeck` at `z` are
+# therefore free: 197 kB of text for nothing the wall can resolve. `codegen` at
+# `z` is the other 392 kB and costs 7.8% of `tier:10k`, which is over the 1.45x
+# guard on a host whose ratio is 1.44-1.53x, so it stays at 2. The whole-binary
+# `z` stacks all three: -595 kB of text for +11.2% wall.
 [profile.release.package.busty-codegen]
 opt-level = 2
 [profile.release.package.busty-mir]
-opt-level = 2
+opt-level = "z"
 [profile.release.package.busty-typeck]
-opt-level = "s"
+opt-level = "z"
 
 [workspace.package]
 version = "0.1.0"
