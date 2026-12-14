@@ -14060,6 +14060,38 @@ self.is_place(base)
                         let inst = self.instance_of(&method, base_ty, span);
                         break (method, inst, base_ty);
                     }
+                    // The position's expected type decides between two impls of one
+                    // trait when the written arguments name neither: `let v: &str =
+                    // s.borrow()` picks `impl Borrow<str> for String` over the
+                    // blanket `impl<T> Borrow<T> for T`, because only the first
+                    // answer unifies with `&str`. rustc's probe does the same with
+                    // its expectation, and without it every `.borrow()` at a typed
+                    // position would be refused as ambiguous.
+                    if fitting.len() > 1 {
+                        if let Some(want) = expected {
+                            let saved_generic = self.generic.clone();
+                            let saved_vars = self.vars.clone();
+                            let mut picked: Option<busty_resolve::Method> = None;
+                            let mut matches = 0usize;
+                            for method in &fitting {
+                                self.generic = saved_generic.clone();
+                                self.vars = saved_vars.clone();
+                                let inst = self.instance_of(method, base_ty, span);
+                                let shape = self.shape_of_sig(&method.sig, &inst);
+                                if self.unify(want, shape.ret).is_some() {
+                                    matches += 1;
+                                    picked = Some(method.clone());
+                                }
+                            }
+                            self.generic = saved_generic;
+                            self.vars = saved_vars;
+                            if matches == 1 {
+                                let method = picked.expect("one matching return");
+                                let inst = self.instance_of(&method, base_ty, span);
+                                break (method, inst, base_ty);
+                            }
+                        }
+                    }
                     // When the arguments fit none or several, two impls of one
                     // trait at two argument lists is a wall this build names
                     // rather than an E0034 "more than one impl of S" about a crate
