@@ -5497,34 +5497,6 @@ fn intrinsic_call(
             ir.push_str(&format!("  br label %{done_lbl}\n"));
             ir.push_str(&format!("{done_lbl}:\n"));
         }
-        // `Cow::Owned(s)`: tag set, borrowed half zeroed, `s` in the owned
-        // half. The borrowed half's zero is the value no source body can
-        // write for a bare parameter `B`, which is why this is a leaf.
-        "__busty_cow_owned" => {
-            let (value, _) = argument(0, temps, ir)?;
-            let ret_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
-            let ret_def = match ret_ty {
-                Ty::Adt(def) => def,
-                // An application reaches codegen only uninstantiated, which is
-                // this compiler's own bug elsewhere; `Cow::Owned`'s return is
-                // monomorphised to the `Adt` instantiation by then.
-                _ => return Err("`Cow::Owned` over a return type that is not a `Cow`".to_owned()),
-            };
-            let Some(layout) = item.layout(ret_def).cloned() else {
-                return Err("no layout for the `Cow` `Owned` returns".to_owned());
-            };
-            let adt_ty = item.llvm(ret_ty);
-            let borrowed_at = layout.llvm_index(0, 1).unwrap_or(1);
-            let owned_at = layout.llvm_index(0, 2).unwrap_or(2);
-            let borrowed_ty = layout.variants[0].fields.get(1).copied().unwrap_or(Ty::Unit);
-            let first = temps.next();
-            ir.push_str(&format!("  %{first} = insertvalue {adt_ty} undef, i1 true, 0\n"));
-            let second = temps.next();
-            ir.push_str(&format!("  %{second} = insertvalue {adt_ty} %{first}, {} zeroinitializer, {borrowed_at}\n", item.llvm(borrowed_ty)));
-            let third = temps.next();
-            ir.push_str(&format!("  %{third} = insertvalue {adt_ty} %{second}, {{ ptr, i64, i64 }} {value}, {owned_at}\n"));
-            store_result(ir, &adt_ty, &format!("%{third}"));
-        }
         // The widths below eight bytes (`AtomicU8`/`I8`, `U16`/`I16`, `U32`/`I32`):
         // the same five operations the eight-byte family lowers, at the width's own
         // LLVM type and alignment. The alignment is not decoration — an `i32` atomic

@@ -484,9 +484,10 @@ pub enum Intrinsic {
     /// record codegen laid out, answered 0 on the way in and non-zero when
     /// the unwind longjmps back.
     CatchSet,
-    /// `Cow::Owned(String)`: the owned aggregate — tag set, borrowed half
-    /// zeroed, the given `String` in the owned half. Appended after
-    /// `CatchSet` so no existing id moves.
+    /// `Cow::Owned(String)`'s aggregate. Retired: `Cow` is an enum, so its
+    /// `Owned` variant is built by the aggregate statement every enum variant
+    /// uses, and nothing emits this code. The position stays because `code()` is
+    /// the variant's own index — removing it would move every id after it.
     CowOwned,
     /// `str::from_utf8_unchecked(bytes) -> &str`: the same pair of words as
     /// `bytes`, with no validation — the caller has already vouched for the
