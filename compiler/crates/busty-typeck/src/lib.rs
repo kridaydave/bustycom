@@ -8401,16 +8401,31 @@ self.is_place(base)
                 return Err(());
             };
             let Some((slot, index)) = self.res.vtable_slot_of(object, trait_def, "fmt") else {
-                let trait_name = match debug { true => "Debug", false => "Display" };
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    arg.span,
-                    format!(
-                        "`dyn {}` doesn't implement `{trait_name}`",
-                        self.res.trait_name(self.store, object)
-                    ),
-                );
-                return Err(());
+                // The object's table carries its trait's methods and its
+                // supertraits', so a formatter with no slot here has no
+                // `Display` (or `Debug`) in the object. It may still be written
+                // *for* the object — `impl Display for dyn Expected` — which is
+                // the one impl this `&dyn Trait` value reaches through rustc's
+                // blanket `impl<T: ?Sized + Display> Display for &T`.
+                let ret = self
+                    .res
+                    .trait_of(trait_def)
+                    .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+                    .map(|method| method.ret)
+                    .unwrap_or(Ty::Unit);
+                let Some((callee, inst)) = self.res.impl_method(ty, trait_def, "fmt") else {
+                    let trait_name = match debug { true => "Debug", false => "Display" };
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        arg.span,
+                        format!(
+                            "`dyn {}` doesn't implement `{trait_name}`",
+                            self.res.trait_name(self.store, object)
+                        ),
+                    );
+                    return Err(());
+                };
+                return Ok(vec![TFmtPart::Call { callee, inst, expr: Box::new(arg), ret }]);
             };
             let Some(method) = self.res.trait_method(trait_def, index).cloned() else {
                 refusal(self.diags, arg.span, "a trait object formatted with no `fmt` to dispatch");
@@ -11598,6 +11613,21 @@ self.is_place(base)
         };
         let receiver_expr = self.check_expr(receiver_arg, None)?;
         let receiver_ty = self.representative(receiver_expr.ty);
+        // A receiver that is already an object of this trait dispatches through
+        // its table, exactly as a method call on it does. In `Expected::fmt(self,
+        // f)` with `self: &dyn Expected` the name is the object's own method, not
+        // an impl for `&dyn Expected` — the impl the block around the call is
+        // itself writing is for `dyn Expected` — so asking the impl table for
+        // `&dyn Expected: Expected` finds nothing and refuses a program rustc runs.
+        if let Ty::Dyn { def, mutable, owned } = receiver_ty {
+            if def == trait_def {
+                let local = match &receiver_arg.kind {
+                    ExprKind::Path(payload) if payload.segments.len() == 1 => self.lookup_local(&payload.segments[0]),
+                    _ => None,
+                };
+                return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
+            }
+        }
         let Some((callee, inst)) = self.res.impl_method(receiver_ty, trait_def, item) else {
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,

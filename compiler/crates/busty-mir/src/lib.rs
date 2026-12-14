@@ -1807,6 +1807,12 @@ impl Builder<'_> {
         let reference_ty = match ty {
             Ty::Adt(def) => Ty::Ref { def, mutable: false },
             Ty::Char => Ty::PrimRef { elem: busty_store::ElemTy::Char, mutable: false },
+            // A borrowed trait object is handed over as it stands: `Display::fmt`
+            // written for `dyn Expected` takes `&dyn Expected`, which is the value
+            // this operand already is — the same two words. A `&mut dyn T` is the
+            // same two words, and a shared borrow of it is a reborrow of the same
+            // address and table.
+            Ty::Dyn { owned: false, .. } => return Ok(operand),
             _ => return Err(()),
         };
         let local = match operand {
