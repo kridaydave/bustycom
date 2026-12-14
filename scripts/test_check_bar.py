@@ -44,9 +44,10 @@ def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
     return row
 
 
-def _payload(rows):
+def _payload(rows, cpu="AMD EPYC 9V74 80-Core Processor", noise="quiet"):
     return {"ok": True, "reps": 5, "warmup": 1, "rows": rows,
-            "host": {"hostname": "here", "kernel": "6.1.0"},
+            "host": {"hostname": "here", "kernel": "6.1.0", "cpu": cpu,
+                     "noise": {"level": noise}},
             "bustc": {"path": "/nonexistent/bustc", "md5": "06c927c578a39408938571d341f72e52"},
             "rustc": {"vV": "rustc 1.96.1 (31fca3adb 2026-06-26)\n"}}
 
@@ -751,6 +752,123 @@ class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
         # number is asserted where it is written.
         src = open(os.path.join(HERE, "check_bar.py")).read()
         self.assertIn('ap.add_argument("--reps", type=int, default=10)', src)
+
+
+class HostClassTests(unittest.TestCase):
+    """A ratio carries the machine it was taken on, and the fleet is two machines.
+
+    Measured on the hosted runners in one hour: the same job on an AMD EPYC 9V74 read
+    3,096 kB of the compiler's own text on `hello` and on an Intel Xeon 6975P-C read
+    4,592 kB. A before/after pair straddling those is a delta between CPU classes, so
+    the gate refuses it by name instead of subtracting it.
+    """
+
+    def test_a_failing_row_names_the_class_it_was_measured_on(self):
+        verdict = check_bar.judge(_payload([_row(own=9.48)]))
+        problem = " ".join(verdict["problems"])
+        self.assertIn("AMD EPYC 9V74 80-Core Processor", problem)
+        self.assertIn("noise quiet", problem)
+
+    def test_a_pair_across_two_cpu_classes_is_refused_by_name(self):
+        change = _change(ratio=0.99, claimable=False, delta=-80.0)
+        change["host"] = {"cpu": "Intel(R) Xeon(R) 6975P-C"}
+        verdict = check_bar.judge(_payload([_row(own=9.48)]),
+                                  against={"bin:hello": change})
+        refused = " ".join(verdict.get("refused_pairs") or [])
+        self.assertIn("not attributable", refused)
+        self.assertIn("AMD EPYC 9V74 80-Core Processor", refused)
+        self.assertIn("Intel(R) Xeon(R) 6975P-C", refused)
+        # The pair is dropped, not subtracted: the row is decided by its own reading,
+        # exactly as it would be with no pair at all, which here is a real shortfall.
+        row = (verdict.get("rows") or [{}])[0]
+        self.assertIsNone(row.get("against"))
+        self.assertEqual(row.get("clause"), "own")
+        self.assertEqual(row.get("verdict"), "failed")
+        self.assertIn("under", row.get("rule") or "")
+
+    def test_a_refused_pair_cannot_excuse_a_shortfall(self):
+        # The same shape as the inheritance clause, but with the base read on another
+        # CPU: an excusing base from a different class must not rescue the row.
+        change = _change(ratio=1.000, claimable=False, delta=0.0, absolute=9.2,
+                         base_kb=8_400)
+        change["host"] = {"cpu": "Intel(R) Xeon(R) 6975P-C"}
+        verdict = check_bar.judge(_payload([_row(own=9.48)]),
+                                  against={"bin:hello": change})
+        self.assertIn("not attributable", " ".join(verdict.get("refused_pairs") or []))
+        self.assertEqual((verdict.get("rows") or [{}])[0].get("clause"), "own")
+
+    def test_a_pair_on_one_class_still_reads(self):
+        change = _change(ratio=0.99, claimable=True, increases=False, delta=-80.0,
+                         absolute=10.4)
+        change["host"] = {"cpu": "AMD EPYC 9V74 80-Core Processor"}
+        verdict = check_bar.judge(_payload([_row(own=10.81)]),
+                                  against={"bin:hello": change})
+        self.assertEqual(verdict.get("refused_pairs"), [])
+        self.assertTrue(verdict["ok"])
+
+    def test_the_class_is_missing_from_an_old_artifact_and_reads_as_unrecorded(self):
+        self.assertEqual(check_bar.class_sentence(check_bar.host_class({})),
+                         "an unnamed CPU, kernel unrecorded, noise unstated")
+
+
+class TheTwoEndsOfARatio(unittest.TestCase):
+    """A quotient is a comparison of two peaks taken together, on one machine.
+
+    `bin:hello` reads 9.15x on an AMD EPYC and 8.83x on an Intel Xeon for the same
+    footprint, because the bar compares two peaks and a peak is a property of the machine
+    as much as of the compiler. A row whose arms were measured on two classes is refused
+    with the classes named, and it is not read as a shortfall.
+    """
+
+    def _row_on(self, bustc_cpu, rustc_cpu):
+        row = _row(own=8.83)
+        row["arms"]["bustc"]["host"] = {"cpu": bustc_cpu}
+        row["arms"]["rustc"]["host"] = {"cpu": rustc_cpu}
+        return row
+
+    def test_two_classes_are_refused_by_name_rather_than_judged(self):
+        payload = _payload([self._row_on("AMD EPYC 9V74 80-Core Processor",
+                                         "Intel(R) Xeon(R) 6975P-C")])
+        verdict = check_bar.judge(payload)
+        refused = " ".join(verdict.get("refused_ends") or [])
+        self.assertIn("not attributable", refused)
+        self.assertIn("AMD EPYC 9V74 80-Core Processor", refused)
+        self.assertIn("Intel(R) Xeon(R) 6975P-C", refused)
+        self.assertEqual((verdict["rows"] or [{}])[0].get("verdict"), "undecided")
+        self.assertEqual((verdict["rows"] or [{}])[0].get("clause"), "classes")
+        # Not decision-grade, not a violation: 8.83x on one class is not a shortfall of
+        # a tree whose two ends were never measured together.
+        self.assertEqual(check_bar._report(verdict["ok"], verdict["problems"], False,
+                                           dict(verdict), undecided=verdict["undecided"]), 5)
+
+    def test_two_arms_on_one_class_are_judged_as_before(self):
+        payload = _payload([self._row_on("AMD EPYC 9V74 80-Core Processor",
+                                         "AMD EPYC 9V74 80-Core Processor")])
+        verdict = check_bar.judge(payload)
+        self.assertEqual(verdict.get("refused_ends"), [])
+        self.assertEqual((verdict["rows"] or [{}])[0].get("verdict"), "failed")
+
+    def test_the_row_says_which_class_each_end_ran_on(self):
+        row = self._row_on("AMD EPYC 9V74 80-Core Processor", "Intel(R) Xeon(R) 6975P-C")
+        row["_class"] = check_bar.host_class(_payload([]))
+        line = check_bar._row_line(row)
+        self.assertIn("its two ends ran on different classes", line)
+        self.assertIn("bustc on `AMD EPYC 9V74 80-Core Processor`", line)
+
+
+class TheRecordIsAClaimAboutItsClass(unittest.TestCase):
+    """A recorded figure belongs to the machine it was written from."""
+
+    def test_a_record_from_another_class_is_printed_beside_and_not_compared(self):
+        recorded = {"bin:hello": {"basis": "whole tree", "ratio": 7.04, "children_mb": 9.8,
+                                  "children_floor_mb": 1.0, "host_class": "AMD EPYC",
+                                  "reason": "links a binary"}}
+        row = _row(own=10.81, tree=5.66)
+        row["_class"] = {"cpu": "Intel(R) Xeon(R) 6975P-C", "kernel": "7.0.0-1018-aws",
+                         "noise": "quiet"}
+        self.assertTrue(check_bar._recorded_elsewhere(row, recorded["bin:hello"]))
+        row["_class"]["cpu"] = "AMD EPYC"
+        self.assertFalse(check_bar._recorded_elsewhere(row, recorded["bin:hello"]))
 
 
 if __name__ == "__main__":

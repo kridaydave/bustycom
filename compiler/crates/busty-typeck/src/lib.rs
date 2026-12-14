@@ -5636,8 +5636,9 @@ impl<'a> Checker<'a> {
 
 
     /// `text.split(sep)` over a `&str`, which a `String` reaches through its own
-    /// view: the answer is the prelude's `Split`, and the separator has to be one
-    /// ASCII byte.
+    /// view: the answer is the prelude's `Split`, whose walk compares the
+    /// separator's own UTF-8 bytes — so any scalar splits, and `"aéb".split('é')`
+    /// is two parts.
     fn str_split(&mut self, receiver: TExpr, sep: &ExprTree, span: Span) -> Result<TExpr, ()> {
         let Some(prelude) = self.store.prelude else { return Err(()) };
         // `split(|c| pred(c))`: the predicate is checked against
@@ -5656,14 +5657,6 @@ impl<'a> Checker<'a> {
         }
         let sep = self.check_expr(sep, Some(Ty::Char))?;
         let sep = self.coerce(span, Ty::Char, sep)?;
-        // The walk compares one byte at a time, so the separator has to be one
-        // byte: a wider `char` would need the scan to compare a sequence and this
-        // build would answer the wrong segments. A literal below 0x80 is the whole
-        // surface, and the corpus README names the bound.
-        if !matches!(sep.kind, TExprKind::Char(value) if value < 0x80) {
-            refusal(self.diags, span, "a `split` separator that is not an ASCII character literal");
-            return Err(());
-        }
         Ok(TExpr {
             ty: Ty::Adt(prelude.split),
             span,
@@ -5673,21 +5666,18 @@ impl<'a> Checker<'a> {
 
     /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
     /// the byte kernels below compare: rustc's `strip_prefix`, `strip_suffix`,
-    /// `starts_with`, `ends_with` and `contains` take a `char` as well as a
-    /// `&str`, and a `char` below 0x80 is one byte, which is the same pattern a
-    /// one-byte `&str` is. A wider `char` would need a comparison over several
-    /// bytes this build does not lower, so it is refused by name — the bound
-    /// `split`'s own separator already has.
+    /// `starts_with`, `ends_with`, `contains` and `find` take a `char` as well as
+    /// a `&str`, and a `char` is the pattern its own encoding spells — one byte
+    /// below 0x80, two to four above it, and the kernels compare however many
+    /// bytes the pattern has. A lead byte never appears inside another scalar in
+    /// well-formed text, so a multi-byte pattern cannot match in the middle of
+    /// one.
     fn pattern_arg(&mut self, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
         if let ExprKind::Char(value) = &arg.kind {
             let Some(ch) = char::from_u32(*value) else {
                 refusal(self.diags, span, "a `char` pattern whose value is not a scalar");
                 return Err(());
             };
-            if !ch.is_ascii() {
-                refusal(self.diags, span, "a `char` pattern that is not an ASCII character literal");
-                return Err(());
-            }
             return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
         }
         let pat = self.check_expr(arg, Some(Ty::Str))?;
@@ -12932,6 +12922,20 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `text.is_char_boundary(i)` and `c.len_utf8()`: the two byte questions a
+        // lexer asks of a `&str` and a `char`, answered by the floor's own
+        // functions — an inherent `impl str` is not a shape registration accepts,
+        // and `char`'s methods are not declared here at all.
+        if name == "is_char_boundary" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.probe_borrowing(|c| c.str_char_boundary_call(receiver, &args[0], span))? {
+                return Ok(call);
+            }
+        }
+        if name == "len_utf8" && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.probe_borrowing(|c| c.char_len_utf8_call(receiver, span))? {
+                return Ok(call);
+            }
+        }
         // `w.write_all(buf)`: `std::io::Write`'s *provided* method. This build has
         // no provided methods, so the call is lowered to the body rustc provides
         // from `write` — a run at a time until the buffer empties — which the
@@ -17614,6 +17618,59 @@ self.is_place(base)
                 target: TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
                 parts,
             },
+        }))
+    }
+
+    /// `text.is_char_boundary(index)`: the floor's `core::str::is_char_boundary`,
+    /// which is source — a boundary is a byte test, not a kernel. A `String`
+    /// receiver reads through its own view, the way rustc's `Deref` reaches the
+    /// same method.
+    fn str_char_boundary_call(
+        &mut self,
+        receiver: &ExprTree,
+        index: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(helper) = self.res.builtins.str_is_char_boundary else { return Ok(None) };
+        let receiver_expr = self.check_expr(receiver, None)?;
+        let text = match self.representative(receiver_expr.ty) {
+            Ty::Str => receiver_expr,
+            Ty::String => self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?,
+            _ => return Ok(None),
+        };
+        let Some(sig) = self.sig_of(helper) else { return Ok(None) };
+        if sig.params.len() != 2 {
+            return Ok(None);
+        }
+        let (want_text, want_index) = (sig.params[0], sig.params[1]);
+        let text = self.coerce(span, want_text, text)?;
+        let at = self.check_expr(index, Some(want_index))?;
+        let at = self.coerce(span, want_index, at)?;
+        Ok(Some(TExpr {
+            ty: sig.ret,
+            span,
+            kind: TExprKind::Call { callee: helper, inst: Vec::new(), args: vec![text, at] },
+        }))
+    }
+
+    /// `c.len_utf8()`: the floor's `core::str::char_len_utf8`, the width the
+    /// scalar's own encoding takes.
+    fn char_len_utf8_call(&mut self, receiver: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(helper) = self.res.builtins.char_len_utf8 else { return Ok(None) };
+        let receiver_expr = self.check_expr(receiver, None)?;
+        if self.representative(receiver_expr.ty) != Ty::Char {
+            return Ok(None);
+        }
+        let Some(sig) = self.sig_of(helper) else { return Ok(None) };
+        let Some(&want) = sig.params.first() else { return Ok(None) };
+        if sig.params.len() != 1 {
+            return Ok(None);
+        }
+        let arg = self.coerce(span, want, receiver_expr)?;
+        Ok(Some(TExpr {
+            ty: sig.ret,
+            span,
+            kind: TExprKind::Call { callee: helper, inst: Vec::new(), args: vec![arg] },
         }))
     }
 
