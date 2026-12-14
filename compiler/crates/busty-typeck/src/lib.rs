@@ -5130,6 +5130,16 @@ impl<'a> Checker<'a> {
         }
         let partially_moved = !self.locals[local as usize].moved_paths.is_empty();
         let ty = self.representative(self.locals[local as usize].ty);
+        // `let a = W { v: 5u32 }` leaves the local's own row open — the arguments
+        // inference filled in live beside it — so asking `is_copy` of that row asked
+        // whether an unsettled `T` is `Copy` and answered no. `impl<T: Copy> Copy for
+        // W<T>` therefore made a second use of the value E0382, while the same
+        // program with the annotation written out (`let a: W<u32>`) copied. The
+        // question is asked of the instantiation the arguments name.
+        let settled = match ty {
+            Ty::Adt(_) | Ty::App(_) => self.settled(ty),
+            _ => ty,
+        };
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
             // moves the wrapper exactly as a plain struct's method does. An array
@@ -5143,7 +5153,7 @@ impl<'a> Checker<'a> {
             // A struct or an enum that implements `Copy` is read rather than
             // moved: `#[derive(Copy)]` is exactly what makes the second use of a
             // value legal, and this build honours it here.
-            Ty::Adt(_) | Ty::App(_) if self.res.is_copy(ty) => false,
+            Ty::Adt(_) | Ty::App(_) if self.res.is_copy(settled) => false,
             Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
@@ -15264,11 +15274,20 @@ self.is_place(base)
                                 continue;
                             };
                             // The target the resolved `Deref` row names is what the
-                            // method is looked up on, whether that is a struct or
-                            // `str`, the one unsized target a `Deref` may bind.
+                            // method is looked up on, whether that is a struct or one
+                            // of the two unsized targets a `Deref` may bind. `[T]` is
+                            // searched as the slice itself, which is the spelling
+                            // `sequence_len_call` answers — but only for the two names
+                            // a fat pointer's second word answers, so this build walks
+                            // a slice level for `len`/`is_empty` and every other name
+                            // keeps the diagnostic it had before the level existed.
+                            // Skipping the level entirely left `w.len()` on a
+                            // `Deref<Target = [u8]>` wrapper as an E0599 for a method
+                            // rustc finds (memchr's `Prefilter::is_empty`).
                             let search = match self.representative(referent) {
                                 Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String => referent,
                                 Ty::Str => Ty::Str,
+                                Ty::Slice { .. } if matches!(name, "len" | "is_empty") => referent,
                                 _ => continue,
                             };
                             // Only a dereference that actually finds the method is
@@ -15953,6 +15972,12 @@ self.is_place(base)
             // `&str` is one spelling here, and it is the one the builtin `len`
             // and `is_empty` paths are keyed on.
             Ty::Str => Ty::Str,
+            // `&[T]` is the other unsized target a `Deref` may bind, and a slice
+            // *is* its fat pointer here, so the target is already the spelling
+            // `sequence_len_call` and the index form are keyed on. Without this
+            // arm the call's type was a `RefTo` over an unsized pointee, which no
+            // sequence path reads.
+            Ty::Slice { .. } => target,
             _ => match self.reference_target(shape.ret) {
                 Some(_) => shape.ret,
                 None => self.reference_of(target, mutable),
@@ -28451,12 +28476,24 @@ self.function_item_of(segments)
                 // that one borrow is one site.
                 if (self.owns_a_read_value(elem.ty(self.store)) || open_element) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
                     let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
-                    let Some(elem) = ElemTy::of(self.store, elem.ty(self.store)) else {
-                        refusal(self.diags, span, "an element this build cannot address");
-                        return Err(());
+                    // A borrow of an element whose type is the body's own parameter
+                    // is the `&T` a signature writes, spelled the same way: the
+                    // reference's pointee is open, and `PrimRef` — the one-word
+                    // reference to a settled primitive — would name a pointee whose
+                    // layout nothing has fixed and whose bounds no lookup reaches.
+                    let borrowed = match elem.ty(self.store) {
+                        Ty::Param(index) => Ty::ParamRef { index, mutable: false },
+                        Ty::GenVar(var) => Ty::GenRef { var, mutable: false },
+                        other => {
+                            let Some(elem) = ElemTy::of(self.store, other) else {
+                                refusal(self.diags, span, "an element this build cannot address");
+                                return Err(());
+                            };
+                            Ty::PrimRef { elem, mutable: false }
+                        }
                     };
                     return Ok(TExpr {
-                        ty: Ty::PrimRef { elem, mutable: false },
+                        ty: borrowed,
                         span,
                         kind: TExprKind::IndexRef { base, index: Box::new(index), mutable: false },
                     });
