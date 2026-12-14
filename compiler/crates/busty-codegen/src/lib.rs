@@ -415,6 +415,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
+                    Rvalue::StringWithCapacity(cap) => vec![cap],
                     Rvalue::OptionTag { value, .. } => vec![value],
                     Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::Deref(operand) => vec![operand],
@@ -1647,6 +1648,7 @@ impl LlvmBackend {
                     rvalue,
                     Rvalue::VecNew { .. }
                         | Rvalue::VecWithCapacity { .. }
+                        | Rvalue::StringWithCapacity(_)
                         | Rvalue::Capacity(_)
                         | Rvalue::Pop(_)
                         | Rvalue::PopFront(_)
@@ -1879,6 +1881,7 @@ impl LlvmBackend {
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
                     | Statement::Assign(_, Rvalue::StrRepeat { .. })
+                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2192,6 +2195,7 @@ impl LlvmBackend {
                     }
                     Statement::Assign(_, Rvalue::VecWithCapacity { .. })
                     | Statement::Assign(_, Rvalue::StrRepeat { .. })
+                    | Statement::Assign(_, Rvalue::StringWithCapacity(_))
                     | Statement::Push { .. }
                     | Statement::Reserve { .. } => {
                         panics.push("capacity");
@@ -2840,6 +2844,22 @@ impl LlvmBackend {
                     }
                     Rvalue::StringFrom(source) => {
                         emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
+                    }
+                    // The buffer a `Vec<u8>` of this capacity would own, with no
+                    // bytes in it: `with_capacity` promises the room and nothing
+                    // live, which is the promise `String::with_capacity` makes.
+                    Rvalue::StringWithCapacity(cap) => {
+                        let (cap_value, _) = value_of(item, cap, &mut temps, &mut ir)?;
+                        let (_, len_slot, cap_slot, ptr_slot) =
+                            vec_words(item, &Place { local: *dest, projections: Vec::new() }, &mut temps, &mut ir)?;
+                        let bytes = temps.next();
+                        ir.push_str(&format!("  %{bytes} = add i64 {cap_value}, 1\n"));
+                        let pointer = temps.next();
+                        ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef %{bytes})\n"));
+                        checked_allocation(&format!("%{pointer}"), &mut temps, &mut ir);
+                        ir.push_str(&format!("  store ptr %{pointer}, ptr {ptr_slot}\n"));
+                        ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+                        ir.push_str(&format!("  store i64 {cap_value}, ptr {cap_slot}\n"));
                     }
                     Rvalue::BTreeLen(map) => {
                         let block = Operand::Copy(map.local);
@@ -11929,7 +11949,7 @@ mod tests {
             Rvalue::Call { callee: Callee::Func(7), args: vec![Operand::Int(2, Ty::Int(IntTy::I32))] },
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
+        let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
         let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
@@ -11988,8 +12008,8 @@ mod tests {
                 args: vec![Operand::Copy(Local(0))],
             },
         ));
-        let sigs: busty_resolve::Table<FnSig> = [(42, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }), (43, FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) })].into_iter().collect();
-        let fn_ptrs = vec![FnSig { params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
+        let sigs: busty_resolve::Table<FnSig> = [(42, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }), (43, FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) })].into_iter().collect();
+        let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
         let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();

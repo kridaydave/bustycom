@@ -549,6 +549,17 @@ pub mod core {
             }
         }
 
+        /// `impl Display for str`: rustc's own, and the one a `Display` body
+        /// reaches when it delegates to a `&str` — `anstyle`'s `Style` renders a
+        /// reset code by handing the formatter the `&str` the code is. A `&str`
+        /// receiver autoderefs to `str`, the same path `Hash for str` already
+        /// serves, so the method is found on the pointee and writes the text.
+        impl Display for str {
+            fn fmt(&self, f: &mut Formatter) -> Result {
+                f.write_str(self)
+            }
+        }
+
         // `fmt::Error` is an error type a program carries around: rustc derives
         // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
         // trait whose supertrait is `Error` — every data format's own error trait is
@@ -759,6 +770,16 @@ pub mod core {
             /// space.
             pub fn fill(&self) -> char {
                 ' '
+            }
+
+            /// Whether the `#` flag was written, as a `Display`/`Debug` body reads
+            /// it: `anstyle`'s `Style` picks its reset form under `{:#}`. Like
+            /// `width`, `align` and `fill` above, this build does not carry a
+            /// placeholder's flags down to the sink, so the flag an impl asks about
+            /// here always reads `false` — the same named divergence, where a value's
+            /// own `fmt` cannot see the spec it was written under.
+            pub fn alternate(&self) -> bool {
+                false
             }
 
             /// Append one Unicode scalar, encoded as UTF-8.
@@ -1182,6 +1203,15 @@ pub mod core {
                 self.value.trailing_zeros()
             }
         }
+    }
+
+    /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
+    /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
+    /// paths. This build declares the trait once in the `alloc` crate's `borrow`
+    /// module; this is the `core` spelling of that one trait, added because
+    /// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
+    pub mod borrow {
+        pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
     /// `core::ptr`: the non-null pointer wrapper.
@@ -1664,6 +1694,22 @@ pub mod core {
             }
         }
 
+        /// `core::hash::RandomState`: the state rustc's `HashMap` and `HashSet`
+        /// give their hasher parameter by default. Every table in this build
+        /// hashes with FNV-1a and keeps no state of its own, so this carries
+        /// nothing; it exists because rustc's tables declare that third
+        /// parameter, and a crate writing `HashMap<K, V, S>` or spelling the
+        /// default has to find a type there.
+        pub struct RandomState;
+
+        impl BuildHasher for RandomState {
+            type Hasher = Fnv;
+
+            fn build_hasher(&self) -> Fnv {
+                Fnv::new()
+            }
+        }
+
         impl Hasher for Fnv {
             fn write(&mut self, bytes: &[u8]) {
                 let mut i: usize = 0;
@@ -2035,21 +2081,38 @@ const CORE_PRELUDE_TAIL: &str = r#"
         }
 
         /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
-        /// re-exports it here and at `std::borrow`, so `std::borrow::Borrow` is
-        /// the path a crate reads. Its parameter is `Borrowed: ?Sized` there; this
-        /// build has no `?Sized` relaxation, so the parameter is written plain and
-        /// the impls below are the sized ones it can lay out.
-        pub trait Borrow<Borrowed> {
+        /// re-exports it here and at `std::borrow`, so all three spellings are one
+        /// trait. Its parameter is `Borrowed: ?Sized` there, which is what makes
+        /// the `str` impl below legal; the mirror of the declaration is in
+        /// `core::borrow`, and this module is where the impls live so that one
+        /// `Borrow` exists rather than three.
+        pub trait Borrow<Borrowed: ?Sized> {
             fn borrow(&self) -> &Borrowed;
+        }
+
+        /// rustc's blanket `impl<T> Borrow<T> for T`: every value borrows as
+        /// itself. This is what a crate reaches when it calls `.borrow()` through
+        /// a `Borrow` bound and instantiates it at the value's own type.
+        impl<T> Borrow<T> for T {
+            fn borrow(&self) -> &T {
+                self
+            }
+        }
+
+        /// `impl Borrow<str> for String`, the pair serde_json's `Map::get<Q>` bound
+        /// `String: Borrow<Q>` names at `Q = str`. `as_str` is the same buffer view
+        /// the `[u8]` impl below takes.
+        impl Borrow<str> for String {
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
         }
 
         /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
         /// the byte vector: `&self[..]` is the buffer's own view, which is the
         /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
         /// `impl<T>` form is not spellable here because an `impl` header cannot
-        /// name a generic element's slice, and the `str` half
-        /// (`impl Borrow<str> for String`) is refused at its header for the same
-        /// reason rustc's needs `?Sized` on the parameter.
+        /// name a generic element's slice.
         impl Borrow<[u8]> for Vec<u8> {
             fn borrow(&self) -> &[u8] {
                 &self[..]
@@ -6312,7 +6375,7 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
                 ArrayLen::Lit(_) | ArrayLen::Expr(_) => {}
             }
         }
-        TySrc::Fn { params, ret } => {
+        TySrc::Fn { params, ret, .. } => {
             params.shrink_to_fit();
             for param in params.iter_mut() {
                 compact_ty(param);

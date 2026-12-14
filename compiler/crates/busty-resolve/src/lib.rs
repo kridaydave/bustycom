@@ -487,13 +487,30 @@ pub struct SuperTrait {
     pub written: usize,
 }
 
+/// One associated constant a `trait` declaration names.
+#[derive(Clone, Debug)]
+pub struct TraitConst {
+    pub name: String,
+    /// The type the declaration wrote, in the trait's own parameter scope: a
+    /// `Self` in it stands for whichever type implements the trait.
+    pub ty: Ty,
+    pub span: Span,
+    /// The initialiser the declaration wrote, when it wrote one. A constant with
+    /// a default is *provided*: an impl may leave it out and a read of the name
+    /// then folds this expression with `Self` bound to the implementing type,
+    /// which is how a trait states a value derived from ones it does not know.
+    pub default: Option<busty_syntax::ExprTree>,
+}
+
 /// A `trait` declaration.
 #[derive(Clone, Debug)]
 pub struct TraitDef {
     pub def: DefId,
     pub name: String,
     pub methods: Vec<TraitMethod>,
-    pub consts: Vec<(String, Ty, Span)>,
+    /// The associated constants the declaration names, in the order written. An
+    /// impl owes a value for each one that carries no default.
+    pub consts: Vec<TraitConst>,
     /// The associated types the declaration promises, in the order written. An
     /// impl owes a binding for each; a use of one is a projection.
     pub assoc_types: Vec<AssocTyDecl>,
@@ -1046,11 +1063,15 @@ pub struct Methods {
     by_def: HashMap<DefId, u32>,
     by_self: HashMap<DefId, Vec<u32>>,
     by_head: HashMap<Ty, Vec<u32>>,
+    /// Methods of a *blanket* impl — one whose self type is still a parameter
+    /// (`impl<T> Borrow<T> for T`, `impl<T> Show for &T`). They have no head to
+    /// be filed under, so a call on a concrete receiver asks this list by name.
+    blanket: Vec<u32>,
 }
 
 impl Methods {
     pub fn new() -> Self {
-        Methods { rows: Vec::new(), by_def: HashMap::new(), by_self: HashMap::new(), by_head: HashMap::new() }
+        Methods { rows: Vec::new(), by_def: HashMap::new(), by_self: HashMap::new(), by_head: HashMap::new(), blanket: Vec::new() }
     }
 
     /// Append a method under the three keys it is looked up by; `head` is the
@@ -1060,6 +1081,12 @@ impl Methods {
         self.by_def.entry(method.def).or_insert(at);
         self.by_self.entry(method.self_def).or_default().push(at);
         self.by_head.entry(head).or_default().push(at);
+        if !method.impl_params().is_empty() && open_head(head) {
+            // A blanket impl's self type is open: the call that reaches it is
+            // every type at once, and `candidate_fits` is what settles whether
+            // this receiver is one of them.
+            self.blanket.push(at);
+        }
         self.rows.push(method);
     }
 
@@ -1070,6 +1097,15 @@ impl Methods {
             .into_iter()
             .flatten()
             .map(|at| &self.rows[*at as usize])
+    }
+
+    /// The blanket impls' methods named `name`: the candidates a concrete
+    /// receiver's call would never find through a head.
+    pub fn blanket_named(&self, name: &str) -> impl Iterator<Item = &Method> {
+        self.blanket
+            .iter()
+            .map(|at| &self.rows[*at as usize])
+            .filter(move |method| method.name == name)
     }
 
     /// The method whose own def is `def`.
@@ -1109,6 +1145,7 @@ impl Methods {
         for positions in self.by_head.values_mut() {
             positions.shrink_to_fit();
         }
+        self.blanket.shrink_to_fit();
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -1132,6 +1169,25 @@ impl Default for Methods {
     fn default() -> Self {
         Methods::new()
     }
+}
+
+/// Whether `head` is one of the open self types `impl_head` never files an impl
+/// under — a parameter, a variable still being settled, or a projection. A method
+/// of such an impl is a blanket candidate: no receiver's head finds it, so the
+/// call site asks [`Methods::blanket_named`] by name instead.
+fn open_head(head: Ty) -> bool {
+    matches!(
+        head,
+        Ty::IntVar(_)
+            | Ty::FloatVar(_)
+            | Ty::Param(_)
+            | Ty::ParamRef { .. }
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::Assoc(_)
+            | Ty::AssocRef { .. }
+            | Ty::ConstParam(_)
+    )
 }
 
 impl std::ops::Deref for Methods {
@@ -3044,7 +3100,7 @@ impl Resolution {
                 Some(sig) => {
                     let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
                     let ret = self.subst_shape(store, sig.ret, args);
-                    Ty::FnPtr(store.intern_fn_ptr(FnSig { params, ret }))
+                    Ty::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
                 }
                 None => ty,
             },
@@ -3232,6 +3288,10 @@ impl Resolution {
                 .filter(|method| method.trait_def.is_some() && method.name == name)
                 .cloned(),
         );
+        // A blanket impl has no head to be filed under, so a call on a concrete
+        // receiver reaches its methods here or nowhere: `impl<T> Borrow<T> for T`
+        // answers `String::borrow` only because this list is asked by name.
+        found.extend(self.methods.blanket_named(name).cloned());
         found
     }
 
@@ -4366,10 +4426,13 @@ impl Resolution {
                 });
             }
         }
-        if let Some((name, _, _)) = declared.consts.first() {
+        if let Some(declared_const) = declared.consts.first() {
             return Some((
                 Code::OBJECT_UNSAFE,
-                format!("it declares the associated constant `{name}`, and a table of methods has no slot for a value"),
+                format!(
+                    "it declares the associated constant `{}`, and a table of methods has no slot for a value",
+                    declared_const.name
+                ),
             ));
         }
         for supertrait in declared.supertraits.clone() {
@@ -4829,7 +4892,7 @@ impl Resolution {
             // function item are concrete: an instantiation never renames one.
             Ty::FnPtr(id) => {
                 let sig = store.fn_ptrs.get(id as usize)?.clone();
-                let mut mapped = FnSig { params: Vec::with_capacity(sig.params.len()), ret: Ty::Unit };
+                let mut mapped = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: Ty::Unit };
                 for param in &sig.params {
                     mapped.params.push(self.subst_ty(store, *param, args)?);
                 }
@@ -5111,7 +5174,7 @@ impl Resolution {
                 }
                 let ret = self.subst_ty(store, sig.ret, args)?;
                 let def = store.add_def(DefRow { sig: row.sig & !busty_store::def_sig::GENERICS, ..row });
-                self.sigs.push(def, FnSig { params, ret });
+                self.sigs.push(def, FnSig { unsafety: sig.unsafety, params, ret });
                 // The instantiation's parameters are its template's, with the
                 // bounds and bindings stripped: one row for the template, and the
                 // clone def pointed at it, rather than a copy per instantiation.
@@ -6504,7 +6567,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 imported: false,
                 owner: None,
             });
-            res.sigs.push(def, FnSig { params, ret: ret.unwrap() });
+            res.sigs.push(def, FnSig { unsafety: false, params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
         }
         // A public constant: the value its initialiser folded to, carried as a
@@ -7602,6 +7665,15 @@ pub fn resolve_leaf(
     if builtin_type_import(res, module, last) {
         return Ok((Target { module: None, defs: Vec::new() }, name));
     }
+    // `use alloc::format;`, `use core::{concat, stringify};`: a `use` whose last
+    // segment names a macro this build expands. A macro is a name in a namespace of
+    // its own, and expansion answers the invocation by that name, so the import
+    // binds nothing — the shape [`builtin_type_import`] gives `Vec`. Only a floor
+    // module may answer this: a name missing from a crate's own module is the
+    // crate's own mistake, and rustc's `E0432` is the truth about it.
+    if res.is_floor(module) && busty_syntax::is_builtin_macro(last) {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
     // `use dep::name;` for a `#[macro_export]` macro `dep`'s image carried the arms
     // of. A macro is a name in a namespace of its own — there is no item row to
     // bind, and no def the rest of this crate could reach it through — so the
@@ -7687,8 +7759,7 @@ pub fn resolve_leaf(
 /// A refusal is only useful if it says what would have to land for the name to
 /// exist: "`core::borrow` ships as a module and `Borrow` is not built in it yet"
 /// names the module, and the clause this table appends names the construct. The
-/// entry is a wall measured by compiling it, not a guess — `impl Borrow<u64> for S`
-/// and `(&1u8).borrow()` both stop at the same two things.
+/// entry is a wall measured by compiling it, not a guess.
 ///
 /// This is not an inventory of everything the compiler does not build: nothing here
 /// decides *whether* a name is refused, the floor's own test does, so a name this
@@ -7696,10 +7767,10 @@ pub fn resolve_leaf(
 /// being reachable at all. Each row is pinned the other way round by a conformance
 /// case whose `phrase` is that clause, so a name that is modelled later fails its
 /// own case until the row is deleted with it.
-const NOT_BUILT_REASONS: &[(&str, &str)] = &[(
-    "core::borrow::Borrow",
-    "an impl's trait argument cannot be `?Sized` in this build, and the blanket `impl<T> Borrow<T> for T` registers but answers no method call",
-)];
+///
+/// Empty today: `core::borrow::Borrow` was the last row, and it landed as a name,
+/// a `?Sized` trait argument and a blanket impl that answers a call.
+const NOT_BUILT_REASONS: &[(&str, &str)] = &[];
 
 /// The clause that says why a name in [`NOT_BUILT_REASONS`] is not built, or
 /// nothing at all for every other name.
@@ -9236,6 +9307,10 @@ pub fn register(
     //     out: the row a call finds there names that body, instantiated at the
     //     implementing type.
     register_provided_methods(&mut res);
+    // 7b. The same for a trait constant the declaration gave a value: the impl
+    //     that left it out still reads a value, and it is the declaration's own
+    //     initialiser at that implementing type.
+    register_provided_consts(store, &mut res);
     // Every `impl` has been read, so a length written as an associated constant can
     // no longer be waiting for one: a field that is still unresolved now names a
     // constant nothing provides, and `array_len` says so.
@@ -10335,7 +10410,7 @@ fn ty_src_names_param(src: &busty_syntax::TySrc, params: &[GenericParam]) -> boo
             S::App { name, args } => named(name) || args.iter().any(|arg| walk(arg, params)),
             S::Ref { of, .. } | S::Slice { of, .. } | S::Ptr { of, .. } => walk(of, params),
             S::Array { elem, .. } => walk(elem, params),
-            S::Fn { params: args, ret } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
+            S::Fn { params: args, ret, .. } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
             S::Tuple(items) => items.iter().any(|item| walk(item, params)),
             S::Qualified { self_ty, .. } => walk(self_ty, params),
             _ => false,
@@ -10634,7 +10709,7 @@ fn apply_bound(
                 _ => CallKind::FnOnce,
             };
             let scope = Scope::plain(all, self_ty);
-            let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
+            let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
             let mut resolved = true;
             for input in inputs {
                 match ty_of(store, res, module, input, &scope, "a call-trait bound", span, diags) {
@@ -12985,8 +13060,8 @@ fn ty_of(
                 }
             }
         }
-        TySrc::Fn { params, ret } => {
-            let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+        TySrc::Fn { unsafety, params, ret } => {
+            let mut sig = FnSig { unsafety: *unsafety, params: Vec::with_capacity(params.len()), ret: Ty::Unit };
             for param in params {
                 sig.params.push(ty_of(store, res, module, param, scope, what, span, diags)?);
             }
@@ -13950,7 +14025,7 @@ fn signature_of(
         refusal(diags, item_span, &message);
         return None;
     }
-    Some(FnSig { params, ret })
+    Some(FnSig { unsafety: false, params, ret })
 }
 
 /// Register one `trait`: the methods and constants it promises.
@@ -14404,11 +14479,7 @@ fn register_trait(
     // stay attached if one fails, because an `impl` is checked against this list.
     let mut consts = Vec::with_capacity(tree.consts.len());
     for constant in &tree.consts {
-        if constant.value.is_some() {
-            refusal(diags, constant.span, "a default value on a trait constant");
-            return;
-        }
-        if consts.iter().any(|(name, _, _)| name == &constant.name) {
+        if consts.iter().any(|declared: &TraitConst| declared.name == constant.name) {
             diags.error(
                 Code::DUPLICATE_DEFINITION,
                 constant.name_span,
@@ -14420,7 +14491,7 @@ fn register_trait(
         else {
             return;
         };
-        consts.push((constant.name.clone(), ty, constant.span));
+        consts.push(TraitConst { name: constant.name.clone(), ty, span: constant.span, default: constant.value.clone() });
     }
     if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == def) {
         declared.consts = consts;
@@ -14535,7 +14606,7 @@ fn register_trait(
             sig_params.extend(receiver_ty);
             sig_params.extend(params.iter().copied());
             res.generics.push(body_def, method_params.clone());
-            res.sigs.push(body_def, FnSig { params: sig_params, ret });
+            res.sigs.push(body_def, FnSig { unsafety: false, params: sig_params, ret });
             res.provided_bodies.insert(body_def, def);
             Some(body_def)
         } else {
@@ -14898,9 +14969,24 @@ fn register_impl(
             if trait_arity(res, def, tree.trait_args.len(), tree.self_ty_span, diags).is_none() {
                 return;
             }
-            for arg in &tree.trait_args {
+            // The positions the declaration relaxed with `?Sized`. An argument
+            // written there may be unsized, and `str` is the one unsized type this
+            // build spells: `impl Borrow<str> for String` is a legal header under
+            // `trait Borrow<Borrowed: ?Sized>`, and the argument is the pointee,
+            // not the `&str` view the same word names elsewhere.
+            let relaxed: Vec<bool> = res
+                .params(def)
+                .iter()
+                .skip(1)
+                .map(|param| param.markers.iter().any(|marker| marker == "?Sized"))
+                .collect();
+            for (index, arg) in tree.trait_args.iter().enumerate() {
                 let what = format!("a type argument of the trait `{name}` in an `impl` header");
-                match ty_of(store, res, module, arg, &scope, &what, tree.self_ty_span, diags) {
+                let read = match arg {
+                    TySrc::Str if relaxed.get(index).copied().unwrap_or(false) => Some(Ty::StrPointee),
+                    _ => ty_of(store, res, module, arg, &scope, &what, tree.self_ty_span, diags),
+                };
+                match read {
                     Some(ty) => trait_args.push(ty),
                     None => return,
                 }
@@ -14983,7 +15069,7 @@ fn register_impl(
                     return;
                 }
                 let member = trait_decl.methods.iter().any(|declared| declared.name == method.name)
-                    || trait_decl.consts.iter().any(|(name, _, _)| name == &method.name)
+                    || trait_decl.consts.iter().any(|declared| &declared.name == method.name.as_str())
                     || trait_decl.assoc_types.iter().any(|assoc| assoc.name == method.name)
                     || trait_provided_members(&trait_decl.name).iter().any(|provided| *provided == method.name);
                 if !member {
@@ -15590,14 +15676,24 @@ fn register_impl(
         }
     }
 
+    // The constants are the same rule: an impl owes the value of every one the
+    // declaration named, except the ones it gave a default — those are provided,
+    // and a read of an omitted one folds the declaration's own initialiser with
+    // `Self` bound to the implementing type.
     if let Some(trait_def) = trait_def {
         if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
-            for (name, _, span) in &trait_decl.consts {
-                if !tree.consts.iter().any(|constant| &constant.name == name) {
+            for declared in &trait_decl.consts {
+                if declared.default.is_some() {
+                    continue;
+                }
+                if !tree.consts.iter().any(|constant| constant.name == declared.name) {
                     diags.error(
                         Code::MISSING_TRAIT_ITEM,
-                        *span,
-                        format!("not all trait items implemented, missing: `{}` of trait `{}`", name, trait_decl.name),
+                        declared.span,
+                        format!(
+                            "not all trait items implemented, missing: `{}` of trait `{}`",
+                            declared.name, trait_decl.name
+                        ),
                     );
                 }
             }
@@ -15782,6 +15878,87 @@ fn register_provided_methods(res: &mut Resolution) {
                 receiver: method.receiver,
                 sig,
                 provided: Some(provided_args.clone().into_boxed_slice()),
+            });
+        }
+    }
+}
+
+/// The value a `trait` declared for a provided constant, registered on every
+/// impl that does not write one — the constant half of [`register_provided_methods`],
+/// and the rule a numeric trait states its derived sizes with: `const NUM_SIG_BITS:
+/// i32 = Self::MANTISSA_DIGITS as i32 - 1;` is a value for every impl that only
+/// says how many bits it has, and rustc reads the omitted one through the
+/// implementing type.
+///
+/// The row is keyed to the implementing type like any written one, so a read
+/// (`Self::NUM_SIG_BITS`, `<f64 as T>::NUM_SIG_BITS`, an array length) finds it
+/// through the same lookup and inlines the declaration's initialiser with `Self`
+/// bound to that type. Registration folds it once, which is only a shortcut: an
+/// initialiser that does not fold here (one that names a constant of the
+/// implementing type, written by an impl this pass has not folded yet) stays
+/// inlined and is folded at its read.
+fn register_provided_consts(store: &mut Store, res: &mut Resolution) {
+    let headers: Vec<(DefId, DefId, Ty, Vec<Ty>)> = res
+        .impls
+        .iter()
+        .filter_map(|header| header.trait_def.map(|trait_def| (header.def, trait_def, header.self_ty, header.trait_args().to_vec())))
+        .collect();
+    for (impl_def, trait_def, self_ty, trait_args) in headers {
+        let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
+        if !decl.consts.iter().any(|constant| constant.default.is_some()) {
+            continue;
+        }
+        // A header that named fewer arguments than the trait declares is one the
+        // impl check already reported; a row for it would substitute at the wrong
+        // arity.
+        let arity = res.params(trait_def).len();
+        if 1 + trait_args.len() != arity {
+            continue;
+        }
+        // The block's own answer wins, in either spelling: an impl that writes the
+        // constant has a row of this name for this type already.
+        let omitted: Vec<(String, Ty, busty_syntax::ExprTree, Span)> = decl
+            .consts
+            .iter()
+            .filter(|constant| constant.default.is_some())
+            .filter(|constant| {
+                !res.consts.iter().any(|row| {
+                    row.trait_def == Some(trait_def)
+                        && row.name == constant.name
+                        && res.overlaps(row.self_ty, self_ty)
+                })
+            })
+            .filter_map(|constant| {
+                constant.default.clone().map(|default| (constant.name.clone(), constant.ty, default, constant.span))
+            })
+            .collect();
+        if omitted.is_empty() {
+            continue;
+        }
+        let at = res.module_of(trait_def);
+        let impl_params = res.params(impl_def).to_vec();
+        let mut args = Vec::with_capacity(1 + trait_args.len());
+        args.push(self_ty);
+        args.extend(trait_args);
+        for (name, declared_ty, default, span) in omitted {
+            // The declaration's type is written in the trait's parameter space, so
+            // `Self` in it is the implementing type and a trait argument is the one
+            // this header named.
+            let ty = res.subst_ty(store, declared_ty, &args).unwrap_or(declared_ty);
+            let mut seen = vec![(self_ty, name.clone())];
+            let init = match const_expr(at, store, res, &default, self_ty, &mut seen) {
+                Some(value) => ConstInit::Scalar(value),
+                None => ConstInit::Inlined(default),
+            };
+            res.consts.push(ConstDef {
+                name,
+                self_ty,
+                impl_params: impl_params.clone(),
+                trait_def: Some(trait_def),
+                ty,
+                init,
+                module: at,
+                span,
             });
         }
     }
@@ -16258,6 +16435,16 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
             if !res.trait_args_meet(&one.trait_args(), &one.params(), &other.trait_args(), &other.params()) {
                 continue;
             }
+            // A trait argument that *is* the impl's own self type is not a second
+            // question: `impl<T> Borrow<T> for T` names one type twice, so a
+            // partner meets that position exactly when its own argument is its
+            // self type too. Without this, the arguments were compared on their
+            // own and `T` "met" `[u8]` while the self types had already said
+            // `T = Vec<u8>` — which made rustc's real pair
+            // (`impl Borrow<[u8]> for Vec<u8>`) look like E0119.
+            if !self_type_arguments_meet(one, other) {
+                continue;
+            }
             if res.overlaps_with(one.self_ty, &one.params(), other.self_ty, &other.params()) {
                 diags.error(
                     Code::CONFLICTING_IMPL,
@@ -16272,6 +16459,22 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
             }
         }
     }
+}
+
+/// Whether two impls whose trait arguments are compared can agree at every
+/// position where an argument *is* the impl's own self type.
+///
+/// `impl<T> Borrow<T> for T` writes the same type twice: whatever the two self
+/// types match to, the argument is that type as well, so a partner meets it at
+/// that position only if its own argument is its own self type too. Compared on
+/// their own, the arguments said `T` meets `[u8]` while the self types had
+/// already fixed `T = Vec<u8>` — which turned rustc's legal pair
+/// (`impl Borrow<[u8]> for Vec<u8>` beside it) into E0119.
+fn self_type_arguments_meet(one: &ImplHeader, other: &ImplHeader) -> bool {
+    one.trait_args()
+        .iter()
+        .zip(other.trait_args().iter())
+        .all(|(left, right)| (*left == one.self_ty) == (*right == other.self_ty))
 }
 
 /// One associated constant: its declared type, and its initialiser folded.
@@ -16366,7 +16569,7 @@ fn register_const(
         true => None,
         false => trait_def
             .and_then(|def| res.trait_of(def))
-            .and_then(|decl| decl.consts.iter().find(|(name, _, _)| name == &constant.name).cloned()),
+            .and_then(|decl| decl.consts.iter().find(|declared| declared.name == constant.name).cloned()),
     };
     if let Some(trait_def) = trait_def {
         if declared.is_none() && !foreign_declaration {
@@ -16397,15 +16600,15 @@ fn register_const(
     else {
         return;
     };
-    if let Some((_, declared_ty, _)) = &declared {
+    if let Some(declared) = &declared {
         // The trait declares the constant's type in its own parameter space:
         // `const WIDTH: Self::T` is a projection whose `Self` is the impl's type,
         // so it is read through that type before the two are compared. Comparing
         // the projection itself refused `impl Spec for S { type T = u32; const
         // WIDTH: u32 = 4; }`, which rustc accepts.
-        let declared_ty = match bound_by_the_block(store, res, module, *declared_ty, block, params, self_ty, diags) {
+        let declared_ty = match bound_by_the_block(store, res, module, declared.ty, block, params, self_ty, diags) {
             Some(ty) => ty,
-            None => res.subst_ty(store, *declared_ty, &[self_ty]).unwrap_or(*declared_ty),
+            None => res.subst_ty(store, declared.ty, &[self_ty]).unwrap_or(declared.ty),
         };
         if declared_ty != ty {
             diags.error(
