@@ -884,12 +884,18 @@ pub struct Prelude {
     pub iter_once: DefId,
     /// `std::str::ParseIntError`: the `Err` arm of an integer `parse`.
     pub parse_error: DefId,
+    /// `core::str::FromStr`: the trait a non-integer `parse` reaches its answer
+    /// through. `None` for a surface that did not splice `std::str`.
+    pub from_str: Option<DefId>,
     /// `std::process::{Command, Output, ExitStatus}`.
     pub command: DefId,
     pub output: DefId,
     pub exit_status: DefId,
     /// `std::process::Stdio`: where a child's stream goes.
     pub stdio: DefId,
+    /// `std::thread::spawn`: the one call whose argument's captures are checked
+    /// for `Send`, since a thread is where a shared `Rc` would race.
+    pub thread_spawn: DefId,
     /// `std::ffi::{OsString, OsStr}` and `std::path::{Path, PathBuf}`: the four
     /// text-carrying types a build script's arguments are written in.
     pub os_string: DefId,
@@ -1180,6 +1186,18 @@ pub enum ElemTy {
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
     /// an array here: its layout has no byte to point at.
     Adt(DefId),
+    /// `&T` / `&mut T` where `T` is a struct or an enum: the address of a value
+    /// the sequence holds rather than the value itself. One word, because this
+    /// build's `&T` is a thin pointer to a sized pointee — `OsStr` included, which
+    /// is a struct here and not rustc's unsized type — so the width is
+    /// [`Ty::Ref`]'s and not a second rule.
+    ///
+    /// It exists because a sequence whose element owns a buffer has no copy:
+    /// `v.iter()` over a `Vec<OsString>` can only hand a closure `&OsString`, and
+    /// `Vec<&OsStr>` is that same item collected. rustc spells both as its fat
+    /// `&T`; the shape is its own element here because an element is laid out in
+    /// a slot, and a slot cannot hold what it points at.
+    Ref { def: DefId, mutable: bool },
     /// `&str`: the pointer and length a string is. It is an element so that
     /// `Option<&str>` — what `Split::next` answers, and `env::var_os` — has a
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
@@ -1253,6 +1271,9 @@ impl ElemTy {
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            // A borrow of a struct or an enum is an element of its own: the slot
+            // holds the address, and the value it names is the sequence's.
+            Ty::Ref { def, mutable } => Some(ElemTy::Ref { def, mutable }),
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
             Ty::String => Some(ElemTy::String),
@@ -1282,7 +1303,11 @@ impl ElemTy {
     /// The type an element is, for every element whose type is carried inline.
     /// `None` is a container, whose type is the store's row — the one element an
     /// element cannot hold as itself.
-    fn inline(self) -> Option<Ty> {
+    /// The type this element row stands for, when one type does: a scalar, a
+    /// struct or an enum. `None` for a container, which an element row carries
+    /// without indirection. Public because the exhaustiveness walk asks it about a
+    /// payload it has no `Store` to intern through.
+    pub fn inline(self) -> Option<Ty> {
         Some(match self {
             ElemTy::Vec(_) => return None,
             ElemTy::Bool => Ty::Bool,
@@ -1290,6 +1315,7 @@ impl ElemTy {
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::Ref { def, mutable } => Ty::Ref { def, mutable },
             ElemTy::Tuple(index) => Ty::Tuple(index),
             ElemTy::Str => Ty::Str,
             ElemTy::String => Ty::String,
@@ -1345,9 +1371,11 @@ impl ElemTy {
     }
 
     /// Every struct and enum this element names, for a module's declarations.
+    /// A borrow names the type it points at: a module holding a `Vec<&T>` names
+    /// `%adtT` for the stride its slot's `getelementptr` is indexed at.
     pub fn adt(self) -> Option<DefId> {
         match self {
-            ElemTy::Adt(def) => Some(def),
+            ElemTy::Adt(def) | ElemTy::Ref { def, .. } => Some(def),
             _ => None,
         }
     }
@@ -1544,6 +1572,14 @@ pub enum Ty {
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
     Dyn { def: DefId, mutable: bool, owned: bool },
+    /// `dyn Trait` itself, without a borrow. It is unsized — no layout, no place,
+    /// no field — so it is never a value; it exists because an `impl` block may be
+    /// *for* one (`impl Display for dyn Expected`), the only position rustc lets
+    /// the bare object be named besides `Self`. It is the head of the three
+    /// [`Ty::Dyn`] spellings, as [`Ty::StrPointee`] is the head of [`Ty::Str`], so
+    /// an impl registered here answers a `&dyn Trait` subject and its methods'
+    /// `&self` is that two-word value.
+    DynPointee { def: DefId },
     /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
     /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
     /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
@@ -1629,6 +1665,7 @@ impl Ty {
             Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
             Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
+            Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
         }
     }
@@ -1722,6 +1759,10 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // no layout and no codegen, only the substitution that turns `&T` at
         // `T = str` back into a reference.
         Ty::StrPointee => 0,
+        // `dyn Trait` is unsized for the same reason: the value's width is the
+        // vtable's, and an impl's self type reaches no layout — only the receiver
+        // registration that turns its `&self` into the two-word object.
+        Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's

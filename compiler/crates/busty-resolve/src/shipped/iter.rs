@@ -27,6 +27,7 @@ pub(super) const AREA: Area = Area {
         TraitRow::prelude_only("Extend"),
         TraitRow::members("DoubleEndedIterator")
             .provides(&["advance_back_by", "next_chunk_back", "nth_back", "rfind", "rfold", "try_rfold"]),
+        TraitRow::members("ExactSizeIterator"),
     ],
     locate: None,
     signature: Some(signature),

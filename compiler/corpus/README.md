@@ -272,7 +272,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   `Layout` is a `(size, align)` pair, `alloc`/`dealloc` are one `malloc`/`free`,
   and `handle_alloc_error` ends the process at 101 where rustc aborts.
   `core::fmt::Alignment` is an ordinary three-variant enum and `core::fmt::Write`
-  declares `write_str`/`write_char`, with `String` implementing it; `write!` still
+  declares `write_str`, with `write_char` and `write_fmt` provided beside it —
+  an impl owes `write_str` alone, which is what `anyhow`'s three sinks write —
+  and `String` implementing it; `write!` still
   lowers to a `&mut Formatter`, so `write!` on a crate's own `Write` impl is
   refused where rustc accepts it, and `p43_alloc_surface` sinks through the
   trait's methods directly.
@@ -738,12 +740,29 @@ because they are runtime behaviour this layer deliberately does not implement:
   its text before handing it on. `writeln!(&mut s, …)` is still refused, for the
   macro's reason rather than the trait's — `write!` lowers to a `&mut Formatter`,
   and this build has no reference to a `String` to make that borrow. The trait
-  also carries rustc's provided `write_fmt`, which appends the `Arguments`' own
+  carries rustc's provided `write_char`, which encodes one scalar as UTF-8 and
+  hands it to `write_str`, so a sink that writes `write_str` alone answers a
+  `write_char` call (`conformance/corpus/fmt/write_char_provided.rs`), and its
+  provided `write_fmt`, which appends the `Arguments`' own
   text, so a sink's `w.write_fmt(format_args!(…))` runs
   (`conformance/corpus/fmt/write_fmt_methods.rs`); a fully-qualified
   `Write::write_fmt(&mut w, args)` — serde_core's spelling inside a trait default
   body — still fails to link, because a provided body reached that way is never
-  instantiated.
+  instantiated. `write!(w, …)` itself takes a crate's own `fmt::Write` sink, not
+  only a `&mut Formatter`: each piece is formatted into a buffer of its own and
+  handed to the sink's own `write_str`, at the granularity rustc's adapter writes
+  at, with the sink borrowed rather than moved
+  (`conformance/corpus/fmt/write_to_sink.rs`). The divergence there is rustc's
+  constant folding: a placeholder whose argument is a literal is folded into the
+  text before the call (`write!(s, "n={}", 7)` is one `write_str("n=7")` under
+  rustc and two pieces here) and a literal `char` reaches `write_char` there and
+  `write_str` here. A variable argument — every call site in the reference tree —
+  agrees byte for byte. A sink whose type carries a generic parameter
+  (`fn f<W: Write>(w: &mut W)`, anyhow's `Indented<'_, D>`) is refused by name:
+  its `write_str` is reached through the bound, and the call this build emits
+  names a body monomorphisation never instantiates, so the program used to
+  type-check and then fail to link
+  (`conformance/corpus/fmt/write_to_generic_sink_refused.rs`).
   `Formatter::debug_struct`, `debug_tuple` and `debug_list` ship with
   `DebugStruct`, `DebugTuple` and `DebugList` (`field`, `entry`, `entries`,
   `finish`) and `Formatter::pad`, so a `Debug` body that fills a builder prints
@@ -1695,6 +1714,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `u8` where rustc hands `&u8`, so a closure written for rustc as `|c| *c == b' '`
     is `|c| c == b' '` here and `*x` on an item is `E0614`. The corpus writes only
     closures valid in both — `x * 2` over an item is an operator both define.
+    The exception is an element that owns a buffer: `v.iter()` over a
+    `Vec<OsString>` (or a `Vec<String>`) cannot hand on a copy without making a
+    second owner of the vector's allocation, so the item there is rustc's `&T` —
+    the address of the slot, `ElemTy::Ref` — and `|s| s.as_os_str()` collects into
+    a `Vec<&OsStr>` as it does in rustc. `iter_mut` and an element read that
+    *moves* are still refused by name.
   - **Three things are materialised: a binding, a `rev`, and anything after one.**
     `let it = v.iter().map(f);` runs `f` over the whole sequence there, so a later
     `take` (or a `break` out of a `for` over it) has already run the closures on
@@ -1705,9 +1730,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     where rustc's does; `p39_iter_lazy` is the case that holds that.
   - **A `Vec` is this build's iterator value**, so the adapters and consumers are
     also methods of `Vec` and consume it where rustc borrows: `v.next()` takes the
-    first element out of `v` and shifts the rest down, `v.iter()` copies the
-    elements into a new vector, and `vec.map(f)` compiles here where rustc has no
-    such method. `into_iter` moves a vector that is a *name* and is refused by name
+    first element out of `v` and shifts the rest down, `v.next_back()` takes the
+    last one out — `alloc::vec::IntoIter<T>` is an alias to that vector here, not a
+    cursor, so the name resolves and the take from the end is the vector's `pop`,
+    where rustc's answer to `v.next_back()` on a `Vec` is `E0599` — `v.iter()`
+    copies the elements into a new vector, and `vec.map(f)` compiles here where
+    rustc has no such method. `into_iter` moves a vector that is a *name* and is refused by name
     for a vector held in a field (`self.items.into_iter()`): moving one out of a
     field needs the field emptied, which this build has no place to do. `iter_mut`
     is refused by name instead of answered wrongly (`refusals/iter_mut_item.rs`)
@@ -1798,11 +1826,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   `BuiltinKind` beside substituted arguments for a prelude one — and rustc's is its
   own 128-bit hash. So the equality a program reads is the same and the bytes it
   would print are not: no case prints an id. A `T: 'static` bound is written and
-  nothing checks it, the lifetime divergence every reference here carries. And a
-  *public* signature that names `TypeId` has no spelling in the metadata image —
-  it is a prelude type, spliced per crate — so a dependency may compute and compare
-  ids but may not export one (`BUSTY002`; `crate/type_id_across_crate` passes the
-  `bool` and not the id).
+  nothing checks it, the lifetime divergence every reference here carries. A
+  *public* signature may name `TypeId`: the image spells a shipped type by the path
+  a program writes and carries the type's own symbol, so a `TypeId` crosses a crate
+  boundary as a value and `dep::e_id() == TypeId::of::<dep::E>()` is one number
+  computed in two crates (`crate/type_id_across_crate`).
 - **Trait objects are a fat pointer this backend defines, not rustc's.** A `dyn`
   value is two words — the value's address and its table's — which is the same
   shape rustc gives one, but the *table* is this compiler's own and is not rustc's
