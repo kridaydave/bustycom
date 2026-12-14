@@ -640,6 +640,66 @@ class ThePageSeriesIsEveryRep(unittest.TestCase):
         self.assertEqual(h2h._peaks(arms, "page"), ([80_000], [8_000]))
 
 
+class TheTenKRungIsPriced(unittest.TestCase):
+    """The recorded `tier:10k` series that read `unmeasured`, replayed as a row.
+
+    These are the five page peaks the sweep actually took on one 2-vCPU box (rustc
+    222,996 / 223,116 / 221,604 / 227,708 / 217,632 kB against bustc 14,172 / 14,156 /
+    14,084 / 14,036 / 14,088 kB). Their spread is wider than twice the scaled MAD -- the
+    band was 4,128 kB and only the 227,708 kB rep cleared it -- so the old filter left
+    `ratio_of` one pair and it refused with "fewer than two paired reps" while the same
+    row's tree ratio read 17.558x. The case fails if that filter comes back: it is the
+    readings, not a stub, that have to price.
+    """
+
+    RUSTC = [222_996, 223_116, 221_604, 227_708, 217_632]
+    BUSTC = [14_172, 14_156, 14_084, 14_036, 14_088]
+
+    def arms(self, rustic=None):
+        return {"rustc": {"process_rss_observed": list(rustic or self.RUSTC),
+                          "process_rss_kb": list(rustic or self.RUSTC)},
+                "bustc": {"process_rss_observed": list(self.BUSTC),
+                          "process_rss_kb": list(self.BUSTC)}}
+
+    def test_the_spread_costs_four_reps_the_band_and_none_the_ratio(self):
+        facts = h2h._page_reps(self.RUSTC)
+        self.assertEqual(facts["process_rss_missing_reps"], 0)
+        self.assertGreater(100 * (max(self.RUSTC) - min(self.RUSTC)), facts["process_rss_band_kb"],
+                           "the case is only interesting when the spread is wider than the band")
+        self.assertEqual(len(facts["process_rss_low_reps"]), 4, facts["process_rss_low_reps"])
+        arms = self.arms()
+        arms["rustc"].update(facts)
+        self.assertEqual(len(h2h._peaks(arms, "page")[0]), 5, "every reading is paired")
+
+    def test_the_row_prices_instead_of_refusing(self):
+        arms = self.arms()
+        arms["rustc"].update(h2h._page_reps(self.RUSTC))
+        arms["bustc"].update(h2h._page_reps(self.BUSTC))
+        own = h2h.ratio_of(*h2h._peaks(arms, "page"))
+        self.assertIsNone(own["refused"], own)
+        self.assertTrue(own["claimable"])
+        self.assertEqual(own["paired_reps"], 5)
+        self.assertAlmostEqual(own["value"], 15.735, places=3)
+
+    def test_the_same_row_with_a_lost_reading_fails_the_gate(self):
+        gapped = [self.RUSTC[0], self.RUSTC[1], self.RUSTC[2], self.RUSTC[3], None]
+        arms = self.arms(gapped)
+        arms["rustc"].update(h2h._page_reps(gapped))
+        arms["bustc"].update(h2h._page_reps(self.BUSTC))
+        self.assertEqual(arms["rustc"]["process_rss_missing_reps"], 1)
+        self.assertEqual(len(h2h._peaks(arms, "page")[0]), 4, "the reading that landed is paired")
+        row = {"input": "tier:10k", "status": "measured", "arms": arms,
+               "own_ratio": h2h.ratio_of(*h2h._peaks(arms, "page")),
+               "ratio": {"value": 17.558, "claimable": True, "resolved": True, "refused": None}}
+        for arm in ("rustc", "bustc"):
+            row["arms"][arm].update({"reps": 5, "exits": [0] * 5,
+                                     "process_hwm_kb": [p for p in
+                                                        (gapped if arm == "rustc" else self.BUSTC)]})
+        problems = h2h.gate([row])
+        self.assertTrue(any("narrower sample" in p for p in problems), problems)
+        self.assertTrue(any("failed measurement" in p for p in problems), problems)
+
+
 class TheBandHasAFloor(unittest.TestCase):
     """Two scaled MADs of a tight cluster is smaller than the between-rep difference.
 
