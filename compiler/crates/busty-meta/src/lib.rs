@@ -6,7 +6,7 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA4`, because the one
+//! Our own image is a line-oriented text format, `BUSTYMETA5`, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
@@ -14,16 +14,18 @@
 //! `pub struct`/`pub enum` shapes those signatures mention, the public constants
 //! whose initialisers folded to scalars with their folded values, the public
 //! modules a path passes through, the public traits by name and method, the
-//! `#[macro_export]` macros with their token bodies, and the public re-exports
-//! under both spellings — and nothing else.
+//! `#[macro_export]` macros with their token bodies, the inherent methods of
+//! those types with their receiver and symbol, and the public re-exports under
+//! both spellings — and nothing else.
 //!
 //! What it cannot carry is carried as a *name* instead, so a dependent that
 //! reaches for it is told why: a `withheld` record names a public item the image
 //! could not spell and the shape that stopped it (a generic, an unspellable
 //! signature, a `type` alias), and a `macro` record names a macro whose arms this
-//! build could not read. Methods, impls and generic parameters are not in it
-//! at all: a dependent cannot call a method through this image, and that is a
-//! stated limit, not a silent drop.
+//! build could not read. Generic parameters are not in it at all, and neither is
+//! an `impl` of a trait: a method a dependent can call is an *inherent* one, and
+//! a call through a trait is refused by name — both stated limits, not silent
+//! drops.
 //!
 //! The memory rule is the measured one. A decoded image is **not** a fixed share
 //! of its file: `libcore.rmeta` is 63.2 MB and costs +8.5 MB resident when
@@ -40,6 +42,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA5` is the first that carries a type's inherent methods, and the
+/// first whose records a `BUSTYMETA4` reader would refuse as unknown rather than
+/// answer — so an older image is a version refusal here and a newer one is one
+/// there, which is what the version in the magic is for.
+///
 /// `BUSTYMETA4` is the first that carries a macro's token body. A `BUSTYMETA3`
 /// image still reads the same records up to a `macro` line, but its `macro` line
 /// names a macro without its arms — a reader of this format that accepted one
@@ -47,7 +54,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA4";
+pub const MAGIC: &str = "BUSTYMETA5";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1143,7 +1150,7 @@ mod tests {
     #[test]
     fn an_unknown_withheld_shape_is_refused() {
         assert!(matches!(
-            read_meta(b"BUSTYMETA4\nwithheld\tid\thigher-ranked\n"),
+            read_meta(b"BUSTYMETA5\nwithheld\tid\thigher-ranked\n"),
             Err(MetaError::Record(_))
         ));
     }
@@ -1157,11 +1164,11 @@ mod tests {
         assert_eq!(read_meta(b"junk").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"rust\x00\x01\x02").err(), Some(MetaError::NotBuilt));
-        assert!(matches!(read_meta(b"BUSTYMETA4\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
+        assert!(matches!(read_meta(b"BUSTYMETA5\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
         // A previous image of ours is refused by the version it names.
         assert_eq!(
-            read_meta(b"BUSTYMETA3\ncrate\tdep\n").err(),
-            Some(MetaError::Version { found: "BUSTYMETA3".to_owned() })
+            read_meta(b"BUSTYMETA4\ncrate\tdep\n").err(),
+            Some(MetaError::Version { found: "BUSTYMETA4".to_owned() })
         );
     }
 }

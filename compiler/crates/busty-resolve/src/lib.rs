@@ -6602,7 +6602,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaReceiver::None => None,
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
-            let sig = FnSig { params, ret };
+            // A function *item*'s registered signature is never unsafe: the def
+            // row carries that bit, which is the same rule the `fn` record above
+            // is registered under.
+            let sig = FnSig { unsafety: false, params, ret };
             let at = res.module_of(adt);
             res.sigs.push(def, sig.clone());
             res.extern_symbols.push((def, method.symbol.clone()));
