@@ -5570,9 +5570,12 @@ mod tests {
             }
         }
         let kept = source_for(&DEMANDED, &words);
-        let whole: String = FRAGMENTS.iter().map(|(_, body)| *body).collect();
+        let whole: String = every_fragment().collect();
         assert_eq!(kept.len(), whole.len(), "the marker changed the text's length");
         assert!(!kept.contains(OPTIONAL_ANCHOR), "the marker reached the parsed source");
+        for (_, _, body) in OPTIONAL_BODIES {
+            assert!(kept.contains(body), "an optional half its key holds is missing from the splice");
+        }
     }
 
     /// A reservation that is not the text's own length grows the buffer once more,
