@@ -1678,7 +1678,8 @@ pub mod std {
     pub mod num {
         pub use crate::core::num::{
             FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
-            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, Wrapping,
+            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating,
+            TryFromIntError, Wrapping,
         };
     }
 
