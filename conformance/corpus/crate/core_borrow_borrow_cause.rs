@@ -1,20 +1,18 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "an impl's trait argument cannot be `?Sized` in this build"
+// kind = "pass"
 // stdout = "7\n"
 // exit = 0
 //
-// A coded refusal must say what it owes. `core::borrow` ships as a module and
-// `Borrow` is not built in it yet — that names the module, and a crate reading it
-// learns where the name would have come from but not what would have to land. The
-// clause after it (`NOT_BUILT_REASONS` in `busty-resolve`) names the construct:
-// an impl's trait argument cannot be `?Sized` here, and the blanket
-// `impl<T> Borrow<T> for T` registers without answering a method call.
+// Promoted 2026-12-14: `core::borrow::Borrow` is built, so the wall this row pinned
+// (the missing name, the `?Sized` trait argument, and a blanket
+// `impl<T> Borrow<T> for T` that registered without answering a call) is gone.
+// What the row still proves is the mechanism that replaced it: a generic body
+// bounded by `B: Borrow<T>` calls `.borrow()` and the call is answered by the
+// blanket impl, instantiated at the argument the caller passed.
 //
-// The `phrase` in the header is what makes that a contract rather than a comment:
-// the rig fails this row under `wrong-phrase` if the sentence stops carrying it, or
-// if it carries something else. The program is one rustc compiles and prints `7`
-// for, so the row is a wall this build owes, not a program it is right to reject.
+// The answer is bound to a `u64` before it is printed. Formatting the call's
+// *generic* return directly (`println!("{}", take(7u64))`) is refused by this
+// build's `Display` surface — a separate wall this unit does not touch — and
+// keeping it here would have pinned an unrelated limitation instead of `Borrow`.
 // ---
 use core::borrow::Borrow;
 
@@ -26,5 +24,6 @@ where
 }
 
 fn main() {
-    println!("{}", take(7u64));
+    let answer: u64 = take(7u64);
+    println!("{}", answer);
 }
