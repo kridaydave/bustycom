@@ -6079,6 +6079,45 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // a field's type may name another. The rows are filled in after every def
         // exists, so the order the image lists them in does not matter.
         let mut adts: HashMap<String, DefId> = HashMap::new();
+        // A signature or field in this image may name a type the **compiler ships**
+        // — the floor's `Formatter`, `Result`, `TypeId` — spelled by the path a
+        // program writes. Those resolve through this crate's own floor, so the type
+        // table gets them before any row is read, which is what lets a
+        // `MetaTy::Ref`/`MetaTy::Adt` to `core::fmt::Formatter` decode with no new
+        // record kind. Every record that carries a type is walked: a `fn` record's
+        // signature takes the same rule a carried trait method's does, and so does
+        // an inherent method, a const or a public field — the writer spells them by
+        // path, so the reader must resolve them by path.
+        let mut written: Vec<&busty_meta::MetaTy> = Vec::new();
+        for function in &krate.fns {
+            written.extend(function.params.iter());
+            written.push(&function.ret);
+        }
+        for method in &krate.methods {
+            written.extend(method.params.iter());
+            written.push(&method.ret);
+        }
+        for method in &krate.trait_methods {
+            written.extend(method.params.iter());
+            written.push(&method.ret);
+        }
+        for constant in &krate.consts {
+            written.push(&constant.ty);
+        }
+        for structure in &krate.structs {
+            for variant in &structure.variants {
+                written.extend(variant.fields.iter().map(|field| &field.ty));
+            }
+        }
+        for path in written.into_iter().flat_map(shipped_paths_in) {
+            if adts.contains_key(&path) {
+                continue;
+            }
+            let Some(segments) = path_segments(&path) else { continue };
+            if let Ok(def) = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY) {
+                adts.insert(path, def);
+            }
+        }
         for structure in &krate.structs {
             let Some((module_path, name)) = split_item_path(&structure.path) else {
                 diags.error(
@@ -6104,6 +6143,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 owner: None,
             });
             adts.insert(structure.path.clone(), def);
+            // The type's own symbol, which the image carries for the same reason a
+            // `fn` record carries one: a def id is this compilation's, so a
+            // dependent that has to name the type's identity — `TypeId`'s fold —
+            // cannot derive it. A type is never called, so nothing links it.
+            if !structure.symbol.is_empty() {
+                res.extern_symbols.push((def, structure.symbol.clone()));
+            }
             res.adts.push(
                 def,
                 AdtDef {
@@ -6424,23 +6470,6 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             });
             for method in &trait_item.methods {
                 res.foreign_methods.push((def, method.clone(), krate.name.clone()));
-            }
-        }
-        // A signature inside a carried trait impl may name a type the **compiler
-        // ships** (`Debug`'s `&mut Formatter<'_>` and its `Result`), spelled by the
-        // path a program writes. Those resolve through this crate's own floor, so
-        // the type table gets them before any row is read — which is what lets a
-        // `MetaTy::Ref` to `core::fmt::Formatter` decode with no new record kind.
-        for method in &krate.trait_methods {
-            let paths = method.params.iter().chain([&method.ret]).flat_map(shipped_paths_in);
-            for path in paths {
-                if adts.contains_key(&path) {
-                    continue;
-                }
-                let Some(segments) = path_segments(&path) else { continue };
-                if let Ok(def) = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY) {
-                    adts.insert(path, def);
-                }
             }
         }
         // A carried trait impl's methods: `impl ToKebabCase for str` in a
