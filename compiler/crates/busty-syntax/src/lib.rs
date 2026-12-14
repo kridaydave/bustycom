@@ -905,7 +905,8 @@ pub struct ConstTree {
     pub attrs: Attrs,
     pub name_span: Span,
     pub ty: TySrc,
-    /// The initialiser, `None` for a declaration inside a `trait`.
+    /// The initialiser: `None` for a declaration inside a `trait` that wrote no
+    /// default, `Some` for a constant and for a trait constant that did.
     pub value: Option<ExprTree>,
     pub span: Span,
     /// `static K: T = …` rather than `const K: T = …`: one value with an
@@ -1142,7 +1143,10 @@ pub enum TySrc {
     Ptr { mutable: bool, of: Box<TySrc> },
     /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
     /// call through one is checked against.
-    Fn { params: Vec<TySrc>, ret: Box<TySrc> },
+    ///
+    /// `unsafety` is the written `unsafe fn(..)`: it is a different type from
+    /// `fn(..)`, whose call needs no block and which an `unsafe fn` may not back.
+    Fn { unsafety: bool, params: Vec<TySrc>, ret: Box<TySrc> },
     /// `<T as Trait>::Item`: an associated type named through the trait that
     /// declares it, which is how a crate disambiguates one and how `itoa` writes
     /// the buffer it reads through. The type is resolved like `T::Item`, with the
@@ -1185,9 +1189,9 @@ impl TySrc {
                 format!("the type `{name}<{}>`", args.join(", "))
             }
             TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
-            TySrc::Fn { params, ret } => {
+            TySrc::Fn { unsafety, params, ret } => {
                 let params: Vec<String> = params.iter().map(|param| param.describe()).collect();
-                format!("the type `fn({}) -> {}`", params.join(", "), ret.describe())
+                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
             TySrc::Qualified { self_ty, trait_path, name } => {
@@ -1362,9 +1366,9 @@ impl TySrc {
             TySrc::Slice { mutable: true, of } => format!("&mut [{}]", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("*const {}", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("*mut {}", of.spelling()),
-            TySrc::Fn { params, ret } => {
+            TySrc::Fn { unsafety, params, ret } => {
                 let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
-                format!("fn({}) -> {}", params.join(", "), ret.spelling())
+                format!("{}fn({}) -> {}", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.spelling())
             }
             TySrc::Array { elem, len } => format!("[{}; {}]", elem.spelling(), len.describe()),
             // rustc writes a one-element tuple with the trailing comma that makes
@@ -5234,6 +5238,13 @@ fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
                     }
                 }
             }
+            // A `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is
+            // dropped from a non-test build the same way a top-level one is.
+            "test" | "bench" => {
+                if !lines.cfg_holds(&Cfg::Name("test".to_owned())) {
+                    return false;
+                }
+            }
             _ => {}
         }
     }
@@ -5307,6 +5318,16 @@ fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> O
                 // Unreadable: carried so the judgement refuses it by name.
                 Err(_) => list.push(attr_of_meta(&attr.meta)),
             },
+            // `#[test]` and `#[bench]` are rustc's `#[cfg(test)]` in disguise: the
+            // item exists only in a test build, which is why a library built as a
+            // dependency never lowers a `#[test]` body (anstyle's tests call `dbg!`).
+            // In a test build the attribute is carried so the harness finds it.
+            "test" | "bench" => {
+                if !cfg.holds(&Cfg::Name("test".to_owned())) {
+                    return None;
+                }
+                list.push(attr_of_meta(&attr.meta));
+            }
             "cfg_attr" => {
                 let parsed = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
                 let Ok(args) = parsed else {
@@ -6330,7 +6351,7 @@ fn trait_tree<S: SpanSource>(
                     attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
                     name_span: lines.span_of(constant.ident.span(), file),
                     ty: ty_src(&constant.ty),
-                    value: None,
+                    value: constant.default.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
                     span: lines.span_of(constant.span(), file),
                     is_static: false,
                     mutable: false,
@@ -6936,15 +6957,17 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             };
             TySrc::Array { elem: Box::new(ty_src(&array.elem)), len }
         }
-        // `fn(A, B) -> C`. An `unsafe`, `extern "…"` or variadic function pointer is
-        // a different ABI or a different contract, so it is refused by name.
-        syn::Type::BareFn(function) if function.unsafety.is_none() && function.abi.is_none() && function.variadic.is_none() => {
+        // `fn(A, B) -> C` and `unsafe fn(A, B) -> C`. The safety is part of the
+        // type: an `unsafe fn(..)` pointer's call needs a block, and an `unsafe fn`
+        // item may not back a safe one. An `extern "…"` or variadic function
+        // pointer is a different ABI, so it is refused by name.
+        syn::Type::BareFn(function) if function.abi.is_none() && function.variadic.is_none() => {
             let params = function.inputs.iter().map(|input| ty_src(&input.ty)).collect();
             let ret = match &function.output {
                 syn::ReturnType::Default => Box::new(TySrc::Unit),
                 syn::ReturnType::Type(_, ty) => Box::new(ty_src(ty)),
             };
-            TySrc::Fn { params, ret }
+            TySrc::Fn { unsafety: function.unsafety.is_some(), params, ret }
         }
         // `dyn Trait`: one trait and nothing else. An object naming two bounds
         // (`dyn Trait + Send`) is a promise about thread safety this build has no

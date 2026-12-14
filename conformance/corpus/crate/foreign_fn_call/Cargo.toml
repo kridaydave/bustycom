@@ -1,0 +1,13 @@
+[package]
+name = "foreign_fn_call"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "foreign_fn_call"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

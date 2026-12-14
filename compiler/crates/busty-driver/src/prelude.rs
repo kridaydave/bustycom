@@ -1320,6 +1320,7 @@ pub mod std {
         // this path; the type is this build's one `Hasher`, FNV-1a.
         pub mod hash_map {
             pub use crate::core::hash::Fnv as DefaultHasher;
+            pub use crate::core::hash::RandomState;
         }
 
         // The table is a runtime's (`hashmap_runtime.c`, beside this file): the
@@ -1327,7 +1328,7 @@ pub mod std {
         // — `HashMap::new`, `insert`, `get`, `entry` — so no body here is reached.
         // The fields exist so the type has a layout the backend can emit and the
         // glue has an address to hand the runtime when the binding dies.
-        pub struct HashMap<K, V> {
+        pub struct HashMap<K, V, S = crate::core::hash::RandomState> {
             p: __ptr<u8>,
         }
 
@@ -1374,7 +1375,7 @@ pub mod std {
         // here is reached. A set rides as one pointer, as a map does, and the
         // element is the key: the table owns a `String` element's buffer and
         // gives it back when the element is replaced, removed, cleared or freed.
-        pub struct HashSet<T> {
+        pub struct HashSet<T, S = crate::core::hash::RandomState> {
             p: __ptr<u8>,
         }
 
