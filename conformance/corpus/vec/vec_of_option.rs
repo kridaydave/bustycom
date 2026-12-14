@@ -1,14 +1,16 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
 //
-// A vector whose element is an `Option`: rustc builds it and prints the length.
-// This build's element is carried without indirection (`ElemTy` has no container
-// variant), so the shape is refused by name — under the imported spelling too,
-// which is the point: the refusal names the payload the same way whichever
-// spelling wrote it. The named refusal is the record; retiring it means
-// supporting a vector of aggregate elements, which is its own change.
+// A vector whose element is an `Option`: rustc builds it and prints the length,
+// and so does this build now — the row is promoted from `refuse`.
+//
+// It was refused by name because an element was carried without indirection
+// (`ElemTy` had no container variant), and the refusal named the payload the same
+// way whichever spelling wrote it. A nested option's payload is carried in the
+// store's pointee row now, so the element is the option's own layout, tag beside
+// payload, and the imported spelling beside the bare one both compile. The
+// refusal was the record and the row it retires is `refuse`→`pass`.
 // ---
 use std::option::Option;
 
