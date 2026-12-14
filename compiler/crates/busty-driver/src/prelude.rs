@@ -1400,9 +1400,10 @@ pub mod std {
     // collections
     ("collections", r#"    pub mod collections {
         // rustc keeps its default hasher here, so a program that wants one names
-        // this path; the type is this build's one `Hasher`, FNV-1a.
+        // this path; the type is `SipHash13`, SipHash-1-3 keyed with nothing,
+        // which is rustc's own `DefaultHasher` and prints the same value.
         pub mod hash_map {
-            pub use crate::core::hash::Fnv as DefaultHasher;
+            pub use crate::core::hash::SipHasher13 as DefaultHasher;
             pub use crate::core::hash::RandomState;
         }
 
