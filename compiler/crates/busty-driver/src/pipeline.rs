@@ -6070,16 +6070,26 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// type this image cannot spell is left out rather than written wrong, and its
 /// name is recorded as withheld with the shape that stopped it, so a dependent
 /// that reaches for it is told why instead of "cannot find".
-/// The defs a signature of this walk mentions that the **compiler ships**: the
-/// floor's own types, which the image spells by their canonical path rather than
-/// withholding the row. A signature here names a type or a reference to one, and a
-/// container of a shipped type is left to the ordinary spelling — it is the two
-/// shapes `Debug` needs (`&mut Formatter<'_>`, and `Result<(), Error>` by value)
-/// that this answers.
-fn shipped_defs_in(ty: Ty) -> Vec<busty_store::DefId> {
-    match ty {
-        Ty::Adt(def) | Ty::Ref { def, .. } => vec![def],
-        _ => Vec::new(),
+/// The path a program writes for a def the **compiler ships**: `core::any::TypeId`,
+/// `core::fmt::Formatter`.
+///
+/// A shipped type is the floor's, not this crate's, so the image publishes no
+/// record for it — but a signature may still name one, and the spelling a
+/// dependent can resolve is the path, not a def id. The dependent reads it through
+/// its own floor, so the two crates' `TypeId` is one type by construction rather
+/// than by agreement about a hash. That is the same rule `Debug::fmt`'s
+/// `&mut Formatter<'_>` already took (#688); this answers it for every signature
+/// walk, not the trait one alone.
+fn shipped_path(res: &busty_resolve::Resolution, store: &Store, def: DefId) -> Option<String> {
+    let name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name))?;
+    // The path has to be one a *reader* can resolve from its own crate root, which
+    // means it has to name a module: a shipped item is declared inside one, and a
+    // def this build never placed in a module (`module_of` answers the crate root)
+    // has no path a reader could write. Answering `None` here leaves it withheld,
+    // which is what the image did for every shipped type before this unit.
+    match res.module_name(res.module_of(def)).as_str() {
+        "the crate root" => None,
+        path => Some(format!("{path}::{name}")),
     }
 }
 
@@ -6174,10 +6184,49 @@ fn metadata_image(
             .unwrap_or(1);
         layout.align > natural
     };
+    // The floor's own types, by the path a program writes them with. A signature or
+    // a public field may name one — this crate's `TypeId` is the floor's — and the
+    // dependent resolves the path through its own floor, so the row costs no new
+    // record kind. Read here, before any row is spelled: naming a def borrows the
+    // resolver and the store one way, spelling a row borrows them another.
+    // Answered on demand, per def, and never for a table of the whole floor: a crate
+    // that publishes nothing — `hello` — names no shipped type and so allocates no
+    // string here at all, which is what keeps this spelling off a graded row.
+    //
+    // A shipped instance — `MaybeUninit<u8>` — is not spelled by its template's
+    // path: the path carries no type arguments, so writing one down would say
+    // `MaybeUninit` of nothing. The image withholds it, exactly as it did before a
+    // shipped path could be written at all, and a private field of one is carried
+    // by its layout instead.
+    // Only a crate that publishes something can have a signature or a public field
+    // that names one of them, and the table costs a string per shipped struct — for
+    // a crate that publishes nothing (`hello`) it is pure weight on a graded row.
+    // So the scan below is skipped whole when no module entry is public, which is
+    // the same set of crates the walk below writes nothing for.
+    let publishes = !candidates.is_empty()
+        || modules.iter().any(|module| {
+            module.values.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+                || module.types.iter().any(|entry| matches!(entry.vis, busty_syntax::Vis::Public) && !entry.imported)
+        });
+    let shipped_paths: Vec<(DefId, String)> = if !publishes {
+        Vec::new()
+    } else {
+        res.adts
+            .iter()
+            // A shipped instance — `MaybeUninit<u8>` — is not spelled by its
+            // template's path: the path carries no type arguments, so writing one
+            // down would say `MaybeUninit` of nothing. The image withholds it,
+            // exactly as it did before a shipped path could be written at all, and a
+            // private field of one is carried by its layout instead.
+            .filter(|(def, _)| shipped_def(store, preludes, *def) && res.instance(*def).is_none())
+            .filter_map(|(def, _)| shipped_path(res, store, *def).map(|path| (*def, path)))
+            .collect()
+    };
+    let shipped_name = |def: DefId| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
     let mut kept: Vec<(DefId, String)> = candidates.iter().filter(|(def, _)| !aligned_beyond_natural(*def)).cloned().collect();
     loop {
         let snapshot = kept.clone();
-        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()).or_else(|| shipped_name(def));
         let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
         for (def, _) in &kept {
             // A **private** field is representable however its type is spelled: what
@@ -6246,16 +6295,21 @@ fn metadata_image(
             ));
         }
     }
+    // Only a represented ADT, or a type the compiler ships, may appear in a
+    // published signature: a `pub fn` returning a type the image does not carry is
+    // left out, and a dependent sees "cannot find".
+    let published_name = |def: DefId| adt_name(def).or_else(|| shipped_name(def));
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
-        if let Some(structure) = meta_struct_of(res, *def, path, &adt_name, &*store) {
+        if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
+            // The type's own symbol, which nothing links but a second crate cannot
+            // derive: `TypeId::of::<T>()` folds a type's identity from it in both
+            // crates, so a `TypeId` made here and one made where the type is
+            // declared answer one number.
+            structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
         }
     }
-    // Only a represented ADT may appear in a published signature: a `pub fn`
-    // returning a type the image does not carry is left out, and a dependent
-    // sees "cannot find".
-    let published_name = |def: DefId| adt_name(def);
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it
@@ -6649,34 +6703,8 @@ fn metadata_image(
         .collect();
     // A signature inside a trait impl may name a type the **compiler ships** —
     // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
-    // one that matters, and `Formatter` and `Result` are the floor's, not this
-    // crate's. The image spells such a type by the path a program writes
-    // (`core::fmt::Formatter`), which the dependent resolves through its own floor,
-    // so the row is one more `MetaTy::Adt` and no new record kind. Only this walk
-    // uses the fallback: a `fn` record's signatures keep to the surface this crate
-    // owns.
-    //
-    // Read before the rows are spelled: naming a shipped def borrows the resolver
-    // and the store one way, and spelling a row's signature borrows them another.
-    let mut shipped_paths: Vec<(busty_store::DefId, String)> = Vec::new();
-    for (impl_def, trait_def, self_ty, _, _) in &spelled_traits {
-        for method in res.methods.with_head(*self_ty) {
-            if method.impl_def != *impl_def || method.trait_def != Some(*trait_def) || method.provided.is_some() {
-                continue;
-            }
-            for ty in method.sig.params.iter().chain([&method.sig.ret]) {
-                for def in shipped_defs_in(*ty) {
-                    if !shipped_paths.iter().any(|(id, _)| *id == def) {
-                        let Some(path) = res.item_path_of(store, def) else { continue };
-                        shipped_paths.push((def, path));
-                    }
-                }
-            }
-        }
-    }
-    let name_of = |def: busty_store::DefId| {
-        published_name(def).or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
-    };
+    // one that matters. `published_name` answers the path (`core::fmt::Formatter`)
+    // from `shipped_paths`, which every signature walk shares now.
     for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
@@ -6710,7 +6738,7 @@ fn metadata_image(
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &name_of, store)) {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -6718,7 +6746,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &name_of, store));
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 trait_path: trait_path.clone(),
@@ -7051,6 +7079,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     let adt = res.adt(def)?;
     let mut structure = busty_meta::MetaStruct {
         path: path.to_owned(),
+        symbol: String::new(),
         kind: match adt.kind {
             busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
             busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
