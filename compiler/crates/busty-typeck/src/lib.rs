@@ -7491,14 +7491,10 @@ self.is_place(base)
                         return None;
                     }
                     let inner = self.ty_of(&args[0], span)?;
-                    // A zero-sized element has no byte to point at, and `std`'s
-                    // vector of one never allocates: its capacity is `usize::MAX`
-                    // and no buffer exists. Rather than carry a second layout rule
-                    // for it, the shape is refused by name.
-                    if matches!(inner, Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
-                        refusal(self.diags, span, "a vector of the zero-sized type");
-                        return None;
-                    }
+                    // A zero-sized element is admitted: `std`'s vector of one never
+                    // allocates, its length is the count, and every element address
+                    // is the buffer's own (the stride is zero). The codegen is what
+                    // keeps `malloc(0)` out of the growth path.
                     return match ElemTy::of(self.store, inner) {
                         Some(elem) => Some(Ty::Vec { elem }),
                         None => {
