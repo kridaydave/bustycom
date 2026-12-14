@@ -205,6 +205,20 @@ pub enum Statement {
     Reserve { base: Place, additional: Operand },
     /// `v.swap(i, j)`: the two elements exchange places, both bounds-checked.
     Swap { base: Place, i: Operand, j: Operand },
+    /// `v.insert(i, x)`: every element from `i` on moves up one slot, `x` is
+    /// written at `i`, and the length grows. The bound is `i <= len`, and the
+    /// buffer grows through `push`'s policy first. `elem` is the vector's own
+    /// element, which is the size the shift and the growth are counted in.
+    Insert { base: Place, index: Operand, value: Operand, elem: ElemTy },
+    /// `v.truncate(n)`: the elements from `n` on are released and the length
+    /// becomes the smaller of `n` and the length. `from` is the binding's release
+    /// cursor, written with `n` before the first element's glue runs: a destructor
+    /// that panics leaves it past itself, so the frame's walk resumes there instead
+    /// of freeing what the loop already freed.
+    Truncate { base: Place, len: Operand, elem: ElemTy, from: Local },
+    /// `v.dedup()`: a run of equal neighbours keeps its first element and
+    /// releases the rest, and the survivors close up in place.
+    Dedup { base: Place, elem: ElemTy },
     /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
     /// the allocator as it stands.
     DropVec { base: Place, from: Local },
@@ -345,6 +359,10 @@ pub enum Rvalue {
     /// is set. The vacated last slot is past the new length, so no glue runs over
     /// it — the element it held was moved down by the copy, not copied.
     PopFront(Place),
+    /// `v.remove(i)`: the element at `i` moved out into the destination, every
+    /// element after it moved down one slot, and the length shrunk by one. The
+    /// bound is `i < len` and it is a checked index, exactly as a read's is.
+    Remove { base: Place, index: Operand, elem: ElemTy },
     /// `Some(value)`: the tag set, the payload written.
     OptionSome(Operand),
     /// `None`: the tag alone.
@@ -523,6 +541,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
+        Rvalue::Remove { index, .. } => vec![index],
         Rvalue::UnwrapOr { value, default } => vec![value, default],
         Rvalue::IntMethod { value, arg, arg2, .. } => match (arg, arg2) {
             (Some(arg), Some(arg2)) => vec![value, arg, arg2],
@@ -610,6 +629,11 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                 Statement::Push { value, .. } => vec![value],
                 Statement::Reserve { additional, .. } => vec![additional],
                 Statement::Swap { i, j, .. } => vec![i, j],
+                Statement::Insert { index, value, .. } => vec![index, value],
+                // A `Copy` of the cursor is not in the statement's operand list —
+                // it is a local the release reads — so only the count is here.
+                Statement::Truncate { len, .. } => vec![len],
+                Statement::Dedup { .. } => Vec::new(),
                 Statement::VecExtend { .. } | Statement::VecSort { .. } => Vec::new(),
                 Statement::Clear { .. }
                 | Statement::DropVec { .. }
@@ -2538,6 +2562,32 @@ impl Builder<'_> {
                 let i = self.lower_expr(i)?;
                 let j = self.lower_expr(j)?;
                 self.emit(Statement::Swap { base: place, i, j });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecInsert { base, index, value, elem } => {
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let value = self.lower_expr(value)?;
+                self.emit(Statement::Insert { base: place, index, value, elem: *elem });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecRemove { base, index, elem } => {
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Remove { base: place, index, elem: *elem });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecTruncate { base, len, elem } => {
+                let place = self.place(base);
+                let len = self.lower_expr(len)?;
+                let from = self.release_from(&place, None);
+                self.emit(Statement::Truncate { base: place, len, elem: *elem, from });
+                Ok(Operand::Unit)
+            }
+            TExprKind::VecDedup { base, elem } => {
+                let place = self.place(base);
+                self.emit(Statement::Dedup { base: place, elem: *elem });
                 Ok(Operand::Unit)
             }
             TExprKind::OptionTag { value, negated } => {
@@ -6081,6 +6131,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Capacity(place) | Rvalue::Pop(place) | Rvalue::PopFront(place) => {
                             read.push(place.local)
                         }
+                        Rvalue::Remove { base, index, .. } => {
+                            read.push(base.local);
+                            read.extend(operand_local(index));
+                        }
                         Rvalue::OptionTag { value, .. } => read.extend(operand_local(value)),
                         Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => {
                             read.extend(operand_local(value))
@@ -6167,6 +6221,17 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.extend(operand_local(i));
                     read.extend(operand_local(j));
                 }
+                Statement::Insert { base, index, value, .. } => {
+                    read.push(base.local);
+                    read.extend(operand_local(index));
+                    read.extend(operand_local(value));
+                }
+                Statement::Truncate { base, len, from, .. } => {
+                    read.push(base.local);
+                    read.push(*from);
+                    read.extend(operand_local(len));
+                }
+                Statement::Dedup { base, .. } => read.push(base.local),
             }
             for local in read {
                 if local.0 >= locals {
