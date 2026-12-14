@@ -28125,12 +28125,24 @@ self.function_item_of(segments)
                 // that one borrow is one site.
                 if (self.owns_a_read_value(elem.ty(self.store)) || open_element) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
                     let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
-                    let Some(elem) = ElemTy::of(self.store, elem.ty(self.store)) else {
-                        refusal(self.diags, span, "an element this build cannot address");
-                        return Err(());
+                    // A borrow of an element whose type is the body's own parameter
+                    // is the `&T` a signature writes, spelled the same way: the
+                    // reference's pointee is open, and `PrimRef` — the one-word
+                    // reference to a settled primitive — would name a pointee whose
+                    // layout nothing has fixed and whose bounds no lookup reaches.
+                    let borrowed = match elem.ty(self.store) {
+                        Ty::Param(index) => Ty::ParamRef { index, mutable: false },
+                        Ty::GenVar(var) => Ty::GenRef { var, mutable: false },
+                        other => {
+                            let Some(elem) = ElemTy::of(self.store, other) else {
+                                refusal(self.diags, span, "an element this build cannot address");
+                                return Err(());
+                            };
+                            Ty::PrimRef { elem, mutable: false }
+                        }
                     };
                     return Ok(TExpr {
-                        ty: Ty::PrimRef { elem, mutable: false },
+                        ty: borrowed,
                         span,
                         kind: TExprKind::IndexRef { base, index: Box::new(index), mutable: false },
                     });
