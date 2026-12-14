@@ -57,8 +57,8 @@ Per arm and rep:
                  of the two is mostly the difference in their sizes. `wall_ms` and
                  `cpu_ms` stay on each arm as what this instrument saw under sampling;
                  `wall_ratio` and `cpu_ratio` are refusals that say so, and a time claim
-                 comes from a timer that reads nothing of the target's `/proc`
-                 (`reports/BUST-383.md` is the measurement that found this).
+                 comes from a timer that reads nothing of the target's `/proc` (the
+                 measurement that found this is BUST-383's report in the crew drive).
 
 A measured row has to carry a reading of the child's own peak, and **every** one of
 its reps has to clear `MIN_PEAK_KB`. With no reading at all there is nothing a
