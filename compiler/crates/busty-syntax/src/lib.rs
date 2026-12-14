@@ -6988,17 +6988,25 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         syn::Type::ImplTrait(written) => {
             TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
         }
-        syn::Type::TraitObject(object) => match object.bounds.first() {
-            Some(syn::TypeParamBound::Trait(bound))
-                if object.bounds.len() == 1
-                    && matches!(bound.modifier, syn::TraitBoundModifier::None)
-                    && bound.lifetimes.is_none()
-                    && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
-            {
-                TySrc::Dyn(path_segments(&bound.path))
+        // `dyn Expected + '_`: a lifetime bound beside the one trait bound is the
+        // same object. This build erases lifetimes (`&'a T` and a lifetime-generic
+        // trait's arguments are dropped the same way), and the lifetime in `dyn T +
+        // '_` says only how long a borrow of the object lives — nothing about the
+        // table or the value. Only lifetimes are read past: a second *trait* bound
+        // is still the promise about thread safety the arm below refuses.
+        syn::Type::TraitObject(object) => {
+            let mut traits = object.bounds.iter().filter(|bound| !matches!(bound, syn::TypeParamBound::Lifetime(_)));
+            match (traits.next(), traits.next()) {
+                (Some(syn::TypeParamBound::Trait(bound)), None)
+                    if matches!(bound.modifier, syn::TraitBoundModifier::None)
+                        && bound.lifetimes.is_none()
+                        && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
+                {
+                    TySrc::Dyn(path_segments(&bound.path))
+                }
+                _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             }
-            _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
-        },
+        }
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }

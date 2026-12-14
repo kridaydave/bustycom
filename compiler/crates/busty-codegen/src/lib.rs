@@ -250,7 +250,8 @@ impl<'a> CodegenItem<'a> {
             Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } => "{ ptr, i64 }".to_owned(),
             // `str` is unsized: it is never a value, so no LLVM type describes it.
             // A body that reaches here is a refusal the checker should have made.
-            Ty::StrPointee => "void".to_owned(),
+            // `dyn Trait` is the same: the impl's self type is never a value.
+            Ty::StrPointee | Ty::DynPointee { .. } => "void".to_owned(),
             // A `Vec` is three words — the buffer, the live length and the
             // capacity — and an `Option` is its tag beside its payload. Both are
             // written here rather than as a `%adtN`: they are built in, so no

@@ -3174,7 +3174,8 @@ impl Resolution {
             | Ty::GenRef { .. }
             | Ty::Closure(_)
             | Ty::FnItem(_)
-            | Ty::Dyn { .. } => ty,
+            | Ty::Dyn { .. }
+            | Ty::DynPointee { .. } => ty,
         }
     }
 
@@ -3254,6 +3255,12 @@ impl Resolution {
             // so they share one head — otherwise an `impl Mk for str` would answer
             // only the spelling its receiver happened to be registered under.
             Ty::Str | Ty::StrMut => Ty::StrPointee,
+            // The object itself is what an `impl` for `dyn Trait` is keyed on, and
+            // both borrows of it are how a method is reached — the same rule the
+            // line above states for `str`. A boxed object is *not*: `Box<dyn T>` is
+            // askable about its own impls only, which is why rustc refuses
+            // `Box<dyn T>: Display` for a `dyn T` that has one.
+            Ty::Dyn { def, owned: false, .. } => Ty::DynPointee { def },
             other => other,
         }
     }
@@ -5334,6 +5341,11 @@ fn object_trait(
 fn ty_matched(res: &Resolution, ty: Ty) -> Ty {
     match ty {
         Ty::Ref { def, .. } => Ty::Adt(def),
+        // A borrowed object matches the impl registered for the object, the same
+        // way `&Pair` above matches an impl for `Pair`: `impl Display for dyn
+        // Expected` is what a `&dyn Expected` value is formatted through. A
+        // `Box<dyn Trait>` is left as itself, so that impl does not answer it.
+        Ty::Dyn { def, owned: false, .. } => Ty::DynPointee { def },
         other => {
             let _ = res;
             other
@@ -10422,6 +10434,8 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // `&mut str` is a mutable borrow and `str` has no size to copy: rustc's
         // marker bounds agree, and a `?Sized` field is refused before this.
         Ty::StrMut | Ty::StrPointee => FieldCopy::NotCopy,
+        // `dyn Trait` has no size to copy, and a field of it is refused before this.
+        Ty::DynPointee { .. } => FieldCopy::NotCopy,
         Ty::Opaque(_) => FieldCopy::Unreadable("an opaque `impl Trait` type".to_owned()),
         Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
@@ -15436,6 +15450,22 @@ fn register_impl(
         // receiver. Naming the reference here keyed the impl under one of the two
         // and left the other spelling unable to find it.
         (TySrc::Str, true) => Some(Ty::StrPointee),
+        // `impl Display for dyn Expected`: the impl is for the object itself, and
+        // `impl` is the one position rustc lets the unsized `dyn Trait` be named
+        // besides `Self`. It keys on the pointee row, not on `Ty::Dyn`, because an
+        // impl for `&dyn Trait` is a different impl rustc would refuse for
+        // overlapping with `impl<T> Trait for &T`; the receiver registration below
+        // turns the block's `&self` into the two-word object.
+        (TySrc::Dyn(segments), true) => object_trait(
+            store,
+            res,
+            module,
+            segments,
+            "the type an `impl` block is for",
+            tree.self_ty_span,
+            diags,
+        )
+        .map(|def| Ty::DynPointee { def }),
         _ => ty_of(
             store,
             res,
@@ -15972,6 +16002,12 @@ fn register_impl(
                     // never be called, and the numbers below would give it a `&str`
                     // that its body cannot write through.
                     (ReceiverKind::Ref, Ty::Str) | (ReceiverKind::Ref, Ty::StrMut) | (ReceiverKind::Ref, Ty::StrPointee) => Ty::Str,
+                    // `impl Display for dyn Expected`: a borrow of the object is
+                    // the two-word value a `&dyn Trait` parameter already is, so
+                    // the receiver is that row and the body's `Expected::fmt(self,
+                    // f)` dispatches through the table the caller's value carries.
+                    (ReceiverKind::Ref, Ty::DynPointee { def }) => Ty::Dyn { def, mutable: false, owned: false },
+                    (ReceiverKind::MutRef, Ty::DynPointee { def }) => Ty::Dyn { def, mutable: true, owned: false },
                     (ReceiverKind::MutRef, Ty::StrPointee) => Ty::StrMut,
                     (ReceiverKind::MutRef, Ty::Str) | (ReceiverKind::MutRef, Ty::StrMut) => Ty::StrMut,
                     // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
