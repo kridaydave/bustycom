@@ -13524,6 +13524,12 @@ fn ty_of(
             // the `&str` view itself, which is this build's spelling of the type.
             Some(Ty::Str) if !*mutable => Some(Ty::Str),
             Some(Ty::Str) => Some(Ty::StrMut),
+            // `&Self::Target` where the block bound `Target = [u8]`: a slice is its
+            // fat pointer here, so a reference to one is the slice itself, exactly
+            // as `&str` above is the string and `*const [T]` below is the pair.
+            // memchr writes its `deref` this way, and left as a reference-to-unsized
+            // pointee it compared `&&[u8]` against the `&[u8]` the body answers.
+            Some(Ty::Slice { elem, .. }) => Some(Ty::Slice { elem, mutable: *mutable }),
             Some(other) => match ElemTy::of(store, other) {
                 Some(elem) if !elem.is_open() && !elem.owns_a_block() => Some(Ty::PrimRef { elem, mutable: *mutable }),
                 // `&Vec<T>`, `&String`, `&Option<T>`, `&[u8; 4]`: a reference to a
