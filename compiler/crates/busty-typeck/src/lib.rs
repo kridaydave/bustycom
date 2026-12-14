@@ -1194,7 +1194,9 @@ enum TextKind {
 /// A float's own methods this build lowers. `to_bits`/`from_bits` are a
 /// reinterpretation, `abs` the magnitude, `classify` the kind the value falls
 /// into; the arithmetic a float method would name (`fract`, `sqrt`, …) is
-/// refused by name where it is written.
+/// refused by name where it is written. An inherent method wins over a trait's,
+/// so this table is read first and a name it does not carry falls through to the
+/// impls in scope — that is how ryu's `Float::is_nonfinite` is reached.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FloatMethod {
     ToBits,
@@ -14179,9 +14181,6 @@ self.is_place(base)
                     };
                     return Ok(TExpr { ty, span, kind: TExprKind::FloatMethod { op, value: Box::new(receiver_expr) } });
                 }
-                refusal(self.diags, span, &format!("a float method this build does not implement (`{name}`)"));
-                return Err(());
-
             }
             // A trait object: the method is a slot in its vtable, and nothing here
             // names a concrete type. The table's order is the resolver's
@@ -14523,6 +14522,15 @@ self.is_place(base)
                                 "a call to `{name}`, a method of the trait `{declared}` that `{krate}` declares and implements: the impl such a call runs is that crate's own, so a trait method called across a crate boundary"
                             ),
                         );
+                        return Err(());
+                    }
+                    // A float's own methods are the builtin table read above, which
+                    // is where an inherent method sits in rustc too. A name neither
+                    // the table nor an impl provides is a surface rustc has and this
+                    // build does not — `sqrt`, `is_nan` — so it is named as that
+                    // rather than as a method the program never declared.
+                    if matches!(self.representative(base_ty), Ty::Float(_)) {
+                        refusal(self.diags, name_span, &format!("a float method this build does not implement (`{name}`)"));
                         return Err(());
                     }
                     let out_of_scope = self.res.out_of_scope_trait(self.store, base_ty, name, self.module);
