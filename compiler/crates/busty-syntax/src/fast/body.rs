@@ -1992,21 +1992,51 @@ impl<'a> Parser<'a> {
             by_ref = Some(borrow_mut);
         }
         let literal_start = self.pos;
-        let tok = self.cur();
-        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Str) {
+        // `-1`: a negated literal is one literal in a pattern, exactly as rustc
+        // reads it. A `-` before anything else stays a pattern this layer does
+        // not read and is named below.
+        let negative = self.at_punct("-")
+            && self.tokens.get(self.pos + 1).is_some_and(|next| next.kind == Kind::Int);
+        if negative {
             self.bump();
-            if let Some(range) = self.range_tail(literal_start)? {
-                return Ok(range);
-            }
-            return Ok(match tok.kind {
+        }
+        let tok = self.cur();
+        if matches!(tok.kind, Kind::Int | Kind::Byte | Kind::Char | Kind::Str) {
+            self.bump();
+            let literal = match tok.kind {
                 Kind::Int => match parse_int(self.text(tok)) {
                     Ok((value, suffix)) => {
-                        PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Int { value, suffix } })
+                        let value = if negative { -value.get() } else { value.get() };
+                        // A negated literal's span is the sign and the digits: `syn`
+                        // reads `-1` as one literal, and a tree whose span began at
+                        // the digit would answer a different line for it.
+                        let span = match negative {
+                            true => self.span_from(literal_start),
+                            false => self.tok_span(tok),
+                        };
+                        PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
                     }
                     Err(_) => PatTree::Unsupported { what: format!("the integer literal `{}`", self.text(tok)), span: self.tok_span(tok) },
                 },
+                // `b'x'` is the `u8` literal it is everywhere else, so the pattern
+                // is the integer one and the checker matches it as that `u8`.
+                Kind::Byte => match parse_byte(self.text(tok)) {
+                    Ok(byte) => PatTree::Literal(ExprTree {
+                        span: self.tok_span(tok),
+                        kind: ExprKind::Int { value: (byte as i128).into(), suffix: Some(IntTy::U8) },
+                    }),
+                    Err(_) => PatTree::Unsupported { what: format!("the byte literal `{}`", self.text(tok)), span: self.tok_span(tok) },
+                },
+                Kind::Char => match parse_char(self.text(tok)) {
+                    Ok(c) => PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) }),
+                    Err(_) => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
+                },
                 _ => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
-            });
+            };
+            if let Some(range) = self.range_tail(literal_start, Some(literal.clone()))? {
+                return Ok(range);
+            }
+            return Ok(literal);
         }
         if tok.kind == Kind::Ident && (self.text(tok) == "true" || self.text(tok) == "false") {
             self.bump();
@@ -2014,11 +2044,11 @@ impl<'a> Parser<'a> {
             return Ok(PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Bool(v) }));
         }
         if self.at_punct("-") {
-            return Ok(PatTree::Unsupported { what: "a range pattern".to_owned(), span: self.tok_span(self.cur()) });
+            return Ok(PatTree::Unsupported { what: "a negated pattern bound that is not an integer literal".to_owned(), span: self.tok_span(self.cur()) });
         }
         if self.at_punct("..") || self.at_punct("..=") {
             let start = self.pos;
-            if let Some(range) = self.range_tail(start)? {
+            if let Some(range) = self.range_tail(start, None)? {
                 return Ok(range);
             }
         }
@@ -2059,7 +2089,10 @@ impl<'a> Parser<'a> {
         }
         let path_start = self.pos;
         let (segments, _leading, path_span) = self.pattern_path()?;
-        if let Some(range) = self.range_tail(path_start)? {
+        // A path bound of a range (`MIN..=MAX`) is read as the written pattern so
+        // the refusal names the bound that is not a literal rather than the range.
+        let bound = PatTree::Unsupported { what: format!("the pattern `{}`", segments.join("::")), span: path_span };
+        if let Some(range) = self.range_tail(path_start, Some(bound))? {
             return Ok(range);
         }
         if self.at_open(Delim::Paren) {
@@ -2122,22 +2155,92 @@ impl<'a> Parser<'a> {
         Ok(PatTree::Variant { path: segments, path_span, args: Vec::new(), parens: false })
     }
 
-    /// `lo ..= hi`: a range pattern, which this build refuses by name. The end of
-    /// the range is read and thrown away so that the refusal covers the whole
-    /// range, as `syn`'s `Pat::Range` span does.
-    fn range_tail(&mut self, start: usize) -> Result<Option<PatTree>, Refusal> {
+    /// `lo ..= hi` / `lo .. hi`: a range pattern. `start` is where the pattern
+    /// began and `lo` is its lower bound when that was a literal; a range with no
+    /// start (`..=5`) is named and refused, because this build's range test needs
+    /// both ends to type.
+    fn range_tail(&mut self, start: usize, lo: Option<PatTree>) -> Result<Option<PatTree>, Refusal> {
         if !self.at_punct("..") && !self.at_punct("..=") {
             return Ok(None);
         }
+        let inclusive = self.at_punct("..=");
         self.bump();
+        let Some(lo) = lo else {
+            self.skip_range_end()?;
+            let span = self.span_from(start);
+            return Ok(Some(PatTree::Unsupported { what: "a range pattern with no start bound".to_owned(), span }));
+        };
+        let bound_start = self.pos;
+        let negative = self.at_punct("-") && self.tokens.get(self.pos + 1).is_some_and(|next| next.kind == Kind::Int);
+        if negative {
+            self.bump();
+        }
         let tok = self.cur();
-        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Str) {
+        let hi = match tok.kind {
+            Kind::Int => match parse_int(self.text(tok)) {
+                Ok((value, suffix)) => {
+                    self.bump();
+                    let value = if negative { -value.get() } else { value.get() };
+                    let span = match negative {
+                        true => self.span_from(bound_start),
+                        false => self.tok_span(tok),
+                    };
+                    PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
+                }
+                Err(_) => {
+                    self.bump();
+                    PatTree::Unsupported { what: format!("the integer literal `{}`", self.text(tok)), span: self.tok_span(tok) }
+                }
+            },
+            Kind::Byte => match parse_byte(self.text(tok)) {
+                Ok(byte) => {
+                    self.bump();
+                    PatTree::Literal(ExprTree {
+                        span: self.tok_span(tok),
+                        kind: ExprKind::Int { value: (byte as i128).into(), suffix: Some(IntTy::U8) },
+                    })
+                }
+                Err(_) => {
+                    self.bump();
+                    PatTree::Unsupported { what: format!("the byte literal `{}`", self.text(tok)), span: self.tok_span(tok) }
+                }
+            },
+            Kind::Char => match parse_char(self.text(tok)) {
+                Ok(c) => {
+                    self.bump();
+                    PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) })
+                }
+                Err(_) => {
+                    self.bump();
+                    PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) }
+                }
+            },
+            // A bound that names a constant is a range pattern this build does not
+            // type: rustc resolves it as a `const`, and the checker reads only
+            // literals here. The path is consumed with the rest so the refusal is
+            // about the range and not about the token after it.
+            Kind::Ident if tok.kind == Kind::Ident => {
+                let _ = self.pattern_path()?;
+                return Ok(Some(PatTree::Unsupported { what: "a range pattern whose bound names a constant".to_owned(), span: self.span_from(start) }));
+            }
+            _ => {
+                return Ok(Some(PatTree::Unsupported { what: "a range pattern with no end bound".to_owned(), span: self.span_from(start) }));
+            }
+        };
+        let span = self.span_from(start);
+        Ok(Some(PatTree::Range { lo: Box::new(lo), hi: Box::new(hi), inclusive, span }))
+    }
+
+    /// The end of a range this layer refuses: the token a reader would call the
+    /// upper bound, consumed so the refusal covers the whole range.
+    fn skip_range_end(&mut self) -> Result<(), Refusal> {
+        let tok = self.cur();
+        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Byte | Kind::Str) {
             self.bump();
         } else if tok.kind == Kind::Ident {
             let _ = self.pattern_path()?;
         }
-        let span = self.span_from(start);
-        Ok(Some(PatTree::Unsupported { what: "a range pattern".to_owned(), span }))
+        Ok(())
     }
 
     fn pattern_path(&mut self) -> Result<(Vec<String>, bool, Span), Refusal> {

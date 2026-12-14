@@ -1349,6 +1349,10 @@ pub enum TPat {
     /// A literal pattern. The span is carried so a scrutinee that was still an
     /// inference variable at check time can be range-checked once it resolves.
     Int { value: i128, span: Span },
+    /// A range pattern: the value matches when it is at least `lo` and at most
+    /// `hi` (`inclusive`) or below it. Both ends are scalars as written, so a
+    /// `char` range carries its code points.
+    IntRange { lo: i128, hi: i128, inclusive: bool, span: Span },
     /// An enum variant or a struct, with the projection each bound field was read
     /// from. `tagged` is whether the shape has more than one variant to tell
     /// apart: a struct and a one-variant enum need no tag test.
@@ -1530,6 +1534,9 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // this build cannot enumerate an integer's range: the `_` arm is what
         // makes such a match exhaustive.
         TPat::Int { .. } => {}
+        // A range covers a span of an integer or a `char`, and neither range can
+        // be enumerated: `_` is what makes such a match exhaustive.
+        TPat::IntRange { .. } => {}
         TPat::OptionNested { covers_all, .. } => {
             if *covers_all {
                 covered.push(Cover::Variant(0))
@@ -2193,7 +2200,7 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_local(local);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2269,7 +2276,7 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
                 retarget_locals(alternative, map);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2279,6 +2286,9 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
 fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
     match pattern {
         TPat::Int { value, span } => vec![(*value, *span)],
+        // Both ends of a range are literals the settled type has to hold, so both
+        // are range-checked where the type is finally known.
+        TPat::IntRange { lo, hi, span, .. } => vec![(*lo, *span), (*hi, *span)],
         TPat::Or(alternatives) => alternatives.iter().flat_map(pattern_literals).collect(),
         _ => Vec::new(),
     }
@@ -2313,7 +2323,7 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
                 }
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
     out
 }
@@ -23250,7 +23260,7 @@ self.is_place(base)
         match pattern {
             TPat::Wild => false,
             TPat::Bind(local) => !self.is_copy(*local),
-            TPat::Bool(_) | TPat::Int { .. } => false,
+            TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => false,
             // A binding written `ref` takes a borrow of the field and leaves the
             // field its owner's, so the value is still there to be dropped.
             TPat::Variant { bindings, .. } => {
@@ -23625,6 +23635,17 @@ self.is_place(base)
                     Ok(TPat::Int { value, span: literal.span })
                 }
                 (ExprKind::Bool(value), Ty::Bool) => Ok(TPat::Bool(*value)),
+                // `'a'`: a scalar, and the same test an integer literal makes. The
+                // type is the `char` itself, so an `Int` pattern carries it.
+                (ExprKind::Char(value), Ty::Char) => Ok(TPat::Int { value: *value as i128, span: literal.span }),
+                (ExprKind::Char(_), ty) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        literal.span,
+                        format!("mismatched types: expected `{}`, found `char`", self.shown(ty)),
+                    );
+                    Err(())
+                }
                 // rustc words a literal pattern against the wrong type as a
                 // mismatch on the pattern: "found integer" is its own spelling for
                 // an unsuffixed literal.
@@ -23649,6 +23670,76 @@ self.is_place(base)
                     Err(())
                 }
             },
+            // `lo ..= hi` / `lo .. hi`: both ends are one scalar each, and the
+            // test is a pair of comparisons. Only the literal ends are read here —
+            // a bound that names a constant is a pattern this build does not type.
+            PatTree::Range { lo, hi, inclusive, span } => {
+                let end = |this: &Self, pat: &PatTree| -> Option<i128> {
+                    match pat {
+                        PatTree::Literal(ExprTree { kind: ExprKind::Int { value, .. }, .. }) => Some(value.get()),
+                        PatTree::Literal(ExprTree { kind: ExprKind::Char(value), .. }) => Some(*value as i128),
+                        _ => None,
+                    }
+                };
+                let Some(low) = end(self, lo) else {
+                    refusal(
+                        self.diags,
+                        *span,
+                        "a range pattern whose lower bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
+                    );
+                    return Err(());
+                };
+                let Some(high) = end(self, hi) else {
+                    refusal(
+                        self.diags,
+                        *span,
+                        "a range pattern whose upper bound is not a literal (this build reads `0..=9`, `-1..=1` and `'a'..='z'`)",
+                    );
+                    return Err(());
+                };
+                // rustc settles an open scrutinee by the bounds' own type: a
+                // character range is a `char`, an integer one falls back with the
+                // literal's width as any other integer pattern does.
+                let char_bounds = matches!(&**lo, PatTree::Literal(ExprTree { kind: ExprKind::Char(_), .. }))
+                    || matches!(&**hi, PatTree::Literal(ExprTree { kind: ExprKind::Char(_), .. }));
+                if char_bounds {
+                    self.unify(scrutinee_ty, Ty::Char);
+                }
+                let (min, max) = match self.representative(scrutinee_ty) {
+                    Ty::Char => (0, char::MAX as i128),
+                    Ty::Int(int) => (int.min(), int.max()),
+                    // An open integer settles later, and the lint that checks a
+                    // settled type's literals reads the bounds out of the pattern.
+                    Ty::IntVar(_) => (i128::MIN, i128::MAX),
+                    other => {
+                        refusal(self.diags, *span, &format!("a range pattern against `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                };
+                if char_bounds && !matches!(self.representative(scrutinee_ty), Ty::Char | Ty::IntVar(_)) {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        format!("mismatched types: expected `{}`, found `char`", self.shown(scrutinee_ty)),
+                    );
+                    return Err(());
+                }
+                for bound in [low, high] {
+                    if bound < min || bound > max {
+                        self.diags.error(
+                            Code::LITERAL_OUT_OF_RANGE,
+                            *span,
+                            format!("literal out of range for `{}`: {bound}", self.shown(scrutinee_ty)),
+                        );
+                        return Err(());
+                    }
+                }
+                if low > high {
+                    self.diags.error(Code::RANGE_BOUND_ORDER, *span, "lower bound for range pattern must be less than or equal to upper bound");
+                    return Err(());
+                }
+                Ok(TPat::IntRange { lo: low, hi: high, inclusive: *inclusive, span: *span })
+            }
             PatTree::Variant { path, path_span, args, parens } => {
                 let name = path.last().cloned().unwrap_or_default();
                 // `Some(x)` and `None` against this build's own `Option`: a tag

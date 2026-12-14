@@ -184,3 +184,5 @@ p_tuple_order	a tuple's order, which is `PartialOrd` over the fields in declarat
 p_cmp_min_max	`core::cmp::min` and `core::cmp::max` over `u8`, `i64`, `u128`, `char`, `&str` and `Ordering`, in both spellings (`core::cmp::max`, `std::cmp::min`), with the tie going to the first argument and both arguments still usable after the call
 p_option_of_parameter	`Option<T>` whose `T` is the function's own type parameter: the returned value read back at `u8` and `i64`, and the slot sized at the call (2 for `u8`, 32 for `u128`) — the program `refusals/option_type_parameter.rs` became
 p_refcell_counter	`RefCell`: the borrow count enforced at run time — two shared borrows, `borrow_mut` and `try_borrow_mut` refused while one is alive and taken after, the write through the guard, `replace` and `into_inner`
+p_pattern_ranges	`lo..=hi` and `lo..hi` patterns over an integer, a `char` and a `u8`, a negative lower bound, and a range beside a literal in one or-pattern — clap_lex's `is_number` answers among them
+p_pattern_literal_signs	a pattern's own literal forms: the negated integer `-1`, the `char` `'x'` and `'\n'`, and the `u8` byte literal `b'.'`
