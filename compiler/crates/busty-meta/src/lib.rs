@@ -6,7 +6,7 @@
 //! (`RUSTC_META_VERSION`). That lock is why the reader is its own crate: it is the
 //! only place in the tree where a rustc upgrade is a code change.
 //!
-//! Our own image is a line-oriented text format, `BUSTYMETA4`, because the one
+//! Our own image is a line-oriented text format, `BUSTYMETA5`, because the one
 //! thing a metadata reader has to be is readable when it goes wrong: a crate that
 //! cannot read its dependency says which record it stopped at, and a byte dump
 //! says nothing. It carries the public surface a dependent crate can name — the
@@ -14,16 +14,18 @@
 //! `pub struct`/`pub enum` shapes those signatures mention, the public constants
 //! whose initialisers folded to scalars with their folded values, the public
 //! modules a path passes through, the public traits by name and method, the
-//! `#[macro_export]` macros with their token bodies, and the public re-exports
-//! under both spellings — and nothing else.
+//! `#[macro_export]` macros with their token bodies, the inherent methods of
+//! those types with their receiver and symbol, and the public re-exports under
+//! both spellings — and nothing else.
 //!
 //! What it cannot carry is carried as a *name* instead, so a dependent that
 //! reaches for it is told why: a `withheld` record names a public item the image
 //! could not spell and the shape that stopped it (a generic, an unspellable
 //! signature, a `type` alias), and a `macro` record names a macro whose arms this
-//! build could not read. Methods, impls and generic parameters are not in it
-//! at all: a dependent cannot call a method through this image, and that is a
-//! stated limit, not a silent drop.
+//! build could not read. Generic parameters are not in it at all, and neither is
+//! an `impl` of a trait: a method a dependent can call is an *inherent* one, and
+//! a call through a trait is refused by name — both stated limits, not silent
+//! drops.
 //!
 //! The memory rule is the measured one. A decoded image is **not** a fixed share
 //! of its file: `libcore.rmeta` is 63.2 MB and costs +8.5 MB resident when
@@ -40,6 +42,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA5` is the first that carries a type's inherent methods, and the
+/// first whose records a `BUSTYMETA4` reader would refuse as unknown rather than
+/// answer — so an older image is a version refusal here and a newer one is one
+/// there, which is what the version in the magic is for.
+///
 /// `BUSTYMETA4` is the first that carries a macro's token body. A `BUSTYMETA3`
 /// image still reads the same records up to a `macro` line, but its `macro` line
 /// names a macro without its arms — a reader of this format that accepted one
@@ -47,7 +54,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA4";
+pub const MAGIC: &str = "BUSTYMETA5";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -210,6 +217,65 @@ pub struct MetaFn {
     pub symbol: String,
     pub params: Vec<MetaTy>,
     pub ret: MetaTy,
+}
+
+/// One inherent method or associated function of a type the image carries: the
+/// name a dependent writes after `Adt::` or after a `.`, the symbol this crate
+/// emitted for it, and its signature with the receiver, when it has one, in the
+/// first parameter position.
+///
+/// A method is not a `fn` record: a `fn` is a name in a module's value
+/// namespace, and `Buffer::new` is reachable only through the type. So this
+/// record names the type it hangs from, and a dependent attaches it to that
+/// type's own def rather than to a module.
+///
+/// The receiver is carried separately from the signature because the two are
+/// not the same question: `&self` in the first parameter position and an
+/// associated function whose first argument happens to be the type write the
+/// same `MetaTy`, and only one of them is a method a `.` call can reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaMethod {
+    /// The type's public path, spelled exactly as its `struct` record spells it.
+    pub ty: String,
+    pub name: String,
+    pub symbol: String,
+    pub receiver: MetaReceiver,
+    /// The parameters as written, receiver first when `receiver` is not `None`.
+    pub params: Vec<MetaTy>,
+    pub ret: MetaTy,
+}
+
+/// The receiver a carried method was declared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaReceiver {
+    Value,
+    Ref,
+    MutRef,
+    /// An associated function: `Adt::name`, never `value.name()`.
+    None,
+}
+
+impl MetaReceiver {
+    /// The wire spelling. `-` is the associated function, because an empty field
+    /// and an absent one are the same record on this format's trailing tab.
+    pub fn encode(self) -> &'static str {
+        match self {
+            MetaReceiver::Value => "self",
+            MetaReceiver::Ref => "&self",
+            MetaReceiver::MutRef => "&mut self",
+            MetaReceiver::None => "-",
+        }
+    }
+
+    pub fn decode(text: &str) -> Option<MetaReceiver> {
+        match text {
+            "self" => Some(MetaReceiver::Value),
+            "&self" => Some(MetaReceiver::Ref),
+            "&mut self" => Some(MetaReceiver::MutRef),
+            "-" => Some(MetaReceiver::None),
+            _ => None,
+        }
+    }
 }
 
 /// One public struct field's shape; `pub` decides whether a dependent may read
@@ -392,6 +458,9 @@ pub struct MetaIndex {
     /// The crate's own rows are decoded on demand; nothing else is retained.
     pub touched_items: usize,
     pub fns: Vec<MetaFn>,
+    /// The inherent methods and associated functions of the types this image
+    /// carries, by the type each hangs from.
+    pub methods: Vec<MetaMethod>,
     pub consts: Vec<MetaConst>,
     pub structs: Vec<MetaStruct>,
     pub modules: Vec<MetaModule>,
@@ -413,6 +482,11 @@ pub struct MetaIndex {
 impl MetaIndex {
     pub fn function(&self, path: &str) -> Option<&MetaFn> {
         self.fns.iter().find(|function| function.path == path)
+    }
+
+    /// The methods `path`'s type carries, in the order the crate declares them.
+    pub fn methods_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a MetaMethod> + 'a {
+        self.methods.iter().filter(move |method| method.ty == path)
     }
 
     pub fn constant(&self, path: &str) -> Option<&MetaConst> {
@@ -455,6 +529,11 @@ impl Footprint for MetaIndex {
             .iter()
             .map(|function| 64 + function.path.len() as u64 + function.symbol.len() as u64)
             .sum::<u64>()
+            + self
+                .methods
+                .iter()
+                .map(|method| 80 + method.ty.len() as u64 + method.name.len() as u64 + method.symbol.len() as u64)
+                .sum::<u64>()
             + self
                 .consts
                 .iter()
@@ -508,6 +587,21 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
         out.push_str(&function.ret.encode());
+        out.push('\n');
+    }
+    for method in &index.methods {
+        out.push_str("method\t");
+        out.push_str(&method.ty);
+        out.push('\t');
+        out.push_str(&method.name);
+        out.push('\t');
+        out.push_str(&method.symbol);
+        out.push('\t');
+        out.push_str(method.receiver.encode());
+        out.push('\t');
+        out.push_str(&method.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
+        out.push('\t');
+        out.push_str(&method.ret.encode());
         out.push('\n');
     }
     for constant in &index.consts {
@@ -656,6 +750,29 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 index.fns.push(MetaFn {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
+                    params,
+                    ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                });
+            }
+            Some("method") => {
+                let ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let receiver = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = parts.next().unwrap_or("");
+                let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = match params.is_empty() {
+                    true => Vec::new(),
+                    false => params
+                        .split(',')
+                        .map(|param| MetaTy::decode(param).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                index.methods.push(MetaMethod {
+                    ty: ty.to_owned(),
+                    name: name.to_owned(),
+                    symbol: symbol.to_owned(),
+                    receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
@@ -852,6 +969,58 @@ mod tests {
         assert_eq!(read_meta(&bytes).unwrap(), index);
     }
 
+    /// A type's inherent methods cross the image as their own record, keyed by
+    /// the type's path: every receiver shape, an associated function whose first
+    /// argument happens to be the type, and a method whose return type is the
+    /// type itself all round-trip.
+    #[test]
+    fn inherent_methods_round_trip_under_their_type() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        let point = MetaTy::Adt("Point".to_owned());
+        let point_ref = MetaTy::Ref { path: "Point".to_owned(), mutable: false };
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "new".to_owned(),
+            symbol: "busty_dep_1".to_owned(),
+            receiver: MetaReceiver::None,
+            params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Primitive("i64".to_owned())],
+            ret: point.clone(),
+        });
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "sum".to_owned(),
+            symbol: "busty_dep_2".to_owned(),
+            receiver: MetaReceiver::Ref,
+            params: vec![point_ref.clone()],
+            ret: MetaTy::Primitive("i64".to_owned()),
+        });
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "shift".to_owned(),
+            symbol: "busty_dep_3".to_owned(),
+            receiver: MetaReceiver::MutRef,
+            params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: true }, MetaTy::Primitive("i64".to_owned())],
+            ret: point.clone(),
+        });
+        // An associated function whose first argument is the type it hangs from:
+        // it carries no receiver, and a reader that guessed one from the first
+        // parameter would let `p.abs()` reach it.
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "abs".to_owned(),
+            symbol: "busty_dep_4".to_owned(),
+            receiver: MetaReceiver::None,
+            params: vec![point.clone()],
+            ret: point.clone(),
+        });
+        let bytes = write_meta(&index);
+        assert_eq!(read_meta(&bytes).unwrap(), index);
+        let decoded = read_meta(&bytes).unwrap();
+        assert_eq!(decoded.methods_of("Point").count(), 4);
+        assert_eq!(decoded.methods_of("Triangle").count(), 0);
+        assert!(decoded.fns.is_empty(), "a method is not a module-level function record");
+    }
+
     /// A field's type may itself contain the field record's old separators:
     /// `[i64;4]` has a `;` and `a::B` has `:`. The encoding keeps them apart.
     #[test]
@@ -981,7 +1150,7 @@ mod tests {
     #[test]
     fn an_unknown_withheld_shape_is_refused() {
         assert!(matches!(
-            read_meta(b"BUSTYMETA4\nwithheld\tid\thigher-ranked\n"),
+            read_meta(b"BUSTYMETA5\nwithheld\tid\thigher-ranked\n"),
             Err(MetaError::Record(_))
         ));
     }
@@ -995,11 +1164,11 @@ mod tests {
         assert_eq!(read_meta(b"junk").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"rust\x00\x01\x02").err(), Some(MetaError::NotBuilt));
-        assert!(matches!(read_meta(b"BUSTYMETA4\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
+        assert!(matches!(read_meta(b"BUSTYMETA5\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
         // A previous image of ours is refused by the version it names.
         assert_eq!(
-            read_meta(b"BUSTYMETA3\ncrate\tdep\n").err(),
-            Some(MetaError::Version { found: "BUSTYMETA3".to_owned() })
+            read_meta(b"BUSTYMETA4\ncrate\tdep\n").err(),
+            Some(MetaError::Version { found: "BUSTYMETA4".to_owned() })
         );
     }
 }

@@ -23,11 +23,20 @@ import re
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# The install lives in one place with two callers: `in-process` calls the composite
+# action and `llvm-cache` calls it on master so the package cache a pull request reads
+# was saved by the default branch. A workflow that still carries the steps inline is
+# the shape before that extraction, and the assertions read whichever holds them.
+ACTION = os.path.join(ROOT, ".github", "actions", "llvm-23", "action.yml")
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
 
 
+def source():
+    return ACTION if os.path.exists(ACTION) else WORKFLOW
+
+
 def workflow():
-    with open(WORKFLOW, encoding="utf-8") as f:
+    with open(source(), encoding="utf-8") as f:
         return f.read()
 
 
@@ -48,8 +57,7 @@ def cache_steps():
 
 class LlvmInstallTest(unittest.TestCase):
     def test_the_install_is_skipped_when_the_runner_already_has_llvm_23(self):
-        with open(WORKFLOW, encoding="utf-8") as f:
-            text = f.read()
+        text = workflow()
         self.assertIn("id: llvm", text)
         self.assertIn('23.*) echo "present=yes"', text)
         self.assertIn("if: steps.llvm.outputs.present != 'yes'", text,
