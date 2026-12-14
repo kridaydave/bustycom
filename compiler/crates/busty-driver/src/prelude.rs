@@ -1142,48 +1142,59 @@ pub mod std {
         }
     }
 
-    /// `core::cell`: a value that can be written through a shared reference.
+    /// `core::cell`: a place whose contents may change under a shared borrow.
     ///
-    /// `Cell<T>` is the value and nothing else: `get` reads it, `set` writes it, and
-    /// the write is a store through a shared reference — a promise no source body can
-    /// keep, so it is the backend's (`__busty_cell_set`). `replace` is the two
-    /// composed, which is all rustc's is.
+    /// `UnsafeCell<T>` is rustc's layout exactly — the value and nothing else — and
+    /// `get` is the one operation in this module a source body cannot write: a
+    /// `*mut T` out of a `&self`. The pointer is the value's own address, so a write
+    /// through it changes the cell rather than a copy of what it held.
     ///
-    /// `take` is **refused by name**, not modelled: rustc's needs `T: Default` and
-    /// this build has no `Default`. Its declaration names an intrinsic with no
-    /// emission, so calling it is a diagnostic that names `__busty_cell_take` rather
-    /// than a body that silently succeeds.
+    /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
+    /// reads it and `set` writes it, both through a shared reference, and the width
+    /// stored is the value's rather than a word's. `replace` is the two composed,
+    /// which is all rustc's is. `take` needs `T: Default`, which this build has no
+    /// `Default` to call, so it is **refused by name**, not modelled: its declaration
+    /// names an intrinsic with no emission.
     ///
-    /// `RefCell<T>` is the same value with a borrow *guard* over it. This build
-    /// checks no lifetimes, so what it can prove about the guard is the one thing
-    /// that is true of this type here: **no second borrow can exist**, because
-    /// `borrow_mut` — the only way to get a `&mut` out of a `&RefCell` — is
-    /// declared and not built. `borrow` is therefore always sound, which is why it
-    /// needs no run-time flag, and `try_borrow` is the same borrow with the error a
-    /// caller can match on.
+    /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
+    /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
+    /// time rather than argued away: `borrow` increments it (two shared borrows are
+    /// legal), `borrow_mut` stores −1 and panics when anything is borrowed, a
+    /// `borrow` over an outstanding mutable borrow panics, and every guard gives its
+    /// borrow back in `Drop`. `try_borrow` and `try_borrow_mut` run the same checks
+    /// and answer `Err` where the others panic, and `replace` takes the mutable
+    /// borrow for the duration of its swap.
     ///
-    /// `borrow_mut`, `try_borrow_mut`, `replace` and `into_inner` are **refused by
-    /// name at the call site**, and the name is the *method's*: the checker reads the
-    /// four from a table the registrar fills, so a program that writes
-    /// `c.borrow_mut()` meets *"a call to `RefCell::borrow_mut` (…) is not
-    /// implemented in this build"* rather than a diagnostic about an intrinsic in
-    /// the prelude. Their bodies name intrinsics with no emission as a second line:
-    /// a call the checker somehow missed still cannot be compiled into a `&mut` a
-    /// shared reference handed out. What is **not** declared at all — `get_mut`,
-    /// `swap`, `take`, `as_ptr` — lands on the ordinary `E0599` no-method-such-name,
-    /// so nothing a crate can spell is silently modelled as something it is not.
-    ///
-    /// A guard's `value` cannot be read either: `*guard` is a place use through a
-    /// `Deref`, which this build refuses by name at the call, and the guard has no
-    /// `Deref` impl to imply otherwise. `guard.clone()` is declared, because a copy
-    /// of one reference is still one borrow.
+    /// A guard is `{ borrow: &Cell<isize>, value: &UnsafeCell<T> }`: the counter it
+    /// must give back and the place it borrows. `Deref`/`DerefMut` read that place
+    /// through the cell's own pointer, so `*guard`, `guard.field` and `guard.method()`
+    /// are the value's, as rustc's are.
     ///
     /// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
-    /// zero-sized payload in a `Result` is a shape this build refuses, and nothing
-    /// in a program can observe the difference (both are matched as `Err(_)`).
+    /// zero-sized payload in a `Result` is a shape this build refuses, and nothing in
+    /// a program can observe the difference (both are matched as `Err(_)`).
 "#),
     // cell
     ("cell", r#"    pub mod cell {
+        pub struct UnsafeCell<T> {
+            value: T,
+        }
+
+        impl<T> UnsafeCell<T> {
+            pub fn new(value: T) -> Self {
+                UnsafeCell { value }
+            }
+
+            pub fn get(&self) -> *mut T {
+                let shared: *const T = &self.value;
+                shared as *mut T
+            }
+
+            pub fn into_inner(self) -> T {
+                self.value
+            }
+        }
+
         pub struct Cell<T> {
             value: T,
         }
@@ -1225,69 +1236,117 @@ pub mod std {
         }
 
         pub struct RefCell<T> {
-            value: T,
+            borrow: Cell<isize>,
+            value: UnsafeCell<T>,
         }
 
         impl<T> RefCell<T> {
             pub fn new(value: T) -> Self {
-                RefCell { value }
+                RefCell { borrow: Cell::new(0), value: UnsafeCell::new(value) }
             }
 
             pub fn borrow(&self) -> Ref<T> {
-                Ref { value: &self.value }
+                let count = self.borrow.get();
+                if count < 0 {
+                    __busty_panic()
+                }
+                self.borrow.set(count + 1);
+                Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
             }
 
             pub fn try_borrow(&self) -> Result<Ref<T>, BorrowError> {
-                Ok(Ref { value: &self.value })
+                let count = self.borrow.get();
+                if count < 0 {
+                    return Err(BorrowError { _why: 0 });
+                }
+                self.borrow.set(count + 1);
+                Ok(Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
             }
 
             pub fn borrow_mut(&self) -> RefMut<T> {
-                __busty_refcell_borrow_mut(self)
+                let count = self.borrow.get();
+                if count != 0 {
+                    __busty_panic()
+                }
+                self.borrow.set(-1);
+                RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
             }
 
             pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
-                __busty_refcell_try_borrow_mut(self)
+                let count = self.borrow.get();
+                if count != 0 {
+                    return Err(BorrowMutError { _why: 0 });
+                }
+                self.borrow.set(-1);
+                Ok(RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
             }
 
             pub fn replace(&self, value: T) -> T {
-                __busty_refcell_not_built()
+                let count = self.borrow.get();
+                if count != 0 {
+                    __busty_panic()
+                }
+                self.borrow.set(-1);
+                let place = self.value.get();
+                let old = crate::core::mem::replace(&mut *place, value);
+                self.borrow.set(0);
+                old
             }
 
             pub fn into_inner(self) -> T {
-                __busty_refcell_not_built()
+                let cell = self.value;
+                cell.into_inner()
             }
         }
 
-        /// The shared borrow of a `RefCell`, as long as its binding lives. A guard
-        /// holds the reference it read out of the cell, and nothing else: the
-        /// run-time borrow count rustc's guard keeps has no second borrower to
-        /// count here.
-        ///
-        /// It does **not** implement `Deref` in this unit, and that is deliberate
-        /// scoping rather than a wall: the place-through-`Deref` lowering now exists
-        /// (a `*guard` reads the target), so an `impl Deref for Ref` here would lower
-        /// `*g -> &T` — but it would also materialise the `Deref` trait row in every
-        /// crate that splices the prelude, a cost this type-only unit need not pay.
-        /// The impl is the immediate follow-up; what this unit pins is the guard's
-        /// type and its two shared borrows.
+        /// The shared borrow of a `RefCell`, as long as its binding lives: the
+        /// count it raised and the place it reads. Giving the count back is the
+        /// backend's, not a `Drop` body's: a floor body is emitted when a call
+        /// reaches it, and a value's glue names a drop symbol — `Ref`'s release is
+        /// `BuiltinRelease::SharedBorrow` in `busty-codegen`, one decrement of the
+        /// cell's `Cell<isize>`, which is why this type carries the reference.
         pub struct Ref<'a, T> {
-            value: &'a T,
+            borrow: &'a Cell<isize>,
+            p: __ptr<T>,
         }
 
         impl<'a, T> Ref<'a, T> {
-            /// A second shared borrow of the same cell, which is `Clone`'s promise
-            /// and nothing more: the guard is one reference, so a copy of it points
-            /// at the same value and there is still no second borrower.
+            /// A second shared borrow of the same cell, which is `Clone`'s promise:
+            /// the count rises with the guard, so it falls twice when both end.
             pub fn clone(&self) -> Ref<'a, T> {
-                Ref { value: self.value }
+                let count = self.borrow.get();
+                self.borrow.set(count + 1);
+                Ref { borrow: self.borrow, p: self.p }
             }
         }
 
-        /// The mutable borrow of a `RefCell`. No value of this type can be built in
-        /// this build: `borrow_mut` and `try_borrow_mut` are the only constructors
-        /// and both refuse by name.
+        impl<'a, T> core::ops::Deref for Ref<'a, T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
+        /// The mutable borrow of a `RefCell`: the count it holds and the place it
+        /// writes. Its release clears the count (`BuiltinRelease::ExclusiveBorrow`).
         pub struct RefMut<'a, T> {
-            value: &'a mut T,
+            borrow: &'a Cell<isize>,
+            p: __ptr<T>,
+        }
+
+        impl<'a, T> core::ops::Deref for RefMut<'a, T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &*self.p
+            }
+        }
+
+        impl<'a, T> core::ops::DerefMut for RefMut<'a, T> {
+            fn deref_mut(&mut self) -> &mut T {
+                &mut *self.p
+            }
         }
 
         pub struct BorrowError {
@@ -1298,15 +1357,11 @@ pub mod std {
             _why: u8,
         }
 
-        fn __busty_refcell_borrow_mut<T>(this: &RefCell<T>) -> RefMut<T> {
+        fn __busty_refcell_ptr<T>(this: &RefCell<T>) -> __ptr<T> {
             loop {}
         }
 
-        fn __busty_refcell_try_borrow_mut<T>(this: &RefCell<T>) -> Result<RefMut<T>, BorrowMutError> {
-            loop {}
-        }
-
-        fn __busty_refcell_not_built<T>() -> T {
+        fn __busty_panic() {
             loop {}
         }
 
@@ -4714,30 +4769,15 @@ pub fn classify(
         Some((get, set)) if get != 0 && set != 0 => (get, set),
         _ => (0, 0),
     };
-    // `RefCell`'s guards, and the four methods that are declared and not built. The
-    // bodies of those four name intrinsics with no emission, but what a program
-    // meets is this table: a call is refused at the call site with the method's own
-    // name, which is the surface the program wrote.
-    let (ref_cell, ref_cell_ref, ref_cell_ref_mut) = match cell_mod {
-        Some(cell) => (item(Some(cell), "RefCell", true), item(Some(cell), "Ref", true), item(Some(cell), "RefMut", true)),
-        None => (0, 0, 0),
-    };
+    // `RefCell` needs no not-built row: every method of the type is built, the
+    // counter is a `Cell<isize>` field the splice reads and writes, and the guards
+    // are ordinary structs with a `Deref` the checker walks. The guards are recorded
+    // as builtin rows where the prelude's other builtins are (`busty-resolve`), so
+    // the backend can release their count in the guard's glue.
     let mut not_built: Vec<(busty_store::DefId, &'static str, &'static str, &'static str)> = Vec::new();
     if manually_drop != 0 {
         if let Some(def) = res.method(manually_drop, "into_inner").map(|method| method.def) {
             not_built.push((def, "ManuallyDrop", "into_inner", "handing the payload out by value, a move out of a generic struct this build does not lower"));
-        }
-    }
-    if ref_cell != 0 {
-        for (name, why) in [
-            ("borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
-            ("try_borrow_mut", "a `&mut` out of a shared reference, which only the backend can hand out"),
-            ("replace", "a write through a shared reference, which only the backend can hand out"),
-            ("into_inner", "moving the value out of a cell a guard may still be reading"),
-        ] {
-            if let Some(def) = res.method(ref_cell, name).map(|method| method.def) {
-                not_built.push((def, "RefCell", name, why));
-            }
         }
     }
     // `RwLock`'s two sides. The type is here so that an import of the name resolves
@@ -4968,8 +5008,6 @@ pub fn classify(
         ok: ok_variant as u32,
         err: err_variant as u32,
         some: some_variant as u32,
-        ref_cell_ref,
-        ref_cell_ref_mut,
         fp_category,
     });
     store.intrinsics = intrinsics;
