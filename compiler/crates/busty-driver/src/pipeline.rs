@@ -1155,7 +1155,7 @@ pub mod core {
                 }
                 self.f.write_str(name);
                 self.f.write_str(": ");
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -1188,7 +1188,7 @@ pub mod core {
                     self.f.write_str(", ");
                 }
                 self.fields = self.fields + 1;
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
@@ -1216,7 +1216,7 @@ pub mod core {
                 } else {
                     self.f.write_str(", ");
                 }
-                value.fmt(self.f);
+                write!(self.f, "{:?}", value);
                 self
             }
 
