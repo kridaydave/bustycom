@@ -15,15 +15,17 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA3`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA4`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA3
+BUSTYMETA4
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
+method	Point	new	busty_dep_<hash>_61	-		Point
+method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
 link	libleaf-1a2b3c4d.rlib
 struct	Point	Point{+x=i64|+y=i64}
 mod	geo
@@ -53,6 +55,26 @@ a build only the **direct** dependencies as `--extern`, so a three-crate graph
 walk follows the records transitively, resolving each name in the `-L` search
 paths and the archive's own directory, which is how rustc's metadata carries the
 same fact.
+
+A `method` record is one inherent method or associated function of a type the
+image carries, because a type is reached through its own name and not through a
+module: `Point::new` is no entry in any module's value namespace, so a `fn` record
+cannot name it. The record names the type it hangs from, the method's own name,
+its symbol, its receiver (`self`, `&self`, `&mut self`, or `-` for an associated
+function) and its signature with the receiver first, the way a call lowers the
+receiver into argument zero. A dependent attaches it to the def it made for that
+type, so `Point::new(…)` and `p.norm1()` resolve the way the crate's own methods
+do. The receiver is carried separately from the signature because `&self` in the
+first parameter position and an associated function whose first argument is of
+the type write the same type token, and only one of them is a method a `.` call
+can reach.
+
+Two shapes stay out of a `method` record and are recorded as `withheld`: a method
+that declares type parameters of its own, or sits in an `impl` that does — the
+image carries no generics — and one whose signature names a type the image cannot
+spell. A method of a **trait** impl is not carried at all: the rule below (a call
+to a dependency's trait method is refused by name) is unchanged by this record,
+which covers inherent items only.
 
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not

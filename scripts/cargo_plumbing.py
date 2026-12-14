@@ -132,7 +132,20 @@ def scenario_dependency(work):
         "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n"
         "pub fn origin() -> Point {\n    Point { x: 3, y: 4 }\n}\n\n"
         "pub fn sum(p: Point) -> i64 {\n    p.x + p.y\n}\n\n"
-        "pub fn greet() -> &'static str {\n    \"from dep\"\n}\n",
+        "pub fn greet() -> &'static str {\n    \"from dep\"\n}\n\n"
+        # A type reached through its own name rather than a module's: an
+        # associated function, and a method a `.` call reaches. Neither is a name
+        # in any module's value namespace, so a surface that publishes modules
+        # only cannot answer either.
+        "impl Point {\n"
+        "    pub fn at(x: i64, y: i64) -> Point {\n        Point { x, y }\n    }\n\n"
+        "    pub fn norm1(&self) -> i64 {\n        self.x + self.y\n    }\n\n"
+        "    pub fn flip(&mut self) -> i64 {\n        let t = self.x;\n        self.x = self.y;\n        self.y = t;\n        self.x\n    }\n\n"
+        "    pub fn into_pair(self) -> Pair {\n        Pair { a: self.x, b: self.y }\n    }\n}\n\n"
+        # An inherent method that declares type parameters of its own is left
+        # out and said out loud: the image carries no generics.
+        "pub struct Opaque {\n    seed: i64,\n}\n\n"
+        "impl Opaque {\n    pub fn seed(&self) -> i64 {\n        self.seed\n    }\n}\n",
     )
     write(
         os.path.join(work, "app", "Cargo.toml"),
@@ -140,7 +153,7 @@ def scenario_dependency(work):
     )
     write(
         os.path.join(work, "app", "src", "main.rs"),
-        "use dep::Pair;\n\n"
+        "use dep::Pair;\nuse dep::Point;\nuse std::mem::size_of;\n\n"
         "fn main() {\n"
         "    println!(\"{}\", dep::add(2, 3));\n"
         "    let p = dep::origin();\n"
@@ -150,6 +163,13 @@ def scenario_dependency(work):
         "    println!(\"{}\", dep::geo::span(q));\n"
         "    let r = Pair { a: 10, b: 20 };\n"
         "    println!(\"{} {}\", r.a, r.b);\n"
+        "    let mut m = Point::at(6, 2);\n"
+        "    println!(\"{}\", m.norm1());\n"
+        "    println!(\"{}\", m.flip());\n"
+        "    println!(\"{} {}\", m.x, m.y);\n"
+        "    let q = m.into_pair();\n"
+        "    println!(\"{} {}\", q.a, q.b);\n"
+        "    println!(\"{}\", size_of::<Point>());\n"
         "}\n",
     )
     return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
@@ -494,7 +514,7 @@ def refuses(stdout, stderr, marker):
     return marker in stdout or marker in stderr
 SCENARIOS = [
     # name, builder, portable (comparable under rustc), expected marker in stdout
-    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n3\n10 20\n"),
+    ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n3\n10 20\n8\n2\n2 6\n2 6\n16\n"),
     # Cargo hands a *library* target its dependency's `.rmeta`, not the `.rlib`;
     # only a graph this deep shows whether the link line follows that shape.
     ("transitive", scenario_transitive, True, "12\n"),

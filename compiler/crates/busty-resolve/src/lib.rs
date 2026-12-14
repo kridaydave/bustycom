@@ -6480,6 +6480,77 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             res.sigs.push(def, FnSig { params, ret: ret.unwrap() });
             res.extern_symbols.push((def, function.symbol.clone()));
         }
+        // A carried type's inherent methods: the dependency's own `impl` rows,
+        // attached here to the def the dependent made for that type so that
+        // `dep::Buffer::new()` and `buffer.format_finite(f)` resolve the way this
+        // crate's own methods do. Without them the leaf method lookup finds
+        // nothing and the call is answered `E0599`, which claims a method that
+        // exists does not — a statement about this build, not about the program.
+        for method in &krate.methods {
+            let Some(adt) = adts.get(&method.ty).copied() else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives a method to `{}`, which its own struct records do not carry",
+                        krate.name, method.ty
+                    ),
+                );
+                continue;
+            };
+            let mut params = Vec::with_capacity(method.params.len());
+            let mut failed = None;
+            for param in &method.params {
+                match resolve_meta_ty(store, param, &adts) {
+                    Some(ty) => params.push(ty),
+                    None => {
+                        failed = Some(param.encode());
+                        break;
+                    }
+                }
+            }
+            let ret = resolve_meta_ty(store, &method.ret, &adts);
+            if failed.is_some() || ret.is_none() {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}::{}` a signature this build cannot represent: `{}`",
+                        krate.name,
+                        method.ty,
+                        method.name,
+                        failed.unwrap_or_else(|| method.ret.encode())
+                    ),
+                );
+                continue;
+            }
+            let Some(ret) = ret else { continue };
+            let receiver = match method.receiver {
+                busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                busty_meta::MetaReceiver::None => None,
+            };
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            let sig = FnSig { params, ret };
+            let at = res.module_of(adt);
+            res.sigs.push(def, sig.clone());
+            res.extern_symbols.push((def, method.symbol.clone()));
+            res.push_method(Method {
+                self_ty: Ty::Adt(adt),
+                impl_def: def,
+                self_def: adt,
+                vis: Vis::Public,
+                at,
+                params: None,
+                trait_def: None,
+                name: method.name.clone(),
+                def,
+                receiver,
+                sig,
+                provided: None,
+            });
+        }
         // A public constant: the value its initialiser folded to, carried as a
         // literal initialiser of its own so every read — a use, a qualified
         // path, a length — folds and materialises it exactly as a local

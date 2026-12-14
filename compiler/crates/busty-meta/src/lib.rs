@@ -212,6 +212,65 @@ pub struct MetaFn {
     pub ret: MetaTy,
 }
 
+/// One inherent method or associated function of a type the image carries: the
+/// name a dependent writes after `Adt::` or after a `.`, the symbol this crate
+/// emitted for it, and its signature with the receiver, when it has one, in the
+/// first parameter position.
+///
+/// A method is not a `fn` record: a `fn` is a name in a module's value
+/// namespace, and `Buffer::new` is reachable only through the type. So this
+/// record names the type it hangs from, and a dependent attaches it to that
+/// type's own def rather than to a module.
+///
+/// The receiver is carried separately from the signature because the two are
+/// not the same question: `&self` in the first parameter position and an
+/// associated function whose first argument happens to be the type write the
+/// same `MetaTy`, and only one of them is a method a `.` call can reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaMethod {
+    /// The type's public path, spelled exactly as its `struct` record spells it.
+    pub ty: String,
+    pub name: String,
+    pub symbol: String,
+    pub receiver: MetaReceiver,
+    /// The parameters as written, receiver first when `receiver` is not `None`.
+    pub params: Vec<MetaTy>,
+    pub ret: MetaTy,
+}
+
+/// The receiver a carried method was declared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaReceiver {
+    Value,
+    Ref,
+    MutRef,
+    /// An associated function: `Adt::name`, never `value.name()`.
+    None,
+}
+
+impl MetaReceiver {
+    /// The wire spelling. `-` is the associated function, because an empty field
+    /// and an absent one are the same record on this format's trailing tab.
+    pub fn encode(self) -> &'static str {
+        match self {
+            MetaReceiver::Value => "self",
+            MetaReceiver::Ref => "&self",
+            MetaReceiver::MutRef => "&mut self",
+            MetaReceiver::None => "-",
+        }
+    }
+
+    pub fn decode(text: &str) -> Option<MetaReceiver> {
+        match text {
+            "self" => Some(MetaReceiver::Value),
+            "&self" => Some(MetaReceiver::Ref),
+            "&mut self" => Some(MetaReceiver::MutRef),
+            "-" => Some(MetaReceiver::None),
+            _ => None,
+        }
+    }
+}
+
 /// One public struct field's shape; `pub` decides whether a dependent may read
 /// it, which is the privacy check a field access runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,6 +451,9 @@ pub struct MetaIndex {
     /// The crate's own rows are decoded on demand; nothing else is retained.
     pub touched_items: usize,
     pub fns: Vec<MetaFn>,
+    /// The inherent methods and associated functions of the types this image
+    /// carries, by the type each hangs from.
+    pub methods: Vec<MetaMethod>,
     pub consts: Vec<MetaConst>,
     pub structs: Vec<MetaStruct>,
     pub modules: Vec<MetaModule>,
@@ -413,6 +475,11 @@ pub struct MetaIndex {
 impl MetaIndex {
     pub fn function(&self, path: &str) -> Option<&MetaFn> {
         self.fns.iter().find(|function| function.path == path)
+    }
+
+    /// The methods `path`'s type carries, in the order the crate declares them.
+    pub fn methods_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a MetaMethod> + 'a {
+        self.methods.iter().filter(move |method| method.ty == path)
     }
 
     pub fn constant(&self, path: &str) -> Option<&MetaConst> {
@@ -455,6 +522,11 @@ impl Footprint for MetaIndex {
             .iter()
             .map(|function| 64 + function.path.len() as u64 + function.symbol.len() as u64)
             .sum::<u64>()
+            + self
+                .methods
+                .iter()
+                .map(|method| 80 + method.ty.len() as u64 + method.name.len() as u64 + method.symbol.len() as u64)
+                .sum::<u64>()
             + self
                 .consts
                 .iter()
@@ -508,6 +580,21 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
         out.push_str(&function.ret.encode());
+        out.push('\n');
+    }
+    for method in &index.methods {
+        out.push_str("method\t");
+        out.push_str(&method.ty);
+        out.push('\t');
+        out.push_str(&method.name);
+        out.push('\t');
+        out.push_str(&method.symbol);
+        out.push('\t');
+        out.push_str(method.receiver.encode());
+        out.push('\t');
+        out.push_str(&method.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
+        out.push('\t');
+        out.push_str(&method.ret.encode());
         out.push('\n');
     }
     for constant in &index.consts {
@@ -656,6 +743,29 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 index.fns.push(MetaFn {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
+                    params,
+                    ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                });
+            }
+            Some("method") => {
+                let ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let receiver = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = parts.next().unwrap_or("");
+                let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = match params.is_empty() {
+                    true => Vec::new(),
+                    false => params
+                        .split(',')
+                        .map(|param| MetaTy::decode(param).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                index.methods.push(MetaMethod {
+                    ty: ty.to_owned(),
+                    name: name.to_owned(),
+                    symbol: symbol.to_owned(),
+                    receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
@@ -850,6 +960,58 @@ mod tests {
         });
         let bytes = write_meta(&index);
         assert_eq!(read_meta(&bytes).unwrap(), index);
+    }
+
+    /// A type's inherent methods cross the image as their own record, keyed by
+    /// the type's path: every receiver shape, an associated function whose first
+    /// argument happens to be the type, and a method whose return type is the
+    /// type itself all round-trip.
+    #[test]
+    fn inherent_methods_round_trip_under_their_type() {
+        let mut index = MetaIndex { name: "dep".to_owned(), ..MetaIndex::default() };
+        let point = MetaTy::Adt("Point".to_owned());
+        let point_ref = MetaTy::Ref { path: "Point".to_owned(), mutable: false };
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "new".to_owned(),
+            symbol: "busty_dep_1".to_owned(),
+            receiver: MetaReceiver::None,
+            params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Primitive("i64".to_owned())],
+            ret: point.clone(),
+        });
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "sum".to_owned(),
+            symbol: "busty_dep_2".to_owned(),
+            receiver: MetaReceiver::Ref,
+            params: vec![point_ref.clone()],
+            ret: MetaTy::Primitive("i64".to_owned()),
+        });
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "shift".to_owned(),
+            symbol: "busty_dep_3".to_owned(),
+            receiver: MetaReceiver::MutRef,
+            params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: true }, MetaTy::Primitive("i64".to_owned())],
+            ret: point.clone(),
+        });
+        // An associated function whose first argument is the type it hangs from:
+        // it carries no receiver, and a reader that guessed one from the first
+        // parameter would let `p.abs()` reach it.
+        index.methods.push(MetaMethod {
+            ty: "Point".to_owned(),
+            name: "abs".to_owned(),
+            symbol: "busty_dep_4".to_owned(),
+            receiver: MetaReceiver::None,
+            params: vec![point.clone()],
+            ret: point.clone(),
+        });
+        let bytes = write_meta(&index);
+        assert_eq!(read_meta(&bytes).unwrap(), index);
+        let decoded = read_meta(&bytes).unwrap();
+        assert_eq!(decoded.methods_of("Point").count(), 4);
+        assert_eq!(decoded.methods_of("Triangle").count(), 0);
+        assert!(decoded.fns.is_empty(), "a method is not a module-level function record");
     }
 
     /// A field's type may itself contain the field record's old separators:
