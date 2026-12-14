@@ -1873,6 +1873,14 @@ pub enum ExprKind {
     /// `&place` / `&mut place`. The operand must be a place; a borrow of a
     /// temporary is refused by name rather than given a lifetime it does not have.
     Ref { mutable: bool, inner: Box<ExprTree> },
+    /// `ptr::addr_of!(place)` / `addr_of_mut!(place)`: the address of a place as
+    /// a raw pointer of the pointee's own type. It is its own shape rather than a
+    /// `Ref` under a cast because the whole point of rustc's macro is that no
+    /// reference is formed — a place that may be unaligned or uninitialised can
+    /// still have its address taken — and because its type cannot be written: the
+    /// macro has no turbofish, so the pointer's pointee is whatever the place's
+    /// type is.
+    AddrOfRaw { mutable: bool, inner: Box<ExprTree> },
     /// `[a, b, c]`: every element written out.
     Array { elements: Vec<ExprTree> },
     /// `(a, b, c)`: a tuple value. `()` is [`ExprKind::Unit`], not an empty tuple.
@@ -4213,7 +4221,7 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 expr(l, base);
                 expr(r, base);
             }
-            ExprKind::Ref { inner, .. } => expr(inner, base),
+            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => expr(inner, base),
             ExprKind::Array { elements } => {
                 for a in elements.iter_mut() {
                     expr(a, base);
@@ -5795,7 +5803,7 @@ pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
                 from_expr(l, out);
                 from_expr(r, out);
             }
-            ExprKind::Ref { inner, .. } => from_expr(inner, out),
+            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => from_expr(inner, out),
             ExprKind::Array { elements } => {
                 for a in elements {
                     from_expr(a, out);
@@ -10236,6 +10244,10 @@ impl BuiltinExpansion {
             }
             ExprKind::Str(_) | ExprKind::ByteStr(_) | ExprKind::Unit => keep(expr.kind.clone()),
             ExprKind::Try(inner) => keep(ExprKind::Try(Box::new(self.expr(inner, diags, failed, depth)))),
+            ExprKind::AddrOfRaw { mutable, inner } => keep(ExprKind::AddrOfRaw {
+                mutable: *mutable,
+                inner: Box::new(self.expr(inner, diags, failed, depth)),
+            }),
             ExprKind::Ref { mutable, inner } => {
                 keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
             }
@@ -11334,6 +11346,38 @@ fn expand_macro(
     // joint/spacing rule rustc's `stringify!` uses.
     if !leading_colon && path.len() == 1 && path[0] == "stringify" {
         return Some(ExprKind::Str(stringify_text(tokens)));
+    }
+    // `ptr::addr_of!(place)` / `addr_of_mut!(place)`: the address of a place as a
+    // raw pointer of its own pointee. rustc declares both in `core::ptr` and
+    // re-exports them at `std::ptr`, and a crate reaches them by any of those
+    // paths or bare through a `use`. The fold is the place and nothing else: the
+    // checker reads it as the address the `&` walk would form, typed as the
+    // pointer instead of the reference, which is the reason the macro exists (a
+    // place that may be unaligned or uninitialised still has an address, and a
+    // reference may not be formed to it).
+    // Only the qualified spellings: the macro's name is not in the prelude, so a
+    // bare `addr_of!` is a name rustc cannot resolve and this build must not
+    // either. (`use core::ptr::addr_of;` is still refused — a macro name is not
+    // an item this build's imports carry — so the bare form buys nothing until
+    // that exists.)
+    let addr_of = match path {
+        [head, name] if head == "ptr" && (name == "addr_of" || name == "addr_of_mut") => Some(name.as_str()),
+        [root, module, name] if (root == "core" || root == "std") && module == "ptr" && (name == "addr_of" || name == "addr_of_mut") => {
+            Some(name.as_str())
+        }
+        _ => None,
+    };
+    if let Some(name) = addr_of {
+        let mutable = name == "addr_of_mut";
+        let [operand] = args else {
+            refuse(diags, format!("`{dotted}!` takes exactly one place, and {} were given", args.len()));
+            return None;
+        };
+        if format.is_some() {
+            refuse(diags, format!("`{dotted}!` takes a place, and a string literal is not one"));
+            return None;
+        }
+        return Some(ExprKind::AddrOfRaw { mutable, inner: Box::new(operand.clone()) });
     }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this

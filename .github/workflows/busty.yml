@@ -669,7 +669,7 @@ jobs:
     # reported, and turns a silent skip into a red run — except on a landing that `settle`
     # deliberately stood down, which is not a skip but a decision, and says so.
     if: always()
-    needs: [settle, build, selftest, memory]
+    needs: [settle, build, selftest, memory, in-process]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -680,6 +680,7 @@ jobs:
           LANE_BUILD: ${{ needs.build.result }}
           LANE_SELFTEST: ${{ needs.selftest.result }}
           LANE_MEMORY: ${{ needs.memory.result }}
+          LANE_INPROCESS: ${{ needs.in-process.result }}
           PEAK: ${{ needs.build.outputs.peak }}
           PEAK_REASON: ${{ needs.build.outputs.peak_reason }}
         shell: bash
@@ -739,6 +740,23 @@ jobs:
             exit 1
           fi
           echo "every required lane for a $EVENT_NAME run reported a verdict: build=$LANE_BUILD selftest=$LANE_SELFTEST memory=$LANE_MEMORY"
+          # The LLVM arm is not one of the required lanes and nothing here may fail on it:
+          # it measures, on the second backend, what `selftest` measures on the default one,
+          # and it moved off the default pull request on 14 Dec because it was 522 s of a
+          # pull request's 1,580 runner-seconds. What this job still owes a reader is its
+          # disposition: "the LLVM arm did not run" is a fact a merge decision should see,
+          # and only the lane's own conclusion may turn it red.
+          case "$LANE_INPROCESS" in
+            success) echo "the LLVM arm measured this tree: in-process=success" ;;
+            skipped)
+              echo "::notice::the LLVM arm did not run on this $EVENT_NAME run (in-process=skipped); the nightly measures it on master, and a \`heavy\` label asks for it before a merge"
+              {
+                echo "### the LLVM arm was not measured on this tree"
+                echo ""
+                echo "\`in-process\` reports \`skipped\`: it runs on the nightly and on a dispatch against master, and on a pull request that carries the \`heavy\` label. Add that label if this change can move the LLVM backend."
+              } >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo "::notice::the LLVM arm's own lane reported in-process=$LANE_INPROCESS" ;;
+          esac
 
   llvm-cache:
     # `actions/cache` scopes an entry to the branch that saved it: a cache written on one
@@ -776,14 +794,33 @@ jobs:
     # write one record each, because the verdict step refuses to read one arm's
     # numbers as the other's.
     #
-    # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder,
-    # and `memory` is the only job that reads a label. With `cancel-in-progress` a
-    # label toggle would cancel this run and start it again — a reviewer labelling a
-    # pull request mid-review would destroy its verdict and pay for it twice.
+    # OFF the default pull-request path, and the measurement is why. On 14 Dec, over the 22
+    # pull-request runs that measured this lane, it cost 522 s a run at the median (85-793 s) —
+    # a third of a pull request's 1,580 runner-seconds and, more to the point, the *tail*: it
+    # outlived `build`+`selftest` in most runs, and it held a third slot at the same time
+    # as the required pair, so a run asked a five-job pool for three of them at once. Nothing
+    # needed it for a merge: branch protection wants `selftest` and `memory` by name, and
+    # #615 merged with this lane green and #589 merged through `memory` and `selftest`.
     #
-    # A pull request runs on `poopmachine` for the same reason `build` does: a warm disk
-    # and a runner nobody else is queued behind.
-    if: github.event_name == 'pull_request' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    # So it moved rather than shrank — same two arms, same `llvm_arm_verdicts.py` bars,
+    # same artifacts, one lane. Where it runs now, and what each place catches:
+    #
+    #   nightly + dispatch  master's LLVM backend, measured daily on a quiet fleet and on
+    #                       demand (`gh workflow run busty.yml`), beside `compat`, `codegen`,
+    #                       `benchmark` and `coverage`, which are already landing-shaped work
+    #                       that moved off the pull request for the same reason;
+    #   `heavy` label       a pull request that wants the LLVM arm before merging, which is
+    #                       where a reviewer asks for it (the same label that buys `memory`'s
+    #                       deep ladder and `distance`).
+    #
+    # NOT on push, and that is a measurement rather than a preference: a landing that
+    # verifies costs `settle` 97 s + `build` 40 s + `selftest` 582 s today (~722 s), and the
+    # pool runs about five jobs at once and a landing already holds two of them. Adding
+    # 522 s to every verifying landing is the same starvation this change removes from pull
+    # requests, moved onto the trunk. A landing is caught by the nightly instead, and a
+    # landing that touches codegen is
+    # exactly the pull request that asks for `heavy`.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
     runs-on: *pr-lane-runner
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
@@ -1047,10 +1084,14 @@ jobs:
     # exactly `selftest` and `memory`.
     # A pull request runs on `poopmachine`; master, a merge-queue entry and the
     # nightly stay on hosted `ubuntu-24.04`.
-    # Not on `labeled`/`unlabeled`: those types exist for `memory`'s `heavy` ladder
-    # and nothing here reads a label. With `cancel-in-progress`, a label toggle
-    # cancels this run and starts it again, so a pull request labelled mid-review
-    # loses the verdict it had and pays for a second one.
+    # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
+    # bar: the verdict job turns a skipped required lane into a red run, so with this guard
+    # in place *any* label toggle on a pull request started a run in which this lane skipped
+    # and `verdict` failed — which made `heavy`, the label a reviewer uses to ask for the
+    # deeper gate, a way to redden the pull request asking for it. The bar it applies here
+    # is the same bar, on the same event, and once every toggle is a full gate there is no
+    # second copy to pay for: `cancel-in-progress` replaces the superseded run, it does not
+    # bank it.
     # `always()` here is load-bearing and it is not about this job's own condition. GitHub
     # skips a job whose *transitive* `needs` was skipped, even when the job it directly
     # needs ran and succeeded: `settle` is push-only, `build` survives that with `always()`,
@@ -1061,7 +1102,7 @@ jobs:
     #
     # `needs.build.result == 'success'` is what the condition was always meant to say: run
     # when the build built, never on a red or skipped one.
-    if: always() && needs.build.result == 'success' && github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30

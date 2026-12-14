@@ -1443,6 +1443,12 @@ pub struct Resolution {
     /// that is still open before this point may yet be bound; after it, an
     /// instantiation that still carries one is one nothing binds.
     pub impls_read: bool,
+    /// The bounds each trait's declaration puts on its associated types, keyed by
+    /// the trait and the *interned* name a projection row holds. Written as each
+    /// declaration is read, because an impl registered later asks about them
+    /// (`type Variant = A::Variant` owes what the declaration promised `Self::Error`)
+    /// and those queries carry no `Store` to resolve a name with.
+    pub assoc_decl_bounds: Vec<((DefId, StrId), Vec<SuperTrait>)>,
     /// Where a declaration-time instantiation was written: the field or the
     /// signature that named it, so a refusal about it can point there once the
     /// impls are in and the answer is known.
@@ -4475,6 +4481,25 @@ impl Resolution {
         out
     }
 
+    /// Whether a trait's declaration puts `wanted`, at `wanted_args`, on the
+    /// associated type `name`: the sentence that promises `Self::Error: Error` in
+    /// `trait SeqAccess<'de> { type Error: Error; }`. Answered only for a declared
+    /// bound written without arguments or bindings, because a declaration that
+    /// writes them (`type Out: Carrier<u8>`) is a promise about one instantiation
+    /// and an impl row is what answers that — resolving it here from the bare def
+    /// would accept `Carrier<i64>` for a declaration that asked `Carrier<u8>`.
+    pub fn assoc_decl_bound_holds(&self, trait_def: DefId, name: StrId, wanted: DefId, wanted_args: &[Ty]) -> bool {
+        let Some((_, bounds)) = self.assoc_decl_bounds.iter().find(|((def, id), _)| *def == trait_def && *id == name) else {
+            return false;
+        };
+        bounds.iter().any(|row| {
+            row.bindings.is_empty()
+                && row.args.as_ref().is_none_or(|args| args.len() == row.written && row.written == wanted_args.len())
+                && row.args.as_ref().is_none_or(|args| args.iter().zip(wanted_args).all(|(wrote, asked)| wrote == asked))
+                && self.implies(row.def, wanted)
+        })
+    }
+
     /// Whether a type satisfies one bound, at the arguments that bound wrote, with
     /// the bound's own parameters read through `subst`.
     pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
@@ -4565,6 +4590,15 @@ impl Resolution {
                     return true;
                 }
             }
+        }
+        // A projection over a parameter is answered by the declaration of the trait
+        // it projects from, when that declaration constrains the name: `Self::Error:
+        // Error` inside `trait SeqAccess<'de>`, and `A::Error: Error` for an `A`
+        // bound by it. The same rule `obligation_holds` reads, reached from the
+        // instantiation side — where a signature naming `Result<T, Self::Error>`, or
+        // an impl binding `type Variant = A::Variant`, asks it.
+        if assoc_bound_declared(self, arg, bound, bound_args) {
+            return true;
         }
         self.implements_args(arg, bound, bound_args, &[], subst)
     }
@@ -6063,6 +6097,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
             .tuples
             .get(id as usize)
             .is_some_and(|parts| parts.iter().any(|part| mentions_projection(store, *part))),
+        // A nested option's row holds the option itself, whose own recursion
+        // walks its payload.
+        ElemTy::Option(id) => store.pointees.get(id as usize).is_some_and(|inner| mentions_projection(store, *inner)),
         _ => false,
     };
     match ty {
@@ -6100,6 +6137,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
         ElemTy::Vec(_) => false,
+        // A nested option is comparable exactly when what it holds is: the row
+        // names the inner option, whose payload is compared by the same walk.
+        ElemTy::Option(id) => store
+            .pointees
+            .get(id as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
         // A trait object names an object trait and nothing the two sides could
         // compare: every object of `dyn Tr` is that shape, so it compares as
         // itself.
@@ -9412,6 +9455,7 @@ pub fn register(
         }
     }
     let mut res = Resolution {
+        assoc_decl_bounds: Vec::new(),
         builtins: Builtins::default(),
         nested: HashMap::new(),
         modules: ModuleTree { modules: vec![Module {
@@ -10230,7 +10274,7 @@ pub fn register(
     // the defs a settlement touched.
     settle_projections(store, &mut res, diags);
 
-    compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
+    compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples, &store.pointees);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
     // dereference with no immutable one beside it is rustc's E0277. It is checked
@@ -13069,7 +13113,7 @@ fn len_intrinsic(
             let mut state: HashMap<DefId, Visit> = HashMap::new();
             let mut scratch = Diags::new();
             if let Ty::Adt(def) = ty {
-                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples);
+                let _ = layout_of(def, &adts, &mut done, &mut state, &mut scratch, &store.tuples, &store.pointees);
             }
             for (def, layout) in done {
                 if res.layouts.get(def).is_none() {
@@ -13091,8 +13135,8 @@ fn len_intrinsic(
         )));
     }
     let folded = match name {
-        "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples),
-        _ => busty_store::size_of(ty, &res.layouts, &store.tuples),
+        "align_of" => busty_store::align_of(ty, &res.layouts, &store.tuples, &store.pointees),
+        _ => busty_store::size_of(ty, &res.layouts, &store.tuples, &store.pointees),
     };
     Ok(LenVal::Int(folded as i128))
 }
@@ -13581,10 +13625,9 @@ fn ty_of(
                     refusal(diags, span, "a `Box` of `()`");
                     return None;
                 }
-                Ty::Adt(def) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                    refusal(diags, span, "a `Box` of a zero-sized type");
-                    return None;
-                }
+                // A zero-sized struct is not `()`: its box is an aligned address
+                // with nothing behind it, which the codegen emits without an
+                // allocation (see `Rvalue::Heap`'s zero-sized arm).
                 other => other,
             };
             Some(store.intern_box(pointee))
@@ -14652,11 +14695,17 @@ fn settle_projections(store: &mut Store, res: &mut Resolution, diags: &mut Diags
 
 /// Compute every ADT's layout, and refuse a type that contains itself with no
 /// indirection (`E0072`) — the case a layout walk would otherwise never finish.
-fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags, tuples: &[Box<[Ty]>]) {
+fn compute_layouts(
+    adts: &[(DefId, AdtDef)],
+    layouts: &mut Table<AdtLayout>,
+    diags: &mut Diags,
+    tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
+) {
     let mut done: Vec<(DefId, AdtLayout)> = Vec::with_capacity(adts.len());
     let mut state: HashMap<DefId, Visit> = HashMap::new();
     for (def, _) in adts.iter() {
-        if layout_of(*def, adts, &mut done, &mut state, diags, tuples).is_none() {
+        if layout_of(*def, adts, &mut done, &mut state, diags, tuples, pointees).is_none() {
             return;
         }
     }
@@ -14687,6 +14736,7 @@ fn layout_of(
     state: &mut HashMap<DefId, Visit>,
     diags: &mut Diags,
     tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
 ) -> Option<()> {
     match state.get(&def) {
         Some(Visit::Done) => return Some(()),
@@ -14715,14 +14765,14 @@ fn layout_of(
                     return None;
                 }
                 if adts.iter().any(|(id, _)| *id == inner) {
-                    layout_of(inner, adts, layouts, state, diags, tuples)?;
+                    layout_of(inner, adts, layouts, state, diags, tuples, pointees)?;
                 }
             }
         }
     }
     state.insert(def, Visit::Done);
     let layout = match adt.transparent {
-        true => transparent_layout(adt, layouts, tuples, diags)?,
+        true => transparent_layout(adt, layouts, tuples, pointees, diags)?,
         false => layout_from_adt(adt),
     };
     layouts.push((def, layout));
@@ -14828,6 +14878,7 @@ fn transparent_layout(
     adt: &AdtDef,
     layouts: &[(DefId, AdtLayout)],
     tuples: &[Box<[Ty]>],
+    pointees: &[Ty],
     diags: &mut Diags,
 ) -> Option<AdtLayout> {
     let variant = adt.variants.first();
@@ -14854,7 +14905,7 @@ fn transparent_layout(
     let sized: Vec<&busty_store::FieldDef> = fields
         .iter()
         .filter(|field| {
-            busty_store::size_of(field.ty, layouts, tuples) != 0 || busty_store::align_of(field.ty, layouts, tuples) > 1
+            busty_store::size_of(field.ty, layouts, tuples, pointees) != 0 || busty_store::align_of(field.ty, layouts, tuples, pointees) > 1
         })
         .collect();
     // rustc's own sentence, and rustc's own count: a fieldless transparent struct
@@ -14882,7 +14933,7 @@ fn transparent_layout(
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
-        align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples)).unwrap_or(0),
+        align: sized.first().map(|field| busty_store::align_of(field.ty, layouts, tuples, pointees)).unwrap_or(0),
         no_size: false,
     })
 }
@@ -15613,6 +15664,14 @@ fn register_trait(
             }
         }
         assoc_types.push(AssocTyDecl { name: assoc.name.clone(), bounds, static_bound, span: assoc.name_span });
+    }
+    // The bounds this declaration puts on its associated types, keyed by the name a
+    // projection row carries: `trait SeqAccess<'de> { type Error: Error; }` is what
+    // promises `Self::Error: Error`, and the query that asks it holds a `StrId`, not
+    // a name and not a `Store`.
+    for assoc in &assoc_types {
+        let name = store.intern_str(&assoc.name);
+        res.assoc_decl_bounds.push(((def, name), assoc.bounds.clone()));
     }
     // The declarations go into the trait's row before any method is resolved: a
     // method's signature may name one (`&mut Self::Buffer`), and a name the row
@@ -17368,7 +17427,7 @@ fn implies_unargued(res: &Resolution, declared: DefId, wanted: DefId) -> bool {
 /// declaration has to put the asked bound, or one implying it, on that same name:
 /// `type Raw;` with no bound answers nothing, and a bound on a different name is
 /// about a different projection.
-fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: DefId, own: &[GenericParam]) -> bool {
+fn assoc_bound_declared(res: &Resolution, subject: Ty, wanted: DefId, wanted_args: &[Ty]) -> bool {
     let (self_ty, trait_def, name) = match subject {
         Ty::Assoc(id) => match res.projection_row(id) {
             Some(row) => (row.self_ty, row.trait_def, row.name),
@@ -17380,22 +17439,18 @@ fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: De
         },
         _ => return false,
     };
-    let index = match self_ty {
-        Ty::Param(index) => index,
-        Ty::ParamRef { index, .. } => index,
+    // A projection over a bare parameter exists only because a lookup through that
+    // parameter's own bounds found the trait that declares the name, so the row is
+    // the record of that promise and the carrier needs no second check. That is what
+    // answers for `Self` too: inside `trait SeqAccess<'de> { type Error: Error; }`
+    // the promise `Self::Error: Error` follows from `Self: SeqAccess` and the
+    // declaration, and the trait's `Self` is the one carrier that never writes its
+    // trait down as a bound.
+    match self_ty {
+        Ty::Param(_) | Ty::ParamRef { .. } => {}
         _ => return false,
-    };
-    let Some(mine) = own.get(index as usize) else { return false };
-    let carries = Resolution::bounds_written(&mine.bounds, &mine.applied)
-        .iter()
-        .any(|(declared, _)| *declared == trait_def || res.implies(*declared, trait_def));
-    if !carries {
-        return false;
     }
-    let Some(decl) = res.trait_of(trait_def) else { return false };
-    let Some(written) = store.get_str(name) else { return false };
-    let Some(assoc) = decl.assoc_types.iter().find(|assoc| assoc.name == written) else { return false };
-    assoc.bounds.iter().any(|bound| res.implies(bound.def, wanted))
+    res.assoc_decl_bound_holds(trait_def, name, wanted, wanted_args)
 }
 
 fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
@@ -17404,7 +17459,7 @@ fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, 
     // Wrap<T>` owes `Wrap<T>: Sealed`, which is a claim about the wrapper and only
     // an impl of `Sealed` for `Wrap` can answer it. A bound that names a supertrait
     // of the obligation discharges it too (`T: Sub`, `Sub: Sealed`).
-    if assoc_bound_declared(store, res, subject, bound, own) {
+    if assoc_bound_declared(res, subject, bound, &[]) {
         return true;
     }
     if let Ty::Param(index) = subject {
@@ -17561,10 +17616,7 @@ fn impl_header_bounds(
                 concrete => res.bound_holds_in(*concrete, bound, bound_args, &args),
             };
             if !satisfied {
-                let arg_name = match arg {
-                    Ty::Param(open) => own.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
-                    other => res.ty_name(*other),
-                };
+                let arg_name = obligation_name(store, res, *arg, own);
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
@@ -17671,10 +17723,7 @@ fn trait_arg_bounds(
                 concrete => res.bound_holds_in(*concrete, bound, bound_args, args),
             };
             if !satisfied {
-                let arg_name = match arg {
-                    Ty::Param(open) => own.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
-                    other => res.ty_name(*other),
-                };
+                let arg_name = obligation_name(store, res, *arg, own);
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     span,
