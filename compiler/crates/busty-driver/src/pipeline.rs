@@ -5354,6 +5354,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // thread-local map to answer `start()` for each of those files goes back
         // here, rather than staying resident for the rest of the compile.
         busty_syntax::release_parsed_spans();
+        // The parser is not called again: its text pages go back here, before the
+        // phase whose peak dominates the compile.
+        if std::env::var_os("BUSTY_TEXT_DROP").is_some()
+            && std::env::var("BUSTY_TEXT_DROP_AT").map(|v| v == "after-expand").unwrap_or(true)
+        {
+            drop_own_text_pages("after-expand");
+        }
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
@@ -5682,6 +5689,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // The parsed trees of the last few deferred bodies: a template's
     // instantiations are queued together and each one used to parse the same
     // text off the source again.
+    if std::env::var_os("BUSTY_TEXT_DROP").is_some()
+        && std::env::var("BUSTY_TEXT_DROP_AT").map(|v| v == "pass-start").unwrap_or(false)
+    {
+        drop_own_text_pages("pass-start");
+    }
     let mut body_cache = BodyCache::new();
     while let Some(job) = work.pop_front() {
         if s.store.defs.get(job.instance as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
@@ -9288,6 +9300,55 @@ fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
     }
     sig
 }
+
+
+/// Drop the resident pages of this process's own text mapping.
+///
+/// `MADV_DONTNEED` on a private, file-backed `r-xp` range releases the pages; the
+/// next instruction fault loads them back from the binary. The question this
+/// answers is whether the *peak* falls when the text of a phase we are finished
+/// with is released — the image is 4.7 MB resident at peak and no layout change
+/// reaches the resident-never-executed holes inside executing symbols. One text
+/// mapping is the whole compiler, so this drops all of it and lets the phases
+/// still to run fault back only what they touch.
+#[cfg(target_os = "linux")]
+fn drop_own_text_pages(label: &str) {
+    unsafe extern "C" {
+        fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    const MADV_DONTNEED: i32 = 4;
+    let Ok(exe) = std::fs::read_link("/proc/self/exe") else { return };
+    let exe = exe.to_string_lossy().into_owned();
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
+    let mut dropped = 0u64;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms), Some(_off), Some(_dev), Some(_ino), Some(path)) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if perms != "r-xp" || path != exe {
+            continue;
+        }
+        let Some((lo, hi)) = range.split_once('-') else { continue };
+        let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else { continue };
+        let len = (hi - lo) as usize;
+        // SAFETY: the range comes from this process's own maps as `r-xp`, page
+        // aligned, and describes code this process owns; dropping the pages costs
+        // a page fault on next use and nothing else.
+        let rc = unsafe { madvise(lo as *mut core::ffi::c_void, len, MADV_DONTNEED) };
+        if rc == 0 {
+            dropped += len as u64;
+        }
+    }
+    if std::env::var_os("BUSTY_TEXT_DROP_LOG").is_some() {
+        eprintln!("TEXTDROP {label} kB={}", dropped / 1024);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drop_own_text_pages(_label: &str) {}
 
 /// One body's rows and its statement tree: the part of lowering that a function
 /// and a method share.
