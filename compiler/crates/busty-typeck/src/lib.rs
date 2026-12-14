@@ -13169,6 +13169,15 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `p.offset_from(origin)`: how many elements `p` is after `origin`, as an
+        // `isize` — negative when it is before. rustc's contract is that both
+        // pointers are into one allocation, which this build cannot check and the
+        // caller promises; what it can check is that they point at the same type.
+        if name == "offset_from" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_offset_from_call(receiver, &args[0], span, expected))? {
+                return Ok(call);
+            }
+        }
         // `p.is_null()`, `p.addr()`, `p.cast_const()`, `p.cast_mut()`: the one
         // word a raw pointer is, read four ways — compared with zero, taken as
         // the `usize` it is, and renamed to the other mutability. No trait
@@ -13181,7 +13190,10 @@ self.is_place(base)
         // `p.read()` / `p.write(v)`: the read a deref is and the write a
         // store is, spelled as methods on the pointer. anyhow's `Mut::read`
         // reaches the read this way (`self.ptr.as_ptr().read()`).
-        if ((name == "read" && args.is_empty()) || (name == "write" && args.len() == 1)) && type_args.is_empty() {
+        if ((matches!(name, "read" | "read_unaligned") && args.is_empty())
+            || (matches!(name, "write" | "write_unaligned") && args.len() == 1))
+            && type_args.is_empty()
+        {
             if let Some(call) = self.probe_without_moving(|c| c.raw_ptr_access_call(receiver, name, &args, span))? {
                 return Ok(call);
             }
@@ -19080,7 +19092,10 @@ self.is_place(base)
             _ => return Ok(None),
         };
         let elem_ty = elem.ty(self.store);
-        if name == "read" {
+        // `read_unaligned`/`write_unaligned` are the same load and store here: a
+        // value in this build is read at the address it sits at, so a caller's
+        // promise that the address may be unaligned costs nothing to keep.
+        if name.starts_with("read") {
             self.require_unsafe(span, "a call to `ptr::read`")?;
             return Ok(Some(TExpr { ty: elem_ty, span, kind: TExprKind::Deref(Box::new(value)) }));
         }
@@ -19100,6 +19115,68 @@ self.is_place(base)
             span,
             kind: TExprKind::DerefAssign { ptr: Box::new(value), value: Box::new(written) },
         }))
+    }
+
+    /// `p.offset_from(origin)`: the element distance as an `isize`, computed as
+    /// rustc's does — the two addresses differenced and divided by the pointee's
+    /// size — because a pointer here is one word and carries no index of its own.
+    /// The caller promises both are into one allocation; this build checks the one
+    /// thing it can, that they point at the same type.
+    fn raw_ptr_offset_from_call(
+        &mut self,
+        receiver: &ExprTree,
+        argument: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let value = self.check_expr(receiver, None)?;
+        let (mutable, elem) = match self.representative(value.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => return Ok(None),
+        };
+        let origin = self.check_expr(argument, None)?;
+        let (origin_mutable, origin_elem) = match self.representative(origin.ty) {
+            Ty::RawPtr { mutable, elem } => (mutable, elem),
+            _ => return Ok(None),
+        };
+        self.require_unsafe(span, "a call to `ptr::offset_from`")?;
+        let _ = (mutable, origin_mutable);
+        if elem != origin_elem {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected a pointer to the same type as the receiver, found `*const {}`",
+                    origin_elem.ty(self.store).name()
+                ),
+            );
+            return Err(());
+        }
+        let size = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples);
+        if size == 0 {
+            refusal(
+                self.diags,
+                span,
+                &format!("`offset_from` on a pointer to `{}`, a type with no size (a distance in elements is undefined)", self.shown(elem.ty(self.store))),
+            );
+            return Err(());
+        }
+        let isize_ty = Ty::Int(IntTy::Isize);
+        let from = TExpr {
+            ty: isize_ty,
+            span,
+            kind: TExprKind::Cast { value: Box::new(value), to: isize_ty },
+        };
+        let to = TExpr {
+            ty: isize_ty,
+            span,
+            kind: TExprKind::Cast { value: Box::new(origin), to: isize_ty },
+        };
+        let distance = TExpr { ty: isize_ty, span, kind: TExprKind::Binary(BinOp::Sub, Box::new(from), Box::new(to)) };
+        let stride = TExpr { ty: isize_ty, span, kind: TExprKind::Int(size as i128) };
+        let count = TExpr { ty: isize_ty, span, kind: TExprKind::Binary(BinOp::Div, Box::new(distance), Box::new(stride)) };
+        let ty = self.expect(span, isize_ty, expected)?;
+        Ok(Some(TExpr { ty, span, kind: count.kind }))
     }
 
     /// `ptr.cast::<T>()`: the pointer value renamed to `T`'s — mutability kept,
