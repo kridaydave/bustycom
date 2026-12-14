@@ -5098,6 +5098,7 @@ impl<'a> Checker<'a> {
             if !self.param_reads.iter().any(|(seen, at)| *seen == local && *at == span) {
                 if self.param_reads.iter().any(|(seen, _)| *seen == local) {
                     let name = self.locals[local as usize].name.clone();
+
                     self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
                     return Err(());
                 }
@@ -5635,8 +5636,9 @@ impl<'a> Checker<'a> {
 
 
     /// `text.split(sep)` over a `&str`, which a `String` reaches through its own
-    /// view: the answer is the prelude's `Split`, and the separator has to be one
-    /// ASCII byte.
+    /// view: the answer is the prelude's `Split`, whose walk compares the
+    /// separator's own UTF-8 bytes — so any scalar splits, and `"aéb".split('é')`
+    /// is two parts.
     fn str_split(&mut self, receiver: TExpr, sep: &ExprTree, span: Span) -> Result<TExpr, ()> {
         let Some(prelude) = self.store.prelude else { return Err(()) };
         // `split(|c| pred(c))`: the predicate is checked against
@@ -5655,14 +5657,6 @@ impl<'a> Checker<'a> {
         }
         let sep = self.check_expr(sep, Some(Ty::Char))?;
         let sep = self.coerce(span, Ty::Char, sep)?;
-        // The walk compares one byte at a time, so the separator has to be one
-        // byte: a wider `char` would need the scan to compare a sequence and this
-        // build would answer the wrong segments. A literal below 0x80 is the whole
-        // surface, and the corpus README names the bound.
-        if !matches!(sep.kind, TExprKind::Char(value) if value < 0x80) {
-            refusal(self.diags, span, "a `split` separator that is not an ASCII character literal");
-            return Err(());
-        }
         Ok(TExpr {
             ty: Ty::Adt(prelude.split),
             span,
@@ -5672,21 +5666,18 @@ impl<'a> Checker<'a> {
 
     /// The pattern a `str` method's `P: Pattern` position names, as the `&str`
     /// the byte kernels below compare: rustc's `strip_prefix`, `strip_suffix`,
-    /// `starts_with`, `ends_with` and `contains` take a `char` as well as a
-    /// `&str`, and a `char` below 0x80 is one byte, which is the same pattern a
-    /// one-byte `&str` is. A wider `char` would need a comparison over several
-    /// bytes this build does not lower, so it is refused by name — the bound
-    /// `split`'s own separator already has.
+    /// `starts_with`, `ends_with`, `contains` and `find` take a `char` as well as
+    /// a `&str`, and a `char` is the pattern its own encoding spells — one byte
+    /// below 0x80, two to four above it, and the kernels compare however many
+    /// bytes the pattern has. A lead byte never appears inside another scalar in
+    /// well-formed text, so a multi-byte pattern cannot match in the middle of
+    /// one.
     fn pattern_arg(&mut self, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
         if let ExprKind::Char(value) = &arg.kind {
             let Some(ch) = char::from_u32(*value) else {
                 refusal(self.diags, span, "a `char` pattern whose value is not a scalar");
                 return Err(());
             };
-            if !ch.is_ascii() {
-                refusal(self.diags, span, "a `char` pattern that is not an ASCII character literal");
-                return Err(());
-            }
             return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
         }
         let pat = self.check_expr(arg, Some(Ty::Str))?;
@@ -12866,6 +12857,20 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `text.is_char_boundary(i)` and `c.len_utf8()`: the two byte questions a
+        // lexer asks of a `&str` and a `char`, answered by the floor's own
+        // functions — an inherent `impl str` is not a shape registration accepts,
+        // and `char`'s methods are not declared here at all.
+        if name == "is_char_boundary" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.probe_borrowing(|c| c.str_char_boundary_call(receiver, &args[0], span))? {
+                return Ok(call);
+            }
+        }
+        if name == "len_utf8" && args.is_empty() && type_args.is_empty() {
+            if let Some(call) = self.probe_borrowing(|c| c.char_len_utf8_call(receiver, span))? {
+                return Ok(call);
+            }
+        }
         // `w.write_all(buf)`: `std::io::Write`'s *provided* method. This build has
         // no provided methods, so the call is lowered to the body rustc provides
         // from `write` — a run at a time until the buffer empties — which the
@@ -13340,16 +13345,15 @@ self.is_place(base)
                 }
             }
         }
-        // `hash` on a `String` mixes its text and then `0xff`: rustc's
-        // `impl Hash for String` is the `str` impl on the view, and a `&self`
-        // receiver on `String` is not a reference this build can declare an impl
-        // with. `hash_into` states why the view is the shape, and a tuple goes
-        // through it because no impl of a trait over a tuple exists here.
+        // `hash` on a tuple, a sequence or an `Option` is built here because no
+        // impl of a trait over those shapes can be declared. A `String` is not in
+        // this list: `core::hash` ships `impl Hash for String`, so a call and a
+        // `K: Hash` bound read the same row.
         if name == "hash"
             && args.len() == 1
             && matches!(
                 base_ty,
-                Ty::String | Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
+                Ty::Tuple(_) | Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Option { .. }
             )
         {
             let value = receiver_expr.clone();
@@ -17552,6 +17556,59 @@ self.is_place(base)
         }))
     }
 
+    /// `text.is_char_boundary(index)`: the floor's `core::str::is_char_boundary`,
+    /// which is source — a boundary is a byte test, not a kernel. A `String`
+    /// receiver reads through its own view, the way rustc's `Deref` reaches the
+    /// same method.
+    fn str_char_boundary_call(
+        &mut self,
+        receiver: &ExprTree,
+        index: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(helper) = self.res.builtins.str_is_char_boundary else { return Ok(None) };
+        let receiver_expr = self.check_expr(receiver, None)?;
+        let text = match self.representative(receiver_expr.ty) {
+            Ty::Str => receiver_expr,
+            Ty::String => self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?,
+            _ => return Ok(None),
+        };
+        let Some(sig) = self.sig_of(helper) else { return Ok(None) };
+        if sig.params.len() != 2 {
+            return Ok(None);
+        }
+        let (want_text, want_index) = (sig.params[0], sig.params[1]);
+        let text = self.coerce(span, want_text, text)?;
+        let at = self.check_expr(index, Some(want_index))?;
+        let at = self.coerce(span, want_index, at)?;
+        Ok(Some(TExpr {
+            ty: sig.ret,
+            span,
+            kind: TExprKind::Call { callee: helper, inst: Vec::new(), args: vec![text, at] },
+        }))
+    }
+
+    /// `c.len_utf8()`: the floor's `core::str::char_len_utf8`, the width the
+    /// scalar's own encoding takes.
+    fn char_len_utf8_call(&mut self, receiver: &ExprTree, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(helper) = self.res.builtins.char_len_utf8 else { return Ok(None) };
+        let receiver_expr = self.check_expr(receiver, None)?;
+        if self.representative(receiver_expr.ty) != Ty::Char {
+            return Ok(None);
+        }
+        let Some(sig) = self.sig_of(helper) else { return Ok(None) };
+        let Some(&want) = sig.params.first() else { return Ok(None) };
+        if sig.params.len() != 1 {
+            return Ok(None);
+        }
+        let arg = self.coerce(span, want, receiver_expr)?;
+        Ok(Some(TExpr {
+            ty: sig.ret,
+            span,
+            kind: TExprKind::Call { callee: helper, inst: Vec::new(), args: vec![arg] },
+        }))
+    }
+
     /// `"text".char_indices()` / `.chars()`: the floor's own iterator types,
     /// constructed through their `from_text` constructors — an inherent
     /// `impl str` is not a shape registration accepts, so the checker spells
@@ -18639,25 +18696,13 @@ self.is_place(base)
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
         let Some(iterator) = self.iterator_trait() else { return Ok(None) };
-        let mark = self.diags.checkpoint();
-        let saved_moves = self.move_flags();
-        let saved_inits = self.init_flags();
-        let saved_vars = self.vars.clone();
-        let saved_generic = self.generic.clone();
-        let saved_locals = self.locals.len();
         // A place is read for its type, not evaluated: `for v in v` over a name is
         // the shape every crate writes, and reading it neither moves it nor runs
         // anything twice.
-        let probed = match self.is_place(iter) {
-            true => self.check_place(iter).map(|(_, ty)| ty),
-            false => self.check_expr(iter, None).map(|value| value.ty),
-        };
-        self.locals.truncate(saved_locals);
-        self.restore_move_flags(&saved_moves);
-        self.restore_init_flags(&saved_inits);
-        self.vars = saved_vars;
-        self.generic = saved_generic;
-        self.diags.rewind(mark);
+        let probed = self.probe_rolled_back(|checker| match checker.is_place(iter) {
+            true => checker.check_place(iter).map(|(_, ty)| ty),
+            false => checker.check_expr(iter, None).map(|value| value.ty),
+        });
         let Ok(probed) = probed else { return Ok(None) };
         let ty = self.representative(probed);
         // `Rev<I>` is a walk from the end: rustc's `Rev::next` is `I::next_back`, and
@@ -18995,12 +19040,14 @@ self.is_place(base)
     }
 
     /// One expression read and thrown away: the diagnostics, the locals, the move and
-    /// init flags and the generic arguments all come back as they were, so a shape
-    /// that is only being *probed* leaves nothing for the next read to trip over.
+    /// init flags, the occurrences of a `Copy`-less type parameter and the generic
+    /// arguments all come back as they were, so a shape that is only being *probed*
+    /// leaves nothing for the next read to trip over.
     fn probe_rolled_back<T>(&mut self, probe: impl FnOnce(&mut Self) -> T) -> T {
         let mark = self.diags.checkpoint();
         let saved_moves = self.move_flags();
         let saved_inits = self.init_flags();
+        let saved_reads = self.param_reads.clone();
         let saved_vars = self.vars.clone();
         let saved_generic = self.generic.clone();
         let saved_locals = self.locals.len();
@@ -19008,6 +19055,7 @@ self.is_place(base)
         self.locals.truncate(saved_locals);
         self.restore_move_flags(&saved_moves);
         self.restore_init_flags(&saved_inits);
+        self.param_reads = saved_reads;
         self.vars = saved_vars;
         self.generic = saved_generic;
         self.diags.rewind(mark);
@@ -21316,7 +21364,6 @@ self.is_place(base)
             },
             Ty::Adt(_) | Ty::App(_) => match self.smart_pointer_argument(ty) {
                 Some(target) => Ok((true, target)),
-                None if self.refused_guard_deref(ty, span) => Err(()),
                 None => {
                     self.diags.error(
                         Code::CANNOT_DEREF,
@@ -22341,9 +22388,6 @@ self.is_place(base)
                     ty = target;
                 }
                 other => {
-                    if self.refused_guard_deref(other, place.span) {
-                        return Err(());
-                    }
                     if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
                         refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
                         return Err(());
@@ -26167,35 +26211,6 @@ self.is_place(base)
     /// a scope this check stops policing; nothing about the lowering changes.
     /// A call to an `unsafe fn` is itself unsafe: rustc asks for the block at
     /// the call, whatever the body may do without one.
-    /// Refuse `*guard` on one of `RefCell`'s guards by name. A guard's `Deref` is a
-    /// place use through a user impl, which this build does not lower, so the answer
-    /// is a refusal that names the guard rather than "type `Ref<i32>` cannot be
-    /// dereferenced" — a sentence that is false about rustc's `Ref` and says nothing
-    /// about what this build is missing.
-    fn refused_guard_deref(&mut self, ty: Ty, span: Span) -> bool {
-        let Some(prelude) = self.store.prelude else { return false };
-        let def = match self.representative(ty) {
-            Ty::Adt(def) => def,
-            Ty::App(id) => match self.res.apps.get(id as usize) {
-                Some((def, _)) => *def,
-                None => return false,
-            },
-            _ => return false,
-        };
-        let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
-        let shared = def == prelude.ref_cell_ref || template == prelude.ref_cell_ref;
-        let mutable = def == prelude.ref_cell_ref_mut || template == prelude.ref_cell_ref_mut;
-        if !shared && !mutable {
-            return false;
-        }
-        refusal(
-            self.diags,
-            span,
-            "a dereference of a `RefCell` guard (`*guard`, whose `Deref` is a place use through a user impl this build does not lower)",
-        );
-        true
-    }
-
     /// Refuse a call to a prelude method this build declares and does not build,
     /// at the call site and **with the method's own name**: the program wrote
     /// `c.borrow_mut()`, so that is what the diagnostic has to say rather than the

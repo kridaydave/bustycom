@@ -1706,6 +1706,38 @@ pub mod core {
                 Bytes { text, index: 0 }
             }
         }
+
+        /// `str::is_char_boundary`'s rule: a byte offset is a boundary when it is
+        /// zero, when it is the length — the one past the end — or when the byte
+        /// there is not a continuation. Any further offset is no boundary and not a
+        /// panic, which is rustc's own answer (`index >= self.len()` is asked
+        /// before the read). The checker lowers `text.is_char_boundary(i)` to this
+        /// call: an inherent `impl str` is not a shape registration accepts.
+        pub fn is_char_boundary(text: &str, index: usize) -> bool {
+            if index == 0 {
+                return true;
+            }
+            if index >= text.len() {
+                return index == text.len();
+            }
+            (text.as_bytes()[index] & 0xC0) != 0x80
+        }
+
+        /// `char::len_utf8`: how many bytes the scalar's own encoding takes, which
+        /// is the width the ranges pick out — rustc's table as four comparisons.
+        /// The checker lowers `c.len_utf8()` to this call, `chars()`'s shape.
+        pub fn char_len_utf8(c: char) -> usize {
+            let value = c as u32;
+            if value < 0x80 {
+                1
+            } else if value < 0x800 {
+                2
+            } else if value < 0x10000 {
+                3
+            } else {
+                4
+            }
+        }
     }
 
     /// `core::num`: the non-zero integer wrappers, `Wrapping` and the float kinds.
@@ -2760,6 +2792,19 @@ pub mod core {
             fn hash<H: Hasher>(&self, state: &mut H) {
                 state.write(self.as_bytes());
                 state.write_u8(0xff);
+            }
+        }
+
+        /// `impl Hash for String`: rustc's own, which hashes the text through the
+        /// `str` impl. It is a row and not a rule in the checker for one reason
+        /// beyond the bytes: a *bound* asks the question — serde's
+        /// `HashMap<K: Eq + Hash, V, S>` and every `where K: Hash` beside it — and
+        /// a coarse `String: Hash` is answered by an impl or not at all. A
+        /// type-checked call and a bound must agree about the same fact, so both
+        /// read this one row.
+        impl Hash for String {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.as_str().hash(state);
             }
         }
     }
@@ -4853,7 +4898,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             .get(owner as usize)
             .map(|row| preludes.contains(&row.file))
             .unwrap_or(false);
-        if from_prelude || resolution.builtins.methods.contains_key(&owner) {
+        // A `Drop::drop` body the floor declares is emitted even though the floor's
+        // own bodies wait for a call: a value's glue names that function's symbol
+        // directly, so there is no call site to reach it from, and a declaration
+        // without its body is a link error naming `glue_<n>`.
+        let drop_of_a_floor_type = from_prelude && resolution.drops.iter().any(|(_, method)| *method == owner);
+        if (from_prelude && !drop_of_a_floor_type) || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         let job = Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() };
@@ -6238,14 +6288,10 @@ fn metadata_image(
     // declared in a module, so it has no module path to spell and the name a
     // program writes is the one in the prelude. Everything else the floor declares
     // keeps the path its own module gives it.
-    let shipped_trait_path = |trait_def: busty_store::DefId| -> Option<String> {
-        let name = store.get_str(store.defs[trait_def as usize].name)?;
-        let module = res.module_of(trait_def);
-        match res.module_name(module).as_str() {
-            "the crate root" => Some(name.to_owned()),
-            path => Some(format!("{path}::{name}")),
-        }
-    };
+    // The path a program writes for a trait the floor declares: `Resolution::item_path_of`
+    // keeps the shipped crate's own root name, which `module_name` drops — without it
+    // `core::ops::Add` came back as a bare `Add` a dependent cannot resolve.
+    let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
     let spelled_traits: Vec<(busty_store::DefId, busty_store::DefId, Ty, String, String)> = res
         .impls
         .iter()
@@ -6253,6 +6299,23 @@ fn metadata_image(
         // The floor's own impls — `Clone for i8`, `ToOwned for String` — are the
         // dependent's already, and their symbols are not this crate's.
         .filter(|header| !shipped_def(store, preludes, header.def))
+        // An impl that wrote trait arguments — `impl PartialEq<Mask> for Flag` — is
+        // not carried: the row would lose the argument, and the operand a comparison
+        // selects by would then be a different impl than the one rustc runs. A row
+        // is `impl Tr for T` and nothing else, which is the rule the reader's
+        // operand fallback is built on.
+        // An impl that wrote trait arguments other than its own self type —
+        // `impl PartialEq<Mask> for Flag` — is not carried: the row would lose the
+        // argument, and a comparison selects its impl *by* that operand, so the body
+        // called would be a different impl than the one rustc runs. `impl Add for Q`
+        // writes `Add<Q>` (the declared `Rhs` defaults to `Self`), which is the self
+        // type and carries no such ambiguity. Carrying the others is a
+        // trait-argument field on the record, priced in `docs/dependency-metadata.md`.
+        .filter(|header| match header.trait_args() {
+            [] => true,
+            [written] => *written == header.self_ty,
+            _ => false,
+        })
         .filter_map(|header| {
             let trait_def = header.trait_def?;
             let path = match shipped_def(store, preludes, trait_def) {
@@ -6282,12 +6345,7 @@ fn metadata_image(
             for ty in method.sig.params.iter().chain([&method.sig.ret]) {
                 for def in shipped_defs_in(*ty) {
                     if !shipped_paths.iter().any(|(id, _)| *id == def) {
-                        let Some(name) = store.get_str(store.defs[def as usize].name) else { continue };
-                        let module = res.module_of(def);
-                        let path = match res.module_name(module).as_str() {
-                            "the crate root" => name.to_owned(),
-                            path => format!("{path}::{name}"),
-                        };
+                        let Some(path) = res.item_path_of(store, def) else { continue };
                         shipped_paths.push((def, path));
                     }
                 }
