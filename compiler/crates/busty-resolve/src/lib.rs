@@ -438,14 +438,20 @@ pub struct AssocTyDecl {
     pub span: Span,
 }
 
-/// One projection: a type written as `Self::Buffer` or `T::Item`. The row is the
-/// self type and the name; the type it stands for is read from the `impl` that
-/// supplies the binding, at the point the self type is concrete.
+/// One projection: a type written as `Self::Buffer`, `T::Item` or
+/// `<S as Tr<u8>>::Out`. The row is the self type, the trait, the name and — for a
+/// path that wrote an application — the arguments it wrote. The type it stands for
+/// is read from the `impl` that supplies the binding, at the point the self type is
+/// concrete; two instantiations of one trait are two rows, so two impls of it for
+/// one type answer two different types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProjRow {
     pub self_ty: Ty,
     pub trait_def: DefId,
     pub name: StrId,
+    /// The written application, as an index into [`Resolution::trait_apps`];
+    /// position 0 is the empty application, which is the bare-trait spelling.
+    pub app: u32,
 }
 
 /// One method a `trait` declares. Its own signature is a template with `Self` as
@@ -804,6 +810,16 @@ impl<V> Table<V> {
     pub fn push(&mut self, def: DefId, value: V) {
         self.at.entry(def).or_insert(self.rows.len() as u32);
         self.rows.push((def, value));
+    }
+
+    /// Write `value` as the row for `def`, replacing a row that already exists:
+    /// a layout computed a second time describes the type as it is now, and the
+    /// first row may be one a declaration-time pass pushed before the settle.
+    pub fn set(&mut self, def: DefId, value: V) {
+        match self.at.get(&def) {
+            Some(at) => self.rows[*at as usize].1 = value,
+            None => self.push(def, value),
+        }
     }
 
     /// The row for `def`: the first one written for it.
@@ -1296,6 +1312,9 @@ pub struct Resolution {
     /// selects. [`Ty::Assoc`] holds the index, and a projection reaches a concrete
     /// type only when its self type does.
     pub projections: Vec<ProjRow>,
+    /// The trait applications a projection row was written with, by index; row 0 is
+    /// the empty application. Kept beside the rows so a row stays `Copy`.
+    pub trait_apps: Vec<Box<[Ty]>>,
     /// The types a `Copy` impl covers, by head def: what `move_out` and `is_copy_ty`
     /// ask on every read, answered in one lookup rather than a scan of every impl
     /// in the crate.
@@ -3647,10 +3666,17 @@ impl Resolution {
 
     /// The type an associated type names for a self type that is already resolved:
     /// the binding the impl gives it when the self type is concrete, and a
-    /// projection over it when not.
-    pub fn assoc_of(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Ty {
+    /// projection over it when not. `args` is the application the path wrote, which
+    /// selects among the impls of one trait: `impl Tr<u8> for S` and `impl Tr<i64>
+    /// for S` bind two different types, and an empty application is the bare-trait
+    /// spelling, which one binding per type answers.
+    pub fn assoc_of(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Ty {
         if self.is_closed(self_ty) {
-            if let Some(ty) = self.assoc_unique(store, self_ty, trait_def, name) {
+            let binding = match args.is_empty() {
+                true => self.assoc_unique(store, self_ty, trait_def, name),
+                false => self.assoc_binding_for(store, self_ty, trait_def, args, name),
+            };
+            if let Some(ty) = binding {
                 return ty;
             }
             // No impl has been read yet — a field's type and a signature are both
@@ -3658,21 +3684,42 @@ impl Resolution {
             // again at the instantiation. A field that still holds one is refused by
             // name where fields are read.
         }
-        self.projection(store, self_ty, trait_def, name)
+        self.projection(store, self_ty, trait_def, args, name)
     }
 
-    /// Intern a projection: two writes of the same `Self::Buffer` are one row.
-    pub fn projection(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, name: &str) -> Ty {
+    /// Intern a projection: two writes of the same `Self::Buffer` are one row, and
+    /// two applications of one trait are two rows.
+    pub fn projection(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Ty {
         let name = store.intern_str(name);
+        let app = self.trait_app(args);
         if let Some(position) = self
             .projections
             .iter()
-            .position(|row| row.self_ty == self_ty && row.trait_def == trait_def && row.name == name)
+            .position(|row| row.self_ty == self_ty && row.trait_def == trait_def && row.name == name && row.app == app)
         {
             return Ty::Assoc(position as u32);
         }
-        self.projections.push(ProjRow { self_ty, trait_def, name });
+        self.projections.push(ProjRow { self_ty, trait_def, name, app });
         Ty::Assoc((self.projections.len() - 1) as u32)
+    }
+
+    /// Intern one written trait application, so a projection row holds an index
+    /// rather than a list.
+    fn trait_app(&mut self, args: &[Ty]) -> u32 {
+        if args.is_empty() {
+            return 0;
+        }
+        if let Some(position) = self.trait_apps.iter().position(|row| &row[..] == args) {
+            return position as u32;
+        }
+        self.trait_apps.push(args.to_vec().into_boxed_slice());
+        (self.trait_apps.len() - 1) as u32
+    }
+
+    /// The application a projection row was written with: empty for the bare-trait
+    /// spelling.
+    pub fn projection_args(&self, row: &ProjRow) -> &[Ty] {
+        self.trait_apps.get(row.app as usize).map_or(&[], |args| &args[..])
     }
 
     /// The row a `Ty::Assoc` indexes.
@@ -3886,9 +3933,14 @@ impl Resolution {
     /// projection over the substituted self type.
     fn normalise_assoc(&mut self, store: &mut Store, row: ProjRow, self_ty: Ty) -> Option<Ty> {
         let name = store.get_str(row.name).unwrap_or_default().to_owned();
-        match self.assoc_unique(store, self_ty, row.trait_def, &name) {
+        let args = self.projection_args(&row).to_vec();
+        let binding = match args.is_empty() {
+            true => self.assoc_unique(store, self_ty, row.trait_def, &name),
+            false => self.assoc_binding_for(store, self_ty, row.trait_def, &args, &name),
+        };
+        match binding {
             Some(ty) => Some(ty),
-            None => Some(self.projection(store, self_ty, row.trait_def, &name)),
+            None => Some(self.projection(store, self_ty, row.trait_def, &args, &name)),
         }
     }
 
@@ -8920,6 +8972,7 @@ pub fn register(
         blanket_impls: HashMap::new(),
         inherent_impls: Vec::new(),
         projections: Vec::new(),
+        trait_apps: vec![Vec::<Ty>::new().into_boxed_slice()],
         copies: std::collections::HashSet::new(),
         derefs: Vec::new(),
         drops: Vec::new(),
@@ -9686,6 +9739,14 @@ pub fn register(
         }
         res.layouts.push(clone, layout_from_adt(&repaired));
     }
+
+    // Every projection an impl settles is rewritten here, before any layout is
+    // computed: `Result<u16, <S as Tr<u8>>::Out>` becomes the `Result<u16, u8>` a
+    // body and a call site name, so one type has one def and one size. It runs
+    // after the impls (a projection is answered by a binding, and before them
+    // there is none) and before `compute_layouts` (which lays a struct out from
+    // the fields it finds, so a settled field is right by construction).
+    settle_projections(store, &mut res);
 
     compute_layouts(&res.adts, &mut res.layouts, diags, &store.tuples);
 
@@ -11566,7 +11627,7 @@ fn assoc_type_of(
                     // binding `Enc` or a supertrait of it wrote.
                     if let Some(trait_def) = scope.self_trait {
                         if let Some(declaring) = res.assoc_declaring(trait_def, name) {
-                            return Some(res.projection(store, self_ty, declaring, name));
+                            return Some(res.projection(store, self_ty, declaring, &[], name));
                         }
                     }
                     diags.error(
@@ -11594,7 +11655,7 @@ fn assoc_type_of(
             );
             return None;
         };
-        return Some(res.projection(store, self_ty, declaring, name));
+        return Some(res.projection(store, self_ty, declaring, &[], name));
     }
     let Some(index) = scope.params.iter().position(|param| &param.name == base) else {
         diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{base}` in this scope: {what}"));
@@ -11617,7 +11678,7 @@ fn assoc_type_of(
             );
             None
         }
-        [trait_def] => Some(res.projection(store, Ty::Param(index as u32), *trait_def, name)),
+        [trait_def] => Some(res.projection(store, Ty::Param(index as u32), *trait_def, &[], name)),
         _ => {
             let mut names: Vec<String> = declaring.iter().map(|def| res.trait_name(store, *def)).collect();
             names.sort();
@@ -12787,8 +12848,9 @@ fn ty_of(
                 }
             }
         }
-        // `<T as Trait>::Item`: the trait is written, so it is not searched for.
-        TySrc::Qualified { self_ty: inner, trait_path, name } => {
+        // `<T as Trait>::Item`: the trait is written, so it is not searched for,
+        // and the application it is written for selects among its impls.
+        TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
             let Some(base) = ty_of(store, res, module, inner, scope, what, span, diags) else { return None };
             let Some(trait_def) = res.trait_path(store, module, &trait_path.join("::")) else {
                 diags.error(
@@ -12806,7 +12868,14 @@ fn ty_of(
                 );
                 return None;
             };
-            return Some(res.assoc_of(store, base, declaring, name));
+            let mut args: Vec<Ty> = Vec::with_capacity(trait_args.len());
+            for arg in trait_args {
+                match ty_of(store, res, module, arg, scope, what, span, diags) {
+                    Some(ty) => args.push(ty),
+                    None => return None,
+                }
+            }
+            return Some(res.assoc_of(store, base, declaring, &args, name));
         }
         // `shapes::Point`: the module tree decides, in the type namespace only.
         TySrc::Path(segments) => {
@@ -13795,6 +13864,136 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
 
 /// Compute every ADT's layout, and refuse a type that contains itself with no
 /// indirection (`E0072`) — the case a layout walk would otherwise never finish.
+/// Rewrite every projection the impls settle, everywhere a type is declared: each
+/// signature's parameters and return, and each struct's and enum's fields.
+///
+/// A projection over a closed self type with an application is answered by the impl
+/// that application selects; a bare-trait projection keeps the uniqueness rule. An
+/// instantiation is rebuilt from its template at its settled arguments, so the
+/// result is the def a body naming the same type builds — one row per type, rather
+/// than two rows that print alike.
+fn settle_projections(store: &mut Store, res: &mut Resolution) {
+    let defs: Vec<DefId> = res.sigs.iter().map(|(def, _)| *def).collect();
+    for def in defs {
+        let Some(sig) = res.sig(def).cloned() else { continue };
+        let mut params = Vec::with_capacity(sig.params.len());
+        for param in &sig.params {
+            params.push(settle_ty(store, res, *param));
+        }
+        let ret = settle_ty(store, res, sig.ret);
+        if params != sig.params || ret != sig.ret {
+            if let Some(row) = res.sigs.get_mut(def) {
+                row.params = params;
+                row.ret = ret;
+            }
+        }
+    }
+    let defs: Vec<DefId> = res.adts.iter().map(|(def, _)| *def).collect();
+    for def in defs {
+        let Some(adt) = res.adt(def).cloned() else { continue };
+        let mut variants = Vec::with_capacity(adt.variants.len());
+        for variant in &adt.variants {
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            let mut changed = false;
+            for field in &variant.fields {
+                let settled = settle_ty(store, res, field.ty);
+                changed |= settled != field.ty;
+                fields.push(FieldDef { ty: settled, ..field.clone() });
+            }
+            variants.push(match changed {
+                true => VariantDef { fields, ..variant.clone() },
+                false => variant.clone(),
+            });
+        }
+        if variants.iter().zip(&adt.variants).any(|(now, was)| now.fields.iter().zip(&was.fields).any(|(a, b)| a.ty != b.ty)) {
+            let settled = AdtDef { variants, ..adt.clone() };
+            if let Some(row) = res.adts.get_mut(def) {
+                *row = settled.clone();
+            }
+            res.layouts.set(def, layout_from_adt(&settled));
+        }
+    }
+}
+
+/// One type with its projections settled as far as the impls answer. A self type
+/// that is still open is left as it stands: nothing can select an impl for it yet,
+/// and a later instantiation carries the settled arguments into `settle_projections`
+/// again.
+fn settle_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
+    match ty {
+        Ty::Assoc(_) | Ty::AssocRef { .. } => {
+            let (id, reference) = match ty {
+                Ty::Assoc(id) => (id, None),
+                Ty::AssocRef { assoc, mutable } => (assoc, Some(mutable)),
+                _ => return ty,
+            };
+            let Some(row) = res.projection_row(id) else { return ty };
+            let self_ty = settle_ty(store, res, row.self_ty);
+            if !res.is_closed(self_ty) {
+                return ty;
+            }
+            let name = store.get_str(row.name).unwrap_or_default().to_owned();
+            let written: Vec<Ty> = res.projection_args(&row).to_vec();
+            let args: Vec<Ty> = written.iter().map(|arg| settle_ty(store, res, *arg)).collect();
+            let binding = match args.is_empty() {
+                true => res.assoc_unique(store, self_ty, row.trait_def, &name),
+                false => res.assoc_binding_for(store, self_ty, row.trait_def, &args, &name),
+            };
+            let Some(binding) = binding else { return ty };
+            let binding = settle_ty(store, res, binding);
+            match reference {
+                None => binding,
+                Some(mutable) => match binding {
+                    Ty::Adt(def) => Ty::Ref { def, mutable },
+                    Ty::App(app) => Ty::AppRef { app, mutable },
+                    other => match ElemTy::of(store, other) {
+                        Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable },
+                        _ => ty,
+                    },
+                },
+            }
+        }
+        // An instantiation is its template at its arguments. Settling the arguments
+        // and asking `instantiate` answers the clone a body naming the same type
+        // gets — the same def — rather than a second row of the same name.
+        Ty::Adt(def) => match res.instance(def).cloned() {
+            Some(row) => {
+                let args: Vec<Ty> = row.args.iter().map(|arg| settle_ty(store, res, *arg)).collect();
+                match args == row.args.to_vec() {
+                    true => ty,
+                    false => res.instantiate(store, row.template, &args).map_or(ty, Ty::Adt),
+                }
+            }
+            None => ty,
+        },
+        Ty::Ref { def, mutable } => match res.instance(def).cloned() {
+            Some(row) => {
+                let args: Vec<Ty> = row.args.iter().map(|arg| settle_ty(store, res, *arg)).collect();
+                match args == row.args.to_vec() {
+                    true => ty,
+                    false => res.instantiate(store, row.template, &args).map_or(ty, |def| Ty::Ref { def, mutable }),
+                }
+            }
+            None => ty,
+        },
+        Ty::Tuple(index) => {
+            let Some(elements) = store.tuple_of(index).map(|row| row.to_vec()) else { return ty };
+            let mut settled = Vec::with_capacity(elements.len());
+            let mut changed = false;
+            for element in &elements {
+                let now = settle_ty(store, res, *element);
+                changed |= now != *element;
+                settled.push(now);
+            }
+            match changed {
+                true => Ty::Tuple(store.intern_tuple(&settled)),
+                false => ty,
+            }
+        }
+        other => other,
+    }
+}
+
 fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, diags: &mut Diags, tuples: &[Box<[Ty]>]) {
     let mut done: Vec<(DefId, AdtLayout)> = Vec::with_capacity(adts.len());
     let mut state: HashMap<DefId, Visit> = HashMap::new();
@@ -13804,7 +14003,7 @@ fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, dia
         }
     }
     for (def, layout) in done {
-        layouts.push(def, layout);
+        layouts.set(def, layout);
     }
 }
 

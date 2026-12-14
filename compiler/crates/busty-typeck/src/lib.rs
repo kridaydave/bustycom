@@ -4188,9 +4188,16 @@ impl<'a> Checker<'a> {
             return ty;
         }
         let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
-        let Some(resolved) = self.res.assoc_unique(&mut *self.store, self_ty, row.trait_def, &name) else {
-            return ty;
+        // A path that wrote its application settles by the arguments it wrote:
+        // `impl Tr<u8> for S` and `impl Tr<i64> for S` are two answers, and asking
+        // for "the one impl" would find neither. The bare-trait spelling has one
+        // binding per self type, which is the uniqueness rule.
+        let args = self.res.projection_args(&row).to_vec();
+        let resolved = match args.is_empty() {
+            true => self.res.assoc_unique(&mut *self.store, self_ty, row.trait_def, &name),
+            false => self.res.assoc_binding_for(&mut *self.store, self_ty, row.trait_def, &args, &name),
         };
+        let Some(resolved) = resolved else { return ty };
         match reference {
             None => resolved,
             Some(mutable) => match resolved {
@@ -5751,7 +5758,7 @@ impl<'a> Checker<'a> {
         // `Encode: Sealed` binds nothing, and `Self::Buffer` is `Sealed`'s.
         if let Some(owner) = self.owner_trait {
             if let Some(trait_def) = self.res.assoc_declaring(owner, name) {
-                return self.assoc_binding_in(self_ty, trait_def, name, span);
+                return self.assoc_binding_in(self_ty, trait_def, &[], name, span);
             }
         }
         let self_ty = self.projection(self_ty);
@@ -5789,7 +5796,7 @@ impl<'a> Checker<'a> {
 
     /// The binding a trait gives `name` for `self_ty`, read from the impl that
     /// answers. The one place a projection becomes a real type in a body.
-    fn assoc_binding_in(&mut self, self_ty: Ty, trait_def: DefId, name: &str, span: Span) -> Option<Ty> {
+    fn assoc_binding_in(&mut self, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str, span: Span) -> Option<Ty> {
         let self_ty = self.projection(self_ty);
         if !self.res.is_closed(self_ty) {
             refusal(
@@ -5799,7 +5806,11 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
-        match self.res.assoc_unique(&mut *self.store, self_ty, trait_def, name) {
+        let binding = match args.is_empty() {
+            true => self.res.assoc_unique(&mut *self.store, self_ty, trait_def, name),
+            false => self.res.assoc_binding_for(&mut *self.store, self_ty, trait_def, args, name),
+        };
+        match binding {
             Some(ty) => Some(ty),
             None => {
                 self.diags.error(
@@ -6749,7 +6760,7 @@ self.is_place(base)
             }
             // `<T as Trait>::Item`: the trait is written, and the instantiation is
             // known here, so the binding is read rather than projected.
-            TySrc::Qualified { self_ty: inner, trait_path, name } => {
+            TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
                 let base = self.ty_of(inner, span)?;
                 let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
                     self.diags.error(
@@ -6759,7 +6770,11 @@ self.is_place(base)
                     );
                     return None;
                 };
-                self.assoc_binding_in(base, trait_def, name, span)
+                let mut args: Vec<Ty> = Vec::with_capacity(trait_args.len());
+                for arg in trait_args {
+                    args.push(self.ty_of(arg, span)?);
+                }
+                self.assoc_binding_in(base, trait_def, &args, name, span)
             }
             TySrc::Path(segments) => match self.type_path_of(segments, span) {
                 Some(def) => {
@@ -18822,7 +18837,7 @@ self.is_place(base)
         // to bind: an impl whose binding names a type nothing declares is refused
         // where it is written, and one that never resolves is refused here rather
         // than iterated as something.
-        let item = self.assoc_binding_in(stepped, iterator, "Item", span);
+        let item = self.assoc_binding_in(stepped, iterator, &[], "Item", span);
         if item.is_none() {
             return Err(());
         }
@@ -18962,7 +18977,7 @@ self.is_place(base)
         // The element is the impl's own `Item`; one whose binding does not resolve
         // is refused where it is written, and one that never resolves has no
         // element type to bind here.
-        if self.assoc_binding_in(source, iterator, "Item", span).is_none() {
+        if self.assoc_binding_in(source, iterator, &[], "Item", span).is_none() {
             return Ok(None);
         }
         let iter_name = "<the iterator of this for loop>";
@@ -30032,8 +30047,12 @@ impl Finalize<'_> {
         let Some(row) = self.res.projection_row(id) else { return fallback };
         let self_ty = self.resolve(row.self_ty);
         let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
+        let args = self.res.projection_args(&row).to_vec();
         let binding = if self.res.is_closed(self_ty) {
-            self.res.assoc_unique(self.store, self_ty, row.trait_def, &name)
+            match args.is_empty() {
+                true => self.res.assoc_unique(self.store, self_ty, row.trait_def, &name),
+                false => self.res.assoc_binding_for(self.store, self_ty, row.trait_def, &args, &name),
+            }
         } else {
             None
         };

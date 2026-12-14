@@ -1151,7 +1151,12 @@ pub enum TySrc {
     /// declares it, which is how a crate disambiguates one and how `itoa` writes
     /// the buffer it reads through. The type is resolved like `T::Item`, with the
     /// trait fixed by the path rather than searched for among the bounds.
-    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, name: String },
+    ///
+    /// `trait_args` is the application the path wrote (`<S as Tr<u8>>::Out`), with
+    /// lifetimes erased as everywhere else: two impls of one trait for one type
+    /// answer two different types, and the written arguments are what select one.
+    /// An empty list is the bare-trait spelling, which is one binding per type.
+    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, trait_args: Vec<TySrc>, name: String },
     /// `dyn Trait`: a trait object. Unsized on its own, so it only appears as the
     /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
     /// written, which resolution walks like any other path.
@@ -1194,8 +1199,15 @@ impl TySrc {
                 format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("the type `<{} as {}>::{name}`", self_ty.describe(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                let trait_name = match trait_args.is_empty() {
+                    true => trait_path.join("::"),
+                    false => {
+                        let args: Vec<String> = trait_args.iter().map(|arg| arg.spelling()).collect();
+                        format!("{}<{}>", trait_path.join("::"), args.join(", "))
+                    }
+                };
+                format!("the type `<{} as {trait_name}>::{name}`", self_ty.describe())
             }
             TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
@@ -1380,8 +1392,15 @@ impl TySrc {
                     _ => format!("({})", written.join(", ")),
                 }
             }
-            TySrc::Qualified { self_ty, trait_path, name } => {
-                format!("<{} as {}>::{name}", self_ty.spelling(), trait_path.join("::"))
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+                let trait_name = match trait_args.is_empty() {
+                    true => trait_path.join("::"),
+                    false => {
+                        let args: Vec<String> = trait_args.iter().map(|arg| arg.spelling()).collect();
+                        format!("{}<{}>", trait_path.join("::"), args.join(", "))
+                    }
+                };
+                format!("<{} as {trait_name}>::{name}", self_ty.spelling())
             }
             TySrc::Dyn(path) => format!("dyn {}", path.join("::")),
             TySrc::Unsupported(text) => text.clone(),
@@ -6810,31 +6829,48 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             // does not have (`<T as A>::B::C`).
             let position = qself.position;
             // `<T as Carrier<K>>::Item` names a trait the projection has to match
-            // against *that* instantiation: a *type* argument list here is carried by
-            // no row this build keys a projection on, so it is refused by name rather
-            // than dropped and resolved against the bare trait. A *lifetime*
-            // argument is the exception the build can read: it erases lifetimes
-            // everywhere, and the projection keys on the trait's def and the `Self`
-            // type, not on the lifetime — so `<Self as Deserializer<'de>>::Error` is
-            // the bare-trait projection `Self::Error`, which is exactly what serde's
-            // `Deserializer`/`Visitor` signatures write. Refusing the lifetime too
-            // left every method of a lifetime-generic trait unable to name its own
-            // associated type, which is the whole of `de::mod`'s signature block.
-            let lifetime_only = |segment: &syn::PathSegment| match &segment.arguments {
-                syn::PathArguments::None => true,
-                syn::PathArguments::AngleBracketed(args) => {
-                    args.args.iter().all(|arg| matches!(arg, syn::GenericArgument::Lifetime(_)))
-                }
-                syn::PathArguments::Parenthesized(_) => false,
-            };
-            if segments.iter().take(position).any(|segment| !lifetime_only(segment)) {
+            // against *that* instantiation, and the application is carried: two
+            // impls of one trait for one type bind two different types, and the
+            // written arguments are what select one. A *lifetime* argument is
+            // erased like every other lifetime — the projection keys on the trait's
+            // def, the written type arguments and the `Self` type — so
+            // `<Self as Deserializer<'de>>::Error` is the projection over the bare
+            // `Deserializer`, which is exactly what serde's
+            // `Deserializer`/`Visitor` signatures write. Segments *before* the
+            // trait are a module path and take no arguments.
+            if segments.iter().take(position.saturating_sub(1)).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+            }
+            let mut trait_args = Vec::new();
+            if let Some(trait_segment) = position.checked_sub(1).and_then(|at| segments.get(at)) {
+                match &trait_segment.arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(arguments) => {
+                        for argument in &arguments.args {
+                            match argument {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                other => match generic_arg_src(other) {
+                                    // An associated-type binding (`Item = u8`) is a
+                                    // shape no row here keys a projection on; the
+                                    // whole type stays a refusal rather than being
+                                    // resolved against an application it does not mean.
+                                    Some(src) => trait_args.push(src),
+                                    None => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+                                },
+                            }
+                        }
+                    }
+                    syn::PathArguments::Parenthesized(_) => {
+                        return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)))
+                    }
+                }
             }
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
                 [name] if position > 0 => TySrc::Qualified {
                     self_ty: Box::new(ty_src(&qself.ty)),
                     trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
+                    trait_args,
                     name: name.clone(),
                 },
                 _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
