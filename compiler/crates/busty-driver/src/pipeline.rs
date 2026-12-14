@@ -1938,6 +1938,23 @@ pub mod core {
             fn into_iter(self) -> Self::IntoIter;
         }
 
+        /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
+        /// is the item and the method is generic over the source iterator, which
+        /// is rustc's own shape — so an `impl FromIterator<T> for Local` written
+        /// against rustc is the impl this build checks, and the required set is
+        /// the single `from_iter`.
+        pub trait FromIterator<A> {
+            fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+        }
+
+        /// `core::iter::Extend`: how a collection absorbs a walk in place — the
+        /// same generic-over-the-source shape and the single required `extend`.
+        /// `proc-macro2` writes six of these on `TokenStream`, one per member
+        /// type, and each hands its walk to the container's own `extend`.
+        pub trait Extend<A> {
+            fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+        }
+
         /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
         /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
         /// as rustc declares it, so `Self::Item` is the iterator's own item and an
@@ -5076,6 +5093,19 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// type this image cannot spell is left out rather than written wrong, and its
 /// name is recorded as withheld with the shape that stopped it, so a dependent
 /// that reaches for it is told why instead of "cannot find".
+/// The defs a signature of this walk mentions that the **compiler ships**: the
+/// floor's own types, which the image spells by their canonical path rather than
+/// withholding the row. A signature here names a type or a reference to one, and a
+/// container of a shipped type is left to the ordinary spelling — it is the two
+/// shapes `Debug` needs (`&mut Formatter<'_>`, and `Result<(), Error>` by value)
+/// that this answers.
+fn shipped_defs_in(ty: Ty) -> Vec<busty_store::DefId> {
+    match ty {
+        Ty::Adt(def) | Ty::Ref { def, .. } => vec![def],
+        _ => Vec::new(),
+    }
+}
+
 fn metadata_image(
     inv: &Invocation,
     store: &mut Store,
@@ -5627,6 +5657,41 @@ fn metadata_image(
             Some((header.def, trait_def, header.self_ty, path, self_token(header.self_ty)?))
         })
         .collect();
+    // A signature inside a trait impl may name a type the **compiler ships** —
+    // `Debug`'s `fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error>` is the
+    // one that matters, and `Formatter` and `Result` are the floor's, not this
+    // crate's. The image spells such a type by the path a program writes
+    // (`core::fmt::Formatter`), which the dependent resolves through its own floor,
+    // so the row is one more `MetaTy::Adt` and no new record kind. Only this walk
+    // uses the fallback: a `fn` record's signatures keep to the surface this crate
+    // owns.
+    //
+    // Read before the rows are spelled: naming a shipped def borrows the resolver
+    // and the store one way, and spelling a row's signature borrows them another.
+    let mut shipped_paths: Vec<(busty_store::DefId, String)> = Vec::new();
+    for (impl_def, trait_def, self_ty, _, _) in &spelled_traits {
+        for method in res.methods.with_head(*self_ty) {
+            if method.impl_def != *impl_def || method.trait_def != Some(*trait_def) || method.provided.is_some() {
+                continue;
+            }
+            for ty in method.sig.params.iter().chain([&method.sig.ret]) {
+                for def in shipped_defs_in(*ty) {
+                    if !shipped_paths.iter().any(|(id, _)| *id == def) {
+                        let Some(name) = store.get_str(store.defs[def as usize].name) else { continue };
+                        let module = res.module_of(def);
+                        let path = match res.module_name(module).as_str() {
+                            "the crate root" => name.to_owned(),
+                            path => format!("{path}::{name}"),
+                        };
+                        shipped_paths.push((def, path));
+                    }
+                }
+            }
+        }
+    }
+    let name_of = |def: busty_store::DefId| {
+        published_name(def).or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
+    };
     for (impl_def, trait_def, self_ty, trait_path, self_name) in spelled_traits {
         let rows: Vec<busty_resolve::Method> = res
             .methods
@@ -5660,7 +5725,7 @@ fn metadata_image(
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
+                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &name_of, store)) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -5668,7 +5733,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
+            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &name_of, store));
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 trait_path: trait_path.clone(),
