@@ -13914,10 +13914,22 @@ fn settle_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
                 changed |= new != *arg;
                 settled.push(new);
             }
-            match changed {
-                true => res.app(def, settled),
-                false => ty,
+            if !changed {
+                return ty;
             }
+            // An application of an *instantiation* (`Result<u16, <…>::Out>` is one
+            // whose template is the prelude's `Result`) is re-instantiated from the
+            // template: applying the settled arguments to the clone would intern a
+            // row keyed by the clone's def, which is a different type from the
+            // `Result<u16, u16>` a body names — the mismatch that reads
+            // `expected Result, found Result`.
+            let template = res.instance(def).map(|row| row.template).unwrap_or(def);
+            if template != def {
+                if let Some(clone) = res.instantiate(store, template, &settled) {
+                    return Ty::Adt(clone);
+                }
+            }
+            res.app(def, settled)
         }
         Ty::Tuple(index) => {
             let Some(elems) = store.tuple_of(index).map(<[Ty]>::to_vec) else { return ty };
@@ -14026,7 +14038,16 @@ fn compute_layouts(adts: &[(DefId, AdtDef)], layouts: &mut Table<AdtLayout>, dia
         }
     }
     for (def, layout) in done {
-        layouts.push(def, layout);
+        // A row may already exist: an *instantiation* of a shipped type is laid
+        // out when `instantiate` builds the clone, and that happened before the
+        // settle pass rewrote the clone's fields. Pushing would leave the first,
+        // unsettled row answering every read — a settled signature over a stale
+        // layout, which is the store-into-a-narrower-slot failure — so a def that
+        // already has a row has it rewritten from the fields it now holds.
+        match layouts.get_mut(def) {
+            Some(row) => *row = layout,
+            None => layouts.push(def, layout),
+        }
     }
 }
 
