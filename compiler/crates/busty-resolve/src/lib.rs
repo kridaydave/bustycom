@@ -11736,6 +11736,30 @@ fn arg_of(
             );
             None
         }
+        // `str` is a type without a size. A type parameter promises `Sized` unless
+        // it relaxes the bound to `?Sized`, so `str` is a legal argument exactly at
+        // a relaxed slot — `Cow<'a, str>`, `Wrapper<str>`, `Box<str>`'s pointee —
+        // and rustc's `E0277` at every other. This is the one place the answer is
+        // decided: `ty_of` refuses a bare `str` wherever a *value* would have to
+        // sit, and a `?Sized` slot is the one place no sized value sits. `str`
+        // reaches here only as an argument, so its own type — `Ty::StrPointee` —
+        // is what the relaxed slot carries, and the field that borrows it
+        // (`borrowed: &B`) reads back as the two-word `&str`.
+        TySrc::Str => {
+            if slot.markers.iter().any(|marker| marker == "?Sized") {
+                Some(Ty::StrPointee)
+            } else {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the size for values of type `str` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and `str` is not",
+                        slot.name
+                    ),
+                );
+                None
+            }
+        }
         other => ty_of(store, res, module, other, scope, what, span, diags),
     }
 }
