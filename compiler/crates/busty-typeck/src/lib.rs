@@ -29441,14 +29441,16 @@ self.function_item_of(segments)
                         }
                     },
                 };
-                if matches!(borrowed_pointee(borrowed), Some(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to the zero-sized type `{}`", self.shown(ty)),
-                    );
-                    return Err(());
-                }
+                // A reference to a zero-sized type is a word that is never loaded
+                // from and never stored to: rustc guarantees only that it is
+                // non-null and aligned, and hands out a dangling constant rather
+                // than an address of storage. Every consumer of one is a store, a
+                // pass or an identity read, so nothing here has to dereference it
+                // and the borrow needs no refusal. What a `*r` of a non-`Copy`
+                // pointee asks for is a move out of a borrow, which is refused
+                // further up with its own sentence. The other shapes keep their
+                // guards: `Box<Z>`, `Vec<Z>`, `[Z; N]` and a call passing one by
+                // value each need a size this build does not give a ZST.
                 if *mutable {
                     self.check_place_can_write(&place, inner.span, false)?;
                 }
