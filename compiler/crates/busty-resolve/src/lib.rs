@@ -790,6 +790,10 @@ pub struct Builtins {
     /// `std::rc::Rc` and `std::rc::Weak`.
     pub rc: Option<DefId>,
     pub rc_weak: Option<DefId>,
+    /// `std::sync::Weak`, the non-owning handle to an `Arc`'s block. The same
+    /// kind as `rc_weak` — one counted block, two spellings — so the two differ
+    /// only in the type their `upgrade` answers.
+    pub arc_weak: Option<DefId>,
     pub mutex: Option<DefId>,
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
@@ -844,6 +848,7 @@ impl Builtins {
             (self.arc, BuiltinKind::Arc),
             (self.rc, BuiltinKind::Rc),
             (self.rc_weak, BuiltinKind::Weak),
+            (self.arc_weak, BuiltinKind::Weak),
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
             (self.once_lock, BuiltinKind::OnceLock),
@@ -7844,6 +7849,10 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         // trait with no declaration gets a row and a name.
         let def = if let Some(def) = prelude_trait(store, res, &full) {
             def
+        } else if let Some(def) = aliased_ops_trait(store, res, *from, &leaf.segments) {
+            // `use core::ops;` then `use ops::Deref;`: the trait is the one
+            // `core::ops` carries, and the path's qualifier is the module alias.
+            def
         } else if importable_builtin_trait(last)
             && importable_trait_module(last, &qualifier)
             // A trait of this name the crate or the floor *declares* is found in
@@ -10006,11 +10015,48 @@ pub fn register(
                     diags.push(diagnostic.clone());
                 }
             }
-            None => diags.error(
-                Code::NOT_BUILT,
-                Span::DUMMY,
-                format!("the fields of def {def} could not be resolved: a type they name is not available"),
-            ),
+            None => {
+                // Which field, and where. Every route that has a reason of its own
+                // has already reported one by now — this pass runs after the alias
+                // fixpoint — so a field whose type still has nothing is one naming a
+                // refused alias or a type this build cannot lay out. Named at the
+                // field, because `BUSTY001 the fields of def 1849 could not be
+                // resolved` reached the reader as an internal code with no span and
+                // a number that meant nothing to them.
+                let mut named = false;
+                if let PendingItem::Struct(s) = item {
+                    for field in &s.fields {
+                        let mut scratch = Diags::new();
+                        let what = format!("a field of `{}`", s.name);
+                        if ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch).is_none()
+                            && !scratch.has_errors()
+                        {
+                            diags.error(
+                                Code::UNSUPPORTED,
+                                field.span,
+                                format!(
+                                    "the type of field `{}` of `{}` has no layout in this build: the type or alias it names was refused where it was declared",
+                                    field.describe(),
+                                    s.name
+                                ),
+                            );
+                            named = true;
+                        }
+                    }
+                }
+                if !named {
+                    // The guard for a route nobody has found yet: located and named,
+                    // so a reader can act on it rather than on a def number.
+                    let row = store.defs.get(def as usize).cloned();
+                    let span = row.as_ref().map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
+                    let name = row.and_then(|row| store.get_str(row.name)).map(str::to_owned).unwrap_or_default();
+                    diags.error(
+                        Code::NOT_BUILT,
+                        span,
+                        format!("the fields of `{name}` could not be resolved: a type they name has no layout in this build"),
+                    );
+                }
+            }
         }
     }
 
@@ -10574,6 +10620,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     let arc = lookup(res, &["std", "sync", "Arc"]);
     let rc = lookup(res, &["std", "rc", "Rc"]);
     let rc_weak = lookup(res, &["std", "rc", "Weak"]);
+    let arc_weak = lookup(res, &["std", "sync", "Weak"]);
     let mutex = lookup(res, &["std", "sync", "Mutex"]);
     let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
     let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
@@ -10601,6 +10648,7 @@ fn locate_builtins(store: &Store, res: &mut Resolution) {
     res.builtins.arc = arc;
     res.builtins.rc = rc;
     res.builtins.rc_weak = rc_weak;
+    res.builtins.arc_weak = arc_weak;
     res.builtins.mutex = mutex;
     res.builtins.mutex_guard = mutex_guard;
     res.builtins.once_lock = once_lock;
@@ -11225,7 +11273,16 @@ fn strip_binder(bound: &BoundTree) -> Option<BoundTree> {
 fn bound_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> Option<DefId> {
     match res.trait_path(store, module, name) {
         Some(def) => Some(def),
-        None => prelude_trait(store, res, name),
+        None => match prelude_trait(store, res, name) {
+            Some(def) => Some(def),
+            // `T: ops::Add<Output = T>` under `use core::ops;`: the qualifier is
+            // the module alias, not the shipped path, so the name is the trait
+            // `core::ops::Add` after the module the alias resolves to is read.
+            None => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                aliased_ops_trait(store, res, module, &segments)
+            }
+        },
     }
 }
 
@@ -14905,6 +14962,35 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
     Some(def)
 }
 
+/// The shipped `ops` trait a path names through the module alias it was written
+/// with: `use core::ops;` then `impl ops::Deref for …` or `T: ops::Add<Output =
+/// T>` is the same trait `impl core::ops::Deref` names, and the qualifier the
+/// program wrote is the alias rather than the path. `memchr`'s
+/// `impl<'a> ops::Deref for CowBytes<'a>` and `serde_json`'s
+/// `ops::Add<Output = Self>` in a supertrait list are the two shapes.
+///
+/// The qualifier is read as a module path, so any spelling that resolves to the
+/// shipped `core::ops`/`std::ops` module answers — an import of the module
+/// itself, of `ops` out of a brace list, or under a name of the crate's choosing.
+/// A crate's own `mod ops` is not a floor module and is left to the ordinary
+/// trait lookup, which already reads it.
+fn aliased_ops_trait(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+) -> Option<DefId> {
+    let (name, qualifier) = segments.split_last()?;
+    if qualifier.is_empty() {
+        return None;
+    }
+    let at = leaf_modules(res, store, module, qualifier, false).ok()?;
+    if !res.is_floor(at) || res.modules.modules[at as usize].name != "ops" {
+        return None;
+    }
+    prelude_trait(store, res, &format!("core::ops::{name}"))
+}
+
 fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
@@ -15353,7 +15439,14 @@ fn register_impl(
                     // what decides.
                     None => match prelude_trait(store, res, path) {
                         Some(def) => Some(def),
-                        None => {
+                        // `use core::ops;` then `impl ops::Deref for …`: the
+                        // qualifier is the module alias, and the trait it names is
+                        // the one `impl core::ops::Deref` names. Read before the
+                        // floor refusal below, which is about a name the shipped
+                        // module does not carry.
+                        None => match aliased_ops_trait(store, res, module, &segments) {
+                            Some(def) => Some(def),
+                            None => {
                             // `impl core::ops::RangeBounds for T`: the qualifier is
                             // a module this build ships and the trait is one it has
                             // not built. Refused by name for the same reason an
@@ -15396,7 +15489,8 @@ fn register_impl(
                                 format!("cannot find trait `{path}` in this scope"),
                             );
                             return;
-                        }
+                            }
+                        },
                     },
                 },
             }

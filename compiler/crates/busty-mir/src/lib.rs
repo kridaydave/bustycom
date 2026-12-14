@@ -3879,6 +3879,22 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Heap(value));
                 Ok(Operand::Copy(temp))
             }
+            // `Box::leak` / `into_raw` / `from_raw`: the box's address as the value
+            // the caller asked for. The word is already right, so this is a copy;
+            // what is not copied is the ownership. A box the expression named in a
+            // binding is moved out of — its flag says it holds nothing, so the
+            // scope end frees no block, and the address outlives the binding.
+            TExprKind::BoxRetype(inner) => {
+                let value = self.lower_expr(inner)?;
+                if let Some(place) = self.place_of_expr(inner) {
+                    if place.projections.is_empty() {
+                        self.set_flag(place.local, false);
+                    }
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Use(value));
+                Ok(Operand::Copy(temp))
+            }
             // The object's second word is the table the coercion chose in the
             // checker: the value is one word already, and building the pair moves
             // nothing the value owns.
