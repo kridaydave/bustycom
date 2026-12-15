@@ -11802,6 +11802,14 @@ fn int_method(
             }
         }
         IntMethod::SwapBytes => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
+        // rustc's byte-order conversions of a value, as `swap_bytes` already is one
+        // of them: the answer is the value read as if the target had the named byte
+        // order. The one target this build emits for is little-endian, so the
+        // little-endian reading is the value and the big-endian one is its bytes
+        // reversed. A one-byte width is the identity on both sides, which
+        // `swap_bytes_of` answers by returning the value untouched.
+        IntMethod::ToLe | IntMethod::FromLe => Ok(value.to_owned()),
+        IntMethod::ToBe | IntMethod::FromBe => Ok(swap_bytes_of(&llvm_ty, bits, value, temps, ir)),
         IntMethod::ToLeBytes | IntMethod::ToBeBytes => {
             // The bytes of the value in memory, which is what the conversion is:
             // the register is stored at its own width and the answer is the byte

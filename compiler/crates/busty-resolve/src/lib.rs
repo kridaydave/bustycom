@@ -218,6 +218,19 @@ pub enum Namespace {
     Type,
 }
 
+/// How far a chain of `use` re-exports is followed before this build says the chain
+/// is longer than it follows. Reported as a limit rather than as "unresolved
+/// import", which would claim rustc refuses a program it accepts.
+const ALIAS_DEPTH_LIMIT: usize = 8;
+
+/// The answer a walk over one module's macro re-exports gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AliasWalk {
+    Found,
+    Absent,
+    TooDeep,
+}
+
 /// Why a path did not resolve, in rustc's code and rustc's words. The caller
 /// decides whether to print it: a type checker that is trying a struct literal
 /// against a type path wants to try the variant reading before saying anything.
@@ -1796,6 +1809,120 @@ impl Resolution {
         self.macros
             .iter()
             .any(|(name, at, exported)| name == last && (*at == module || (*exported && module == CRATE_ROOT)))
+    }
+
+    /// Whether `module` offers the macro name `last` to an import path that reaches
+    /// it *through* that module: `use crate::m::mac;` after `m` writes
+    /// `pub(crate) use mac;`, and `use crate::m::other;` after `m` writes
+    /// `pub(crate) use mac as other;`. A `#[macro_export]` macro is the crate
+    /// root's, so `use crate::name;` is the same question asked of the root.
+    ///
+    /// A `macro_rules!` a module merely *writes* is not path-addressable — rustc's
+    /// `E0432` — which is the whole difference between this and
+    /// [`macro_named`](Resolution::macro_named): a definition answers a textual
+    /// call, and only a binding answers a path.
+    pub fn macro_reexported(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
+        let exported = module == CRATE_ROOT && self.macros.iter().any(|(name, _, exported)| name == last && *exported);
+        exported || self.alias_binds_macro(store, module, last, from, 0, true, &mut Vec::new()) == AliasWalk::Found
+    }
+
+    /// Whether `module` holds the macro name `last` through a `use` only the
+    /// module itself may see: a private alias is rustc's E0603, `macro import
+    /// `last` is private`, and naming it beats the "unresolved import" the walk
+    /// would reach without this.
+    pub fn macro_alias_hidden(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
+        self.alias_binds_macro(store, module, last, from, 0, false, &mut Vec::new()) == AliasWalk::Found
+    }
+
+    /// Whether the re-export chain that would name `last` is longer than this build
+    /// follows. Reported as a limit of the build rather than as "unresolved
+    /// import", which would claim rustc refuses a program it accepts.
+    pub fn macro_alias_too_deep(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
+        self.alias_binds_macro(store, module, last, from, 0, true, &mut Vec::new()) == AliasWalk::TooDeep
+    }
+
+    fn alias_binds_macro(
+        &self,
+        store: &Store,
+        module: ModuleId,
+        name: &str,
+        from: ModuleId,
+        depth: usize,
+        visible_only: bool,
+        visited: &mut Vec<(ModuleId, String)>,
+    ) -> AliasWalk {
+        if depth >= ALIAS_DEPTH_LIMIT {
+            return AliasWalk::TooDeep;
+        }
+        // `use crate::root;` on the plain macro `root` is its own witness: the
+        // import would be the re-export that makes it addressable. A question that
+        // meets itself is unanswered, not too deep.
+        if visited.iter().any(|(at, seen)| *at == module && seen == name) {
+            return AliasWalk::Absent;
+        }
+        visited.push((module, name.to_owned()));
+        for import in &self.module(module).imports {
+            let leaf = &import.leaf;
+            if leaf.glob || leaf.leading_colon {
+                continue;
+            }
+            if visible_only && !self.visible(&import.vis, module, from) {
+                continue;
+            }
+            let Some((bound_to, path)) = leaf.segments.split_last() else { continue };
+            if leaf.alias.as_deref().unwrap_or(bound_to) != name {
+                continue;
+            }
+            let Some(target) = self.module_at(store, module, path) else { continue };
+            // A bare name is textual scope, so it may name the macro written beside
+            // the import — which is what `pub(crate) use mac;` re-exports. A path
+            // (`crate::named`, `self::mac`) is not: it reaches only a name *that*
+            // module re-exports, or an exported one at the crate root, so
+            // `use crate::root;` on a plain `macro_rules!` stays rustc's E0432.
+            if path.is_empty() {
+                if self.macro_named(module, bound_to) {
+                    return AliasWalk::Found;
+                }
+                continue;
+            }
+            let exported = target == CRATE_ROOT
+                && self.macros.iter().any(|(name, _, exported)| name == bound_to && *exported);
+            if exported {
+                return AliasWalk::Found;
+            }
+            match self.alias_binds_macro(store, target, bound_to, from, depth + 1, visible_only, visited) {
+                AliasWalk::Absent => {}
+                found => return found,
+            }
+        }
+        AliasWalk::Absent
+    }
+
+    /// The module a `use` path's leading segments name, walked from the module the
+    /// import stands in: `crate` is the crate root, `self` this module, `super` its
+    /// parent, and any other segment a module below the one reached so far.
+    fn module_at(&self, store: &Store, from: ModuleId, path: &[String]) -> Option<ModuleId> {
+        let mut segments = path;
+        let mut at = match segments.first().map(String::as_str) {
+            None => return Some(from),
+            Some("crate") => {
+                segments = &segments[1..];
+                CRATE_ROOT
+            }
+            Some("self") => {
+                segments = &segments[1..];
+                from
+            }
+            Some(_) => from,
+        };
+        while let Some(segment) = segments.first() {
+            at = match segment.as_str() {
+                "super" => self.module(at).parent?,
+                name => self.child(store, at, name)?.module,
+            };
+            segments = &segments[1..];
+        }
+        Some(at)
     }
 
     /// The trait a method call could be answered by when the trait is one a
@@ -9004,8 +9131,33 @@ pub fn resolve_leaf(
     // module. Either way the import binds the macro and nothing else: there is no
     // item row, so nothing is bound here and expansion has already put the arms
     // under the bound name.
-    if res.macro_named(module, last) {
+    // `use local as other;` — a bare name, which is the module's own textual
+    // scope, so the macro may be written there without any re-export.
+    if path.is_empty() && res.macro_named(module, last) {
         return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
+    }
+    // A qualified path — `use crate::name;`, `use crate::m::mac;` — reaches a
+    // macro only where the module it walks to *re-exports* the name:
+    // `#[macro_export]` at the crate root, or a `use` there that binds it
+    // (`pub(crate) use mac;`, `pub(crate) use mac as other;`). A `macro_rules!` a
+    // module writes and does not re-export is not path-addressable — rustc's
+    // `E0432` — so this asks for a binding, not for a definition.
+    if res.macro_reexported(store, module, last, from) {
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
+    }
+    if res.macro_alias_too_deep(store, module, last, from) {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "a `use` that reaches `{last}` through more than {ALIAS_DEPTH_LIMIT} re-exports is not implemented in this build"
+            ),
+        });
+    }
+    if res.macro_alias_hidden(store, module, last, from) {
+        return Err(PathError {
+            code: Code::PRIVATE_ITEM,
+            message: format!("macro import `{last}` is private"),
+        });
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
