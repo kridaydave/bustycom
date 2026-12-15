@@ -1341,15 +1341,20 @@ impl<'a> Parser<'a> {
     /// macro invocation.
     /// `<T as Trait>::N`: an associated constant read through the trait that
     /// declares it — the qualified path the `syn` front end lowers to
-    /// [`ExprKind::QualifiedPath`].
+    /// [`ExprKind::QualifiedPath`]. `<T>::N` is the same tree with no trait
+    /// named, which is a primitive's own constant (`<u16>::BITS`) or an inherent
+    /// impl's; `syn` reads both shapes, so a macro argument written either way is
+    /// the tree an initialiser already gets.
     fn qualified_path_expr(&mut self) -> Result<ExprTree, Refusal> {
         let start = self.pos;
         self.expect_punct("<")?;
         let self_ty = self.ty()?;
-        if !self.eat_kw("as") {
-            return Err(self.unexpected("`as`"));
-        }
-        let (trait_path, _l, _s) = self.pattern_path()?;
+        let trait_path = if self.eat_kw("as") {
+            let (trait_path, _l, _s) = self.pattern_path()?;
+            trait_path
+        } else {
+            Vec::new()
+        };
         self.expect_close_angle()?;
         if !self.eat_punct("::") {
             return Err(self.unexpected("`::`"));
