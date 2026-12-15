@@ -716,6 +716,19 @@ impl<'a> Parser<'a> {
             AssignOp::Assign => self.assign_shape(lhs, rhs, span),
             AssignOp::Compound(binop) => {
                 if !expr_side_effect_free(&lhs) {
+                    // As the `syn` path: an indexed place whose index is not a
+                    // name is bound once and written through the binding.
+                    if let ExprKind::Index { base, index } = &lhs.kind {
+                        if expr_side_effect_free(base) && !expr_side_effect_free(index) {
+                            return crate::indexed_compound_assign(
+                                (**base).clone(),
+                                (**index).clone(),
+                                binop,
+                                rhs,
+                                span,
+                            );
+                        }
+                    }
                     return ExprTree {
                         span,
                         kind: ExprKind::Unsupported(format!(
