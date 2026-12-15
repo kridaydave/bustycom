@@ -1900,6 +1900,35 @@ const CORE_STR: &str = r#"
                 self.index += 1;
                 Some(byte)
             }
+
+            /// How many bytes are left, which is rustc's `ExactSizeIterator::len`
+            /// for this type: a byte step consumes exactly one, so the count is the
+            /// text's remaining length and needs no walk. It is written here as an
+            /// inherent method as well as the trait's, because `core::str` is
+            /// spliced for every crate that names text while the trait is spliced
+            /// only for a crate that names `ExactSizeIterator` — and `proc-macro2`
+            /// asks `s.bytes().len()` without ever writing that name.
+            pub fn len(&self) -> usize {
+                self.text.len() - self.index
+            }
+        }
+
+        /// `Bytes` is an `Iterator` over `u8`, which is what `collect`, `map` and
+        /// a generic consumer ask of it; the inherent `next` above is the step. A
+        /// `for` loop over one already walked the inherent method, and rustc spells
+        /// the same walk through this impl, so the item type is the only thing the
+        /// two spellings do not share.
+        impl<'a> Iterator for Bytes<'a> {
+            type Item = u8;
+
+            fn next(&mut self) -> Option<u8> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let byte = self.text.as_bytes()[self.index];
+                self.index += 1;
+                Some(byte)
+            }
         }
 
         /// A one-step lookahead over char indices: `peek` caches the next
