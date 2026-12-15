@@ -2268,7 +2268,7 @@ const CORE_STR: &str = r#"
 /// part also carries `core`'s closing braces: pushed after the whole of it, `pub mod
 /// num` sits at the crate root and every `core::num` name refuses while the floor's
 /// bytes look right.
-const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
+pub(crate) const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
     /// the float kinds.
     ///
     /// `NonZero*` is one shape written twelve times: a private field of the
