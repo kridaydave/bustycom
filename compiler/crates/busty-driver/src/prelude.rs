@@ -6679,6 +6679,16 @@ pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "ExactSizeIterator"))
 }
 
+/// Whether the crate names `core::slice::Iter`, the borrowed walk of a slice.
+///
+/// A crate has to spell the type to reach it — `proc-macro2` writes it as the
+/// answer of `RcVec::iter`, syn as `Punctuated`'s — and the whole word is the
+/// test, so `IntoIter` and `ExactSizeIterator` do not keep a module that declares
+/// neither. A crate that never writes it parses nothing of the module.
+pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "Iter"))
+}
+
 /// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
 ///
 /// The name is rustc's type, which this build states as an alias to the `Vec` it
