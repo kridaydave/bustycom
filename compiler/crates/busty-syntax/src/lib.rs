@@ -5341,75 +5341,86 @@ fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, 
     derives
 }
 
-/// The attributes one item carries once its `#[cfg]` is decided.
-///
-/// `None` means a `#[cfg]` on the item does not hold: the item does not exist, and
-/// the caller drops it. `doc` and `derive` are not carried — a doc comment decides
-/// nothing and a derive names a macro that [`derives_of`] reads — and a
-/// `#[cfg_attr]` whose predicate holds contributes the attributes it wrote.
-///
-/// A `#[cfg]` this build cannot read is kept in the list rather than assumed true,
-/// so the item is refused by name downstream instead of vanishing quietly.
-/// Whether the attributes written on this node keep it in the build: no
-/// `#[cfg]` is `true`, a `cfg_attr` naming a `cfg` keeps it only when that
-/// inner predicate holds, and a `#[cfg]` this build cannot read keeps it too
-/// Whether one attribute is a `#[cfg]` or a `#[cfg_attr]`: the two whose only
-/// effect is to decide whether the thing they are written on exists. rustc drops
-/// them once that is settled, which is why a statement that survives [`cfg_keeps`]
-/// carries no attribute it still has to answer for.
+/// What one `#[…]` run decided about the position it is written on.
 #[cfg(feature = "syn-frontend")]
-fn is_cfg_attribute(attr: &syn::Attribute) -> bool {
-    matches!(dotted(&attr.path()).as_str(), "cfg" | "cfg_attr")
+struct AttrRun {
+    /// A `#[cfg]` in the run does not hold, so the position is not written.
+    gated_out: bool,
+    /// The attributes that survive, in source order. A `#[cfg]` is never one of
+    /// them — it decides existence and is then gone, which is what rustc does — and
+    /// neither is a `#[cfg_attr]`, which writes attributes or nothing. Whatever a
+    /// `cfg_attr` writes is here under its own name, so a refusal names what was
+    /// produced rather than the meta-attribute that produced it.
+    carried: Vec<Attr>,
 }
 
-/// — an unreadable predicate is carried as an attribute downstream rather
-/// than assumed either way. This is [`push_attrs`]'s verdict for one node,
-/// for the positions items do not cover: a call argument, a statement.
+/// Judge one attribute against the build's cfgs, handing everything that survives
+/// to `carry`, which answers `false` for a position it decides does not exist.
+///
+/// `cfg_attr` is a *meta*-attribute: its job is to write another attribute or
+/// nothing, so it is expanded here and what it wrote is judged as though it had
+/// been written — a `#[cfg]` inside one still decides existence, another
+/// `cfg_attr` inside one is expanded again, and anything else is carried. An
+/// attribute run this build cannot read is carried rather than assumed either way,
+/// so a position that has no rule for it is refused by name instead of compiled as
+/// if the attribute were absent.
+#[cfg(feature = "syn-frontend")]
+fn walk_attr(meta: &syn::Meta, cfg: Option<&CfgSet>, carry: &mut dyn FnMut(&syn::Meta) -> bool) -> bool {
+    use syn::punctuated::Punctuated;
+    match dotted(meta_path(meta)).as_str() {
+        "cfg" => {
+            let syn::Meta::List(list) = meta else { return carry(meta) };
+            let Ok(inner) = list.parse_args::<syn::Meta>() else { return carry(meta) };
+            match cfg_expr(&inner) {
+                Ok(predicate) => cfg.is_none_or(|cfg| cfg.holds(&predicate)),
+                Err(_) => carry(meta),
+            }
+        }
+        "cfg_attr" => {
+            let syn::Meta::List(list) = meta else { return carry(meta) };
+            let Ok(args) = list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) else {
+                return carry(meta);
+            };
+            let mut written = args.iter();
+            let Some(predicate) = written.next().and_then(|first| cfg_expr(first).ok()) else { return carry(meta) };
+            if !cfg.is_none_or(|cfg| cfg.holds(&predicate)) {
+                return true;
+            }
+            written.all(|inner| walk_attr(inner, cfg, carry))
+        }
+        _ => carry(meta),
+    }
+}
+
+/// What one `#[…]` run decided about the position it is written on.
+#[cfg(feature = "syn-frontend")]
+fn attr_run<'a>(metas: impl IntoIterator<Item = &'a syn::Meta>, cfg: Option<&CfgSet>) -> AttrRun {
+    let mut run = AttrRun { gated_out: false, carried: Vec::new() };
+    for meta in metas {
+        let kept = walk_attr(meta, cfg, &mut |written| {
+            run.carried.push(attr_of_meta(written));
+            true
+        });
+        run.gated_out |= !kept;
+    }
+    run
+}
+
+/// Whether the attributes written on this node keep it in the build: no
+/// `#[cfg]` is `false` — however many `cfg_attr`s it was written inside — and a
+/// `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is dropped
+/// from a non-test build the same way a top-level one is. This is [`push_attrs`]'s
+/// verdict for one node, for the positions items do not cover: a call argument, a
+/// statement.
 #[cfg(feature = "syn-frontend")]
 fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
-    for attr in attrs {
-        let path = dotted(&attr.path());
-        match path.as_str() {
-            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
-                Ok(predicate) => {
-                    if !lines.cfg_holds(&predicate) {
-                        return false;
-                    }
-                }
-                Err(_) => {}
-            },
-            "cfg_attr" => {
-                use syn::punctuated::Punctuated;
-                let Ok(args) = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) else {
-                    continue;
-                };
-                let mut written = args.iter();
-                let Some(first) = written.next() else { continue };
-                let Ok(predicate) = cfg_expr(first) else { continue };
-                if !lines.cfg_holds(&predicate) {
-                    continue;
-                }
-                for inner in written {
-                    if dotted(meta_path(inner)) == "cfg" {
-                        if let Ok(inner_pred) = cfg_expr(inner) {
-                            if !lines.cfg_holds(&inner_pred) {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            // A `#[test]`/`#[bench]` item in a block is `#[cfg(test)]` too, so it is
-            // dropped from a non-test build the same way a top-level one is.
-            "test" | "bench" => {
-                if !lines.cfg_holds(&Cfg::Name("test".to_owned())) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    true
+    let cfg = lines.cfg_set();
+    attrs.iter().all(|attr| {
+        walk_attr(&attr.meta, cfg, &mut |meta| match dotted(meta_path(meta)).as_str() {
+            "test" | "bench" => cfg.is_none_or(|cfg| cfg.holds(&Cfg::Name("test".to_owned()))),
+            _ => true,
+        })
+    })
 }
 
 /// The attributes on one expression node, as `syn` carries them per variant:
@@ -5463,57 +5474,39 @@ fn attrs_of(attrs: &[syn::Attribute], cfg: &CfgSet) -> Option<Attrs> {
     Some(Attrs { list })
 }
 
+/// The attributes one item carries once its `#[cfg]` is decided.
+///
+/// `None` means a `#[cfg]` on the item does not hold: the item does not exist, and
+/// the caller drops it. `doc` and `derive` are not carried — a doc comment decides
+/// nothing and a derive names a macro that [`derives_of`] reads — and a
+/// `#[cfg_attr]` whose predicate holds contributes the attributes it wrote, each
+/// judged as though it had been written there.
+///
+/// A `#[cfg]` this build cannot read is kept in the list rather than assumed true,
+/// so the item is refused by name downstream instead of vanishing quietly.
 #[cfg(feature = "syn-frontend")]
 fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> Option<()> {
-    use syn::punctuated::Punctuated;
     for attr in attrs {
-        let path = dotted(&attr.path());
-        match path.as_str() {
-            "doc" | "derive" => continue,
-            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
-                Ok(predicate) => {
-                    if !cfg.holds(&predicate) {
-                        return None;
-                    }
-                }
-                // Unreadable: carried so the judgement refuses it by name.
-                Err(_) => list.push(attr_of_meta(&attr.meta)),
-            },
+        let kept = walk_attr(&attr.meta, Some(cfg), &mut |meta| match dotted(meta_path(meta)).as_str() {
+            "doc" | "derive" => true,
             // `#[test]` and `#[bench]` are rustc's `#[cfg(test)]` in disguise: the
             // item exists only in a test build, which is why a library built as a
             // dependency never lowers a `#[test]` body (anstyle's tests call `dbg!`).
             // In a test build the attribute is carried so the harness finds it.
             "test" | "bench" => {
                 if !cfg.holds(&Cfg::Name("test".to_owned())) {
-                    return None;
+                    return false;
                 }
-                list.push(attr_of_meta(&attr.meta));
+                list.push(attr_of_meta(meta));
+                true
             }
-            "cfg_attr" => {
-                let parsed = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
-                let Ok(args) = parsed else {
-                    list.push(attr_of_meta(&attr.meta));
-                    continue;
-                };
-                let mut written = args.iter();
-                let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(String::new())) else {
-                    list.push(attr_of_meta(&attr.meta));
-                    continue;
-                };
-                if !cfg.holds(&predicate) {
-                    continue;
-                }
-                // A `cfg_attr` writes attributes on the item; each names a thing
-                // this build decides on like any other attribute.
-                for inner in written {
-                    let path = dotted(meta_path(inner));
-                    if path == "doc" || path == "derive" {
-                        continue;
-                    }
-                    list.push(attr_of_meta(inner));
-                }
+            _ => {
+                list.push(attr_of_meta(meta));
+                true
             }
-            _ => list.push(attr_of_meta(&attr.meta)),
+        });
+        if !kept {
+            return None;
         }
     }
     Some(())
@@ -5531,6 +5524,16 @@ fn attr_of_meta(meta: &syn::Meta) -> Attr {
             path: dotted(&pair.path),
             args: format!("= {}", pair.value.to_token_stream()),
         },
+    }
+}
+
+/// One attribute as a diagnostic names it: `repr(C)`, `inline`, `doc = "…"`.
+#[cfg(feature = "syn-frontend")]
+fn attr_text(attr: &Attr) -> String {
+    match attr.args.as_str() {
+        "" => attr.path.clone(),
+        args if args.starts_with('=') => format!("{} {}", attr.path, args),
+        args => format!("{}({})", attr.path, args),
     }
 }
 
@@ -7503,15 +7506,20 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
     // statement exists ([`stmt_keeps`] drops the ones whose predicate does not
     // hold), so a statement that reaches here has lost its attribute to that
     // judgement and lowers as itself — `proc-macro2` writes
-    // `#[cfg(not(span_locations))] let _ = cursor;` on every target. Any other
-    // attribute on a statement is a construct this build does not have.
-    let attributed = match s {
-        syn::Stmt::Macro(m) => m.attrs.iter().any(|attr| !is_cfg_attribute(attr)),
-        syn::Stmt::Local(l) => l.attrs.iter().any(|attr| !is_cfg_attribute(attr)),
-        _ => false,
+    // `#[cfg(not(span_locations))] let _ = cursor;` on every target. What a
+    // `#[cfg_attr]` *wrote* is a different matter: a statement has no rule for an
+    // attribute of its own, so a produced one is refused, and the refusal names
+    // what the predicate produced rather than the meta-attribute that produced it.
+    let produced = match s {
+        syn::Stmt::Macro(m) => attr_run(m.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
+        syn::Stmt::Local(l) => attr_run(l.attrs.iter().map(|attr| &attr.meta), cfg).carried.into_iter().next(),
+        _ => None,
     };
-    if attributed {
-        return StmtTree { span: lines.span_of(s.span(), file), form: StmtForm::Unsupported("a statement attribute".to_owned()) };
+    if let Some(attr) = produced {
+        return StmtTree {
+            span: lines.span_of(s.span(), file),
+            form: StmtForm::Unsupported(format!("the attribute `{}` on a statement", attr_text(&attr))),
+        };
     }
     let span = lines.span_of(s.span(), file);
     match s {

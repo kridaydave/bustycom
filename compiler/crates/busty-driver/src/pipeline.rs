@@ -11914,8 +11914,9 @@ mod tests {
             // A `#[cfg]` on a statement is a decision of its own and no longer
             // lands here: see [`a_cfg_on_a_kept_statement_is_dropped_with_the_attribute`].
             // An attribute whose only effect this build does not have — a lint on
-            // one statement — is still refused by name.
-            ("fn main() { #[allow(unused)] println!(\"x\"); }", "a statement attribute"),
+            // one statement — is still refused by name, and the name is the
+            // attribute's own.
+            ("fn main() { #[allow(unused)] println!(\"x\"); }", "the attribute `allow(unused)` on a statement"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -11945,6 +11946,84 @@ mod tests {
             "    #[cfg(not(feature = \"span_locations\"))]\n",
             "    println!(\"{} kept\", lo);\n",
             "}\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+    }
+
+    /// `cfg_attr` is a meta-attribute: its job is to write another attribute or
+    /// nothing, so it has to be resolved before a statement decides anything, and
+    /// whatever it wrote is what the statement answers for. `all()` holds on every
+    /// target, so each of these really writes the attribute named — and this build
+    /// has no rule for it on a `let` or a macro statement, so the refusal names
+    /// what the predicate produced rather than the `cfg_attr` that produced it.
+    /// A `cfg_attr` written inside a `cfg_attr` resolves the same way, and a list
+    /// of two names the first.
+    #[test]
+    fn a_cfg_attr_on_a_statement_names_the_attribute_it_produced() {
+        for (source, named) in [
+            ("fn main() { #[cfg_attr(all(), repr(C))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
+            ("fn main() { #[cfg_attr(all(), allow(unused))] println!(\"x\"); }", "`allow(unused)`"),
+            ("fn main() { #[cfg_attr(all(), cfg_attr(all(), repr(C)))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
+            ("fn main() { #[cfg_attr(all(), allow(unused), inline)] let y = 1; println!(\"{}\", y); }", "`allow(unused)`"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+            assert!(!first.message.contains("cfg_attr"), "{source}: {}", first.message);
+        }
+    }
+
+    /// The other predicate direction: `any()` is false on every target, so no
+    /// attribute is produced and the position is written as it stands. `zmij`
+    /// writes exactly this in the true-branch position —
+    /// `#[cfg_attr(not(all(any(target_arch = "x86_64", target_arch = "aarch64"),
+    /// not(miri))), allow(unused_mut))] let mut p = …`. A `cfg_attr` that writes a
+    /// `#[cfg]` is judged by it too: a false inner predicate drops the statement,
+    /// and the dropped half names a binding that does not exist, so a build that
+    /// kept it fails on the name rather than passing quietly.
+    #[test]
+    fn a_cfg_attr_whose_predicate_does_not_hold_writes_nothing() {
+        let source = concat!(
+            "fn main() {\n",
+            "    #[cfg_attr(any(), repr(C))]\n",
+            "    let y = 1u32;\n",
+            "    #[cfg_attr(any(), allow(unused), inline)]\n",
+            "    let z = 2u32;\n",
+            "    #[cfg_attr(all(), cfg(any()))]\n",
+            "    let hidden = missing_on_this_host;\n",
+            "    #[cfg_attr(all(), cfg(all()))]\n",
+            "    let kept = 3u32;\n",
+            "    #[cfg_attr(all(), cfg_attr(any(), repr(C)))]\n",
+            "    println!(\"{} {} {}\", y, z, kept);\n",
+            "}\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+    }
+
+    /// The same resolution on an item, where a `cfg_attr` that writes a `#[cfg]`
+    /// decides whether the item exists — rustc expands the meta-attribute and
+    /// judges what it wrote. Carrying the written `cfg` to the checker instead
+    /// refuses an item whose predicate says it is not there.
+    #[test]
+    fn a_cfg_attr_on_an_item_is_judged_by_the_cfg_it_writes() {
+        let source = concat!(
+            "#[cfg_attr(all(), cfg(any()))]\n",
+            "fn dead() { missing_on_this_host(); }\n",
+            "#[cfg_attr(all(), cfg(all()))]\n",
+            "fn kept() -> u32 { 4 }\n",
+            "#[cfg_attr(all(), repr(transparent))]\n",
+            "struct W(u32);\n",
+            "fn main() { println!(\"{} {}\", kept(), core::mem::size_of::<W>()); }\n",
         );
         let path = write_crate(source);
         let inv = inv_for(&path, "--emit=metadata");

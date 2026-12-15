@@ -95,8 +95,9 @@ pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Resul
 }
 
 /// What the `#[…]` run in front of a position decided: whether a `#[cfg]` in it
-/// drops the position, and whether one of them is an attribute this parser has no
-/// rule for. See [`Parser::gated_attributes`].
+/// drops the position, and whether anything it carries is an attribute the `syn`
+/// front end refuses on a statement — which is why this parser hands the body back
+/// rather than reading past it. See [`Parser::gated_attributes`].
 #[derive(Default)]
 struct AttrGate {
     gated_out: bool,
@@ -1758,14 +1759,16 @@ impl<'a> Parser<'a> {
 
     /// The `#[…]` run in front of a position an attribute gates — a struct-literal
     /// field, a match arm, a statement — consumed and judged. `gated_out` is `true`
-    /// when a `#[cfg]` among them decides the position is not written at all; the
-    /// predicate is read from the source and judged by the same `cfg_expr`/`CfgSet`
-    /// the `syn` front end's arm uses, so the two trees cannot disagree about one
-    /// build; a predicate this build cannot read keeps the position, and the
-    /// judgement refuses it by name downstream rather than dropping something
-    /// quietly. `foreign` is `true` when one of them is neither a `#[cfg]` nor a
-    /// `#[cfg_attr]`: the `syn` front end refuses that on a statement by name, and
-    /// this parser must hand the body back rather than swallow what it cannot read.
+    /// when a `#[cfg]` among them, however many `cfg_attr`s it was written inside,
+    /// decides the position is not written at all; the predicate is read from the
+    /// source and judged by the same `walk_attr`/`CfgSet` the `syn` front end uses,
+    /// so the two trees cannot disagree about one build; a predicate this build
+    /// cannot read keeps the position, and the judgement refuses it by name
+    /// downstream rather than dropping something quietly. `carried` holds whatever
+    /// survives that is not itself a decision — a `#[cfg_attr]` expands to the
+    /// attributes it wrote — and the `syn` front end refuses those on a statement by
+    /// name, so this parser hands the body back rather than swallowing what it
+    /// cannot read.
     fn gated_attributes(&mut self) -> Result<AttrGate, Refusal> {
         let mut gate = AttrGate::default();
         while self.at_punct("#") {
@@ -1785,23 +1788,15 @@ impl<'a> Parser<'a> {
                     _ => {}
                 }
             }
-            let inner = self.slice_between(open.hi, close.lo);
-            let argument = inner
-                .strip_prefix("cfg")
-                .map(str::trim_start)
-                .and_then(|rest| rest.strip_prefix('('))
-                .and_then(|rest| rest.strip_suffix(')'));
-            let named_cfg_attr = inner.trim_start().strip_prefix("cfg_attr").is_some();
-            match (argument, named_cfg_attr) {
-                (Some(argument), _) => {
-                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
-                        if !self.cfg.holds(&predicate) {
-                            gate.gated_out = true;
-                        }
-                    }
+            match syn::parse_str::<syn::Meta>(self.slice_between(open.hi, close.lo)) {
+                Ok(meta) => {
+                    let run = crate::attr_run([&meta], Some(&self.cfg));
+                    gate.gated_out |= run.gated_out;
+                    gate.foreign |= !run.carried.is_empty();
                 }
-                (None, true) => {}
-                (None, false) => gate.foreign = true,
+                // Nothing this parser can read: the `syn` front end refuses it by
+                // name, and this one must not read past it.
+                Err(_) => gate.foreign = true,
             }
         }
         Ok(gate)
