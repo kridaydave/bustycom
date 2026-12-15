@@ -11911,11 +11911,11 @@ mod tests {
             ("extern \"C\" fn main() { println!(\"x\"); }", "an `extern` function"),
             ("async fn main() { println!(\"x\"); }", "an `async fn`"),
             ("#![no_main]\nfn main() { println!(\"x\"); }", "crate-level `#![no_main]`"),
-            // A `#[cfg(any())]` on a statement is dropped with its statement
-            // (`any()` is false on every target), so it compiles; a kept
-            // statement still carries its attribute into the body and is
-            // refused by name.
-            ("fn main() { #[cfg(all())] println!(\"x\"); }", "a statement attribute"),
+            // A `#[cfg]` on a statement is a decision of its own and no longer
+            // lands here: see [`a_cfg_on_a_kept_statement_is_dropped_with_the_attribute`].
+            // An attribute whose only effect this build does not have — a lint on
+            // one statement — is still refused by name.
+            ("fn main() { #[allow(unused)] println!(\"x\"); }", "a statement attribute"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -11925,6 +11925,31 @@ mod tests {
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
+    }
+
+    /// A `#[cfg]` on a statement decides whether the statement is written at all,
+    /// and the statement that survives carries no attribute it still has to answer
+    /// for — rustc drops the `#[cfg]` once the predicate is settled. `proc-macro2`
+    /// writes `#[cfg(not(span_locations))] let _ = cursor;` on every target, so a
+    /// kept statement refused for carrying its own attribute refused the crate.
+    /// The dropped half names a binding that does not exist: a build that kept it
+    /// fails on the name rather than passing quietly.
+    #[test]
+    fn a_cfg_on_a_kept_statement_is_dropped_with_the_attribute() {
+        let source = concat!(
+            "fn main() {\n",
+            "    #[cfg(feature = \"span_locations\")]\n",
+            "    let lo = missing_on_this_host;\n",
+            "    #[cfg(not(feature = \"span_locations\"))]\n",
+            "    let lo = 9u32;\n",
+            "    #[cfg(not(feature = \"span_locations\"))]\n",
+            "    println!(\"{} kept\", lo);\n",
+            "}\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
     }
 
     /// A `where` clause whose subject is a type of its own is judged rather than

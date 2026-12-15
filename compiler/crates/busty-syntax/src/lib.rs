@@ -5353,6 +5353,15 @@ fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, 
 /// Whether the attributes written on this node keep it in the build: no
 /// `#[cfg]` is `true`, a `cfg_attr` naming a `cfg` keeps it only when that
 /// inner predicate holds, and a `#[cfg]` this build cannot read keeps it too
+/// Whether one attribute is a `#[cfg]` or a `#[cfg_attr]`: the two whose only
+/// effect is to decide whether the thing they are written on exists. rustc drops
+/// them once that is settled, which is why a statement that survives [`cfg_keeps`]
+/// carries no attribute it still has to answer for.
+#[cfg(feature = "syn-frontend")]
+fn is_cfg_attribute(attr: &syn::Attribute) -> bool {
+    matches!(dotted(&attr.path()).as_str(), "cfg" | "cfg_attr")
+}
+
 /// — an unreadable predicate is carried as an attribute downstream rather
 /// than assumed either way. This is [`push_attrs`]'s verdict for one node,
 /// for the positions items do not cover: a call argument, a statement.
@@ -7490,9 +7499,15 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
 fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
+    // A `#[cfg]`/`#[cfg_attr]` on a statement has already decided whether the
+    // statement exists ([`stmt_keeps`] drops the ones whose predicate does not
+    // hold), so a statement that reaches here has lost its attribute to that
+    // judgement and lowers as itself — `proc-macro2` writes
+    // `#[cfg(not(span_locations))] let _ = cursor;` on every target. Any other
+    // attribute on a statement is a construct this build does not have.
     let attributed = match s {
-        syn::Stmt::Macro(m) => !m.attrs.is_empty(),
-        syn::Stmt::Local(l) => !l.attrs.is_empty(),
+        syn::Stmt::Macro(m) => m.attrs.iter().any(|attr| !is_cfg_attribute(attr)),
+        syn::Stmt::Local(l) => l.attrs.iter().any(|attr| !is_cfg_attribute(attr)),
         _ => false,
     };
     if attributed {

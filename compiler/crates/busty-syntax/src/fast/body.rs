@@ -94,6 +94,15 @@ pub fn parse_body_cfg(src: &str, file: FileId, base: u32, cfg: &CfgSet) -> Resul
     outcome
 }
 
+/// What the `#[…]` run in front of a position decided: whether a `#[cfg]` in it
+/// drops the position, and whether one of them is an attribute this parser has no
+/// rule for. See [`Parser::gated_attributes`].
+#[derive(Default)]
+struct AttrGate {
+    gated_out: bool,
+    foreign: bool,
+}
+
 struct Parser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
@@ -311,13 +320,38 @@ impl<'a> Parser<'a> {
             if self.at_close(Delim::Brace) || self.at_eof() {
                 break;
             }
-            if self.starts_item_stmt() || self.item_after_attrs() {
-                let start = self.pos;
-                stmts.push(self.item_stmt(start)?);
+            // A statement's `#[…]` run is judged before anything else: `#[cfg]`
+            // decides whether the statement is written at all, and an attribute the
+            // build cannot read keeps the statement for the checker to refuse by
+            // name. The span still starts at the `#`, which is where the `syn`
+            // front end's statement span starts.
+            let start = self.pos;
+            let gate = self.gated_attributes()?;
+            let gated_out = gate.gated_out;
+            if self.starts_item_stmt() && !self.at_kw("let") {
+                // A nested item's own attributes are the item mapper's to read, and
+                // they are still in the slice it is handed: only a `#[cfg]` that
+                // drops the statement is decided here.
+                let stmt = self.item_stmt(start)?;
+                if !gated_out {
+                    stmts.push(stmt);
+                }
+                continue;
+            }
+            // A binding and an expression statement are the two positions the `syn`
+            // front end refuses an attribute it has no rule for, so this parser
+            // hands the body back rather than reading past one it cannot judge.
+            if gate.foreign {
+                return Err(Refusal { span: self.tok_span(self.tokens[start]), message: "a statement attribute".to_owned() });
+            }
+            if self.starts_item_stmt() {
+                let stmt = self.item_stmt(start)?;
+                if !gated_out {
+                    stmts.push(stmt);
+                }
                 continue;
             }
             // An expression statement, or the block's tail.
-            let start = self.pos;
             self.stmt_pos = true;
             let expr = self.expr()?;
             let is_macro = matches!(expr.kind, ExprKind::Macro(_));
@@ -330,16 +364,21 @@ impl<'a> Parser<'a> {
                 // A statement whose expression is a macro carries the statement's
                 // span on the inner expression too (that is how `Stmt::Macro` reads).
                 let expr = if is_macro { ExprTree { span, kind: expr.kind } } else { expr };
-                stmts.push(StmtTree { span, form: StmtForm::Expr(expr) });
+                if !gated_out {
+                    stmts.push(StmtTree { span, form: StmtForm::Expr(expr) });
+                }
             } else if self.at_close(Delim::Brace) || self.at_eof() {
-                return Ok(BodyTree { stmts, tail: Some(Box::new(expr)) });
+                let tail = if gated_out { None } else { Some(Box::new(expr)) };
+                return Ok(BodyTree { stmts, tail });
             } else if ends_statement_bare(&expr.kind) || brace_macro {
                 // Rust's block expressions and a brace-delimited macro are
                 // statements without a `;`. Everything else needs one, and no
                 // newline supplies it: `let x = 1` on one line and `println!(…)`
                 // on the next is the source's own error, so the body is refused
                 // here and the `syn` front end names the token.
-                stmts.push(StmtTree { span: expr.span, form: StmtForm::Expr(expr) });
+                if !gated_out {
+                    stmts.push(StmtTree { span: expr.span, form: StmtForm::Expr(expr) });
+                }
             } else {
                 return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
             }
@@ -420,59 +459,6 @@ impl<'a> Parser<'a> {
             self.skip_item();
             Ok(StmtTree { span: self.span_from(start), form: StmtForm::Unsupported("a nested item".to_owned()) })
         }
-    }
-
-    /// Whether attribute groups (`#[derive(…)]`) at the cursor are followed by
-    /// an item keyword: the attributed nested item (`#[derive(Clone)] enum …`)
-    /// is an item statement exactly as the bare one is.
-    fn item_after_attrs(&self) -> bool {
-        if self.text(self.tok(0)) != "#" {
-            return false;
-        }
-        let mut i = self.pos;
-        loop {
-            if i >= self.tokens.len() || self.text(self.tok(i - self.pos)) != "#" {
-                break;
-            }
-            i += 1;
-            if !matches!(self.tok(i - self.pos).kind, Kind::Open(Delim::Bracket)) {
-                return false;
-            }
-            let mut depth = 0usize;
-            loop {
-                if i >= self.tokens.len() {
-                    return false;
-                }
-                match self.tok(i - self.pos).kind {
-                    Kind::Open(_) => depth += 1,
-                    Kind::Close(_) => {
-                        depth = depth.saturating_sub(1);
-                        i += 1;
-                        if depth == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    Kind::Eof => return false,
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
-        if i >= self.tokens.len() {
-            return false;
-        }
-        let head = self.tok(i - self.pos);
-        if head.kind != Kind::Ident {
-            return false;
-        }
-        if self.text(head) == "const" {
-            return !matches!(self.tok(i - self.pos + 1).kind, Kind::Open(Delim::Brace));
-        }
-        matches!(
-            self.text(head),
-            "static" | "fn" | "struct" | "enum" | "union" | "impl" | "trait" | "mod" | "type" | "extern"
-        )
     }
 
     fn let_stmt(&mut self, start: usize) -> Result<StmtTree, Refusal> {
@@ -1771,14 +1757,17 @@ impl<'a> Parser<'a> {
     }
 
     /// The `#[…]` run in front of a position an attribute gates — a struct-literal
-    /// field, a match arm — consumed and judged: `true` when a `#[cfg]` among them
-    /// decides the position is not written at all. The predicate is read from the
-    /// source and judged by the same `cfg_expr`/`CfgSet` the `syn` front end's arm
-    /// uses, so the two trees cannot disagree about one build; a predicate this
-    /// build cannot read keeps the position, and the judgement refuses it by name
-    /// downstream rather than dropping something quietly.
-    fn gated_attributes(&mut self) -> Result<bool, Refusal> {
-        let mut gated_out = false;
+    /// field, a match arm, a statement — consumed and judged. `gated_out` is `true`
+    /// when a `#[cfg]` among them decides the position is not written at all; the
+    /// predicate is read from the source and judged by the same `cfg_expr`/`CfgSet`
+    /// the `syn` front end's arm uses, so the two trees cannot disagree about one
+    /// build; a predicate this build cannot read keeps the position, and the
+    /// judgement refuses it by name downstream rather than dropping something
+    /// quietly. `foreign` is `true` when one of them is neither a `#[cfg]` nor a
+    /// `#[cfg_attr]`: the `syn` front end refuses that on a statement by name, and
+    /// this parser must hand the body back rather than swallow what it cannot read.
+    fn gated_attributes(&mut self) -> Result<AttrGate, Refusal> {
+        let mut gate = AttrGate::default();
         while self.at_punct("#") {
             self.bump();
             let open = self.expect_open(Delim::Bracket)?;
@@ -1802,15 +1791,20 @@ impl<'a> Parser<'a> {
                 .map(str::trim_start)
                 .and_then(|rest| rest.strip_prefix('('))
                 .and_then(|rest| rest.strip_suffix(')'));
-            if let Some(argument) = argument {
-                if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
-                    if !self.cfg.holds(&predicate) {
-                        gated_out = true;
+            let named_cfg_attr = inner.trim_start().strip_prefix("cfg_attr").is_some();
+            match (argument, named_cfg_attr) {
+                (Some(argument), _) => {
+                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
+                        if !self.cfg.holds(&predicate) {
+                            gate.gated_out = true;
+                        }
                     }
                 }
+                (None, true) => {}
+                (None, false) => gate.foreign = true,
             }
         }
-        Ok(gated_out)
+        Ok(gate)
     }
 
     fn match_expr(&mut self) -> Result<ExprTree, Refusal> {
@@ -1824,7 +1818,7 @@ impl<'a> Parser<'a> {
             // `#[cfg(span_locations)] Some((lo, _frame)) => …` beside the arm this
             // host keeps: the gated arm is not compiled at all, so the pattern it
             // names is never read.
-            let gated_out = self.gated_attributes()?;
+            let gated_out = self.gated_attributes()?.gated_out;
             let pattern = self.pattern()?;
             let guard = if self.at_kw("if") {
                 self.bump();
@@ -1903,7 +1897,7 @@ impl<'a> Parser<'a> {
             }
             // `Cursor { rest, #[cfg(span_locations)] off: … }`: a field initializer an
             // attribute gates, which decides whether the field is written at all.
-            let gated_out = self.gated_attributes()?;
+            let gated_out = self.gated_attributes()?.gated_out;
             let field_start = self.pos;
             let (field, name_span) = if self.cur().kind == Kind::Int {
                 let t = self.bump();
