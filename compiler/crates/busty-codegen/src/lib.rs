@@ -1124,23 +1124,15 @@ impl Backend for LlvmBackend {
         let Some(context) = self.pool.acquire() else {
             return Err("a second LLVM context was requested while one was live".to_owned());
         };
-        // This backend hands its module to clang, and clang's X86 instruction
-        // selection dies on an array past `MAX_ARRAY_LEN` elements — 65536 elements
-        // core-dump the pass, 65535 assemble and run — however the fill is written.
-        // The loop the native backend parses is beside the point: clang is what reads
-        // this module. So the bound the native backend moved past is kept here, and an
-        // over-long array is refused by name instead of becoming a clang crash.
-        for ty in item.mir.locals.iter() {
-            if let Ty::Array { len, .. } = ty {
-                if *len > busty_store::MAX_ARRAY_LEN {
-                    return Err(format!(
-                        "{}an array of {len} elements in a function this backend assembles with clang (more than the {} it assembles)",
-                        CODEGEN_REFUSAL,
-                        busty_store::MAX_ARRAY_LEN
-                    ));
-                }
-            }
-        }
+        // The assembler reads this backend's module for a body of any size. The
+        // bound this used to carry — `MAX_ARRAY_LEN` elements, refused by name
+        // because clang's instruction selection died past it — was this codegen's
+        // own: the copy of an array value out of a temporary was a `load` of the
+        // whole aggregate, and selection expanded that into one access per element.
+        // `Rvalue::Read` copies a wide aggregate as bytes now, so the text form has
+        // no ceiling of its own here; a repeat is held to `MAX_REPEAT_LEN` and
+        // `MAX_REPEAT_BYTES` by the checker, which is the bound that is about the
+        // program rather than about the assembler.
         let module = self.module_text(&item)?;
         #[cfg(feature = "llvm")]
         let result = {
@@ -1506,6 +1498,24 @@ impl LlvmBackend {
                 }
                 if matches!(rvalue, Rvalue::Remove { .. }) && !needed_libc.contains(&"llvm.memmove") {
                     needed_libc.push("llvm.memmove");
+                }
+                // A wide aggregate value is copied with `memmove` in this module
+                // rather than loaded whole (`copies_as_bytes`), and both places that
+                // copy one — `Read` of a place and `Use` of a copy — carry this
+                // statement's destination type. An extra declaration of a symbol no
+                // call names is a module LLVM accepts, so a `Use` that turns out not
+                // to be the wide copy is not a second answer to get right here.
+                if !needed_libc.contains(&"llvm.memmove") {
+                    if let Statement::Assign(dest, rvalue) = statement {
+                        let wide_dest = matches!(
+                            rvalue,
+                            Rvalue::Read(_) | Rvalue::Use(Operand::Copy(_)) | Rvalue::Aggregate { .. }
+                        );
+                        let dest_ty = item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit);
+                        if wide_dest && copies_as_bytes(item, dest_ty) {
+                            needed_libc.push("llvm.memmove");
+                        }
+                    }
                 }
                 if matches!(rvalue, Rvalue::StrJoin { .. }) {
                     uses_str_join = true;
@@ -2538,15 +2548,32 @@ impl LlvmBackend {
                     Rvalue::Read(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         if !irwrite::is_void(item, ty) {
-                            let temp = temps.next();
-                            ir.push_str("  %");
-                            ir.push_str(&temp);
-                            ir.push_str(" = load ");
-                            irwrite::ty(&mut ir, item, ty);
-                            ir.push_str(", ptr ");
-                            ir.push_str(&pointer);
-                            ir.push('\n');
-                            irwrite::spill(&mut ir, item, ty, &irwrite::ssa(&temp), dest.0);
+                            // A value wider than two words is copied as bytes,
+                            // because an LLVM aggregate in a `load` names every member
+                            // and X86 instruction selection expands that load into one
+                            // access per member: `let a = [0u8; 524288]` moved the
+                            // repeat's temp into its local as a `load [524288 x i8]`
+                            // and clang died in selection on half a million accesses.
+                            // `memmove` rather than `memcpy` because the two addresses
+                            // can be one slot — `a = a` is a copy from a place to
+                            // itself — and `memcpy` is undefined on an overlap.
+                            if copies_as_bytes(item, ty) {
+                                ir.push_str(&format!(
+                                    "  call void @llvm.memmove.p0.p0.i64(ptr %l{}, ptr {pointer}, i64 {}, i1 false)\n",
+                                    dest.0,
+                                    size_of(item, ty)
+                                ));
+                            } else {
+                                let temp = temps.next();
+                                ir.push_str("  %");
+                                ir.push_str(&temp);
+                                ir.push_str(" = load ");
+                                irwrite::ty(&mut ir, item, ty);
+                                ir.push_str(", ptr ");
+                                ir.push_str(&pointer);
+                                ir.push('\n');
+                                irwrite::spill(&mut ir, item, ty, &irwrite::ssa(&temp), dest.0);
+                            }
                         }
                     }
                     Rvalue::Borrow(place) => {
@@ -2557,10 +2584,42 @@ impl LlvmBackend {
                     }
                     Rvalue::Aggregate { variant, fields } => {
                         // A tuple is an untagged aggregate whose LLVM type is its
-                        // elements': one `insertvalue` per element, in order.
+                        // elements': one `insertvalue` per element, in order — unless
+                        // the tuple is wider than two words (`copies_as_bytes`), where
+                        // an `insertvalue` of one member that is itself an array names
+                        // every element of that array and instruction selection expands
+                        // it. Such a tuple is built in its own slot, one member at a
+                        // time, exactly as an array literal is.
                         if let Ty::Tuple(index) = dest_ty {
                             let elements = item.tuples.get(index as usize).cloned().unwrap_or_default();
                             let tuple_ty = item.llvm(dest_ty);
+                            if copies_as_bytes(item, dest_ty) {
+                                for (at, field) in fields.iter().enumerate() {
+                                    let Some(ty) = operand_ty(item, field) else {
+                                        return Err(format!("a tuple member {at} with no type"));
+                                    };
+                                    if irwrite::is_void(item, ty) {
+                                        continue;
+                                    }
+                                    let slot = temps.next();
+                                    ir.push_str(&format!(
+                                        "  %{slot} = getelementptr {tuple_ty}, ptr %l{}, i64 0, i32 {at}\n",
+                                        dest.0
+                                    ));
+                                    match field {
+                                        Operand::Copy(from) if copies_as_bytes(item, ty) => ir.push_str(&format!(
+                                            "  call void @llvm.memmove.p0.p0.i64(ptr %{slot}, ptr %l{}, i64 {}, i1 false)\n",
+                                            from.0,
+                                            size_of(item, ty)
+                                        )),
+                                        _ => {
+                                            let (value, _) = value_of(item, field, &mut temps, &mut ir)?;
+                                            ir.push_str(&format!("  store {} {value}, ptr %{slot}\n", item.llvm(ty)));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             let mut current = "undef".to_owned();
                             for (at, field) in fields.iter().enumerate() {
                                 let (value, ty) = value_of(item, field, &mut temps, &mut ir)?;
@@ -3625,8 +3684,33 @@ impl LlvmBackend {
                         }
                     }
                     Rvalue::Use(operand) => {
-                        let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
-                        irwrite::spill(&mut ir, item, dest_ty, &value, dest.0);
+                        // The same copy through an operand: a wide aggregate is
+                        // bytes in one place and bytes in the other, never an SSA
+                        // value that names every element (`copies_as_bytes`). This is
+                        // the shape `let a = [0u8; 524288];` reaches codegen in — the
+                        // repeat fills a temporary and the binding copies it — so the
+                        // `load [524288 x i8]` that killed clang's selection came from
+                        // here and not from `Read`.
+                        let wide = match operand {
+                            Operand::Copy(from)
+                                if copies_as_bytes(item, dest_ty) && operand_ty(item, operand) == Some(dest_ty) =>
+                            {
+                                Some(*from)
+                            }
+                            _ => None,
+                        };
+                        match wide {
+                            Some(from) => ir.push_str(&format!(
+                                "  call void @llvm.memmove.p0.p0.i64(ptr %l{}, ptr %l{}, i64 {}, i1 false)\n",
+                                dest.0,
+                                from.0,
+                                size_of(item, dest_ty)
+                            )),
+                            None => {
+                                let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                                irwrite::spill(&mut ir, item, dest_ty, &value, dest.0);
+                            }
+                        }
                     }
                     // `Option` is `{ i1, T }`: the tag, then the payload.
                     Rvalue::OptionSome(value) => {
@@ -4973,6 +5057,23 @@ fn align_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
 /// reason.
 fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
     busty_store::size_of(ty, item.layouts, item.tuples, item.pointees)
+}
+
+/// Whether a value of `ty` is copied place-to-place as bytes rather than loaded
+/// whole into a temporary and stored back.
+///
+/// The test is the value's LLVM spelling, because that is what instruction
+/// selection reads: a `load` of an array, a tuple or a struct names every member,
+/// and X86 selection expands it into one access per member — so an aggregate of
+/// half a million elements is half a million accesses and the pass dies. Two
+/// words fit a register pair and stay a `load`; past that the copy is a call.
+fn copies_as_bytes(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    if size_of(item, ty) <= 16 {
+        return false;
+    }
+    let mut spelled = String::new();
+    irwrite::ty(&mut spelled, item, ty);
+    spelled.starts_with('[') || spelled.starts_with('{')
 }
 
 /// How far into an `Arc`'s allocation the strong count sits: past the value, at

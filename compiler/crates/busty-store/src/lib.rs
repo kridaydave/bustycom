@@ -974,14 +974,22 @@ pub const MAX_ARRAY_LEN: u64 = 65535;
 /// written length is held to. `[v; N]` is one value and one length: the *native*
 /// backend fills the array with a loop over the length, so it is handed one store and
 /// never a node per element, and the array's type is a length it multiplies rather
-/// than a list it enumerates. The `llvm` backend keeps [`MAX_ARRAY_LEN`]: it hands its
-/// module to clang, whose X86 instruction selection dies on an array past 65535
-/// elements however the fill is written, and it refuses such a function by name. Measured on the release binary, `[0u8; 524288]` (the
-/// 512 kB buffer `[0u8; 512 * 1024]` writes), `[0u8; 1048576]` and `[0i64; 100000]`
-/// assemble in 0.41 s and read back the value at both ends and the middle, at a flat
-/// 5.9–6.1 MB of compiler memory. The count alone is not the ceiling that matters —
-/// see [`MAX_REPEAT_BYTES`] — it is the cheap bound a count is refused at before any
-/// element type is read.
+/// than a list it enumerates. The `llvm` text backend writes the same loop into its
+/// module and copies a repeat-built array as bytes, so neither encoder lays out a node
+/// per element and this bound is the count's alone.
+///
+/// The `llvm` backend used to keep [`MAX_ARRAY_LEN`] here, refusing an over-long array
+/// by name because `clang`'s X86 instruction selection died past 65535 elements. That
+/// ceiling was the text form's, not `clang`'s: the copy of an array value out of the
+/// temporary a repeat fills was a `load` of the whole aggregate, and selection expands
+/// an aggregate load into one access per member — 524288 of them for `[0u8; 524288]`,
+/// which killed the pass. Copied as bytes (`copies_as_bytes` in `busty-codegen`), the
+/// same module assembles, and `conformance/corpus/arrays/large_byte_repeat.rs`,
+/// `large_i64_repeat.rs` and `repeat_bytes_at_bound.rs` — 524288, 100000 and 1048576
+/// elements — print the bytes `rustc` prints on both encoders.
+///
+/// The count alone is not the ceiling that matters — see [`MAX_REPEAT_BYTES`] — it is
+/// the cheap bound a count is refused at before any element type is read.
 pub const MAX_REPEAT_LEN: u64 = 1_048_576;
 
 /// The most bytes of element a repeat expression may frame: `count * size_of(elem)`.
