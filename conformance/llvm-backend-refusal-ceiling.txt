@@ -32,15 +32,20 @@
 # named it would let a defect through as a ceiling, and `scripts/llvm_arm_verdicts.py`
 # rejects such a line.
 #
-# The three below are the LLVM backend's array ceiling and nothing else: this
-# backend hands its module to clang, whose X86 instruction selection dies on an
-# array past `MAX_ARRAY_LEN` (65535) elements, so it refuses one by name
-# (`busty-codegen/src/lib.rs`, the `CODEGEN_REFUSAL` message). The native backend reads a
-# repeat as a loop and compiles all three, which is why the corpus calls them
-# `pass`; the ceiling is the assembler's, so it is named here. The two pass-cases
+# The list is empty. Its three entries were the LLVM backend's array ceiling —
+# `large_byte_repeat`, `large_i64_repeat` and `repeat_bytes_at_bound`, all
+# `BUSTY002` — and that ceiling was not `clang`'s. The backend copied an array
+# value out of the temporary a repeat fills with a `load` of the whole aggregate,
+# and X86 instruction selection expands an aggregate load into one access per
+# member: 524288 of them for `[0u8; 524288]`, which crashed the pass at 65536
+# elements and refused every case above 65535 by name. `Rvalue::Read`, `Use` and a
+# wide tuple's construction copy such an aggregate as bytes now (`copies_as_bytes`
+# in `busty-codegen`), so the same module assembles and the three cases print what
+# `rustc` prints on both encoders.
+#
+# An empty list is the state this file is meant to reach, and the bar above is why
+# it can be trusted: a case the arm declines to compile and this file does not name
+# fails the job, so a ceiling has to be written down to exist. The two pass-cases
 # the arm also refuses (`conformance/corpus/crate/enum_variant_payload.rs`,
 # `conformance/corpus/slice/empty_println.rs`) are not here: master's floor already
 # allows them, and they are not the LLVM backend's business to re-declare.
-conformance/corpus/arrays/large_byte_repeat.rs BUSTY002
-conformance/corpus/arrays/large_i64_repeat.rs BUSTY002
-conformance/corpus/arrays/repeat_bytes_at_bound.rs BUSTY002
