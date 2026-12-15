@@ -640,6 +640,13 @@ pub enum Intrinsic {
     /// answers `None` here and an id that moves breaks nothing. Appended last so
     /// no existing id moves.
     CharEncodeUtf8,
+    /// `File`'s descriptor given back: one `close`, run from the value's glue.
+    /// Everything a `File` owns is the descriptor its constructor opened, so the
+    /// release is a kernel call rather than a block to free — and until this
+    /// existed nothing gave the descriptor back at all, so a program that opened
+    /// files in a loop failed `open` with `EMFILE`. Appended last so no existing
+    /// id moves.
+    FileClose,
 }
 
 impl Intrinsic {
@@ -834,6 +841,7 @@ impl Intrinsic {
             129 => Intrinsic::ThreadJoin,
             130 => Intrinsic::ThreadSleep,
             131 => Intrinsic::AvailableParallelism,
+            133 => Intrinsic::FileClose,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -966,14 +974,22 @@ pub const MAX_ARRAY_LEN: u64 = 65535;
 /// written length is held to. `[v; N]` is one value and one length: the *native*
 /// backend fills the array with a loop over the length, so it is handed one store and
 /// never a node per element, and the array's type is a length it multiplies rather
-/// than a list it enumerates. The `llvm` backend keeps [`MAX_ARRAY_LEN`]: it hands its
-/// module to clang, whose X86 instruction selection dies on an array past 65535
-/// elements however the fill is written, and it refuses such a function by name. Measured on the release binary, `[0u8; 524288]` (the
-/// 512 kB buffer `[0u8; 512 * 1024]` writes), `[0u8; 1048576]` and `[0i64; 100000]`
-/// assemble in 0.41 s and read back the value at both ends and the middle, at a flat
-/// 5.9–6.1 MB of compiler memory. The count alone is not the ceiling that matters —
-/// see [`MAX_REPEAT_BYTES`] — it is the cheap bound a count is refused at before any
-/// element type is read.
+/// than a list it enumerates. The `llvm` text backend writes the same loop into its
+/// module and copies a repeat-built array as bytes, so neither encoder lays out a node
+/// per element and this bound is the count's alone.
+///
+/// The `llvm` backend used to keep [`MAX_ARRAY_LEN`] here, refusing an over-long array
+/// by name because `clang`'s X86 instruction selection died past 65535 elements. That
+/// ceiling was the text form's, not `clang`'s: the copy of an array value out of the
+/// temporary a repeat fills was a `load` of the whole aggregate, and selection expands
+/// an aggregate load into one access per member — 524288 of them for `[0u8; 524288]`,
+/// which killed the pass. Copied as bytes (`copies_as_bytes` in `busty-codegen`), the
+/// same module assembles, and `conformance/corpus/arrays/large_byte_repeat.rs`,
+/// `large_i64_repeat.rs` and `repeat_bytes_at_bound.rs` — 524288, 100000 and 1048576
+/// elements — print the bytes `rustc` prints on both encoders.
+///
+/// The count alone is not the ceiling that matters — see [`MAX_REPEAT_BYTES`] — it is
+/// the cheap bound a count is refused at before any element type is read.
 pub const MAX_REPEAT_LEN: u64 = 1_048_576;
 
 /// The most bytes of element a repeat expression may frame: `count * size_of(elem)`.
@@ -2346,6 +2362,50 @@ pub enum AdtKind {
     Union,
 }
 
+/// One `static`'s compile-time initialiser, as a value tree.
+///
+/// A `static`'s initialiser is evaluated where it is declared, not where it is
+/// read: the value it starts with is data in the object, and every body that
+/// names the static reads that one place. The tree is untyped — the declared
+/// [`Ty`](crate::Ty) and the type's layout say where each part goes — so an
+/// aggregate is its fields in declaration order, exactly as codegen lays them
+/// out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstData {
+    /// An integer as its **bit pattern**, with the type it was written or coerced
+    /// at: `i128` cannot say whether `-1` is `u32::MAX`, and a folded value that
+    /// cannot say makes `>>`, `/`, `%` and `<` guess.
+    Int(i128, IntTy),
+    Bool(bool),
+    Char(u32),
+    Unit,
+    /// A struct's fields in declaration order, a tuple's elements, an array's.
+    Agg(Vec<ConstData>),
+    /// An enum value: the variant's index, then that variant's payload in
+    /// declaration order.
+    Variant(u32, Vec<ConstData>),
+    /// `[value; len]`: one value repeated.
+    Repeat(Box<ConstData>, u64),
+    /// `Option<T>`: the payload when the tag is set. `Option` is a builtin here
+    /// rather than a declared enum, so its value is its own node: an `i1` and the
+    /// payload's bytes.
+    Option(Option<Box<ConstData>>),
+    /// The bytes of a string or byte-string literal. How they are spelled is the
+    /// *type's* answer — a `&str` is the array's address beside its length, a
+    /// `[u8; N]` is the bytes themselves, a `&[u8]` / `&[u8; N]` is an address —
+    /// so the value stays the bytes and the emitter places them.
+    Bytes(Vec<u8>),
+}
+
+/// One module-level `static` with real storage: its declared type and the value
+/// it is initialised with.
+#[derive(Clone, Debug)]
+pub struct Global {
+    pub def: DefId,
+    pub ty: Ty,
+    pub value: ConstData,
+}
+
 #[derive(Clone, Debug)]
 pub struct FieldDef {
     /// The field's name: `None` for a tuple field, which is reached by index.
@@ -2610,6 +2670,13 @@ pub struct Store {
     pub bytes_view: Vec<(DefId, u32)>,
     /// The prelude's own types, once registration has resolved them.
     pub prelude: Option<Prelude>,
+    /// Every module-level `static` that has storage: its declared type and the
+    /// value its initialiser folded to. A `static` is one place for the whole
+    /// program, so its initialiser is evaluated at compile time and the value is
+    /// emitted as the global's initialiser — one address, no per-body copy. Like
+    /// `vtables` this is never truncated, because a body emitted later names the
+    /// same row.
+    pub globals: Vec<Global>,
     /// The methods the prelude declares and this build does not build, as
     /// `(def, owner, method, why)`: a call to one refuses **at the call site**,
     /// naming the method the program wrote — `Duration::checked_add`, not the
@@ -2665,6 +2732,23 @@ impl Store {
     pub fn add_def(&mut self, row: DefRow) -> DefId {
         self.defs.push(row);
         (self.defs.len() - 1) as DefId
+    }
+
+    /// The row of [`Store::globals`] a `static`'s def was given storage in.
+    pub fn global_of(&self, def: DefId) -> Option<u32> {
+        self.globals.iter().position(|global| global.def == def).map(|index| index as u32)
+    }
+
+    /// Give a `static` storage, or answer the row it already has. A static is
+    /// evaluated once, where it is declared; a second reader names the same row.
+    pub fn add_global(&mut self, global: Global) -> u32 {
+        match self.global_of(global.def) {
+            Some(index) => index,
+            None => {
+                self.globals.push(global);
+                (self.globals.len() - 1) as u32
+            }
+        }
     }
 
     pub fn push_hir(&mut self, node: HirNode) -> HirId {
