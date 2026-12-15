@@ -4774,8 +4774,8 @@ impl<'a> Checker<'a> {
                 Some(elem) => Ty::PrimRef { elem, mutable },
                 None => ty,
             },
-            Ty::OptRef { elem, mutable } => match self.slot_now(elem) {
-                Some(elem) => Ty::OptRef { elem, mutable },
+            Ty::OptRef { elem, mutable, raw } => match self.slot_now(elem) {
+                Some(elem) => Ty::OptRef { elem, mutable, raw },
                 None => ty,
             },
             Ty::Option { elem } => match self.slot_now(elem) {
@@ -26572,6 +26572,15 @@ self.is_place(base)
         if matches!(referent, Ty::Slice { .. } | Ty::Str) {
             return None;
         }
+        // Only a settled, uninstantiated type has a layout the object can hold.
+        // An instantiation (`Opt<Src>` in an argument position) is an application
+        // at this point, and a promoted storage of one has no `const_data` row to
+        // be written from — the writer answers "cannot place" and the item falls
+        // off the backend. Refusing promotion leaves the value in its slot, which
+        // is what a borrow used inside the statement needs and nothing more.
+        if matches!(referent, Ty::App(_)) || mentions_open(referent, self.store, 0) {
+            return None;
+        }
         let data = self.promoted_data(value)?;
         // The **settled** type: an array literal's element is an open integer
         // until the slice the borrow answers names its width, and a storage whose
@@ -32989,7 +32998,11 @@ self.function_item_of(segments)
                                 // A write is only behind a pointer that may write one:
                                 // `&mut *p` for `p: *const T` is rustc's `E0596`.
                                 if *mutable && !pointer_mutable {
-                                    refusal(self.diags, span, "a `&mut` of the pointee of a `*const` pointer (rustc's E0596: it is behind a shared pointer)");
+                                    self.diags.error(
+                                        Code::BORROW_AS_MUTABLE,
+                                        span,
+                                        "cannot borrow the pointee of a `*const` pointer as mutable: it is behind a shared pointer",
+                                    );
                                     return Err(());
                                 }
                                 let pointee = self.representative(elem.ty(self.store));
