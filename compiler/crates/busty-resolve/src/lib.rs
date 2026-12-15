@@ -2683,6 +2683,7 @@ impl Resolution {
             Ty::String
             | Ty::Vec { .. }
             | Ty::Box(_)
+            | Ty::BoxUnsized(_)
             | Ty::BoxSlice { .. }
             | Ty::BoxStr
             | Ty::Dyn { owned: true, .. } => false,
@@ -3363,16 +3364,19 @@ impl Resolution {
             // `Config` once it is checked at that instantiation. A `Box`'s pointee is
             // substituted for the same reason: `Box<T::Buffer>` under an
             // instantiation holds the binding's type, not the projection.
-            Ty::Ptr(pointee) | Ty::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
-                Some(target) => {
-                    let mapped = self.subst_shape(store, target, args);
-                    match ty {
-                        Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
-                        _ => Ty::Box(store.intern_pointee(mapped)),
+            Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::BoxUnsized(pointee) => {
+                match store.pointees.get(pointee as usize).copied() {
+                    Some(target) => {
+                        let mapped = self.subst_shape(store, target, args);
+                        match ty {
+                            Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
+                            Ty::Box(_) => Ty::Box(store.intern_pointee(mapped)),
+                            _ => Ty::BoxUnsized(store.intern_pointee(mapped)),
+                        }
                     }
+                    None => ty,
                 }
-                None => ty,
-            },
+            }
             // A container whose payload is an `ElemTy`: `Vec<T>`, `[T; N]`, `&[T]`
             // and `*const T` all carried the callee's own `T` into the shape, so an
             // argument met the parameter itself and was refused — `fn vec_len<T>(v:
@@ -11577,7 +11581,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
         // An owning block is never `Copy`, and `Box<str>` owns one exactly as
         // `Box<[T]>` does.
-        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -11618,7 +11622,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // another name, and a borrow of one is a borrow.
         Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
         // A tuple is `Copy` when each of its members is, which is rustc's builtin
         // impl for every tuple whose elements are `Copy`.
         Ty::Tuple(index) => match store.tuple_of(index) {
@@ -14570,14 +14574,13 @@ fn ty_of(
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
-            // A `Box` of a type with no size is a two-word pointer in rustc — data
-            // beside a length — and this build's `Box<T>` is one word. Refused by
-            // name rather than laid out at 8 where rustc says 16; the message says
-            // which half is missing.
+            // A `Box` of a type with no size is rustc's box of an unsized type:
+            // the block's address beside the pointee's length, which is its own
+            // variant rather than a `Ty::Box` — every path that loads, stores or
+            // releases one takes two words where the thin box takes one.
             if let Ty::Adt(def) = pointee {
                 if is_box_of_unsized(store, res, def) {
-                    refusal(diags, span, BOX_OF_UNSIZED);
-                    return None;
+                    return Some(store.intern_box_unsized(Ty::Adt(def)));
                 }
             }
             // A `Box` of a slice is its own type rather than a `Box` of the two-word
@@ -15651,7 +15654,7 @@ pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
 /// different def and a `Box` of it is the one word it really is. Both shipped roots
 /// are searched because `core::ffi::CStr` and `std::ffi::CStr` are one type reached
 /// by two paths.
-fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
+pub fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
     ["core", "std"].iter().find_map(|root| {
         let (_, root) = res.floor_roots.iter().find(|(name, _)| name == root)?;
         let ffi = res.child_module(store, *root, "ffi")?;

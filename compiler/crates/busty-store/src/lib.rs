@@ -1930,6 +1930,16 @@ pub enum Ty {
     /// [`Store::pointees`], the same table [`Ty::Ptr`] uses, because both are one
     /// address and the question a reader asks of either is what it points at.
     Box(u32),
+    /// `Box<T>` where `T` has no size: rustc's box of an unsized type — the
+    /// allocation's address beside the pointee's length, the same two words a
+    /// reference to such a type is (`&CStr`). The index is the pointee's row in
+    /// [`Store::pointees`], the table [`Ty::Box`] uses.
+    ///
+    /// A variant of its own rather than a width read off `AdtLayout::no_size` at a
+    /// [`Ty::Box`], for the reason [`Ty::BoxSlice`] is: an owning fat pointer is
+    /// its own shape, and every match that must handle one is an exhaustive-match
+    /// error until it does, so no path keeps the one-word assumption by silence.
+    BoxUnsized(u32),
     /// `Box<[T]>`: rustc's boxed slice, the allocation's address beside its
     /// length. It carries its element rather than a pointee row for the reason
     /// [`Ty::Box`] carries one: [`size_of`] is a pure function over a type and the
@@ -2066,7 +2076,7 @@ impl Ty {
             Ty::AppRef { mutable: true, .. } => "&mut {struct}".to_owned(),
             Ty::Closure(_) => "{closure}".to_owned(),
             Ty::Ptr(_) => "&{temporary}".to_owned(),
-            Ty::Box(_) => "Box<{struct}>".to_owned(),
+            Ty::Box(_) | Ty::BoxUnsized(_) => "Box<{struct}>".to_owned(),
             Ty::BoxSlice { elem } => format!("Box<[{}]>", elem.name()),
             Ty::BoxStr => "Box<str>".to_owned(),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
@@ -2164,6 +2174,21 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
     }
 }
 
+/// Whether `ty` is a type with no size of its own — the one class of pointee a
+/// box or a reference to it is rustc's two-word pointer.
+///
+/// Read from [`AdtLayout::no_size`], which the driver sets for the shipped
+/// `core::ffi::CStr` and for nothing else, because rustc's body is an unsized
+/// slice of `c_char` and this build's is an empty struct. Everything that asks
+/// the question — the width table, both encoders, the place walk — asks it here,
+/// so a reference's spelling and its width cannot disagree about one type.
+pub fn no_size(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> bool {
+    match ty {
+        Ty::Adt(def) => layouts.iter().find(|(id, _)| *id == def).is_some_and(|(_, layout)| layout.no_size),
+        _ => false,
+    }
+}
+
 pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 0,
@@ -2174,17 +2199,14 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         Ty::Float(FloatTy::F64) => 8,
         // A reference to a type with no size is wide: rustc's `&CStr` is a data
         // pointer beside a length, 16 bytes, and `&T` of a sized type stays one
-        // word. Nothing here can build one, so the width is all a program can read.
-        Ty::Ref { def, .. } => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
-            Some(true) => 16,
-            _ => 8,
+        // word. The width is the same rule both encoders spell the pair with.
+        Ty::Ref { def, .. } => match no_size(Ty::Adt(def), layouts) {
+            true => 16,
+            false => 8,
         },
         // The same rule for a raw pointer: rustc's `*const CStr` is wide.
-        Ty::RawPtr { elem, .. } => match elem.inline().unwrap_or(Ty::RawPtr { elem, mutable: false }) {
-            Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout.no_size) {
-                Some(true) => 16,
-                _ => 8,
-            },
+        Ty::RawPtr { elem, .. } => match elem.inline() {
+            Some(pointee) if no_size(pointee, layouts) => 16,
             _ => 8,
         },
         Ty::PrimRef { .. }
@@ -2194,6 +2216,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         | Ty::FnPtr(_)
         | Ty::FnItem(_)
         | Ty::Closure(_) => 8,
+        // `Box<T>` where `T` has no size is the pair rustc's is: an address beside
+        // the pointee's length, 16 bytes at alignment 8 — the same two words
+        // `&CStr` already measures, which is what lets a dereference of one be the
+        // reference of the other.
+        Ty::BoxUnsized(_) => 16,
         // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
         Ty::OptRef { .. } => 16,
         // A trait object is the pair `{data, vtable}`, the two words a slice is
@@ -2960,6 +2987,12 @@ impl Store {
     /// asks of either is what it points at.
     pub fn intern_box(&mut self, pointee: Ty) -> Ty {
         Ty::Box(self.intern_pointee(pointee))
+    }
+
+    /// `Box<T>` where `T` has no size: the same pointee row [`Store::intern_box`]
+    /// writes, carried by the fat pointer's own variant.
+    pub fn intern_box_unsized(&mut self, pointee: Ty) -> Ty {
+        Ty::BoxUnsized(self.intern_pointee(pointee))
     }
 
     /// `Box<[elem]>` is its element and nothing else, so there is nothing to

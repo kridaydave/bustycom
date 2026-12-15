@@ -964,6 +964,13 @@ pub enum TExprKind {
     /// the same number as its capacity. The source is a slice value, place or
     /// not, so a view this build just made (`s.as_bytes()`) is one too.
     VecFromSlice(Box<TExpr>),
+    /// `CString::into_boxed_c_str(self)`: the payload's block and its length plus
+    /// the terminator — the pair a `Box<CStr>` is — moved out of the `CString`,
+    /// whose own words are emptied in the same step so one block has one owner.
+    CStrBox { place: TPlace },
+    /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
+    /// terminator, as the `&[u8]` a serialiser reads.
+    CStrBytes { place: TPlace },
     /// `*b` where the pointee is not `Copy`: the value is moved out of the
     /// allocation and a new binding owns it, so the box is released without
     /// running the pointee's glue a second time.
@@ -2045,7 +2052,11 @@ fn shift_block(block: &mut TBlock) {
 fn shift_expr(expr: &mut TExpr) {
     match &mut expr.kind {
         TExprKind::Local(local) => shift_local(local),
-        TExprKind::Read { place } | TExprKind::Move { place } | TExprKind::Borrow { place, .. } => shift_place(place),
+        TExprKind::Read { place }
+        | TExprKind::Move { place }
+        | TExprKind::Borrow { place, .. }
+        | TExprKind::CStrBox { place }
+        | TExprKind::CStrBytes { place } => shift_place(place),
         TExprKind::Assign { place, value } => {
             shift_place(place);
             shift_expr(value);
@@ -8199,13 +8210,13 @@ self.is_place(base)
                         return None;
                     }
                     // The prelude's `CStr` is zero-sized here and unsized in
-                    // rustc, and it is the one shape a `Box` of a type with no size
-                    // is refused for: the same rule and the same sentence the
-                    // declaration paths use, so a written type argument meets the
-                    // wall the README states rather than a second, older wording.
+                    // rustc, and a `Box` of it is rustc's box of an unsized type: the
+                    // block's address beside the pointee's length, the same two words
+                    // `&CStr` already measures. It is its own variant rather than a
+                    // `Ty::Box`, because every path that loads, stores or releases one
+                    // takes two words where the thin box takes one.
                     Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def) => {
-                        refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
-                        return None;
+                        return Some(self.store.intern_box_unsized(Ty::Adt(def)));
                     }
                     // `Box<Z>` for a zero-sized `Z` is a box of nothing that has an
                     // address: the value occupies no bytes, so no block is allocated
@@ -15896,6 +15907,86 @@ self.is_place(base)
                                 self.diags,
                                 span,
                                 &format!("`{name}` on a `CString` that is not a place (the view would outlive it)"),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
+            }
+        }
+        // `CStr::to_bytes(&self) -> &[u8]`: the pair's address and its length less
+        // the terminator. rustc's `CStr` is a slice of `c_char` whose length counts
+        // the NUL, so the bytes a program reads are `len - 1` of them — the one
+        // place this build's model of the type needs the subtraction written down,
+        // because the pair carries the count the allocation has rather than the
+        // text's. The source is the pair itself, not a struct field, so no
+        // `SliceRange` over a place can express it: the view is its own lowering.
+        if name == "to_bytes" && args.is_empty() {
+            if let Some(cstr) = busty_resolve::shipped_cstr(self.store, self.res) {
+                // The receiver is read as the *pair*, so the place is its own
+                // storage: a `&CStr`'s two words, or a `Box<CStr>`'s — both are a
+                // retype in the place walk, and neither carries a `Deref` this
+                // lowering would have to follow to reach the length.
+                let behind_a_pair = match base_ty {
+                    Ty::Adt(def) => def == cstr,
+                    Ty::BoxUnsized(id) => self.store.pointee_of(id) == Some(Ty::Adt(cstr)),
+                    _ => false,
+                };
+                if behind_a_pair {
+                    let view_place = match &receiver_expr.kind {
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                        TExprKind::Read { place } => Some(place.clone()),
+                        _ => None,
+                    };
+                    match view_place {
+                        Some(place) => {
+                            let elem = ElemTy::Int(IntTy::U8);
+                            let ty = self.expect(span, Ty::Slice { elem, mutable: false }, expected)?;
+                            return Ok(TExpr { ty, span, kind: TExprKind::CStrBytes { place } });
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `CStr` that is not a place (the view would outlive it)"),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
+            }
+        }
+        // `CString::into_boxed_c_str(self) -> Box<CStr>`: the payload's buffer
+        // beside its length *plus one*, because the box owns the terminator the
+        // `CString` keeps in its spare capacity — the same pair rustc's box holds,
+        // and what makes `Box<CStr>`'s `Deref` the reference `to_bytes` reads. The
+        // receiver is consumed: its vector is emptied in the same step, so the one
+        // block has one owner.
+        if name == "into_boxed_c_str" && args.is_empty() {
+            if let (Some(prelude), Some(cstr)) = (self.store.prelude, busty_resolve::shipped_cstr(self.store, self.res)) {
+                if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
+                    // The pair names the payload vector itself, field 0 of the
+                    // `CString`, because that is the block the box takes over.
+                    let place = match &receiver_expr.kind {
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Field(0)] }),
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        _ => None,
+                    };
+                    match place {
+                        Some(place) => {
+                            let ty = self.store.intern_box_unsized(Ty::Adt(cstr));
+                            let ty = self.expect(span, ty, expected)?;
+                            return Ok(TExpr { ty, span, kind: TExprKind::CStrBox { place } });
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `CString` that is not a place (the box would take a copy's buffer)"),
                             );
                             return Err(());
                         }
@@ -25358,6 +25449,16 @@ self.is_place(base)
             // The two words are the view's own — an address beside a byte length —
             // so the star is the text place and nothing is loaded first.
             Ty::BoxStr => Ok((None, Ty::Str)),
+            // `*box` where the box holds a value with no size: the pair is the
+            // pointee's own two words, so the star names the block and the length
+            // stays beside it.
+            Ty::BoxUnsized(id) => match self.store.pointee_of(id) {
+                Some(pointee) => Ok((None, pointee)),
+                None => {
+                    refusal(self.diags, span, "a dereference of an address this build has no type for");
+                    Err(())
+                }
+            },
             // `*x` where `x: &str`: this build spells the `&str` *as* the two-word
             // text view, so the star removes a borrow it never had a separate type
             // for and the place stays the same text. Nothing can observe the
@@ -35377,7 +35478,12 @@ impl Finalize<'_> {
             }
         }
         match &mut expr.kind {
-            TExprKind::Str(_) | TExprKind::Unit | TExprKind::VecClear(_) | TExprKind::Char(_) => {}
+            TExprKind::Str(_)
+            | TExprKind::Unit
+            | TExprKind::VecClear(_)
+            | TExprKind::Char(_)
+            | TExprKind::CStrBox { .. }
+            | TExprKind::CStrBytes { .. } => {}
             TExprKind::IndexTemporary { base, index, .. } => {
                 self.expr(base, false);
                 self.expr(index, false);
