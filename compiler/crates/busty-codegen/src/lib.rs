@@ -181,6 +181,12 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
+    /// Every `extern "C"` declaration in this crate, by def. A callee here is
+    /// another object's function, so the `declare` beside its call names the C
+    /// calling convention — the fact the native encoder reads to emit a SysV call
+    /// rather than one this compiler's own convention would pass the wrong
+    /// registers for.
+    pub c_abi: &'a ByDef<()>,
     /// Every `static` with storage, by the row a body's global local names: the
     /// declared type and the value the initialiser folded to. A static is one
     /// place for the program, so each body that names it emits the same
@@ -727,6 +733,13 @@ static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std
 #[cfg(test)]
 fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
     EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
+}
+
+/// No `extern "C"` declaration: a test body calls nothing across the C ABI.
+#[cfg(test)]
+fn empty_c_abi() -> &'static ByDef<()> {
+    static ONCE: std::sync::OnceLock<ByDef<()>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
 }
 
 #[cfg(test)]
@@ -1823,8 +1836,17 @@ impl LlvmBackend {
                             .filter(|ty| moves_bytes(item, **ty))
                             .map(|ty| format!("{} noundef", item.llvm(*ty)))
                             .collect();
+                        // `ccc` is LLVM's own token for the C calling convention,
+                        // and it is written only where the callee is another
+                        // object's C function: a declaration in an `extern "C"`
+                        // block. The native encoder reads it back to choose SysV;
+                        // for LLVM it is the convention it already assumed.
+                        let convention = match item.c_abi.get(*def) {
+                            Some(()) => "ccc ",
+                            None => "",
+                        };
                         declares.push_str(&format!(
-                            "declare {} @{}({})\n",
+                            "declare {convention}{} @{}({})\n",
                             item.llvm(sig.ret),
                             symbol_of_with(&self.prefix, item.externs, *def),
                             params.join(", ")
@@ -13754,7 +13776,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: empty_drops(),
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         }
@@ -13913,7 +13935,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -13938,7 +13960,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -13959,7 +13981,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -13990,7 +14012,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -14040,7 +14062,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: &drops,
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         };

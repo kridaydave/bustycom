@@ -1286,6 +1286,11 @@ pub struct Resolution {
     /// own def ids — so the image carries it and this table is the only place
     /// codegen may read it.
     pub extern_symbols: Vec<(DefId, String)>,
+    /// Every `extern "C"` declaration in this crate, by def. A def here is called
+    /// with another object's calling convention — SysV, not this compiler's — and
+    /// its symbol is the name the source wrote, which is the row `extern_symbols`
+    /// beside it holds.
+    pub c_abi: Table<()>,
     /// The macros a crate compiled by this compiler exported, by name, each with
     /// the module it was written in and whether `#[macro_export]` put it at the
     /// crate root. Only the exported ones are reachable from another crate, and
@@ -6732,6 +6737,80 @@ fn expand_alias(
     res.alias_ty(store, def, args, name, span, diags)
 }
 
+/// Record that `def` is a C-ABI declaration: the symbol it calls is the name the
+/// source wrote, and the calling convention is another object's, not this
+/// compiler's. Both facts are [`Resolution::extern_symbols`] and
+/// [`Resolution::c_abi`] for codegen, which is the same table a cross-crate call
+/// reaches its symbol through.
+///
+/// The forms this build cannot pass across that line are refused here, by name,
+/// rather than lowered into a call that reads the wrong registers: a calling
+/// convention other than `C`, a variadic declaration, and a signature with a
+/// value SysV passes in no single register (an aggregate, an `i128`, a `bool`,
+/// a `char`, a `&str`).
+fn declare_c_abi(res: &mut Resolution, def: DefId, f: &FnTree, sig: &FnSig, span: Span, diags: &mut Diags) -> bool {
+    if let busty_syntax::Abi::Named(other) = &f.abi {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("an `extern \"{other}\"` block is not implemented in this build; `extern \"C\"` is the one calling convention a symbol another object provides is called with here"),
+        );
+        return false;
+    }
+    if f.variadic {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("a variadic `extern \"C\"` declaration (`fn {}(…)`) is not implemented in this build", f.name),
+        );
+        return false;
+    }
+    for (position, ty) in sig.params.iter().enumerate() {
+        if !c_abi_register_value(*ty) {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!(
+                    "parameter {} of the `extern \"C\"` declaration `{}` has type `{}`, which is not a value this build passes in a register: a C-ABI declaration takes numbers, floats and pointers",
+                    position + 1,
+                    f.name,
+                    res.ty_name(*ty)
+                ),
+            );
+            return false;
+        }
+    }
+    if !matches!(sig.ret, Ty::Unit) && !c_abi_register_value(sig.ret) {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "the `extern \"C\"` declaration `{}` returns `{}`, which is not a value this build returns in a register: a C-ABI declaration returns nothing, a number, a float or a pointer",
+                f.name,
+                res.ty_name(sig.ret)
+            ),
+        );
+        return false;
+    }
+    res.c_abi.push(def, ());
+    res.extern_symbols.push((def, f.name.clone()));
+    true
+}
+
+/// Whether one value crosses the C ABI in a single register here: an integer
+/// narrower than 128 bits, a float, or an address. The predicate is the external
+/// call path's own set — `native/lower.rs` refuses an aggregate, an `i128` and a
+/// by-value struct at the call — so a declaration this answers `true` for is one
+/// that path can emit, and the two cannot drift without a call failing in a
+/// conformance case.
+fn c_abi_register_value(ty: Ty) -> bool {
+    match ty {
+        Ty::Int(int) => int.bits() < 128,
+        Ty::Float(_) | Ty::RawPtr { .. } | Ty::PrimRef { .. } | Ty::Ref { .. } | Ty::FnPtr(_) => true,
+        _ => false,
+    }
+}
+
 /// The def kind lowering writes for an item of this shape.
 fn def_kind_of(item: &ItemTree) -> u8 {
     match &item.data {
@@ -6781,8 +6860,11 @@ fn register_items<'a>(
                 if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, res, diags) {
                 register_name(store, res, module, def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
                 // A body's `fn main` is that body's, not the program's: only an
-                // item of the crate root is the entry point.
-                if f.name == "main" && module == CRATE_ROOT && res.main.is_none() && owner.is_none() {
+                // item of the crate root is the entry point. A declaration is not
+                // one: `extern "C" { fn main(); }` provides no entry point in rustc
+                // either (E0601), and reading it as this crate's `main` would emit
+                // a call to the C runtime's own.
+                if f.name == "main" && !f.foreign && module == CRATE_ROOT && res.main.is_none() && owner.is_none() {
                     res.main = Some(def);
                     // rustc's E0580: `main` is not allowed to be generic, and this
                     // build could not emit one symbol for it anyway.
@@ -10118,6 +10200,7 @@ impl Resolution {
         self.places.shrink_to_fit();
         self.impls.shrink_to_fit();
         self.traits.shrink_to_fit();
+        self.c_abi.shrink_to_fit();
         self.projections.shrink_to_fit();
         self.values.shrink_to_fit();
         self.copies.shrink_to_fit();
@@ -10260,6 +10343,7 @@ pub fn register(
         len_self_ty: None,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
+        c_abi: Table::new(),
         macros: Vec::new(),
         proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
@@ -10710,9 +10794,11 @@ pub fn register(
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
         let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied());
-        if let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) {
-            res.sigs.push(*def, sig);
+        let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) else { continue };
+        if f.foreign && !declare_c_abi(&mut res, *def, f, &sig, span, diags) {
+            continue;
         }
+        res.sigs.push(*def, sig);
     }
 
     // 6c. A trait the crate does not declare but the prelude provides (`From`,

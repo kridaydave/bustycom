@@ -122,6 +122,9 @@ pub enum ItemKind {
     MacroDef,
     MacroCall,
     ExternCrate,
+    /// An `extern` block's declaration that is not a function (`static`,
+    /// `type`): a C-ABI form this build does not implement.
+    Foreign,
     Opaque,
 }
 
@@ -143,6 +146,7 @@ impl ItemKind {
             ItemKind::MacroDef => "a `macro_rules!` definition",
             ItemKind::MacroCall => "an item-level macro invocation",
             ItemKind::ExternCrate => "an `extern crate` item",
+            ItemKind::Foreign => "an `extern` block's declaration that is not a function",
             ItemKind::Opaque => "an item of a kind this front end does not name",
         }
     }
@@ -1487,6 +1491,18 @@ pub struct ParamTree {
     pub span: Span,
 }
 
+/// The ABI a signature names. `extern "C"` is the calling convention this build
+/// emits for another object's symbol, and a bare `extern` is `"C"` in Rust; every
+/// other spelling is carried so the refusal can name what it met rather than
+/// calling it "an `extern` function".
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Abi {
+    #[default]
+    Rust,
+    C,
+    Named(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct FnTree {
     pub name: String,
@@ -1513,8 +1529,15 @@ pub struct FnTree {
     pub attrs: Attrs,
     /// `unsafe fn`. Carried for the same reason.
     pub unsafety: bool,
-    /// `extern "…" fn` (an ABI or a bare `extern`).
-    pub abi: bool,
+    /// The ABI the signature names: `extern "…" fn` (an ABI or a bare `extern`).
+    /// `extern "C"` is the one this build calls a C symbol with, and any other
+    /// spelling is carried by name so a refusal can say which it met.
+    pub abi: Abi,
+    /// A declaration in an `extern` block: no body, and the name written here is
+    /// the linker symbol another object provides. Its `abi` is therefore `C` and
+    /// its `unsafety` is set — an item in an `extern` block is unsafe to call
+    /// however it is written.
+    pub foreign: bool,
     /// `const fn`.
     pub constness: bool,
     /// `async fn`.
@@ -2808,7 +2831,7 @@ impl SynFrontend {
     fn parse_region(&self, file: FileId, src: &str, pieces: &[Piece]) -> Option<Vec<ItemTree>> {
         let mut items = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            items.push(self.parse_piece(file, src, piece)?);
+            items.extend(self.parse_piece(file, src, piece)?);
         }
         Some(items)
     }
@@ -2819,7 +2842,7 @@ impl SynFrontend {
     /// bytes up to the opening brace and a closing one, so the module's name,
     /// attributes and visibility are `syn`'s answer at the file's own positions —
     /// and then its items are parsed from the real text, one at a time.
-    fn parse_piece(&self, file: FileId, src: &str, piece: &Piece) -> Option<ItemTree> {
+    fn parse_piece(&self, file: FileId, src: &str, piece: &Piece) -> Option<Vec<ItemTree>> {
         let text = &src[piece.lo as usize..piece.hi as usize];
         let shell;
         let (item, anchored) = match piece.body {
@@ -2836,8 +2859,14 @@ impl SynFrontend {
             None => (syn::parse_str::<syn::Item>(text).ok()?, text),
         };
         let positioned = OffsetLines { lines: LineIndex::new(anchored), base: piece.lo };
+        // An `extern` block's declarations are items of their own, so the piece
+        // reads as many items as the block declares — the same reading the
+        // whole-file parse gives it.
+        if let syn::Item::ForeignMod(block) = &item {
+            return Some(foreign_trees(block, &positioned, file, &self.cfg));
+        }
         let mut tree = item_tree(&item, &positioned, file, &self.cfg)?;
-        let Some((open, close)) = piece.body else { return Some(tree) };
+        let Some((open, close)) = piece.body else { return Some(vec![tree]) };
         // The shell closes where it opens, so the module's own span is written
         // from the file: its first token to the brace the file closed it with.
         let width = (piece.end.saturating_sub(tree.span.lo)).min(u16::MAX as u32) as u16;
@@ -2856,7 +2885,7 @@ impl SynFrontend {
             ItemData::Mod(module) => module.items = Some(inner),
             _ => return None,
         }
-        Some(tree)
+        Some(vec![tree])
     }
 }
 
@@ -4902,7 +4931,7 @@ impl SynFrontend {
                 // An item whose `#[cfg]` does not hold is not an item: it is
                 // filtered here, before anything is lowered, so the tree holds only
                 // what the crate is built with.
-                let items = ast.items.iter().filter_map(|item| item_tree(item, &lines, file, &self.cfg)).collect();
+                let items = ast.items.iter().flat_map(|item| item_trees(item, &lines, file, &self.cfg)).collect();
                 // The header goes through the same `cfg`/`cfg_attr` evaluation an
                 // item's attributes get, because a real crate's root uses it:
                 // semver opens with `#![cfg_attr(not(feature = "std"), no_std)]`,
@@ -5081,12 +5110,16 @@ impl<'a> LineIndex<'a> {
 /// One function's tree, from a signature and a body. It is shared by a free
 /// function and a method so the two cannot drift: an `impl` method is a function
 /// with a receiver, and nothing else differs.
+///
+/// `block` is `None` for a declaration with no body — an item in an `extern`
+/// block. That is the one shape a signature has without a body here, so it is
+/// also how [`FnTree::foreign`] is set.
 #[cfg(feature = "syn-frontend")]
 fn fn_tree_of_sig<S: SpanSource>(
     sig: &syn::Signature,
     attrs: Attrs,
     visibility: Vis,
-    block: &syn::Block,
+    block: Option<&syn::Block>,
     lines: &S,
     file: FileId,
 ) -> FnTree {
@@ -5095,7 +5128,7 @@ fn fn_tree_of_sig<S: SpanSource>(
     // its text has no file to re-read. The eager tree is built only in the
     // second case, so the common case costs no `TokenBuffer` for the body at all.
     let cfg = lines.cfg_set();
-    let stripped_body = lines.stripped_body_span(block, file);
+    let stripped_body = block.and_then(|block| lines.stripped_body_span(block, file));
     use syn::spanned::Spanned;
     let mut receiver = None;
     let mut params = Vec::new();
@@ -5201,16 +5234,32 @@ fn fn_tree_of_sig<S: SpanSource>(
         generics,
         where_clause: sig.generics.where_clause.is_some(),
         attrs,
-        unsafety: sig.unsafety.is_some(),
-        abi: sig.abi.is_some(),
+        // An item in an `extern` block is unsafe to call however it is written.
+        unsafety: sig.unsafety.is_some() || block.is_none(),
+        abi: abi_of(sig.abi.as_ref()),
+        foreign: block.is_none(),
         constness: sig.constness.is_some(),
         asyncness: sig.asyncness.is_some(),
         variadic: sig.variadic.is_some(),
-        body: match stripped_body {
-            Some(_) => BodyTree::default(),
-            None => block_tree(block, lines, file),
+        body: match (block, stripped_body) {
+            (Some(written), None) => block_tree(written, lines, file),
+            _ => BodyTree::default(),
         },
         body_span: stripped_body,
+    }
+}
+
+/// The ABI a signature names. A missing one is `extern "Rust"`; a bare `extern`
+/// is `"C"`, which is what Rust means by it.
+#[cfg(feature = "syn-frontend")]
+fn abi_of(abi: Option<&syn::Abi>) -> Abi {
+    match abi {
+        None => Abi::Rust,
+        Some(abi) => match abi.name.as_ref().map(|name| name.value()) {
+            None => Abi::C,
+            Some(name) if name == "C" => Abi::C,
+            Some(name) => Abi::Named(name),
+        },
     }
 }
 
@@ -5740,7 +5789,12 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     // keeps these few bodies in their trees — derives are small, and a macro
     // that writes a crate of functions is bounded by the expansion limits.
     let file: syn::File = syn::parse_str(tokens).map_err(|err| err.to_string())?;
-    Ok(file.items.iter().filter_map(|item| item_tree_at(item, at, cfg)).collect())
+    Ok(file.items.iter().flat_map(|item| match item {
+        // An `extern` block a macro wrote is positioned at the invocation, like
+        // every other item the expansion carries.
+        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap(at), at.file, cfg),
+        _ => item_tree_at(item, at, cfg).into_iter().collect(),
+    }).collect())
 }
 
 /// A list of `impl` items, parsed from the text of an expansion. `syn` reads an
@@ -5988,7 +6042,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
         attrs: attrs.clone(),
         data: match item {
             syn::Item::Fn(f) => {
-                ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), &f.block, spans, file))
+                ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), Some(&f.block), spans, file))
             }
             syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, attrs, spans, file, cfg)),
             syn::Item::Union(u) => ItemData::Union(union_tree(u, attrs, spans, file, cfg)),
@@ -6015,6 +6069,51 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
         },
         origin: None,
     })
+}
+
+/// The items one parsed item stands for. One, except an `extern` block: its
+/// declarations are items of their own — each has its own name, its own span and
+/// its own def row — so a block is flattened here rather than carried as a
+/// container no later phase has a shape for.
+#[cfg(feature = "syn-frontend")]
+fn item_trees<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
+    match item {
+        syn::Item::ForeignMod(block) => foreign_trees(block, lines, file, cfg),
+        _ => item_tree(item, lines, file, cfg).into_iter().collect(),
+    }
+}
+
+/// One `extern "…" { … }` block, as one item per declaration.
+///
+/// A block's own attributes reach each of its declarations: `#[cfg]` decides
+/// whether the block exists at all, and an attribute that decides how the block
+/// is linked (`#[link]`) is one this build does not honour, so it is carried to
+/// the declaration it is refused at rather than dropped with the container.
+#[cfg(feature = "syn-frontend")]
+fn foreign_trees<S: SpanSource>(block: &syn::ItemForeignMod, lines: &S, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
+    use syn::spanned::Spanned;
+    let Some(block_attrs) = attrs_of(&block.attrs, cfg) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in &block.items {
+        let span = lines.span_of(item.span(), file);
+        let syn::ForeignItem::Fn(declaration) = item else {
+            // A `static` or a type alias in an `extern` block is a C-ABI form this
+            // build does not implement, and it is refused by name at its own span.
+            out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Foreign, tokens: proc_macro2::TokenStream::new(), attrs: Attrs::default(), data: ItemData::Other, origin: None });
+            continue;
+        };
+        let Some(own) = attrs_of(&declaration.attrs, cfg) else { continue };
+        let mut attrs = block_attrs.clone();
+        attrs.list.extend(own.list);
+        // The declaration's own visibility is carried so registration can refuse
+        // it: rustc forbids a qualifier here (`E0449`), because a declaration names
+        // another object's symbol and exports nothing.
+        let mut tree = fn_tree_of_sig(&declaration.sig, attrs.clone(), vis_of(&declaration.vis), None, lines, file);
+        // The ABI is written once on the block, not on each declaration inside it.
+        tree.abi = abi_of(Some(&block.abi));
+        out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Fn, tokens: proc_macro2::TokenStream::new(), attrs, data: ItemData::Fn(tree), origin: None });
+    }
+    out
 }
 
 /// One bound as source wrote it. The parenthesised form is how the call traits
@@ -6547,7 +6646,7 @@ fn trait_tree<S: SpanSource>(
                     stmts: Vec::new(),
                 });
                 methods.push(TraitMethodTree {
-                    f: fn_tree_of_sig(&function.sig, method_attrs, Vis::Public, &block, lines, file),
+                    f: fn_tree_of_sig(&function.sig, method_attrs, Vis::Public, Some(&block), lines, file),
                     has_default,
                 });
             }
@@ -6640,7 +6739,7 @@ fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, c
                 // A method's visibility is the impl's: rustc reads `pub` on a
                 // method of an inherent impl as legal and meaningless, and
                 // resolution never looks a method up by module name.
-                read.methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), &function.block, lines, file));
+                read.methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), Some(&function.block), lines, file));
             }
             syn::ImplItem::Const(constant) => {
                 if let Some(const_attrs) = attrs_of(&constant.attrs, cfg) {

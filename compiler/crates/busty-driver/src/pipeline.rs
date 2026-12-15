@@ -6375,6 +6375,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         })
         .collect();
     let mut externs_index: busty_codegen::ByDef<String> = resolution.extern_symbols.iter().cloned().collect();
+    // The `extern "C"` declarations: a call to one is a SysV call to a symbol this
+    // crate does not define, which is the one fact the module text carries as
+    // `declare ccc`.
+    let mut c_abi_index: busty_codegen::ByDef<()> = resolution.c_abi.iter().cloned().collect();
     let mut position = 0usize;
     // The object stem every item's file/member name carries, built once
     // rather than formatted per item.
@@ -6733,6 +6737,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             builtin: &builtin,
             drops: &drops,
             externs: &externs_index,
+            c_abi: &c_abi_index,
             instance_args: &instance_args,
         };
         let owner = job.instance;
@@ -6771,6 +6776,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 builtin: &builtin,
                 drops: &drops,
                 externs: &externs_index,
+                c_abi: &c_abi_index,
                 instance_args: &instance_args,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -6815,6 +6821,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     builtin_index.clear();
     drops_index.clear();
     externs_index.clear();
+    c_abi_index.clear();
     // The item pass freed every body's tree as it went; returning those
     // pages now keeps the archive's transient buffers (symbol harvest,
     // index strings) from stacking on top of parse-era retention.
@@ -7469,6 +7476,22 @@ fn metadata_image(
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
             let path = item_path.join("::");
+            // A declaration in an `extern "C"` block names the symbol another object
+            // provides, and this crate defines nothing under its own name for one: an
+            // image that published the mangled symbol would name a function no object
+            // holds. A dependent reaches a C function by declaring it itself, which
+            // is the reading this build supports.
+            if res.c_abi.get(def).is_some() {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Foreign });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public function `{path}` is not in this crate's metadata image: it is declared in an `extern \"C\"` block, so the symbol it names belongs to another object and a dependent declares it itself"
+                    ),
+                ));
+                continue;
+            }
             let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name, store)).collect::<Option<Vec<_>>>() else {
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
@@ -9078,6 +9101,12 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::FN_ITEM, span: item.span, def });
+                // A declaration in an `extern` block names another object's
+                // symbol and has no body: its def row is all there is to write, and
+                // a body row for it would be a body nothing ever checks or emits.
+                if f.foreign {
+                    continue;
+                }
                 let params: Vec<ParamName> = f
                     .params
                     .iter()
@@ -10226,7 +10255,7 @@ fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
         (!f.generics.params.is_empty() || f.where_clause || f.generics.unsupported.is_some(), def_sig::GENERICS),
         (f.ret != busty_syntax::TySrc::Unit, def_sig::RET),
         (f.unsafety, def_sig::UNSAFE),
-        (f.abi, def_sig::ABI),
+        (!matches!(f.abi, busty_syntax::Abi::Rust), def_sig::ABI),
         (f.constness, def_sig::CONST),
         (f.asyncness, def_sig::ASYNC),
     ] {
@@ -11891,6 +11920,28 @@ mod tests {
         let (_, message) = refuse_item(&written).expect("an item of no named kind is refused");
         assert!(!message.contains("produced"), "{message}");
         assert!(message.contains("an item of a kind this front end does not name"), "{message}");
+    }
+
+    /// An `extern "C"` block declares another object's symbols, and the forms of
+    /// that declaration this build cannot pass across the C ABI are refused by
+    /// name where the declaration is written — never lowered into a call that
+    /// would read the wrong registers. `extern "C"` itself is compiled; see the
+    /// `ffi/external_c_call` conformance case for the direction that runs.
+    #[test]
+    fn a_c_abi_form_this_build_cannot_pass_is_refused_by_name() {
+        for (source, named) in [
+            ("extern \"system\" { fn abs(i: i32) -> i32; }\nfn main() { let _ = unsafe { abs(-1) }; }", "`extern \"system\"` block"),
+            ("struct Pair { a: i32, b: i32 }\nextern \"C\" { fn take(p: Pair) -> i32; }\nfn main() { let _ = unsafe { take(Pair { a: 1, b: 2 }) }; }", "parameter 1"),
+            ("extern \"C\" { static ERRNO: i32; }\nfn main() { }", "declaration that is not a function"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
     }
 
     /// A signature qualifier is carried from the source and refused by name.
