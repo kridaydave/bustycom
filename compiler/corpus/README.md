@@ -1690,8 +1690,25 @@ because they are runtime behaviour this layer deliberately does not implement:
     on an `AtomicU8` wraps at 256 the way rustc's does. `sync_atomic_widths` pins
     the layout and all five operations for the six, and
     `conformance/corpus/items/atomic_widths_shape.rs` is the same claim at the
-    conformance floor. `swap` is absent at every width, as it is for the 8-byte
-    family: rustc's is `atomicrmw xchg`, and this build has no arm for it.
+    conformance floor. `swap` is absent at every integer width: rustc's is
+    `atomicrmw xchg`, and this build has no arm for it there.
+  - **`AtomicPtr<T>` is one raw pointer** — width 8, alignment 8, one address and
+    never a number the program could mistake for a value — and its operations are
+    the eight-byte family's on `ptr`: `load atomic ptr` for `load`, `atomicrmw xchg`
+    for `store` and `swap`, and `cmpxchg` over `ptr` for `compare_exchange` and
+    `compare_exchange_weak`. `store` is an exchange rather than a `store atomic`
+    on purpose: the native backend lowers `store atomic` as a plain `mov`, which
+    is atomic and a release store but not the `seq_cst` store the ordering
+    argument asks for, while a locked `xchg` is one. `swap` exists here and at no
+    integer width. `get_mut` and `into_inner` are absent, as they are for every
+    row in the module. A `static` slot is **not** available: this build has no
+    pointer constant in a static initialiser, so `static P: AtomicPtr<u8> =
+    AtomicPtr::new(ptr::null_mut())` is refused as a constant expression
+    (`a cast to *mut T`), and that is a unit about pointer constants rather than
+    about this row.
+    `conformance/corpus/expr/atomic_ptr_ops.rs` pins all five operations, the
+    slot a lost `compare_exchange` must leave alone, and a thousand stores
+    through one alias read back through another.
   - **An atomic's width is its pointee's, at every operation, and that is a rule rather
     than three matches.** The native backend lowers `load atomic`, `store atomic`,
     `cmpxchg`, `xadd` and `xchg` through one `atomic_width` enum, because the three

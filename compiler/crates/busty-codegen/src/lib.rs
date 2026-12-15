@@ -6325,6 +6325,44 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
             store_result(ir, "i1", &irwrite::ssa(&value));
         }
+        // `AtomicPtr<T>`: one pointer, so every operation is the eight-byte
+        // family's at `ptr`. The `store` is an `atomicrmw xchg` rather than a
+        // `store atomic` because the native backend lowers a `store atomic` as a
+        // plain `mov` — atomic, and a release store, but not the `seq_cst` store
+        // the ordering argument asks for — while `xchg` carries the lock prefix
+        // that makes the write sequentially consistent. A pointer's address is
+        // the value; nothing here reads through it.
+        "__busty_atomic_load_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic ptr, ptr {pointer} seq_cst, align 8\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&value));
+        }
+        "__busty_atomic_store_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+        }
+        "__busty_atomic_swap_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&previous));
+        }
+        "__busty_atomic_compare_exchange_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (current, _) = argument(1, temps, ir)?;
+            let (new, _) = argument(2, temps, ir)?;
+            let pair = temps.next();
+            let observed = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = cmpxchg ptr {pointer}, ptr {current}, ptr {new} seq_cst seq_cst\n"
+            ));
+            ir.push_str(&format!("  %{observed} = extractvalue {{ ptr, i1 }} %{pair}, 0\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&observed));
+        }
         // An `Arc` is the same block an `Rc` is: `{ value: T, strong: i64, weak:
         // i64 }`, which is what makes it one word wherever it is held and what
         // lets a `Weak` outlive the last `Arc` without the value's memory going
