@@ -255,7 +255,7 @@ fn copied(ty: &TySrc) -> bool {
         TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char => true,
         TySrc::Str => true,
         TySrc::Ref { mutable: false, .. } => true,
-        TySrc::Slice { mutable: false, .. } => true,
+        TySrc::Slice { mutable: false, bare: false, .. } => true,
         TySrc::Ptr { .. } => true,
         TySrc::Fn { .. } => true,
         TySrc::Array { elem, .. } => copied(elem),
@@ -451,8 +451,9 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             return Err(nested_container(holder, "Clone", ty));
         }
         return Ok(match container {
-            // The chain's item is a value, so an element this build copies is
-            // pushed as it is and one it does not is cloned through its own impl.
+            // The chain's item is the reference `iter()` hands, so an element this
+            // build copies is taken out of it by `cloned` and one it does not is
+            // cloned through its own impl.
             // A text element is cloned into a new buffer element by element: the
             // chain's item would be a `String` read out of a borrowed sequence,
             // which this build refuses, so the copy is the index walk a `push`
@@ -460,6 +461,10 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             Container::Vec(_) if is_string(inner) => format!(
                 "{{ let mut __c: Vec<String> = Vec::new(); let mut __i: usize = 0; while __i < {place}.len() {{ let __e = &{place}[__i]; __c.push(String::from(__e.as_str())); __i = __i + 1; }} __c }}"
             ),
+            // `iter()`'s item is a reference now, so an element this build copies
+            // is taken out of it by `cloned` — rustc's `map(|v| v.clone())` written
+            // the way this build spells it.
+            Container::Vec(_) if copied(inner) => format!("{place}.iter().cloned().collect()"),
             Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(holder, inner, "v")?),
             Container::Option(_) => format!(
                 "{{ let __r = &{place}; match __r {{ Some(v) => Some({}), None => None }} }}",
@@ -1478,9 +1483,10 @@ fn type_name_text(ty: &TySrc) -> Option<String> {
         TySrc::Ref { mutable, of } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, type_name_text(of)?)
         }
-        TySrc::Slice { mutable, of } => {
-            format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?)
-        }
+        TySrc::Slice { bare, mutable, of } => match bare {
+            true => format!("[{}]", type_name_text(of)?),
+            false => format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?),
+        },
         TySrc::Ptr { mutable, of } => {
             format!("*{} {}", if *mutable { "mut" } else { "const" }, type_name_text(of)?)
         }
@@ -1543,6 +1549,13 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
         }
         None => match ty {
             TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
+            // A function pointer's `{:?}` is the function's address, which the
+            // formatter writes through the same one-word leaf a `*const T` takes
+            // — clap_builder's `deferred: Option<fn(Self) -> Self>`. Nothing
+            // about the signature has to be read: the address is the value, and
+            // how a caller reads the two ends of it is the type's business, not
+            // the printer's.
+            TySrc::Fn { .. } => Ok(()),
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
@@ -1555,6 +1568,19 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // formatter already writes for a byte slice (memchr's `&[u8]`
             // haystack fields): the element check is the array's.
             TySrc::Slice { of, .. } => debug_check(holder, of),
+            // A tuple is its own `Debug` shape — elements between parentheses,
+            // one comma-joined list, a one-element tuple keeping its trailing
+            // comma — which the formatter's lowering already writes for any
+            // arity, so the derive hands the whole tuple to `{:?}` rather than
+            // walking it as an array or naming numeric fields. The elements are
+            // the check, as an array's are: `Str` is clap_builder's
+            // `aliases: Vec<(Str, bool)>`.
+            TySrc::Tuple(items) => {
+                for item in items {
+                    debug_check(holder, item)?;
+                }
+                Ok(())
+            }
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
             // `PhantomData<T>` prints its own type argument, which the source has

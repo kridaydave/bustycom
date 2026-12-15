@@ -49,8 +49,17 @@ builtin_kinds! {
     /// handle names.
     Mutex,
     /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
-    /// block, and no storage of its own to give back.
+    /// block and one to the lock's own word, and no storage of its own to give back.
     MutexGuard,
+    /// `std::sync::RwLock`: one block holding the value, beside a word that says
+    /// whether a reader or a writer holds it — the top bit a writer's, the bits
+    /// below it a count of readers.
+    RwLock,
+    /// The guard `RwLock::read` hands out: the same two words, and its release is
+    /// one reader's count given back.
+    RwLockReadGuard,
+    /// The guard `RwLock::write` hands out, whose release clears the whole word.
+    RwLockWriteGuard,
     /// The shared borrow of a `RefCell` (`Ref`): the count it raised and the place
     /// it reads. Nothing of its own to free; its release takes one off the cell's
     /// count, and the backend emits that rather than a `Drop` body — a value's glue
@@ -115,6 +124,7 @@ impl BuiltinKind {
             | BuiltinKind::Rc
             | BuiltinKind::Weak
             | BuiltinKind::Mutex
+            | BuiltinKind::RwLock
             | BuiltinKind::OnceLock
             | BuiltinKind::HashMap
             | BuiltinKind::BTreeMap
@@ -124,6 +134,8 @@ impl BuiltinKind {
             | BuiltinKind::VecDeque => true,
             BuiltinKind::Ordering
             | BuiltinKind::MutexGuard
+            | BuiltinKind::RwLockReadGuard
+            | BuiltinKind::RwLockWriteGuard
             | BuiltinKind::PoisonError
             | BuiltinKind::Result
             | BuiltinKind::Option
@@ -135,6 +147,19 @@ impl BuiltinKind {
             // would call it inert" question, which is exactly the guard's shape.
             BuiltinKind::RefGuard | BuiltinKind::RefMutGuard => true,
         }
+    }
+
+    /// Whether the end of this kind's binding has a promise to keep that is not an
+    /// allocation: a lock guard gives its lock's word back. `owns_storage` answers
+    /// for the block a kind allocated; this answers for the exclusion a guard took,
+    /// and the two are separate promises that land in one release register — which
+    /// is why the register's own test asks both, and a kind that says yes here and
+    /// answers `Nothing` there is a build failure in `busty-codegen`.
+    pub const fn releases_lock(self) -> bool {
+        matches!(
+            self,
+            BuiltinKind::MutexGuard | BuiltinKind::RwLockReadGuard | BuiltinKind::RwLockWriteGuard
+        )
     }
 }
 
@@ -1391,6 +1416,18 @@ pub enum ElemTy {
     /// `&T`; the shape is its own element here because an element is laid out in
     /// a slot, and a slot cannot hold what it points at.
     Ref { def: DefId, mutable: bool },
+    /// `&T` where `T` is *not* a struct or an enum: a number, a `bool`, a `char`,
+    /// a `String`, or a container. One word, exactly as [`ElemTy::Ref`] is, with
+    /// the pointee in the [`Store::pointees`] row this names.
+    ///
+    /// It exists because a chain over a borrowed sequence hands `&T` — rustc's
+    /// item — for every element, not only the ones that own a buffer:
+    /// `needle.iter().enumerate()` is `(usize, &u8)`, and the loop's binding and
+    /// the pair it builds both hold that address. A slot can hold one word, so a
+    /// reference to an element that is not an `Adt` needs a row of its own; the
+    /// pointee is in the table rather than inline for the reason
+    /// [`ElemTy::Vec`]'s row is, an element being `Copy`.
+    RefTo(u32),
     /// `&str`: the pointer and length a string is. It is an element so that
     /// `Option<&str>` — what `Split::next` answers, and `env::var_os` — has a
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
@@ -1452,6 +1489,17 @@ pub enum ElemTy {
     /// `OptRef`: that element is one word with a tag beside it, and an object is
     /// two even when it is borrowed.
     Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// A raw pointer as an element: `Vec<*const u8>`, `[*mut T; 2]`, by the row in
+    /// [`Store::pointees`] that holds its [`Ty::RawPtr`]. One word for a sized
+    /// pointee and two for a `no_size` one, so the width is the `Ty::RawPtr`'s own
+    /// and the element carries the row rather than a copy of the pointee.
+    ///
+    /// It is an id rather than a payload for the reason [`ElemTy::Vec`] is: an
+    /// element is `Copy` and a raw pointer's pointee is itself an element, so the
+    /// type cannot sit inside one. The slot the sequence lays out is the row
+    /// verbatim — `ptr`, or `{ ptr, usize }` over a pointee with no size — and the
+    /// address it holds is not the sequence's, so nothing here is released.
+    RawPtr { pointee: u32, mutable: bool },
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
     /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
@@ -1474,6 +1522,18 @@ impl ElemTy {
             // A nested option's payload is an element as well, and the row that
             // names it is what the layout walk reads: `{ i1, { i1, T } }`.
             Ty::Option { elem } => Some(ElemTy::Option(store.intern_pointee(Ty::Option { elem }))),
+            // A reference to anything but a struct or an enum is the row that
+            // names its pointee: `&u8` is one word, and the element has to stay
+            // `Copy`, so the pointee cannot travel inline.
+            other if other.is_reference() && !matches!(other, Ty::Ref { .. }) => {
+                Some(ElemTy::RefTo(store.intern_pointee(other)))
+            }
+            // A raw pointer's element is its own row in the pointee table: an
+            // element carries no second element, and the pointee is a `Ty` the
+            // table already names.
+            Ty::RawPtr { elem, mutable } => {
+                Some(ElemTy::RawPtr { pointee: store.intern_pointee(Ty::RawPtr { elem, mutable }), mutable })
+            }
             other => ElemTy::inline_of(other),
         }
     }
@@ -1511,11 +1571,18 @@ impl ElemTy {
             // binds [`Ty::GenVar`], and finalisation replaces it with the argument
             // it settled on.
             Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
-            // An object is not an element: a `Vec`'s or an array's element is a
-            // slot a container walks by `elem_size`, and a `Vec<Box<T>>` is already
-            // refused for the same reason. `ElemTy::Dyn` exists for the one shape
-            // that needs it — an `Option`'s payload — and `option_payload` builds
-            // it from the type it holds.
+            // A *borrowed* object is an element: `Vec<&dyn Trait>`,
+            // `[&dyn Trait; 2]`, `vec::IntoIter<&dyn Trait>`. The slot holds the
+            // two words `Ty::Dyn` already is — the value's address beside its
+            // table's — so the element row is the same row an `Option`'s payload
+            // uses, and `elem_size` reads 16 through it. A sequence of them
+            // releases nothing per element: the object it points at is the
+            // borrower's.
+            Ty::Dyn { def, mutable, owned: false, markers } => Some(ElemTy::Dyn { def, mutable, owned: false, markers }),
+            // An *owning* object (`Box<dyn Trait>`) is still not an element: giving
+            // one up releases the allocation behind it through the vtable, and a
+            // container's element walk has no release to run. `Vec<Box<dyn E>>`
+            // is refused by name rather than copied into two owners.
             _ => None,
         }
     }
@@ -1535,7 +1602,7 @@ impl ElemTy {
     /// payload it has no `Store` to intern through.
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) | ElemTy::Option(_) => return None,
+            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => return None,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
@@ -1568,9 +1635,56 @@ impl ElemTy {
             Some(ty) => ty,
             None => match self {
                 ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                // A reference row and a raw pointer's row are the type itself,
+                // mutable flag and all, so the type this element stands for is the
+                // row verbatim.
+                ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
+                    pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
+                }
                 _ => unreachable!("only a container element is out of line"),
             },
         }
+    }
+
+    /// The element behind this one, when this one is a reference to it: `&T`'s
+    /// `T`. `None` for an element that is a value already, and for a reference
+    /// whose pointee is not an element this build lays out.
+    pub fn pointee(self, store: &Store) -> Option<ElemTy> {
+        self.pointee_in(&store.pointees)
+    }
+
+    /// [`pointee`](Self::pointee) against the pointee table alone, for a phase
+    /// that holds the table and not a `Store` to intern through.
+    pub fn pointee_in(self, pointees: &[Ty]) -> Option<ElemTy> {
+        match self {
+            ElemTy::Ref { def, .. } => Some(ElemTy::Adt(def)),
+            ElemTy::RefTo(id) => match *pointees.get(id as usize)? {
+                // A pointer to a scalar names the scalar itself.
+                Ty::PrimRef { elem, .. } => Some(elem),
+                // A reference to anything else names its own pointee's row.
+                Ty::RefTo { pointee, .. } => {
+                    let pointee = *pointees.get(pointee as usize)?;
+                    match pointee {
+                        // A container is its row in this same table, which is what
+                        // the checker interned when it made the element.
+                        Ty::Vec { .. } => {
+                            pointees.iter().position(|row| *row == pointee).map(|index| ElemTy::Vec(index as u32))
+                        }
+                        other => ElemTy::inline_of(other),
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether this element is a reference: `&T` to a struct or to anything else,
+    /// the `&[u8]` a slice view is, and the `&str` a string view is. A borrowed
+    /// sequence hands one of these, and a chain over it does not take the address
+    /// of an address.
+    pub fn is_reference(self) -> bool {
+        matches!(self, ElemTy::Ref { .. } | ElemTy::RefTo(_) | ElemTy::Str | ElemTy::Bytes)
     }
 
     /// Whether this element's value is carried out of line: a `String`'s or a
@@ -1606,6 +1720,12 @@ impl ElemTy {
             // placeholder `{struct}` and `{tuple}` already are.
             ElemTy::Vec(_) => "{vec}".to_owned(),
             ElemTy::Option(_) => "{option}".to_owned(),
+            // The reference row and a raw pointer's row are the store's too, and
+            // the mood is part of a raw pointer's identity while its pointee is not
+            // readable without the table.
+            ElemTy::RefTo(_) => "{ref}".to_owned(),
+            ElemTy::RawPtr { mutable: true, .. } => "*mut {pointee}".to_owned(),
+            ElemTy::RawPtr { mutable: false, .. } => "*const {pointee}".to_owned(),
             other => other.ty_ignoring_store().name(),
         }
     }
@@ -1841,9 +1961,14 @@ pub enum Ty {
     /// aliasing model and no borrow checking, because an `unsafe` block is a
     /// scope this checker does not police rather than a second kind of lowering.
     RawPtr { elem: ElemTy, mutable: bool },
-    /// `Option<&T>`, which is what a slice's `get` returns: an `i1` tag beside a
-    /// pointer. It is the only `Option` here whose payload is an address.
-    OptRef { elem: ElemTy, mutable: bool },
+    /// `Option<&T>` — what a slice's `get` returns — or `Option<*const T>`: an
+    /// `i1` tag beside one word. `raw` says which of the two spellings the
+    /// payload is. The layout is the same either way, and so is every operation
+    /// that reads the tag; what differs is the type the payload reads back out
+    /// as, which `unwrap`, `?` and a `Some(p)` pattern all hand to the body
+    /// afterwards. `*const u8` and `&u8` are two types to a body that then calls
+    /// a method on one, so the spelling has to survive the fold.
+    OptRef { elem: ElemTy, mutable: bool, raw: bool },
     /// `[T; N]`, by value: `N` elements laid out back to back.
     Array { elem: ElemTy, len: u64 },
     /// `[T; N]` where `N` is the const parameter at `param` of the enclosing item.
@@ -2057,8 +2182,10 @@ impl Ty {
             Ty::PrimRef { elem, mutable: true } => format!("&mut {}", elem.name()),
             Ty::RawPtr { elem, mutable: false } => format!("*const {}", elem.name()),
             Ty::RawPtr { elem, mutable: true } => format!("*mut {}", elem.name()),
-            Ty::OptRef { elem, mutable: false } => format!("Option<&{}>", elem.name()),
-            Ty::OptRef { elem, mutable: true } => format!("Option<&mut {}>", elem.name()),
+            Ty::OptRef { elem, mutable: false, raw: false } => format!("Option<&{}>", elem.name()),
+            Ty::OptRef { elem, mutable: true, raw: false } => format!("Option<&mut {}>", elem.name()),
+            Ty::OptRef { elem, mutable: false, raw: true } => format!("Option<*const {}>", elem.name()),
+            Ty::OptRef { elem, mutable: true, raw: true } => format!("Option<*mut {}>", elem.name()),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
             Ty::ArrayParam { elem, .. } => format!("[{}; {{const parameter}}]", elem.name()),
             Ty::Const(value) => format!("const {value}"),
@@ -2103,6 +2230,20 @@ impl Ty {
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
             Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
+        }
+    }
+
+    /// The value one payload of an option-shaped type is: the element itself for
+    /// [`Ty::Option`], and here the address the tag sits beside — a `&T`/`&mut T`
+    /// where the source wrote a reference, a `*const T`/`*mut T` where it wrote a
+    /// raw pointer. Every reader of a [`Ty::OptRef`] payload asks this one
+    /// question, so the two spellings answer it in one place instead of each
+    /// deciding for itself that a reference is all an address can be.
+    pub fn optref_payload(elem: ElemTy, mutable: bool, raw: bool) -> Ty {
+        match (raw, elem) {
+            (false, ElemTy::Adt(def)) => Ty::Ref { def, mutable },
+            (false, elem) => Ty::PrimRef { elem, mutable },
+            (true, elem) => Ty::RawPtr { elem, mutable },
         }
     }
 
@@ -2160,6 +2301,12 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(inner) => size_of(*inner, layouts, tuples, pointees),
                 None => 0,
             },
+            // A raw pointer's width is its own `Ty::RawPtr` — one word, or two
+            // for a pointee with no size — so the row is read rather than guessed.
+            ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => size_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
             // A vector is three words whatever it holds.
             _ => 24,
         },
@@ -2174,6 +2321,10 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
             ElemTy::Option(id) => match pointees.get(id as usize) {
                 Some(inner) => align_of(*inner, layouts, tuples, pointees),
                 None => 1,
+            },
+            ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => align_of(*ty, layouts, tuples, pointees),
+                None => 8,
             },
             _ => 8,
         },

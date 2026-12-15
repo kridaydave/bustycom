@@ -4,11 +4,12 @@
 //
 // ---
 // The control for `chain_closure_takes_reference.rs`: the same chains with closures
-// that take the item by value, which is this build's own model and which rustc
-// accepts too (`filter(|n| n % 2 == 0)` over `u16` items needs the `&T` operator
-// impls core has). Both spellings must be correct at once — a fix that passed a
-// reference to *every* closure would break this one, and the two cases are separate
-// files so each can fail alone.
+// that let the item's own type be inferred. Each `map(|x| x + 0)` reads the `&u16`
+// that `iter()` hands and answers a `u16`, so the predicate and the fold below it
+// are written over values; an operator is the shape both spellings take. Both
+// spellings must be correct at once — a fix that passed a reference where the item
+// is a value, or the reverse, would break one of the two files, which are separate
+// so each can fail alone.
 fn main() {
     let nums: Vec<u16> = vec![1, 2, 3, 4];
     let kept: Vec<u16> = nums.iter().map(|x| x + 0).filter(|n| n % 2 == 0).collect();
