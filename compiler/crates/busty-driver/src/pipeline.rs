@@ -8465,6 +8465,8 @@ fn ty_to_meta(
         match ty {
             ElemTy::Bool => Some(MetaTy::Bool),
             ElemTy::Char => Some(MetaTy::Char),
+            // `()` has the image's spelling for it, the same one the type has.
+            ElemTy::Unit => Some(MetaTy::Unit),
             ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
             ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),

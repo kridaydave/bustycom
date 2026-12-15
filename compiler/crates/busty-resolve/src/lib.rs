@@ -6769,6 +6769,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
 fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
         ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
+        // `()` is one type however it is written, so two sides naming it are the
+        // same shape.
+        ElemTy::Unit => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
         ElemTy::Ref { def, mutable } => comparable_shape(store, res, Ty::Ref { def, mutable }),
         ElemTy::Tuple(id) => store
@@ -15194,6 +15197,10 @@ fn ty_of(
             Some(Ty::Str) => Some(Ty::Str),
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
+            // A pointer to `()`: one word whose pointee has no byte to read. It is
+            // the type a function's address is stored in (memchr's `type Fn =
+            // *mut ();`), and every operation on it is a pointer's.
+            Some(Ty::Unit) => Some(Ty::RawPtr { elem: ElemTy::Unit, mutable: *mutable }),
             // A declaration may name a parameter: `fn peek<T>(p: *const T)` is a
             // pointer whose pointee the instantiation supplies, and both
             // substitutions now walk an `ElemTy`, so what reaches a body at a call is
