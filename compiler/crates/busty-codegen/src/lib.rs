@@ -11729,6 +11729,15 @@ pub mod inprocess {
     /// The target/asm parsers and printers are process-global tables; initialise
     /// them once, not per module.
     fn init() {
+        // SAFETY: LLVM's `LLVM_InitializeAll*` entry points fill process-global
+        // registries (`llvm-c/Target.h`: "The main program should call this function
+        // if it wants access to all available targets that LLVM is configured to
+        // support"), so each must run exactly once, never concurrently with the
+        // others, and before any call that consults a target. `Once::call_once`
+        // gives exactly one execution and a happens-before edge to every later
+        // caller; `Assembler::new` calls this as its first statement and is the only
+        // way to obtain anything that dereferences LLVM, so no target is reached
+        // before the tables exist.
         INIT.call_once(|| unsafe {
             target::LLVM_InitializeAllTargetInfos();
             target::LLVM_InitializeAllTargets();
@@ -11738,11 +11747,26 @@ pub mod inprocess {
         });
     }
 
+    /// Take one LLVM-owned error message, copy it into a `String` and free it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `msg` is either null or a pointer LLVM returned
+    /// through a `char **ErrorMessage` out-parameter — a NUL-terminated string
+    /// allocated by LLVM's allocator and owned by the caller only until it is
+    /// disposed. The string is read and freed here, so the caller must not dispose
+    /// it again and must not keep the pointer.
     unsafe fn take_message(msg: *mut c_char) -> Option<String> {
         if msg.is_null() {
             return None;
         }
+        // SAFETY: the `is_null` check above, and the `# Safety` contract: `msg` is
+        // NUL-terminated and live. `to_string_lossy().into_owned()` copies the bytes
+        // into a `String` before the dispose on the next line, so nothing borrows
+        // the freed range.
         let text = unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        // SAFETY: `msg` came from LLVM's allocator (`# Safety` contract) and this is
+        // its single dispose; the copied `String` no longer refers to it.
         unsafe { core::LLVMDisposeMessage(msg) };
         Some(text)
     }
@@ -11775,6 +11799,16 @@ pub mod inprocess {
             // so matching `llc` here is what keeps the object bytes identical.
             let cpu_c = CString::new("").map_err(|e| e.to_string())?;
             let features_c = CString::new("").map_err(|e| e.to_string())?;
+            // SAFETY: `triple_c`, `cpu_c` and `features_c` are live `CString`s, so
+            // each is NUL-terminated and outlives both calls below; `target_ref` and
+            // `err` are `null_mut()` locals, valid for the one write each out-parameter
+            // makes. `LLVMGetTargetFromTriple` returns 0 on success and stores a
+            // registered target, otherwise an owned message in `err` which
+            // `take_message` disposes; `LLVMCreateTargetMachine` on a registered
+            // target yields an owned machine or null. The machine is owned by the
+            // returned `Assembler` — neither `Copy` nor `Clone`, with a private field
+            // — and its `Drop` (below) is the only disposer, so it is released
+            // exactly once.
             unsafe {
                 let mut target_ref: LLVMTargetRef = std::ptr::null_mut();
                 let mut err: *mut c_char = std::ptr::null_mut();
@@ -11804,6 +11838,28 @@ pub mod inprocess {
         /// only the target machine and the process-global tables are shared.
         pub fn assemble(&self, module_text: &str) -> Result<Vec<u8>, String> {
             let name_c = CString::new("busty").map_err(|e| e.to_string())?;
+            // SAFETY: the context, module, buffers and error messages below are all
+            // LLVM-owned handles created in this block. Facts this block rests on,
+            // each of which a later edit must keep:
+            //
+            // - `module_text` is a `&str`, so its bytes are readable for its length
+            //   and `name_c` is NUL-terminated; `...MemoryRangeCopy` copies them, so
+            //   nothing here retains a Rust pointer.
+            // - The buffer must be disposed **here**: `LLVMParseIRInContext2` does not
+            //   consume it ("The memory buffer is not consumed by this function. It is
+            //   the responsibility of the caller to free it with
+            //   `LLVMDisposeMemoryBuffer`" — llvm-c/IRReader.h). The deprecated
+            //   `LLVMParseIRInContext` one declaration above it *does* consume the
+            //   buffer, so switching to it would make the dispose a double free.
+            // - `LLVMSetModuleDataLayout` does **not** take ownership ("Set the data
+            //   layout for a module. @see Module::setDataLayout()" — llvm-c/Core.h), so
+            //   the `LLVMDisposeTargetData` immediately after it is required, not a
+            //   double free; the easy misreading is the other way round.
+            // - Every path below disposes the context exactly once and the module at
+            //   most once, in that order; no `?` sits between `LLVMContextCreate` and
+            //   the first dispose (`name_c` is made before the context exists).
+            // - A `char **ErrorMessage` is an owned message until `take_message`
+            //   frees it; `out_buf` is written only when the emit returns 0.
             unsafe {
                 let ctx = core::LLVMContextCreate();
                 let buf = core::LLVMCreateMemoryBufferWithMemoryRangeCopy(
@@ -11854,9 +11910,26 @@ pub mod inprocess {
                 } else {
                     let start = core::LLVMGetBufferStart(out_buf) as *const u8;
                     let size = core::LLVMGetBufferSize(out_buf);
-                    let object = std::slice::from_raw_parts(start, size).to_vec();
+                    // `slice::from_raw_parts` requires a non-null data pointer even
+                    // when the length is zero. The header documents only that a
+                    // successful emit *stores the result* in `out_buf`; that the
+                    // buffer's data pointer is non-null is LLVM's `MemoryBuffer`
+                    // invariant — a lemma this tree cannot cite and does not check.
+                    // The one case it leaves open is therefore a refusal, not a slice
+                    // over a null pointer.
+                    let object = match start.is_null() {
+                        true => Err(format!(
+                            "LLVM reported a successful emit with a null object buffer for `{}`: the data pointer of the buffer is unspecified, so no object bytes can be read from it",
+                            self.triple.to_string_lossy()
+                        )),
+                        // SAFETY: `out_buf` is live until the dispose below, which runs
+                        // after this copy, and `start`/`size` are its own bytes as the
+                        // emit left them; `to_vec()` copies them out, so the returned
+                        // `Vec` borrows nothing from the buffer.
+                        false => Ok(std::slice::from_raw_parts(start, size).to_vec()),
+                    };
                     core::LLVMDisposeMemoryBuffer(out_buf);
-                    Ok(object)
+                    object
                 };
                 core::LLVMContextDispose(ctx);
                 bytes
@@ -11866,6 +11939,10 @@ pub mod inprocess {
 
     impl Drop for Assembler {
         fn drop(&mut self) {
+            // SAFETY: `machine` came from `LLVMCreateTargetMachine` in `new`, which is
+            // the only constructor, and `Assembler` is neither `Copy` nor `Clone`, so
+            // this is the machine's single dispose; nothing can reach it afterwards
+            // because `assemble` only borrows it.
             unsafe { target_machine::LLVMDisposeTargetMachine(self.machine) };
         }
     }
