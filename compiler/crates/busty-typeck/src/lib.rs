@@ -15508,8 +15508,18 @@ self.is_place(base)
         // receiver — rustc unifies the collection with the iterator's item. Without
         // this the chain at the receiver settles its open literal on the fallback
         // first, and a program rustc runs is refused with types it never had.
+        // A shipped text iterator's item is already fixed — `bytes()` yields `u8`,
+        // `chars()` a `char`, `char_indices()` the pair — so `collect`'s element has
+        // nothing to settle down there. Pushing the collection's own type into the
+        // constructor is the mismatch `expected Vec<u8>, found Bytes`.
+        let text_iterator_receiver = matches!(&receiver.kind, ExprKind::MethodCall(payload)
+            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices"));
         let receiver_expected = match (name, expected.map(|ty| self.representative(ty))) {
-            ("collect", Some(Ty::Vec { .. })) if matches!(receiver.kind, ExprKind::MethodCall(_)) => expected,
+            ("collect", Some(Ty::Vec { .. }))
+                if matches!(receiver.kind, ExprKind::MethodCall(_)) && !text_iterator_receiver =>
+            {
+                expected
+            }
             _ => None,
         };
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
