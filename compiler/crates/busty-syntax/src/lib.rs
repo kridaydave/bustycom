@@ -8131,6 +8131,21 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             // than a refusal.
             if !side_effect_free(&binary.left) {
                 let place = &binary.left;
+                // An indexed place whose index is not a name is the one shape the
+                // desugaring below cannot repeat: bind the index once and write
+                // through the binding. Everything else stays refused by name.
+                if let syn::Expr::Index(index) = &**place {
+                    if side_effect_free(&index.expr) && !side_effect_free(&index.index) {
+                        let op = binop(assign_op(&binary.op).expect("guarded above")).expect("a compound operator is a binary one");
+                        return indexed_compound_assign(
+                            expr_tree(&index.expr, lines, file),
+                            expr_tree(&index.index, lines, file),
+                            op,
+                            expr_tree(&binary.right, lines, file),
+                            span,
+                        );
+                    }
+                }
                 return ExprTree {
                     span,
                     kind: ExprKind::Unsupported(format!(
@@ -15199,6 +15214,44 @@ fn side_effect_free(expr: &syn::Expr) -> bool {
         syn::Expr::Cast(cast) => side_effect_free(&cast.expr),
         syn::Expr::Unary(unary) => matches!(unary.op, syn::UnOp::Deref(_)) && side_effect_free(&unary.expr),
         _ => false,
+    }
+}
+
+/// `base[index] op= rhs` where `index` is not something this layer may write
+/// twice: rustc evaluates the place once — `AddAssign::add_assign(&mut
+/// base[index], rhs)` — and the `base[index] = base[index] op rhs` desugaring
+/// evaluates the index a second time. Binding it once and writing the place
+/// through the binding is the same program with one evaluation of the index, and
+/// it is what the term `a[i] += 1` means to a reader who wrote the index as a call.
+///
+/// The name carries a `$`, which no source identifier can: a binding written in
+/// the same block shadows this one rather than the other way round, because this
+/// `let` sits in the block this arm builds and nothing the caller wrote is looked
+/// up after it.
+pub(crate) fn indexed_compound_assign(base: ExprTree, index: ExprTree, op: BinOp, rhs: ExprTree, span: Span) -> ExprTree {
+    let name = format!("$index{}", span.lo);
+    let bound = || ExprTree {
+        span,
+        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.clone()], span })),
+    };
+    let read = ExprTree {
+        span,
+        kind: ExprKind::Index { base: Box::new(base.clone()), index: Box::new(bound()) },
+    };
+    let value = ExprTree { span, kind: ExprKind::Binary(op, Box::new(read), Box::new(rhs)) };
+    let assign = ExprTree {
+        span,
+        kind: ExprKind::IndexAssign { base: Box::new(base), index: Box::new(bound()), value: Box::new(value) },
+    };
+    ExprTree {
+        span,
+        kind: ExprKind::Block(Box::new(BodyTree {
+            stmts: vec![StmtTree {
+                span,
+                form: StmtForm::Let(Box::new(LetStmt { name, name_span: span, mutable: false, ty: None, init: Some(index) })),
+            }],
+            tail: Some(Box::new(assign)),
+        })),
     }
 }
 
