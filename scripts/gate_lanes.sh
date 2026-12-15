@@ -21,6 +21,8 @@ shards=${BUSTY_CONFORMANCE_SHARDS:-3}
 
 harness() {
     ./busty selftest --json &&
+    ./scripts/check_diagnostics.py --mutate --json &&
+    python3 scripts/test_check_diagnostics.py -v &&
     python3 scripts/check_compat_claims.py --mutate --text &&
     python3 scripts/test_check_compat_claims.py -v &&
     ./scripts/check_compiler_budget.py --mutate --json &&

@@ -463,8 +463,13 @@ def flag_surface(reference, bustc, tree):
     """What cargo passes, and whether bustc takes each flag.
 
     The acceptance probe is bustc's own answer, not a reading of its parser: a
-    flag is refused when bustc exits non-zero with a diagnostic whose span is the
-    dummy file (no `file_name`), which is how it reports its own arguments.
+    flag is `refused` when the first span of an error is the dummy file (no
+    `file_name`), which is how a compiler reports its own arguments. Everything the
+    probe cannot read is `unproven` and never `accepted`: an exit with no diagnostic
+    at all (a crash, a `SIGSEGV` on the flag), an error whose spans name the source
+    it was handed, and an error with no spans. Reading silence as acceptance is how
+    a wrong acceptance gets into a census — the table would say the compiler took a
+    flag it never looked at.
     """
     # cargo's probe carries a crate name of its own (`___`), so the two calls
     # that are not a crate's build are told apart from a crate's by that name.
@@ -504,7 +509,8 @@ def flag_surface(reference, bustc, tree):
                 "--error-format=json",
             ] + key.split(" ") + [source]
             out = sh(cmd)
-            refused = False
+            # A zero exit and no error is the only thing that reads as acceptance.
+            verdict = "accepted" if out.returncode == 0 else "unproven"
             for line in out.stdout.splitlines():
                 if not line.startswith("{"):
                     continue
@@ -513,10 +519,14 @@ def flag_surface(reference, bustc, tree):
                 except json.JSONDecodeError:
                     continue
                 inner = message.get("message") or {}
+                if inner.get("level") != "error":
+                    continue
                 spans = inner.get("spans") or []
-                if inner.get("level") == "error" and spans and not spans[0].get("file_name"):
-                    refused = True
-            row["bustc"] = "refused" if refused else "accepted"
+                if spans and not spans[0].get("file_name"):
+                    verdict = "refused"
+                elif verdict == "accepted":
+                    verdict = "unproven"
+            row["bustc"] = verdict
         table.append(row)
     return table
 
@@ -754,6 +764,11 @@ def text(result):
     for flag in result["flags"]:
         count = "-" if flag["probe"] and not flag["crates"] else flag["crates"]
         lines.append(f"| `{flag['spec']}` | {count} | {flag['bustc']} |")
+    lines.append("")
+    lines.append("`not probed` is structural (a per-crate path or hash, or a flag cargo's own command line "
+                 "carries); `accepted` is a clean exit with no error; `refused` is an error whose first span "
+                 "is the compiler's own arguments; `unproven` is a probe that exited non-zero without saying "
+                 "the flag was the problem, and is never read as acceptance.")
     return "\n".join(lines)
 
 

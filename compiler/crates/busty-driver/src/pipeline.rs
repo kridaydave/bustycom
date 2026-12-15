@@ -7866,6 +7866,10 @@ fn ty_to_meta(
             // private field of one is carried by its size and alignment like every
             // other opaque field.
             ElemTy::Dyn { .. } => None,
+            // Nor does the image spell a function pointer — the same gap a
+            // `fn(..)` in a signature has — so a signature holding one as an
+            // element stays out of the public surface.
+            ElemTy::FnPtr(_) => None,
         }
     };
     match ty {
@@ -8410,10 +8414,10 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, modules, imports and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, unions, enums, traits, impl blocks, modules, imports, constants, statics, type aliases, macro definitions and invocations, and `extern crate` items"
         ),
     };
     Some((item.span, refused))
