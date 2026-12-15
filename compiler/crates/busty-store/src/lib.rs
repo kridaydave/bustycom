@@ -640,6 +640,13 @@ pub enum Intrinsic {
     /// answers `None` here and an id that moves breaks nothing. Appended last so
     /// no existing id moves.
     CharEncodeUtf8,
+    /// `File`'s descriptor given back: one `close`, run from the value's glue.
+    /// Everything a `File` owns is the descriptor its constructor opened, so the
+    /// release is a kernel call rather than a block to free — and until this
+    /// existed nothing gave the descriptor back at all, so a program that opened
+    /// files in a loop failed `open` with `EMFILE`. Appended last so no existing
+    /// id moves.
+    FileClose,
 }
 
 impl Intrinsic {
@@ -834,6 +841,7 @@ impl Intrinsic {
             129 => Intrinsic::ThreadJoin,
             130 => Intrinsic::ThreadSleep,
             131 => Intrinsic::AvailableParallelism,
+            133 => Intrinsic::FileClose,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
