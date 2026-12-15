@@ -8001,13 +8001,13 @@ self.is_place(base)
                         return None;
                     }
                     // The prelude's `CStr` is zero-sized here and unsized in
-                    // rustc, and it is the one shape a `Box` of a type with no size
-                    // is refused for: the same rule and the same sentence the
-                    // declaration paths use, so a written type argument meets the
-                    // wall the README states rather than a second, older wording.
+                    // rustc, and a `Box` of it is rustc's box of an unsized type: the
+                    // block's address beside the pointee's length, the same two words
+                    // `&CStr` already measures. It is its own variant rather than a
+                    // `Ty::Box`, because every path that loads, stores or releases one
+                    // takes two words where the thin box takes one.
                     Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def) => {
-                        refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
-                        return None;
+                        return Some(self.store.intern_box_unsized(Ty::Adt(def)));
                     }
                     // `Box<Z>` for a zero-sized `Z` is a box of nothing that has an
                     // address: the value occupies no bytes, so no block is allocated

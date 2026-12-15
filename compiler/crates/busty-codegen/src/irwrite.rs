@@ -58,7 +58,9 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             value_ty(out, item, elem_ty(item, elem));
             out.push(']');
         }
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => {
+            out.push_str("{ ptr, i64 }")
+        }
         // `str` and `dyn Trait` are unsized: they are never values, so no LLVM
         // type describes either, and a body that reaches here is a refusal the
         // checker should have made.

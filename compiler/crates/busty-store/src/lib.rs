@@ -1822,6 +1822,16 @@ pub enum Ty {
     /// [`Store::pointees`], the same table [`Ty::Ptr`] uses, because both are one
     /// address and the question a reader asks of either is what it points at.
     Box(u32),
+    /// `Box<T>` where `T` has no size: rustc's box of an unsized type — the
+    /// allocation's address beside the pointee's length, the same two words a
+    /// reference to such a type is (`&CStr`). The index is the pointee's row in
+    /// [`Store::pointees`], the table [`Ty::Box`] uses.
+    ///
+    /// A variant of its own rather than a width read off `AdtLayout::no_size` at a
+    /// [`Ty::Box`], for the reason [`Ty::BoxSlice`] is: an owning fat pointer is
+    /// its own shape, and every match that must handle one is an exhaustive-match
+    /// error until it does, so no path keeps the one-word assumption by silence.
+    BoxUnsized(u32),
     /// `Box<[T]>`: rustc's boxed slice, the allocation's address beside its
     /// length. It carries its element rather than a pointee row for the reason
     /// [`Ty::Box`] carries one: [`size_of`] is a pure function over a type and the
@@ -1958,7 +1968,7 @@ impl Ty {
             Ty::AppRef { mutable: true, .. } => "&mut {struct}".to_owned(),
             Ty::Closure(_) => "{closure}".to_owned(),
             Ty::Ptr(_) => "&{temporary}".to_owned(),
-            Ty::Box(_) => "Box<{struct}>".to_owned(),
+            Ty::Box(_) | Ty::BoxUnsized(_) => "Box<{struct}>".to_owned(),
             Ty::BoxSlice { elem } => format!("Box<[{}]>", elem.name()),
             Ty::BoxStr => "Box<str>".to_owned(),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
@@ -2086,6 +2096,11 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         | Ty::FnPtr(_)
         | Ty::FnItem(_)
         | Ty::Closure(_) => 8,
+        // `Box<T>` where `T` has no size is the pair rustc's is: an address beside
+        // the pointee's length, 16 bytes at alignment 8 — the same two words
+        // `&CStr` already measures, which is what lets a dereference of one be the
+        // reference of the other.
+        Ty::BoxUnsized(_) => 16,
         // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
         Ty::OptRef { .. } => 16,
         // A trait object is the pair `{data, vtable}`, the two words a slice is
@@ -2844,6 +2859,12 @@ impl Store {
     /// asks of either is what it points at.
     pub fn intern_box(&mut self, pointee: Ty) -> Ty {
         Ty::Box(self.intern_pointee(pointee))
+    }
+
+    /// `Box<T>` where `T` has no size: the same pointee row [`Store::intern_box`]
+    /// writes, carried by the fat pointer's own variant.
+    pub fn intern_box_unsized(&mut self, pointee: Ty) -> Ty {
+        Ty::BoxUnsized(self.intern_pointee(pointee))
     }
 
     /// `Box<[elem]>` is its element and nothing else, so there is nothing to
