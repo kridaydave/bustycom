@@ -979,6 +979,14 @@ fn owns_buffer(ty: Ty) -> bool {
     matches!(ty, Ty::String | Ty::Vec { .. })
 }
 
+/// The place one projection deeper than `place`: the empty-slot walk's way into a
+/// composite it is emptying.
+fn projected(place: &Place, projection: Projection) -> Place {
+    let mut projections = place.projections.clone();
+    projections.push(projection);
+    Place { local: place.local, projections }
+}
+
 /// Whether an `Option` owns its payload's value: `Some(x)` releases `x`, `None`
 /// releases nothing, which is the tag's business at the drop site.
 fn option_owns(store: &Store, ty: Ty) -> bool {
@@ -6649,6 +6657,16 @@ impl Builder<'_> {
                     false => Rvalue::OptionPayload(Operand::Copy(place.local)),
                 };
                 self.assign(Local(*payload), value);
+                // The payload was read out of the option by copy, so the buffers
+                // inside it have a second owner unless the option's own slot is
+                // emptied here: `Some((a, b))` over `Option<(String, String)>`
+                // printed its line and then freed both buffers twice. It is emptied
+                // before the inner pattern runs, because that call leaves the block
+                // it was given.
+                if !*by_ref {
+                    let payload_ty = self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit);
+                    self.empty_buffers_at(&option_payload_place(place), payload_ty);
+                }
                 if !*by_ref
                     && !pattern_moves_owned(self.store, &self.mir.locals, inner)
                     && (owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
@@ -6879,18 +6897,132 @@ impl Builder<'_> {
     /// binding was copied from releases nothing: a `String` or a `Vec` is three
     /// words, and zeroing them is what `MoveVec` does for a binding.
     ///
+    /// The place is walked to its buffer-owning leaves rather than tested at the
+    /// top. A field that is a tuple with an owning element — `let ((a, b), c) = t`
+    /// over `((String, String), u8)` — owns those buffers one level down, and
+    /// emptying only a place whose *own* type is a buffer left the source still
+    /// owning them: both released the same allocation, so the program printed its
+    /// line and then died with `free(): double free detected in tcache 2`, and over
+    /// a temporary the reads came out of the freed memory.
+    ///
     /// A place reached through a reference is left alone: it is the borrowed
     /// value's own storage, and the binding did not take anything out of it.
     fn empty_moved_place(&mut self, place: &Place, ty: Ty) {
         if !matches!(place.projections.last(), None | Some(Projection::Field(_))) {
             return;
         }
-        if !owns_buffer(ty) {
-            return;
+        self.empty_buffers_at(place, ty);
+    }
+
+    /// Every buffer the value at `place` owns, emptied where it sits.
+    fn empty_buffers_at(&mut self, place: &Place, ty: Ty) {
+        // An application is a template until monomorphisation settles it, and it
+        // names its layout through its template, exactly as `payload_slot` reads it.
+        let ty = match ty {
+            Ty::App(app) => match self.res.decompose(Ty::App(app)) {
+                Some((template, _)) => Ty::Adt(template),
+                None => ty,
+            },
+            other => other,
+        };
+        match ty {
+            Ty::String | Ty::Vec { .. } => {
+                let empty = self.temp(ty);
+                self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
+                self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
+            }
+            Ty::Tuple(index) => {
+                let Some(elements) = self.store.tuple_of(index).map(<[Ty]>::to_vec) else { return };
+                for (slot, element) in elements.into_iter().enumerate() {
+                    self.empty_buffers_at(&projected(place, Projection::Field(slot as u32)), element);
+                }
+            }
+            // A struct's payload slots are its fields. An enum's are every
+            // variant's: which one is live is the tag's business at runtime, every
+            // write here lands on storage the moved-out value no longer reads, and
+            // emptying all of them is what makes the source's drop free nothing —
+            // whichever variant its tag names.
+            Ty::Adt(def) => {
+                let Some(layout) = self.res.layout(def) else { return };
+                if layout.union {
+                    return;
+                }
+                let variants: Vec<(u32, Vec<Ty>)> =
+                    layout.variants.iter().map(|variant| (variant.first, variant.fields.clone())).collect();
+                for (first, fields) in variants {
+                    for (slot, field) in fields.into_iter().enumerate() {
+                        self.empty_buffers_at(&projected(place, Projection::Field(first + slot as u32)), field);
+                    }
+                }
+            }
+            // `Some(x)`'s payload is one slot past the tag. A `None`'s payload is
+            // uninitialised storage that nothing drops, so emptying it is a write
+            // the value never reads.
+            Ty::Option { elem } => {
+                let payload = elem.ty(self.store);
+                self.empty_buffers_at(&projected(place, Projection::Field(1)), payload);
+            }
+            // An array is one slot and no projection indexes it, so the whole array
+            // is overwritten with an empty one: `[empty; N]` holds no buffer, and
+            // any number of drops of it release nothing.
+            Ty::Array { elem, len } => {
+                let element = elem.ty(self.store);
+                let Some(empty) = self.empty_owning_value(element) else { return };
+                let array = self.temp(ty);
+                self.assign(array, Rvalue::ArrayRepeat { value: empty, len });
+                self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(array) });
+            }
+            _ => {}
         }
-        let empty = self.temp(ty);
-        self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
-        self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
+    }
+
+    /// A value of this type that owns no buffer, for the one place the walk above
+    /// cannot enter: an array, whose elements have no projection of their own. It
+    /// is `None` for a type this build cannot build empty — a box, a trait object,
+    /// a raw pointer — which leaves an array of those to the drop that holds it.
+    fn empty_owning_value(&mut self, ty: Ty) -> Option<Operand> {
+        match ty {
+            Ty::Unit => Some(Operand::Unit),
+            Ty::Bool => Some(Operand::Bool(false)),
+            Ty::Char | Ty::Int(_) => Some(Operand::Int(0, ty)),
+            Ty::Float(_) => Some(Operand::Float(0.0, ty)),
+            Ty::String | Ty::Vec { .. } => {
+                let empty = self.temp(ty);
+                self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
+                Some(Operand::Copy(empty))
+            }
+            Ty::Tuple(index) => {
+                let elements = self.store.tuple_of(index)?.to_vec();
+                let mut fields = Vec::with_capacity(elements.len());
+                for element in elements {
+                    fields.push(self.empty_owning_value(element)?);
+                }
+                let value = self.temp(ty);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields });
+                Some(Operand::Copy(value))
+            }
+            Ty::Adt(def) => {
+                let layout = self.res.layout(def)?;
+                if layout.has_tag || layout.union {
+                    return None;
+                }
+                let fields = layout.variants.first()?.fields.clone();
+                let mut operands = Vec::with_capacity(fields.len());
+                for field in fields {
+                    operands.push(self.empty_owning_value(field)?);
+                }
+                let value = self.temp(ty);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: operands });
+                Some(Operand::Copy(value))
+            }
+            Ty::Array { elem, len } => {
+                let empty = self.empty_owning_value(elem.ty(self.store))?;
+                let value = self.temp(ty);
+                self.assign(value, Rvalue::ArrayRepeat { value: empty, len });
+                Some(Operand::Copy(value))
+            }
+            _ => None,
+        }
     }
 
     /// A pattern's bindings, read out of the value at `place`: the locals it
@@ -6966,10 +7098,27 @@ impl Builder<'_> {
                     projections.push(Projection::Field(index as u32));
                     let place = Place { local: Local(*payload), projections };
                     let value = match by_ref {
-                        true => Rvalue::Borrow(place),
-                        false => Rvalue::Read(place),
+                        true => Rvalue::Borrow(place.clone()),
+                        false => Rvalue::Read(place.clone()),
                     };
+                    let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                     bind(self, Local(*local), value);
+                    // An element taken by value is the only owner of what it holds,
+                    // so the slot it was read out of gives it up — the tuple element
+                    // rule, one level in. An element left to a wildcard keeps its
+                    // slot, and the payload local's drop releases it.
+                    if !*by_ref {
+                        self.empty_moved_place(&place, ty);
+                    }
+                }
+                // The payload local holds a copy of the option's own payload, so the
+                // option must give all of it up: `Some((a, b))` over
+                // `Option<(String, String)>` printed its line and then freed both
+                // buffers twice. A payload read through a reference owns nothing and
+                // is left alone.
+                if !*payload_by_ref {
+                    let payload_ty = self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit);
+                    self.empty_buffers_at(&option_payload_place(place), payload_ty);
                 }
             }
             TPat::Slice { bindings, rest, .. } => {
