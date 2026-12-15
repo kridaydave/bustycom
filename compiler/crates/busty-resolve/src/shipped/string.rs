@@ -1,13 +1,24 @@
-//! `std::string`: the one trait that turns a type into an owned `String`.
+//! `std::string`: the trait that turns a type into an owned `String`, and the two
+//! constructors that build one from a byte buffer.
 
-use super::{Area, TraitRow};
+use busty_store::Store;
+
+use super::{item, value, Area, Builtins, TraitRow};
+use crate::Resolution;
 
 pub(super) const AREA: Area = Area {
     qualifiers: &[],
     traits: &[TraitRow::prelude_only("ToString").provides(&["to_string"])],
-    locate: None,
+    locate: Some(locate),
     signature: Some(signature),
 };
+
+fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
+    out.string_from_utf8 = value(store, res, &["core", "string_bytes", "from_utf8"]);
+    out.string_from_utf8_unchecked =
+        value(store, res, &["core", "string_bytes", "from_utf8_unchecked"]);
+    out.from_utf8_error = item(store, res, &["core", "string_bytes", "FromUtf8Error"]);
+}
 
 fn signature(
     _store: &mut busty_store::Store,

@@ -422,7 +422,7 @@ pub enum Rvalue {
     /// every one of the four operators false.
     VecOrd { left: Place, right: Place, stride: u64, kind: u8, op: BinOp },
     /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
-    StrTrim(Operand),
+    StrTrim { base: Operand, mode: u8 },
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
     /// byte-wise test, answered as a `bool`.
     StrTest { base: Operand, pat: Operand, kind: u8 },
@@ -607,7 +607,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrFind { base, pat } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
-        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
         Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
@@ -986,6 +986,22 @@ fn option_payload_place(place: &Place) -> Place {
     Place { local: place.local, projections }
 }
 
+/// The dereferences a reference scrutinee is read through before the patterns see
+/// it: rustc's default binding mode peels every reference layer, so a pattern over
+/// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
+/// payload's own address rather than the address of a pointer to it.
+fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
+    let mut projections = Vec::new();
+    let mut ty = ty;
+    // The layer map is the checker's own, so the projection the patterns are
+    // matched in is the type the checker typed them against.
+    while let Some(pointee) = busty_typeck::pattern_pointee_once(store, ty) {
+        projections.push(Projection::Deref);
+        ty = pointee;
+    }
+    projections
+}
+
 /// Whether a pattern takes the matched value over: some binding of it by value
 /// that owns something, of the whole scrutinee (`x => …`) or of one of its fields
 /// (`E::A(n) => …`). A `_`, a tag-only variant arm (`E::B => …`) and a literal
@@ -1195,6 +1211,13 @@ impl Builder<'_> {
                     // binding with length 0.
                     let held = self.fmt_argument(value, pending)?;
                     let place = Place { local: held, projections: Vec::new() };
+                    // The payload is read out of the one local the whole value
+                    // was materialised into. Read from the argument expression
+                    // instead, a `Result` the statement built was *re-evaluated*
+                    // per arm — `println!("{:?}", f())` ran `f` twice — and the
+                    // copy each read took was a second owner of whatever the
+                    // payload held.
+                    let held_value = TExpr { ty: value.ty, span: value.span, kind: TExprKind::Local(held.0) };
                     let prelude = self.store.prelude.ok_or(())?;
                     let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
                     let err_slot = self.payload_slot(value.ty, prelude.err)?;
@@ -1208,7 +1231,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
                     self.switch_to(ok_bb);
                     self.append_lit(formatter, "Ok(");
-                    let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: ok_slot } };
+                    let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: ok_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     // A `String` payload borrows here; a numeric one lowers plain.
                     self.write_debug_payload(formatter, payload_op, *ok_ty)?;
@@ -1216,7 +1239,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(err_bb);
                     self.append_lit(formatter, "Err(");
-                    let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: err_slot } };
+                    let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: err_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     self.write_debug_payload(formatter, payload_op, *err_ty)?;
                     self.append_lit(formatter, ")");
@@ -2022,10 +2045,7 @@ impl Builder<'_> {
                             }
                         },
                     };
-                    let through = match init.ty {
-                        Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
-                        _ => Vec::new(),
-                    };
+                    let through = scrutinee_derefs(self.store, init.ty);
                     let place = Place { local: scrutinee_local, projections: through.clone() };
                     let bound_bb = self.new_block();
                     let otherwise_bb = self.new_block();
@@ -3272,6 +3292,9 @@ impl Builder<'_> {
             }
             TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
             TExprKind::ForChars { var, string, body } => self.lower_for_chars(*var, string, body),
+            TExprKind::ForCharIndices { index_var, char_var, string, body } => {
+                self.lower_for_char_indices(*index_var, *char_var, string, body)
+            }
             TExprKind::ForSplit { var, split, body } => self.lower_for_split(*var, split, body),
             TExprKind::ForReadDir { var, iter, result, ok, err, body } => {
                 self.lower_for_read_dir(*var, iter, *result, *ok, *err, body)
@@ -3540,6 +3563,49 @@ impl Builder<'_> {
                 self.switch_to(join);
                 Ok(Operand::Copy(dest))
             }
+            TExprKind::OptionMapOr { option, default, f } => {
+                // The default is a *value*, lowered before the branch: `map_or`
+                // evaluates it whether or not the option has a payload, which is
+                // the whole difference between it and `map_or_else`.
+                let fallback = self.lower_expr(default)?;
+                let held_fallback = self.temp(default.ty);
+                self.assign(held_fallback, Rvalue::Use(fallback));
+                let value = self.lower_expr(option)?;
+                let held = self.temp(option.ty);
+                self.assign(held, Rvalue::Use(value));
+                let callee = self.lower_expr(f)?;
+                let callee_ty = f.ty;
+                // An `Option<&T>` payload is a reference, and the closure takes the
+                // reference the option holds rather than the pointee: the payload
+                // temp carries that reference's type, as `map`'s does.
+                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
+                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                    other => Ty::PrimRef { elem: other, mutable },
+                };
+                let payload_ty = match option.ty {
+                    Ty::Option { elem } => elem.ty(self.store),
+                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    _ => return Err(()),
+                };
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                let dest = self.temp(expr.ty);
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                let payload = self.temp(payload_ty);
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                let callee = self.callable_callee(callee, callee_ty)?;
+                self.assign(dest, Rvalue::Call { callee, args: vec![Operand::Copy(payload)] });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.assign(dest, Rvalue::Use(Operand::Copy(held_fallback)));
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::OptionUnwrapOrElse { option, closure } => {
                 let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
@@ -3680,10 +3746,10 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::StrRepeat { base, count });
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::StrTrim(inner) => {
+            TExprKind::StrTrim { base: inner, mode } => {
                 let value = self.lower_expr(inner)?;
                 let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::StrTrim(value));
+                self.assign(dest, Rvalue::StrTrim { base: value, mode: *mode });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrTest { base, pat, kind } => {
@@ -5660,6 +5726,58 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for (i, c) in s.char_indices()`: the same walk as [`Self::lower_for_chars`],
+    /// with the byte offset the scalar started at read before the decode advances
+    /// it. The index is the position the step *began* at, which is rustc's: `é` is
+    /// one scalar at 0 and 2 bytes long, so the next turn's index is 2.
+    fn lower_for_char_indices(
+        &mut self,
+        index_var: busty_typeck::LocalId,
+        char_var: busty_typeck::LocalId,
+        string: &TExpr,
+        body: &TBlock,
+    ) -> Result<Operand, ()> {
+        let value = self.lower_expr(string)?;
+        let string_local = self.temp(string.ty);
+        self.assign(string_local, Rvalue::Use(value));
+        let string_place = Place { local: string_local, projections: Vec::new() };
+        let at = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(at, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let len = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(len, Rvalue::Len(string_place.clone()));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let cond = self.temp(Ty::Bool);
+        self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let start = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(start, Rvalue::Use(Operand::Copy(at)));
+        let scalar = self.temp(Ty::Char);
+        self.assign(
+            scalar,
+            Rvalue::StrCharStep { base: string_place, at: Operand::Copy(at), next: at },
+        );
+        self.assign(Local(index_var), Rvalue::Use(Operand::Copy(start)));
+        self.assign(Local(char_var), Rvalue::Use(Operand::Copy(scalar)));
+        let temps = self.temps.len();
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.flush_temps_since(temps);
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s, in one buffer.
     fn lower_vec_chain(&mut self, expr: &TExpr, first: &TExpr, second: &TExpr) -> Result<Operand, ()> {
         let Ty::Vec { elem } = expr.ty else { return Err(()) };
@@ -6219,10 +6337,7 @@ impl Builder<'_> {
         // that row is walked too — the option rvalues read through the operand's
         // own type and ignore this projection, which is why it was not needed until
         // a payload was borrowed rather than copied.
-        let through = match scrutinee.ty {
-            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } => vec![Projection::Deref],
-            _ => Vec::new(),
-        };
+        let through = scrutinee_derefs(self.store, scrutinee.ty);
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
         // A payload taken out of a place is a move: the place no longer holds it,
         // so the scope that owns the place does not release it a second time.
@@ -6510,17 +6625,26 @@ impl Builder<'_> {
     }
 
     /// The operand a pattern's scalar test compares, and the type that value has.
-    /// A pattern over a reference is matched against the value the reference
-    /// names — the checker asked `pattern_pointee_of` the same question — so the
-    /// place it hands the test carries the deref projection, and the comparison
-    /// reads through it into a temporary rather than comparing the address the
-    /// scrutinee local holds.
+    /// A pattern over a reference is matched against the value the reference names
+    /// — the checker peels the same layers to type it — so the place the pattern
+    /// hands the test carries those dereferences, and the comparison reads through
+    /// them into a temporary rather than testing the address the scrutinee local
+    /// holds. The layer types come from the checker's own
+    /// `pattern_pointee_once`, so the two cannot disagree about what is behind a
+    /// reference.
     fn pattern_value(&mut self, place: &Place) -> (Operand, Ty) {
-        let local_ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+        let mut ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
         if place.projections.is_empty() {
-            return (Operand::Copy(place.local), local_ty);
+            return (Operand::Copy(place.local), ty);
         }
-        let ty = busty_typeck::pattern_pointee_of(self.store, local_ty).unwrap_or(local_ty);
+        for projection in &place.projections {
+            match projection {
+                Projection::Deref => ty = busty_typeck::pattern_pointee_once(self.store, ty).unwrap_or(ty),
+                // A scalar test is made against the pattern's own place, whose only
+                // projections are the dereferences above; a field has its own local.
+                _ => {}
+            }
+        }
         let value = self.temp(ty);
         self.assign(value, Rvalue::Read(place.clone()));
         (Operand::Copy(value), ty)
@@ -6836,7 +6960,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(base));
                             read.extend(operand_local(pat));
                         }
-                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
+                        Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
                         Rvalue::BTreeNew { .. } => {}
                         Rvalue::BTreeInsert { map, key, value } => {
