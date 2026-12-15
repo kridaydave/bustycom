@@ -874,10 +874,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/nested_instance_too_long.rs`), because one over-long type is one
   thing to fix and the reader is owed one place to start. A repeat's count is *not*
   a written length and is not held to 65535: `[v; N]` is one value and one length,
-  and codegen fills the array with a loop, so `llc` is handed one store rather than
-  a node per element (`llvm`, the alternate backend, hands its module to clang and
-  keeps the 65535 bound, refusing an over-long array by name instead of crashing the
-  pass). A repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
+  and codegen fills the array with a loop, so the assembler is handed one store
+  rather than a node per element. That holds for `llvm`, the alternate backend, too:
+  it once kept the 65535 bound and refused an over-long array by name, and the
+  ceiling turned out to be its own text rather than `clang`'s — the copy of an array
+  value out of the temporary a repeat fills was a `load` of the whole aggregate, which
+  X86 instruction selection expands into one access per element. A wide aggregate is
+  copied as bytes now, so all three large-repeat cases pass on both encoders. A
+  repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
   1048576 — `conformance/corpus/arrays/large_byte_repeat.rs` is a 524288-element
   byte repeat whose elements read back at both ends, in the middle and in a full
   sum, `conformance/corpus/arrays/large_i64_repeat.rs` is 100000 eight-byte
@@ -898,10 +902,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   and what catches that is the *frame* bound: `native::lower`'s `MAX_FRAME_BYTES`
   (5 MiB of a default 8 MiB stack, leaving three for the caller chain) refuses a
   function whose whole frame is past what a stack holds, where each array on its own
-  was inside the byte ceiling — `conformance/corpus/arrays/frame_over_budget.rs` is
-  two 1 MiB repeats, refused by name. That case is a refusal `rustc` does not make
-  (rustc frames the same two arrays at 2 MiB and runs them), so it is a deliberate
-  surface loss stated here rather than a claim about rustc. The aggregate measure above is the one this
+  was inside the byte ceiling — three 1 MiB repeats in one function are refused by
+  name at 6,293,280 bytes. Two of them now compile and run:
+  `conformance/corpus/arrays/frame_over_budget.rs` was a refusal `rustc` does not make
+  (rustc frames the same two arrays at 2 MiB and runs them), a deliberate surface loss
+  while this build framed an array value at 4.00x its bytes *and* a temporary for the
+  copy out of the repeat, and the copy is bytes now (`copies_as_bytes` in
+  `busty-codegen`), so the two-array shape frames under the bound and the case is a
+  `pass` row. The aggregate measure above is the one this
   written bound is still exercised against; a 1M-element shape of each refused kind
   was measured to assemble in 0.25 s on the native backend, so a wave that
   re-measures the written bound — and this paragraph with it — is planned rather
