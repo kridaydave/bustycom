@@ -403,7 +403,7 @@ impl<'a> CodegenItem<'a> {
                     },
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
-                    Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
+                    Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
@@ -457,6 +457,16 @@ impl<'a> CodegenItem<'a> {
                         None => return Err(format!("a closure value of row {id}, which is not declared")),
                     },
                     _ => {}
+                }
+            }
+            // A body can *be* the address: `fn pick() -> fn(i32) -> i32 { double }`
+            // returns the function item's own symbol in its `ret`, with no
+            // statement in between. Nothing else in a body names a symbol outside
+            // a statement — a branch and a switch carry places, not operands — so
+            // the terminator is the one operand site left to read.
+            if let Some(Terminator::Return(Some(item))) = &block.terminator {
+                if let Operand::FnAddr(def) = item {
+                    addressed.push(*def);
                 }
             }
         }
@@ -701,33 +711,43 @@ pub fn item_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}_{def}")
 }
 
+/// Empty tables for a codegen context with no resolver behind it: the test
+/// module builds the shape an item is lowered through, and nothing else does.
+#[cfg(test)]
 static EMPTY_SIGS: std::sync::OnceLock<busty_resolve::Table<FnSig>> = std::sync::OnceLock::new();
+#[cfg(test)]
 static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std::sync::OnceLock::new();
 
+#[cfg(test)]
 fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
     EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
 }
 
+#[cfg(test)]
 fn empty_strings() -> &'static ByDef<String> {
     static ONCE: std::sync::OnceLock<ByDef<String>> = std::sync::OnceLock::new();
     ONCE.get_or_init(ByDef::new)
 }
 
+#[cfg(test)]
 fn empty_builtins() -> &'static ByDef<busty_store::BuiltinAdt> {
     static ONCE: std::sync::OnceLock<ByDef<busty_store::BuiltinAdt>> = std::sync::OnceLock::new();
     ONCE.get_or_init(ByDef::new)
 }
 
+#[cfg(test)]
 fn empty_drops() -> &'static ByDef<DefId> {
     static ONCE: std::sync::OnceLock<ByDef<DefId>> = std::sync::OnceLock::new();
     ONCE.get_or_init(ByDef::new)
 }
 
+#[cfg(test)]
 fn empty_instance_args() -> &'static busty_resolve::Instances {
     static ONCE: std::sync::OnceLock<busty_resolve::Instances> = std::sync::OnceLock::new();
     ONCE.get_or_init(busty_resolve::Instances::new)
 }
 
+#[cfg(test)]
 fn empty_layouts() -> &'static busty_resolve::Table<AdtLayout> {
     EMPTY_LAYOUTS.get_or_init(busty_resolve::Table::new)
 }
@@ -1198,7 +1218,6 @@ impl LlvmBackend {
     /// One item's module, as LLVM IR text. This is the whole of this backend's
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
-    pub(crate) fn module_text_for_native(&self, item: &CodegenItem<'_>) -> Result<String, String> { self.module_text(item) }
     pub(crate) fn module_text_for_native_into(&self, item: &CodegenItem<'_>, ir: &mut String) -> Result<(), String> { self.module_text_into(item, ir) }
     pub(crate) fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
         let mut ir = String::new();
@@ -1936,12 +1955,6 @@ impl LlvmBackend {
         }
         needed_libc.sort_unstable();
         needed_libc.dedup();
-        // The panic helpers below need the same `exit`, and it may already be in the
-        // module either as a libc call this body makes or as the formatter's.
-        // `exit` is one of the symbols this module always names — the walker ends
-        // the process with it — and whether it is declared here or by the
-        // formatter's runtime decides which of the two writes it.
-        let declares_exit = needed_libc.contains(&"exit") || used_intrinsics.contains(&Intrinsic::Exit);
         for name in needed_libc {
             // The `core::fmt` runtime declares `write`, `snprintf`, `exit` and
             // `llvm.memcpy` itself; a second declaration of any of them is a module
@@ -3675,11 +3688,6 @@ impl LlvmBackend {
                                 "  %{temp} = xor {} {value}, -1\n",
                                 item.llvm(ty)
                             )),
-                            // The checker lowers a dereference to a place read, so
-                            // no `*` reaches this instruction.
-                            (UnOp::Deref, _) => {
-                                return Err("a dereference was lowered as an arithmetic instruction".to_owned())
-                            }
                         }
                         irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                     }
@@ -5600,48 +5608,6 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{previous} = atomicrmw sub ptr {pointer}, i64 {value} seq_cst\n"));
             store_result(ir, "i64", &irwrite::ssa(&previous));
         }
-        "__busty_atomic_add_isize"
-        | "__busty_atomic_add_i64"
-        | "__busty_atomic_load_isize"
-        | "__busty_atomic_load_i64"
-        | "__busty_atomic_store_isize"
-        | "__busty_atomic_store_i64"
-        | "__busty_atomic_compare_exchange_isize"
-        | "__busty_atomic_compare_exchange_i64" => {
-            let kind = match name {
-                n if n.contains("load") => 0,
-                n if n.contains("store") => 1,
-                n if n.contains("add") => 2,
-                _ => 3,
-            };
-            let (pointer, _) = argument(0, temps, ir)?;
-            match kind {
-                0 => {
-                    let value = temps.next();
-                    ir.push_str(&format!("  %{value} = load atomic i64, ptr {pointer} seq_cst, align 8\n"));
-                    store_result(ir, "i64", &irwrite::ssa(&value));
-                }
-                1 => {
-                    let (value, _) = argument(1, temps, ir)?;
-                    ir.push_str(&format!("  store atomic i64 {value}, ptr {pointer} seq_cst, align 8\n"));
-                }
-                2 => {
-                    let (value, _) = argument(1, temps, ir)?;
-                    let previous = temps.next();
-                    ir.push_str(&format!("  %{previous} = atomicrmw add ptr {pointer}, i64 {value} seq_cst\n"));
-                    store_result(ir, "i64", &irwrite::ssa(&previous));
-                }
-                _ => {
-                    let (current, _) = argument(1, temps, ir)?;
-                    let (new, _) = argument(2, temps, ir)?;
-                    let pair = temps.next();
-                    let observed = temps.next();
-                    ir.push_str(&format!("  %{pair} = cmpxchg ptr {pointer}, i64 {current}, i64 {new} seq_cst seq_cst\n"));
-                    ir.push_str(&format!("  %{observed} = extractvalue {{ i64, i1 }} %{pair}, 0\n"));
-                    store_result(ir, "i64", &irwrite::ssa(&observed));
-                }
-            }
-        }
         "__busty_atomic_add_usize" | "__busty_atomic_add_u64" | "__busty_atomic_add_isize" | "__busty_atomic_add_i64" => {
             let (pointer, _) = argument(0, temps, ir)?;
             let (value, _) = argument(1, temps, ir)?;
@@ -6690,19 +6656,6 @@ pub(crate) fn emit_drop(
                 "  call void @{}(ptr noundef {pointer})\n",
                 glue_symbol(item.prefix, def)
             ));
-        }
-        // A `String` is a buffer and its length: the first word is the
-        // allocation, and the words are zeroed after it so a second release of
-        // this slot — the unwind walk over a value whose glue already ran —
-        // finds nothing rather than memory somebody else owns.
-        Ty::String => {
-            let (data_slot, len_slot, cap_slot) = vec_words_at(&pointer, temps, ir);
-            let data = temps.next();
-            irwrite::load_ty(ir, &data, "ptr", &data_slot);
-            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
-            ir.push_str(&format!("  store ptr null, ptr {data_slot}\n"));
-            ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
-            ir.push_str(&format!("  store i64 0, ptr {cap_slot}\n"));
         }
         _ => {}
     }
@@ -9667,13 +9620,6 @@ fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
     (busty_store::size_of(ty, item.layouts, item.tuples, item.pointees), busty_store::align_of(ty, item.layouts, item.tuples, item.pointees))
 }
 
-fn align_up(value: u64, align: u64) -> u64 {
-    match align <= 1 {
-        true => value,
-        false => value.div_ceil(align) * align,
-    }
-}
-
 /// The address of a place, and the type living there: a local's own address, then
 /// a `load ptr` for every `&` walked and a `getelementptr` for every field.
 fn place_address(
@@ -10503,7 +10449,6 @@ fn euclid_adjust(
     ir: &mut String,
     llvm_ty: &str,
     signed: bool,
-    value: &str,
     divisor: &str,
     quotient: Option<&str>,
     remainder: &str,
@@ -10686,17 +10631,6 @@ fn int_method(
         }
         IntMethod::WrappingNeg => {
             ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
-            Ok(irwrite::ssa(&temp))
-        }
-        IntMethod::Abs => {
-            // The magnitude: `0 - v` when negative, `v` otherwise. For the
-            // smallest value of its width, `0 - v` is its own bit pattern,
-            // which is rustc's wrapping `abs` and the `i128::MIN` case too.
-            let neg = temps.next();
-            ir.push_str(&format!("  %{neg} = icmp slt {llvm_ty} {value}, 0\n"));
-            let flipped = temps.next();
-            ir.push_str(&format!("  %{flipped} = sub {llvm_ty} 0, {value}\n"));
-            ir.push_str(&format!("  %{temp} = select i1 %{neg}, {llvm_ty} %{flipped}, {llvm_ty} {value}\n"));
             Ok(irwrite::ssa(&temp))
         }
         IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
@@ -11076,13 +11010,13 @@ fn int_method(
                 true => match remainder {
                     true => {
                         let (rem, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
-                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), value, &divisor, None, &rem);
+                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), &divisor, None, &rem);
                         (adjusted, flag)
                     }
                     false => {
                         let (quotient, flag) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, false, panic_overflow, !checked);
                         let (rem, _) = emit_div(temps, ir, &llvm_ty, int, value, &divisor, true, panic_overflow, !checked);
-                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), value, &divisor, Some(&quotient), &rem);
+                        let adjusted = euclid_adjust(temps, ir, &llvm_ty, int.signed(), &divisor, Some(&quotient), &rem);
                         (adjusted, flag)
                     }
                 },
