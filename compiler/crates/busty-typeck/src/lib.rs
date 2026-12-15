@@ -19140,6 +19140,26 @@ self.is_place(base)
         let sequence = self.representative(ty);
         match sequence {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
+            // `boxed[i]` where the box holds an array: the box's one word is the
+            // allocation's address, so this is `(*boxed)[i]` — the star's own
+            // dereference and no field in front of it.
+            Ty::Box(pointee) => {
+                let target = self.store.pointee_of(pointee).map(|target| self.representative(target));
+                match target {
+                    Some(inner @ (Ty::Array { elem, .. } | Ty::Slice { elem, .. })) => {
+                        place.projections.push(TProjection::Deref);
+                        Ok((place, elem, inner))
+                    }
+                    _ => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("indexing `{}`: only an array, a slice and a vector have an index", self.shown(sequence)),
+                        );
+                        Err(())
+                    }
+                }
+            }
             other => {
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
@@ -24902,6 +24922,17 @@ self.is_place(base)
                 return Err(());
             }
             return Ok(TExpr { ty: Ty::BoxStr, span, kind: TExprKind::BoxStrFrom(Box::new(source)) });
+        }
+        // `Box::from([T; N])`: rustc's `Box<[T; N]>`, one block holding the array
+        // itself. Not the `Box<[T]>` a borrowed slice makes — that spelling carries
+        // a length word beside the address, and here the length is the array's own,
+        // so the value is what `Box::new([T; N])` already builds.
+        let array_source = self.probe_rolled_back(|checked| checked.check_expr(&args[0], None).map(|value| value.ty));
+        if matches!(array_source.map(|ty| self.representative(ty)), Ok(Ty::Array { .. })) {
+            let source = self.check_expr(&args[0], None)?;
+            let pointee = self.representative(source.ty);
+            let ty = self.store.intern_box(pointee);
+            return Ok(TExpr { ty, span, kind: TExprKind::BoxNew(Box::new(source)) });
         }
         // The written `[T]`: a `Box::<[u8]>::from(…)` names the slice the box is
         // over, and nothing else in the spelling does.
