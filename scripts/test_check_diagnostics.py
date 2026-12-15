@@ -77,6 +77,26 @@ class SourceScan(unittest.TestCase):
         self.assertGreater(read, 0)
         self.assertEqual(problems, [])
 
+    def test_a_carrier_inside_a_comment_cannot_sweep_the_file(self):
+        # BUST-488: the old fallback read 400 characters past an unbalanced
+        # carrier, so a `refusal(` written in prose swallowed the rest of the
+        # file and a clean tree read hundreds of problems.
+        source = "// refusal(\n" + "\n".join(
+            f'const S{i}: &str = "`a[1..3]` x = y";' for i in range(50)) + "\n"
+        problems, read = scan(source)
+        self.assertEqual(read, 0, "a comment carrier was read as a message")
+        self.assertEqual(problems, [])
+
+    def test_a_doc_comment_example_is_not_read(self):
+        source = "/// see `refusal(` `w.n.take()` `)` in prose\nfn f() {}\n"
+        problems, read = scan(source)
+        self.assertEqual((read, problems), (0, []))
+
+    def test_a_message_field_still_reaches_its_literal(self):
+        source = 'struct E { message: String }\nfn f() { let _ = E { message: "a `a[1..3]`".to_owned() }; }\n'
+        problems, read = scan(source)
+        self.assertEqual([p["fragment"] for p in problems], ["a[1..3]"])
+
 
 if __name__ == "__main__":
     unittest.main()

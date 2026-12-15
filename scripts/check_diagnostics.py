@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail on a refusal or error message that quotes a Rust expression nobody wrote.
+"""Fail on the shapes of hand-written expression that have occurred in a message.
 
 BUST-227: a refusal read `a by-value method receiver on a place that is not a
 local (`w.n.take()`)`. No program contained `w.n.take()`; it was written by hand
@@ -7,18 +7,33 @@ in the message. A message that names an expression the user did not write is
 worse than a vague one, because the reader checks their code against a sentence
 that describes a different program.
 
-The rule is one rule: a backticked fragment inside a diagnostic message literal
-may hold a placeholder (`{}`/`{name}`) filled from the program, a type or syntax
-form naming a construct (`Box<[T]>`, `#[repr(transparent)]`, `fn main()`), or a
-suggestion (`write the type: ...`). It may **not** hold a concrete expression —
-a member call (`w.n.take()`), an assignment (`s.name = s.other`), an index
-(`a[1..3]`) or a dereference (`*w`). Those are hand-written, and the honest form
-is either the program's own text through a span or a plain description.
+A backticked fragment in a diagnostic literal should hold a placeholder
+(`{}`/`{name}`) filled from the program, a type or syntax form naming a
+construct (`Box<[T]>`, `#[repr(transparent)]`, `fn main()`), or a suggestion
+(`write the type: ...`). This check rejects four concrete shapes:
 
-The scan reads every diagnostic position in the compiler sources (refusal calls,
-`.error`/`.not_built`/`.lint`, `message:` fields, `Err(format!` in the parser and
-lexer) and the `phrase =` header of every refusal corpus case. Doc comments,
-IR strings and test fixtures are not read: they are not messages.
+  member-call   `w.n.take()`, `self.it.count(`   a call through a member access
+  assign        `s.name = s.other`, `*w = v`     an assignment to a lowercase name
+  index         `a[1..3]`, `v[0]`                an index into a lowercase name
+  deref         `*w`, `*h.b`, `*make()`          a dereference of a lowercase name
+
+**This is a regression guard for the shapes that have occurred, not a proof that
+no message quotes a hand-written expression.** It misses, among others: a
+receiver that is a call (`f().take()`), a path (`Box::new(1).take()`), an
+uppercase name (`W.take()`), or spaced out (`w . n . take ( )`); a bare field
+access with no operator (`s.name`); an assignment whose right side starts
+uppercase (`x = Some(1)`); a compound assignment (`x -= 1`); an index on a
+non-lowercase base (`V[0]`, `make(1)[0]`); and a dereference of an uppercase
+name (`*Box::new(1)`). A wide pass that closes these, with a test per shape, is
+its own change.
+
+What it reads: `refusal(`, `Diagnostic::error`/`.error`/`.not_built`/`.lint`/
+`.warn`, `message:` fields, `Err(format!`, `.refuse`, plus the `phrase =` header
+of every refusal corpus case. What it does not read: an `Err("...".to_owned())`
+string return (several in `busty-codegen`), and any message built off this list.
+Line and block comments are masked before scanning, so a `refusal` written in
+prose is never read; IR strings and test fixtures are not messages and are not
+read either.
 
   ./scripts/check_diagnostics.py               # check the tree at this head
   ./scripts/check_diagnostics.py --text        # human reading
@@ -44,8 +59,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # is the error struct (`PathError`, `Refusal`, `Diagnostic`); `Err(format!` is a
 # parse or lex error that becomes a diagnostic one layer up.
 CARRIERS = re.compile(
-    r"(?:\brefusal|\bDiagnostic::error|\.error|\.not_built|"
-    r"\.lint_with_label|\.lint|\.warn|\bmessage:|\bErr\s*\(\s*format!|\.refuse\()\s*"
+    r"(?:\brefusal\b|\bDiagnostic::error\b|\B\.error\b|\B\.not_built\b|"
+    r"\B\.lint_with_label\b|\B\.lint\b|\B\.warn\b|\bmessage:|\bErr\s*\(\s*format!|\B\.refuse\b)\s*"
 )
 
 # A backticked fragment that is a concrete expression rather than a placeholder,
@@ -94,29 +109,95 @@ def string_literals(text):
     return out
 
 
-def call_end(src, i):
-    """Index of the `)` closing the call whose `(` is at or after `i`."""
-    while i < len(src) and src[i] not in "(\n":
-        i += 1
-    if i >= len(src) or src[i] != "(":
-        return min(len(src), i + 400)
+def string_end(src, j):
+    """Index just past the string literal whose opening quote is at `j`."""
+    j += 1
+    while j < len(src) and src[j] != '"':
+        if src[j] == "\\":
+            j += 1
+        j += 1
+    return min(len(src), j + 1)
+
+
+def paren_end(src, j):
+    """Index of the `)` matching the `(` at `j`, or None when it never closes."""
     depth = 0
-    while i < len(src):
-        c = src[i]
+    while j < len(src):
+        c = src[j]
         if c == "(":
             depth += 1
         elif c == ")":
             depth -= 1
             if depth == 0:
-                return i
+                return j
         elif c == '"':
-            i += 1
-            while i < len(src) and src[i] != '"':
-                if src[i] == "\\":
-                    i += 1
+            j = string_end(src, j) - 1
+        j += 1
+    return None
+
+
+def body_span(src, i):
+    """The (start, end) of the expression a carrier at `i` introduces.
+
+    A carrier is a call (`refusal(`) or a struct field (`message:`). The body is
+    the parenthesised call, or the one literal or `format!` value that follows.
+    When neither is there — a carrier written in prose, or a bare identifier —
+    the span is empty, so it can never sweep the rest of the file.
+    """
+    j = i
+    while j < len(src) and src[j] in " \t\r\n":
+        j += 1
+    if j >= len(src):
+        return j, j
+    if src[j] == "(":
+        close = paren_end(src, j)
+        return j, close if close is not None else j
+    for head in ("format!", "format_args!"):
+        if src.startswith(head, j):
+            k = src.find("(", j)
+            if k != -1:
+                close = paren_end(src, k)
+                return j, close if close is not None else k
+            return j, j
+    if src[j] == '"':
+        return j, string_end(src, j) - 1
+    return j, j
+
+
+def mask_comments(src):
+    """`src` with line and block comments blanked, offsets and newlines kept."""
+    out = list(src)
+    i = 0
+    while i < len(src):
+        if src[i] == '"':
+            i = string_end(src, i)
+            continue
+        if src.startswith("//", i):
+            while i < len(src) and src[i] != "\n":
+                out[i] = " "
                 i += 1
+            continue
+        if src.startswith("/*", i):
+            depth = 0
+            while i < len(src):
+                if src.startswith("/*", i):
+                    depth += 1
+                    out[i] = out[i + 1] = " "
+                    i += 2
+                    continue
+                if src.startswith("*/", i):
+                    depth -= 1
+                    out[i] = out[i + 1] = " "
+                    i += 2
+                    if depth == 0:
+                        break
+                    continue
+                if src[i] != "\n":
+                    out[i] = " "
+                i += 1
+            continue
         i += 1
-    return min(len(src), i + 400)
+    return "".join(out)
 
 
 def fragment_problem(fragment):
@@ -137,18 +218,19 @@ def fragment_problem(fragment):
 
 def scan_source(rel, src):
     """Problem rows and how many code fragments this file's messages held."""
+    src = mask_comments(src)
     problems = []
     read = 0
     for match in CARRIERS.finditer(src):
-        end = call_end(src, match.end())
-        body = src[match.start():end]
-        line = src[:match.start()].count("\n") + 1
+        start, end = body_span(src, match.end())
+        body = src[start:end + 1]
+        first = src[:start].count("\n") + 1
         for offset, literal in string_literals(body):
             for fragment in re.findall(r"`([^`]+)`", literal):
                 read += 1
                 why = fragment_problem(fragment)
                 if why:
-                    where = line + src[match.start():match.start() + offset].count("\n")
+                    where = first + body[:offset].count("\n")
                     problems.append({"file": rel, "line": where, "rule": why,
                                      "fragment": fragment})
     return problems, read
