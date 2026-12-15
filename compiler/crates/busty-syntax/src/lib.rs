@@ -2436,6 +2436,11 @@ pub enum PatTree {
     Struct { path: Vec<String>, path_span: Span, fields: Vec<(String, PatTree)>, rest: bool },
     /// `(a, b)`: a tuple pattern, elements in source order.
     Tuple { elems: Vec<PatTree>, span: Span },
+    /// `&p`: a reference pattern. It matches a reference and `p` is matched
+    /// against the pointee, which is read out through the borrow. `mutable` is
+    /// the `&mut` spelling, which this build refuses by name rather than binding
+    /// a copy the writable borrow did not ask for.
+    Deref { inner: Box<PatTree>, mutable: bool, span: Span },
     /// `A | B`: the value matches when any alternative does. Every alternative
     /// binds the same names, so an arm's body has one set of bindings. `span`
     /// covers the alternatives, which is where a pattern they disagree about is
@@ -4361,6 +4366,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 for a in elems.iter_mut() {
                     pat(a, base);
                 }
+            }
+            PatTree::Deref { inner, span, .. } => {
+                shift(span, base);
+                pat(inner, base);
             }
             PatTree::Tuple { elems, span } => {
                 shift(span, base);
@@ -8716,14 +8725,17 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             alternatives: or.cases.iter().map(|case| pat_tree(case, lines, file)).collect(),
             span: lines.span_of(or.span(), file),
         },
-        // `&(a, b)`: a reference pattern over a tuple. The checker binds
-        // through it only where the payload local it matches against is an
-        // owned copy (an `Option` payload), so the bindings read by value
-        // exactly as rustc's through-reference bindings name the fields;
-        // any other reference pattern keeps its refusal below.
-        syn::Pat::Reference(reference) if matches!(&*reference.pat, syn::Pat::Tuple(_)) => {
-            pat_tree(&reference.pat, lines, file)
-        }
+        // `&p`: a reference pattern. The scrutinee is a reference and `p` is
+        // matched against the pointee read out through the borrow, which the
+        // checker binds by value where the pointee is `Copy` and refuses
+        // `E0507` where it is not. Dropping the `&` here was the dead end: a
+        // tuple behind it then met a tuple pattern and the checker answered
+        // `E0308` for a program rustc accepts.
+        syn::Pat::Reference(reference) => PatTree::Deref {
+            inner: Box::new(pat_tree(&reference.pat, lines, file)),
+            mutable: reference.mutability.is_some(),
+            span: lines.span_of(reference.span(), file),
+        },
         // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
         // binding (`rest @ ..`) is a subslice this build has no value for, so it is
         // refused by name rather than read as a plain `..`.
@@ -8766,7 +8778,6 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                 syn::Pat::Or(_) => "a `|` pattern".to_owned(),
                 syn::Pat::Range(_) => "a range pattern".to_owned(),
                 syn::Pat::Tuple(_) => "a tuple pattern".to_owned(),
-                syn::Pat::Reference(_) => "a reference pattern (`&…`)".to_owned(),
                 other => format!("the pattern `{}`", quote::quote!(#other)),
             };
             PatTree::Unsupported { what, span: lines.span_of(other.span(), file) }

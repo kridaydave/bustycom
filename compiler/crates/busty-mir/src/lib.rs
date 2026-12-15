@@ -1018,6 +1018,9 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
+        // A `&p` copies the pointee out of the borrow and the borrow keeps the
+        // owner, so nothing is taken out of the scrutinee.
+        TPat::Through { .. } => false,
         TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
     }
 }
@@ -6481,6 +6484,13 @@ impl Builder<'_> {
         let yes = self.temp(Ty::Bool);
         match pattern {
             TPat::Wild | TPat::Bind(_) => return None,
+            // `&p` makes no test of its own — a reference always dereferences — so
+            // the test is whatever `p` makes against the pointee, read through the
+            // borrow.
+            TPat::Through { inner, .. } => {
+                let pointee = self.pointee_place(place);
+                return self.pattern_test(inner, &pointee);
+            }
             // A shape with one variant — a struct, or an enum that has only the
             // one — has nothing to tell apart, so there is no test.
             TPat::Variant { tagged: false, .. } => return None,
@@ -6576,7 +6586,56 @@ impl Builder<'_> {
         self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
     }
 
-    /// A pattern's bindings, read out of the value at `place`: the locals it
+        /// The type of the value a place names: the local's own, then one step per
+    /// projection. `Deref` is the reference's pointee and `Field` is a tuple's
+    /// member or a struct's, which is the same pair of tables codegen's place
+    /// walk reads.
+    fn place_type(&self, place: &Place) -> Ty {
+        let mut ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+        for projection in &place.projections {
+            ty = match (projection, ty) {
+                (Projection::Deref, Ty::Ref { def, .. }) => Ty::Adt(def),
+                (Projection::Deref, Ty::PrimRef { elem, .. }) => elem.ty(self.store),
+                (Projection::Deref, Ty::RawPtr { elem, .. }) => elem.ty(self.store),
+                (Projection::Deref, Ty::Ptr(id)) => self.store.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                (Projection::Deref, Ty::RefTo { pointee, .. }) => {
+                    self.store.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
+                }
+                (Projection::Deref, Ty::Box(id)) => self.store.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                (Projection::Field(index), Ty::Tuple(row)) => {
+                    self.store.tuples.get(row as usize).and_then(|elems| elems.get(*index as usize)).copied().unwrap_or(Ty::Unit)
+                }
+                (Projection::Field(index), Ty::Adt(def)) => self
+                    .res
+                    .adt(def)
+                    .and_then(|adt| adt.variants.first())
+                    .and_then(|variant| variant.fields.get(*index as usize))
+                    .map(|field| field.ty)
+                    .unwrap_or(Ty::Unit),
+                _ => Ty::Unit,
+            };
+        }
+        ty
+    }
+
+    /// The place a `&p` pattern reads its pointee from: a place that still names
+    /// the reference is walked through it, and one that already names the pointee
+    /// — `match r` hands its arms the value behind `r`, not the pointer — stands
+    /// as it is.
+    fn pointee_place(&self, place: &Place) -> Place {
+        let reference = matches!(
+            self.place_type(place),
+            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } | Ty::Ptr(_) | Ty::RawPtr { .. }
+        );
+        if !reference {
+            return place.clone();
+        }
+        let mut projections = place.projections.clone();
+        projections.push(Projection::Deref);
+        Place { local: place.local, projections }
+    }
+
+/// A pattern's bindings, read out of the value at `place`: the locals it
     /// bound, for the scope to drop. An or-pattern is not here: `lower_pattern`
     /// branches over its alternatives so that only the one that matched binds.
     fn bind_pattern(&mut self, pattern: &TPat, place: &Place) -> Result<(), ()> {
@@ -6594,6 +6653,15 @@ impl Builder<'_> {
                 bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
                 let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                 self.empty_moved_place(place, ty);
+            }
+            // `&p`: the pointee is read out through the borrow into a local of
+            // its own — the pointee is `Copy`, so the read leaves the borrowed
+            // place its owner's and nothing is emptied — and `p` is bound against
+            // that local.
+            TPat::Through { local, inner } => {
+                bind(self, Local(*local), Rvalue::Read(self.pointee_place(place)));
+                let held = Place { local: Local(*local), projections: Vec::new() };
+                self.bind_pattern(inner, &held)?;
             }
             TPat::Variant { bindings, .. } => {
                 for (index, local, by_ref) in bindings {
