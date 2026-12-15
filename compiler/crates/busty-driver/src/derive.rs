@@ -1555,6 +1555,19 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // formatter already writes for a byte slice (memchr's `&[u8]`
             // haystack fields): the element check is the array's.
             TySrc::Slice { of, .. } => debug_check(holder, of),
+            // A tuple is its own `Debug` shape — elements between parentheses,
+            // one comma-joined list, a one-element tuple keeping its trailing
+            // comma — which the formatter's lowering already writes for any
+            // arity, so the derive hands the whole tuple to `{:?}` rather than
+            // walking it as an array or naming numeric fields. The elements are
+            // the check, as an array's are: `Str` is clap_builder's
+            // `aliases: Vec<(Str, bool)>`.
+            TySrc::Tuple(items) => {
+                for item in items {
+                    debug_check(holder, item)?;
+                }
+                Ok(())
+            }
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
             // `PhantomData<T>` prints its own type argument, which the source has

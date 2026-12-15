@@ -918,6 +918,10 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
 
 /// Where a `break` and a `continue` go, for each enclosing loop.
 struct LoopTarget {
+    /// The name `'a:` wrote, if the loop has one: a `break 'a` reaches the nearest
+    /// target carrying it, which is how a nested loop exits the one it names
+    /// rather than the innermost.
+    label: Option<String>,
     head: Bb,
     exit: Bb,
     /// The scope depth at the loop's own block: what a `break` or `continue`
@@ -1055,7 +1059,7 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
     }
 }
 
@@ -1310,8 +1314,7 @@ impl Builder<'_> {
                     // `Option<&i64>` passed only because the element happened to be
                     // pointer-wide.
                     let (payload_ty, borrowed) = match value.ty {
-                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
-                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        Ty::OptRef { elem, mutable, raw } => (Ty::optref_payload(elem, mutable, raw), true),
                         _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
@@ -2997,7 +3000,7 @@ impl Builder<'_> {
                 self.assign(out, Rvalue::OptionAsRef(self.place(place)));
                 Ok(Operand::Copy(out))
             }
-            TExprKind::ForVec { var, vec, body } => self.lower_for_vec(*var, vec, body),
+            TExprKind::ForVec { var, vec, label, body } => self.lower_for_vec(*var, vec, label.clone(), body),
             // `s.as_bytes()`: the same `{ptr, len}` the `&str` already is, read at
             // the slice's type. Nothing is copied and nothing is checked.
             TExprKind::StrAsBytes(inner) => {
@@ -3159,14 +3162,14 @@ impl Builder<'_> {
                 );
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::ForMap { key_var, value_var, map, body } => {
-                self.lower_for_map(*key_var, *value_var, map, body)
+            TExprKind::ForMap { key_var, value_var, map, label, body } => {
+                self.lower_for_map(*key_var, *value_var, map, label.clone(), body)
             }
-            TExprKind::ForBTree { key_var, value_var, map, body } => {
-                self.lower_for_btree(*key_var, *value_var, map, body)
+            TExprKind::ForBTree { key_var, value_var, map, label, body } => {
+                self.lower_for_btree(*key_var, *value_var, map, label.clone(), body)
             }
-            TExprKind::ForBTreeSet { var, set, body } => self.lower_for_btree_set(*var, set, body),
-            TExprKind::ForList { var, list, body } => self.lower_for_list(*var, list, body),
+            TExprKind::ForBTreeSet { var, set, label, body } => self.lower_for_btree_set(*var, set, label.clone(), body),
+            TExprKind::ForList { var, list, label, body } => self.lower_for_list(*var, list, label.clone(), body),
             TExprKind::ListPop { list, elem, from_front } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::ListPop { list: self.place(list), elem: *elem, from_front: *from_front });
@@ -3225,7 +3228,7 @@ impl Builder<'_> {
                 let block = self.map_block(deque, *deque_ty);
                 Ok(block)
             }
-            TExprKind::ForDeque { var, deque, body } => self.lower_for_deque(*var, deque, body),
+            TExprKind::ForDeque { var, deque, label, body } => self.lower_for_deque(*var, deque, label.clone(), body),
             TExprKind::ListClear { list, elem } => {
                 let unit = self.temp(Ty::Unit);
                 self.assign(unit, Rvalue::ListClear { list: self.place(list), elem: *elem });
@@ -3374,17 +3377,19 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::ForRange { var, start, end, inclusive, reversed, body } => {
-                self.lower_for_range(*var, start, end, *inclusive, *reversed, body)
+            TExprKind::ForRange { var, start, end, inclusive, reversed, label, body } => {
+                self.lower_for_range(*var, start, end, *inclusive, *reversed, label.clone(), body)
             }
-            TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
-            TExprKind::ForChars { var, string, body } => self.lower_for_chars(*var, string, body),
-            TExprKind::ForCharIndices { index_var, char_var, string, body } => {
-                self.lower_for_char_indices(*index_var, *char_var, string, body)
+            TExprKind::ForSlice { var, slice, by_ref, label, body } => {
+                self.lower_for_slice(*var, slice, *by_ref, label.clone(), body)
             }
-            TExprKind::ForSplit { var, split, body } => self.lower_for_split(*var, split, body),
-            TExprKind::ForReadDir { var, iter, result, ok, err, body } => {
-                self.lower_for_read_dir(*var, iter, *result, *ok, *err, body)
+            TExprKind::ForChars { var, string, label, body } => self.lower_for_chars(*var, string, label.clone(), body),
+            TExprKind::ForCharIndices { index_var, char_var, string, label, body } => {
+                self.lower_for_char_indices(*index_var, *char_var, string, label.clone(), body)
+            }
+            TExprKind::ForSplit { var, split, label, body } => self.lower_for_split(*var, split, label.clone(), body),
+            TExprKind::ForReadDir { var, iter, result, ok, err, label, body } => {
+                self.lower_for_read_dir(*var, iter, *result, *ok, *err, label.clone(), body)
             }
             TExprKind::Read { place } => {
                 let temp = self.temp(expr.ty);
@@ -3672,13 +3677,9 @@ impl Builder<'_> {
                 // An `Option<&T>` payload is a reference, and the closure takes the
                 // reference the option holds rather than the pointee: the payload
                 // temp carries that reference's type, as `map`'s does.
-                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
-                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                    other => Ty::PrimRef { elem: other, mutable },
-                };
                 let payload_ty = match option.ty {
                     Ty::Option { elem } => elem.ty(self.store),
-                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
                     _ => return Err(()),
                 };
                 let some_bb = self.new_block();
@@ -4492,7 +4493,7 @@ impl Builder<'_> {
                 self.switch_to(join_bb);
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::While { cond, body } => {
+            TExprKind::While { label, cond, body } => {
                 let head = self.new_block();
                 let body_bb = self.new_block();
                 let exit = self.new_block();
@@ -4505,7 +4506,7 @@ impl Builder<'_> {
                 self.flush_temps_since(temps);
                 self.terminate(Terminator::Switch { cond, then_bb: body_bb, else_bb: exit });
                 self.switch_to(body_bb);
-                self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
+                self.loops.push(LoopTarget { label: label.clone(), head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
@@ -4515,13 +4516,13 @@ impl Builder<'_> {
                 self.switch_to(exit);
                 Ok(Operand::Unit)
             }
-            TExprKind::Loop { body } => {
+            TExprKind::Loop { label, body } => {
                 let head = self.new_block();
                 let exit = self.new_block();
                 let temps = self.temps.len();
                 self.terminate(Terminator::Goto(head));
                 self.switch_to(head);
-                self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
+                self.loops.push(LoopTarget { label: label.clone(), head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
@@ -4559,29 +4560,35 @@ impl Builder<'_> {
                 self.terminate(Terminator::Return(value));
                 Ok(Operand::Unit)
             }
-            TExprKind::Break => {
-                match self.loops.last().map(|target| (target.depth, target.exit)) {
-                    Some((depth, exit)) => {
-                        self.exit_temps();
-                        self.drop_down_to(depth);
-                        self.terminate(Terminator::Goto(exit));
-                    }
-                    None => self.terminate(Terminator::Unreachable),
-                }
+            TExprKind::Break { label } => {
+                let Some((depth, _, exit)) = self.loop_target(label.as_deref()) else { return Err(()) };
+                self.exit_temps();
+                self.drop_down_to(depth);
+                self.terminate(Terminator::Goto(exit));
                 Ok(Operand::Unit)
             }
-            TExprKind::Continue => {
-                match self.loops.last().map(|target| (target.depth, target.head)) {
-                    Some((depth, head)) => {
-                        self.exit_temps();
-                        self.drop_down_to(depth);
-                        self.terminate(Terminator::Goto(head));
-                    }
-                    None => self.terminate(Terminator::Unreachable),
-                }
+            TExprKind::Continue { label } => {
+                let Some((depth, head, _)) = self.loop_target(label.as_deref()) else { return Err(()) };
+                self.exit_temps();
+                self.drop_down_to(depth);
+                self.terminate(Terminator::Goto(head));
                 Ok(Operand::Unit)
             }
         }
+    }
+
+    /// Where a `break` or a `continue` goes: the innermost loop when the jump
+    /// names no label, and otherwise the nearest enclosing loop carrying that
+    /// name. The check has already refused a name no loop has, so `None` here is
+    /// this compiler's own inconsistency: the body refuses rather than jumping to
+    /// a loop the program did not name, which would be a wrong answer that still
+    /// compiles.
+    fn loop_target(&self, label: Option<&str>) -> Option<(usize, Bb, Bb)> {
+        let target = match label {
+            None => self.loops.last(),
+            Some(name) => self.loops.iter().rev().find(|target| target.label.as_deref() == Some(name)),
+        }?;
+        Some((target.depth, target.head, target.exit))
     }
 
     /// `for i in start..end`. The binding is a copy of the counter, written at the
@@ -4592,7 +4599,7 @@ impl Builder<'_> {
     ///
     /// An inclusive range stops at its end rather than stepping past it: `255u8`
     /// incremented is `0`, and `0 <= 255` would run the loop forever.
-    fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, reversed: bool, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, reversed: bool, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let start_value = self.lower_expr(start)?;
         let end_value = self.lower_expr(end)?;
         let ty = start.ty;
@@ -4657,7 +4664,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5238,19 +5245,15 @@ impl Builder<'_> {
         // back as its payload: both are the `{ i1, ptr }` shape `Option<&T>`
         // already is, so the payload and mapped temps carry the reference
         // types rather than the pointees'.
-        let ref_ty = |elem: ElemTy, mutable: bool| match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-            other => Ty::PrimRef { elem: other, mutable },
-        };
         let (elem, payload_ty) = match option.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let _ = elem;
         let (out_elem, mapped_ty) = match expr.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let some_bb = self.new_block();
@@ -5445,7 +5448,7 @@ impl Builder<'_> {
         result: Ty,
         ok: u32,
         err: u32,
-        body: &TBlock,
+        label: Option<String>, body: &TBlock,
     ) -> Result<Operand, ()> {
         let Some(prelude) = self.store.prelude else { return Err(()) };
         let walked = self.lower_expr(iter)?;
@@ -5494,7 +5497,7 @@ impl Builder<'_> {
         self.terminate(Terminator::Switch { cond: Operand::Copy(finished), then_bb: exit, else_bb: failed_bb });
 
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head, exit, depth: self.scopes.len() });
 
         // One entry: `Ok(entry)`, then the body, then the next turn.
         self.switch_to(some_bb);
@@ -5514,7 +5517,7 @@ impl Builder<'_> {
         // `continue` from that turn leaves the loop rather than going back to the
         // head, where the same failure would be read again and again.
         self.loops.pop();
-        self.loops.push(LoopTarget { head: exit, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label, head: exit, exit, depth: self.scopes.len() });
 
         self.switch_to(failed_bb);
         let kind = self.temp(Ty::Int(IntTy::U8));
@@ -5794,7 +5797,7 @@ impl Builder<'_> {
     /// `for x in slice`. The index is the loop's counter and each element is read
     /// into the binding; the read carries the same bounds check an `s[i]` would,
     /// so a loop cannot walk off the end even if the length changed underneath it.
-    fn lower_for_slice(&mut self, var: busty_typeck::LocalId, slice: &TExpr, by_ref: bool, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_slice(&mut self, var: busty_typeck::LocalId, slice: &TExpr, by_ref: bool, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(slice)?;
         let slice_local = self.temp(slice.ty);
         self.assign(slice_local, Rvalue::Use(value));
@@ -5824,7 +5827,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5843,7 +5846,7 @@ impl Builder<'_> {
     /// the loop ends when `at` reaches the length. A `&str` is always valid UTF-8
     /// here — a literal is, and a `String` is only ever built from one — so the
     /// decode has no failure to report and no `Result` to hand back.
-    fn lower_for_chars(&mut self, var: busty_typeck::LocalId, string: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_chars(&mut self, var: busty_typeck::LocalId, string: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(string)?;
         let string_local = self.temp(string.ty);
         self.assign(string_local, Rvalue::Use(value));
@@ -5871,7 +5874,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5893,7 +5896,7 @@ impl Builder<'_> {
         index_var: busty_typeck::LocalId,
         char_var: busty_typeck::LocalId,
         string: &TExpr,
-        body: &TBlock,
+        label: Option<String>, body: &TBlock,
     ) -> Result<Operand, ()> {
         let value = self.lower_expr(string)?;
         let string_local = self.temp(string.ty);
@@ -5923,7 +5926,7 @@ impl Builder<'_> {
         self.assign(Local(index_var), Rvalue::Use(Operand::Copy(start)));
         self.assign(Local(char_var), Rvalue::Use(Operand::Copy(scalar)));
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -5994,7 +5997,7 @@ impl Builder<'_> {
 
     /// `for part in text.split(c)`: one `Split::next` per turn, borrowed as the
     /// `&mut Split` that call takes, and the turn is over when it answers `None`.
-    fn lower_for_split(&mut self, var: busty_typeck::LocalId, split: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_split(&mut self, var: busty_typeck::LocalId, split: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(split)?;
         let iter_local = self.temp(split.ty);
         self.assign(iter_local, Rvalue::Use(value));
@@ -6031,7 +6034,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6078,7 +6081,7 @@ impl Builder<'_> {
     /// full slot at or after an index and `usize::MAX` when there is none, so the
     /// loop is a walk over the table's own order — which is not rustc's order, and
     /// is why nothing may depend on it.
-    fn lower_for_map(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_map(&mut self, key_var: u32, value_var: u32, map: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(map)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6120,7 +6123,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6144,7 +6147,7 @@ impl Builder<'_> {
     /// `next` link says — and `0` is the end, which is how rustc's iterator ends
     /// too. Nothing here indexes: a linked list has no element at an index, and
     /// walking from the head on every turn would be the same chain read n times.
-    fn lower_for_list(&mut self, var: u32, list: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_list(&mut self, var: u32, list: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         // The iterated place's own first word is the front node. The type checker
         // built this loop over a borrow of a local or a field, so the place is
         // where the `LinkedList` value lives and no address has to be formed.
@@ -6182,7 +6185,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6197,7 +6200,7 @@ impl Builder<'_> {
 
     /// `for (k, v) in &btree`: one turn per entry in key order. The runtime
     /// answers the address at an index, or null past the end.
-    fn lower_for_btree(&mut self, key_var: u32, value_var: u32, map: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_btree(&mut self, key_var: u32, value_var: u32, map: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(map)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6231,7 +6234,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6250,7 +6253,7 @@ impl Builder<'_> {
     /// with the value column dropped; a range's two ends are the index each
     /// bound's key would be inserted at, so the walk is the table's own binary
     /// search twice and then the same `key_at` steps.
-    fn lower_for_btree_set(&mut self, var: u32, set: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_btree_set(&mut self, var: u32, set: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.map_block_expr(set)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let (from, to, inclusive) = match &set.kind {
@@ -6299,7 +6302,7 @@ impl Builder<'_> {
         );
         self.assign(Local(var), Rvalue::Use(Operand::Copy(elem)));
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6337,7 +6340,7 @@ impl Builder<'_> {
     /// runtime's logical index — `busty_deque_at` maps it through the ring's
     /// head — so a wrapped ring is walked in order and nothing here knows the
     /// capacity.
-    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_deque(&mut self, var: u32, deque: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let block = self.deque_block_expr(deque)?;
         let usize_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(usize_ty);
@@ -6364,7 +6367,7 @@ impl Builder<'_> {
         // A loop body runs more than once: the temporaries its tail expression
         // built are this turn's, and go before the next turn begins.
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6378,7 +6381,7 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
-    fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, label: Option<String>, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(vec)?;
         let vec_local = self.temp(vec.ty);
         self.assign(vec_local, Rvalue::Use(value));
@@ -6429,7 +6432,7 @@ impl Builder<'_> {
             self.set_flag(Local(var), true);
         }
         let temps = self.temps.len();
-        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() - 1 });
+        self.loops.push(LoopTarget { label: label.clone(), head: step, exit, depth: self.scopes.len() - 1 });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -6791,6 +6794,21 @@ impl Builder<'_> {
                 let (operand, _) = self.pattern_value(place);
                 self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
+            // A `&str` pattern is the byte comparison `==` makes between two of
+            // them: the literal is a constant pair in the body's own table, and the
+            // intrinsic walks both runs.
+            TPat::Str(text) => {
+                let (operand, _) = self.pattern_value(place);
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(Literal::data(text.as_bytes().to_vec()));
+                self.assign(
+                    yes,
+                    Rvalue::Call {
+                        callee: Callee::Intrinsic(Intrinsic::StrEq),
+                        args: vec![operand, Operand::Str(index)],
+                    },
+                );
+            }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
@@ -6907,7 +6925,7 @@ impl Builder<'_> {
             TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, _, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
-            TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+            TPat::Wild | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
         }
     }
 
@@ -7198,7 +7216,7 @@ impl Builder<'_> {
                     bind(self, Local(*local), value);
                 }
             }
-            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
+            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) | TPat::Str(_) => {}
             // The reference's pointee is read by `lower_pattern`, which then
             // matches the inner pattern against the local holding it.
             TPat::RefDeref { .. } => {}
