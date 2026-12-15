@@ -789,6 +789,11 @@ pub enum TExprKind {
     HashSetClear { set: TPlace, set_ty: Ty },
     /// A `Cow` view (`as_ref`): the borrowed text, or the owned text's view.
     CowView { value: Box<TExpr> },
+    /// `cow[..]` / `(**cow)[..]`: a range of the text a `Cow` view names. The
+    /// view is a value this build computes rather than a place it projects to, so
+    /// the range is taken of the view — the same two words narrowed — and a
+    /// missing end is the view's own length.
+    CowSliceRange { view: Box<TExpr>, start: Option<Box<TExpr>>, end: Option<Box<TExpr>>, inclusive: bool },
     /// `o.into_iter()`: the payload as a one-item `Vec`, or an empty one.
     OptionIntoIter { option: Box<TExpr> },
     /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s.
@@ -2450,6 +2455,12 @@ fn shift_expr(expr: &mut TExpr) {
             shift_block(body);
         }
         TExprKind::CowView { value } => shift_expr(value),
+        TExprKind::CowSliceRange { view, start, end, .. } => {
+            shift_expr(view);
+            for bound in [start, end].into_iter().flatten() {
+                shift_expr(bound);
+            }
+        }
         TExprKind::OptionIntoIter { option } => shift_expr(option),
         TExprKind::VecChain { first, second } => {
             shift_expr(first);
@@ -14979,9 +14990,16 @@ self.is_place(base)
         // slice methods are then the ordinary ones. The target comes from the
         // resolved row, so a type this compiler has never heard of gets the same
         // treatment as `String`.
+        //
+        // A `Cow`'s own two names are answered by the checker rather than by a
+        // declared body — `as_ref` and `into_owned` are `CowView` lowerings — and
+        // `Cow` now carries the `Deref<Target = str>` impl those are read beside.
+        // Walking that step for them would hand the lookup the text instead of the
+        // `Cow` and report `as_ref` missing on `&str`, which rustc has.
         if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
             let derefs_to_text = name != "deref"
                 && name != "deref_mut"
+                && !(matches!(name, "as_ref" | "into_owned") && self.cow_text(Ty::Adt(def)))
                 && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| row.target == Ty::Str);
             if derefs_to_text {
                 if let Some((call, target)) = self.deref_call(receiver_expr.clone(), Ty::Adt(def), span, false) {
@@ -19468,6 +19486,30 @@ self.is_place(base)
         if !self.is_place(base) {
             refusal(self.diags, span, "a slice of a temporary value");
             return Err(());
+        }
+        // `cow[..]` and `(**cow)[..]`: the base is the text a `Cow` hands back
+        // through its `Deref<Target = str>`, which is a view this build computes
+        // rather than a place it can project to. The range is taken of that view
+        // — the same two words narrowed — which is `str`'s own slicing.
+        if let Some(view) = self.cow_slice_view(base) {
+            if mutable {
+                refusal(self.diags, span, "slicing `&mut str` by range");
+                return Err(());
+            }
+            let usize_ty = Ty::Int(IntTy::Usize);
+            let start = match start {
+                Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
+                None => None,
+            };
+            let end = match end {
+                Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
+                None => None,
+            };
+            return Ok(TExpr {
+                ty: Ty::Str,
+                span,
+                kind: TExprKind::CowSliceRange { view: Box::new(view), start, end, inclusive: *inclusive },
+            });
         }
         let (place, ty) = self.read_through_reference(base)?;
         let is_str = matches!(self.representative(ty), Ty::Str);
@@ -28577,6 +28619,44 @@ self.is_place(base)
         Some(Ok(TExpr { ty, span, kind: TExprKind::HashSetNew { elem } }))
     }
 
+    /// Whether `ty` is a `Cow` of text: the one `B` this build lays out
+    /// (`crate::__busty_alloc_crate`'s `Cow<'a, B: ?Sized>` with a text
+    /// argument), for a type that may still be an open application in a body.
+    fn cow_text(&self, ty: Ty) -> bool {
+        let Some(cow) = self.res.builtins.cow else { return false };
+        let Some((template, args)) = self.res.decompose(self.representative(ty)) else { return false };
+        template == cow && args.len() == 1 && self.representative(args[0]).is_text()
+    }
+
+    /// The text view of a `Cow<str>` place: the two words `as_ref` answers, built
+    /// by the checker because no declared body can write that view. It is what a
+    /// `&*cow` and a `cow[..]` are, and it reads the place rather than moving it.
+    fn cow_view_of_place(&mut self, place: TPlace, ty: Ty, span: Span) -> TExpr {
+        let value = TExpr { ty, span, kind: TExprKind::Read { place } };
+        TExpr { ty: Ty::Str, span, kind: TExprKind::CowView { value: Box::new(value) } }
+    }
+
+    /// The text view a slice's base names when it is a `Cow<str>`: the `Cow`
+    /// itself (rustc's implicit deref) or `*cow` (the written one). `None` for
+    /// every other base, so the ordinary place walk keeps the shape it had.
+    fn cow_slice_view(&mut self, base: &ExprTree) -> Option<TExpr> {
+        let cow_expr = match &base.kind {
+            ExprKind::Unary(UnOp::Deref, inner) => inner,
+            _ => base,
+        };
+        if !self.is_place(cow_expr) {
+            return None;
+        }
+        // A probe: a base this build reads through a reference rather than a
+        // `Cow` is walked again by the ordinary path, and reading a place twice
+        // is the same occurrence, which `moved_overlap` already allows for.
+        let (place, ty) = self.check_place(cow_expr).ok()?;
+        if !self.cow_text(ty) {
+            return None;
+        }
+        Some(self.cow_view_of_place(place, ty, cow_expr.span))
+    }
+
     /// `Cow<str>::as_ref`: the borrowed text, or the owned text's view.
     /// Beside `check_btree_method`, for the same reason: the view is the
     /// checker's own `CowView`, which no declared method body can write
@@ -31295,13 +31375,22 @@ self.function_item_of(segments)
                         }
                     }
                 }
-                // `&*w` / `&mut *w` through a user `Deref`/`DerefMut`: the call's
-                // reference *is* the borrow rustc forms, so it is returned as it
-                // stands. `&mut *w` needs `DerefMut`; with only `Deref` it falls to
-                // the place walk below, which refuses it by name.
+                // `&*c` where `c: Cow<str>`, and `&*w` / `&mut *w` through a user
+                // `Deref`/`DerefMut`: the call's reference *is* the borrow rustc
+                // forms, so it is returned as it stands. A `Cow`'s `Target` is the
+                // unsized `str`, so there is no place to project to — the borrow is
+                // the checker's own `CowView`, the same two words a written `&str`
+                // is, which no declared body can write. Every other target is
+                // sized, and `&mut *w` needs `DerefMut`: with only `Deref` it falls
+                // to the place walk below, which refuses it by name.
                 if let ExprKind::Unary(UnOp::Deref, pointed) = &inner.kind {
                     if self.is_place(pointed) {
                         if let Ok((place, pointed_ty)) = self.check_place(pointed) {
+                            if !*mutable && self.cow_text(pointed_ty) {
+                                let view = self.cow_view_of_place(place, pointed_ty, pointed.span);
+                                let ty = self.expect(span, Ty::Str, expected)?;
+                                return Ok(TExpr { ty, ..view });
+                            }
                             if self.has_user_deref(pointed_ty, *mutable) {
                                 // `&mut *w` borrows `w` mutably: a frozen binding is
                                 // rustc's E0596 ("cannot borrow `w` as mutable").
@@ -34116,6 +34205,7 @@ impl Finalize<'_> {
             TExprKind::StrTrim { base: inner, .. }
             | TExprKind::StrAsBytes(inner)
             | TExprKind::CowView { value: inner }
+            | TExprKind::CowSliceRange { view: inner, .. }
             | TExprKind::StrSplit { value: inner, .. }
             | TExprKind::StrSplitBy { value: inner, .. }
             | TExprKind::Some(inner) => self.value_sourced(inner, depth + 1),
@@ -34686,6 +34776,12 @@ impl Finalize<'_> {
                 self.block(body);
             }
             TExprKind::CowView { value } => self.expr(value, false),
+            TExprKind::CowSliceRange { view, start, end, .. } => {
+                self.expr(view, false);
+                for bound in [start, end].into_iter().flatten() {
+                    self.expr(bound, false);
+                }
+            }
             TExprKind::OptionIntoIter { option } => self.expr(option, false),
             TExprKind::VecChain { first, second } => {
                 self.expr(first, false);

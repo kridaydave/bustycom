@@ -2048,6 +2048,23 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 }
             }
 
+            /// `Deref`: the text of whichever half is live, the same view `as_ref`
+            /// answers. `Target` is the unsized `str` — rustc's `Deref::Target` is
+            /// `?Sized` — so `&**self` over a `Cow` is the `&str` rustc answers, and
+            /// `Cow<str>`'s own methods are reached through this one level by the
+            /// method lookup that walks a user `Deref`. rustc declares it over
+            /// `B: ?Sized + ToOwned`; `str` is the only `B` this build lays out.
+            impl<'a> crate::core::ops::Deref for Cow<'a, str> {
+                type Target = str;
+
+                fn deref(&self) -> &str {
+                    match self {
+                        Cow::Borrowed(text) => *text,
+                        Cow::Owned(text) => text.as_str(),
+                    }
+                }
+            }
+
         }
     }
 
