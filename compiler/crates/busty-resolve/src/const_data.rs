@@ -249,6 +249,16 @@ fn expr(
     }
 }
 
+/// An associated constant of a primitive type, by `Type::NAME`: `u64::MAX` is a
+/// `ConstDef` whose self type is `u64`.
+fn primitive_const(res: &Resolution, segments: &[String]) -> Option<(crate::ConstInit, ModuleId)> {
+    let ty = busty_store::IntTy::from_name(&segments[0])
+        .map(busty_store::Ty::Int)
+        .or_else(|| busty_store::FloatTy::from_name(&segments[0]).map(busty_store::Ty::Float))?;
+    let found = res.consts.iter().find(|row| row.self_ty == ty && row.name == segments[1])?;
+    Some((found.init.clone(), found.module))
+}
+
 /// One folded value as the arithmetic folder's own scalar, when it is one.
 fn len_of(value: &ConstData) -> Option<crate::LenVal> {
     match value {
@@ -340,8 +350,10 @@ fn call_value(
         },
     };
     let Some(function) = res.const_fn_bodies.get(&def).cloned() else {
+        // "a call" is rustc's own phrasing for E0015, and the callee is what tells
+        // a reader which one; the reason follows it.
         return Err(LenMiss::Refused(format!(
-            "the call `{}`, which is not a `const fn` this build evaluates",
+            "a call: `{}` is not a `const fn` this build evaluates",
             call.callee.join("::")
         )));
     };
@@ -499,6 +511,24 @@ fn path_value(
             Some(AdtKind::Union) => return Err(LenMiss::Refused(format!("the union `{}`", segments.join("::")))),
             _ => ConstData::Variant(tag, Vec::new()),
         });
+    }
+    // `u64::MAX`, `i32::MIN`, `usize::BITS`: an associated constant of a primitive
+    // is a value a `static` may be initialised with, and it has no module path.
+    if segments.len() == 2 {
+        if let Some((init, module)) = primitive_const(res, segments) {
+            return match init {
+                crate::ConstInit::Scalar(crate::ConstVal::Int(value)) => Ok(ConstData::Int(value)),
+                crate::ConstInit::Scalar(crate::ConstVal::Bool(value)) => Ok(ConstData::Bool(value)),
+                crate::ConstInit::Scalar(crate::ConstVal::Float(_)) => {
+                    Err(LenMiss::Refused(format!("the float constant `{}`", segments.join("::"))))
+                }
+                crate::ConstInit::Inlined(expr) => fold(store, res, module, &expr, seen)
+                    .map_err(|miss| match miss {
+                        LenMiss::Waiting => LenMiss::Waiting,
+                        LenMiss::Refused(reason) => LenMiss::Refused(format!("`{}` is initialised with {reason}", segments.join("::"))),
+                    }),
+            };
+        }
     }
     let Ok(def) = res.item_path(store, ctx.module, segments, false, Namespace::Value, span) else {
         return Err(LenMiss::Refused(format!(
