@@ -2415,6 +2415,56 @@ const CORE_MARKER: &str = r#"    // `core::marker`: the auto traits a crate bind
     }
 "#;
 
+/// `core::slice::Iter`, the borrowed walk of a slice as a value a program can
+/// name, hold in a field and step: spliced only for a crate that names it.
+///
+/// The cursor is the one `str::Chars` already is for text — a view and an offset —
+/// so `next` is source rather than a lowering and its item is `&'a T`, the address
+/// of the slot the walk sits at, as rustc's answers: a slice's iterator copies
+/// nothing. `len` and `as_slice` are the two reads `proc-macro2`'s `RcVec::iter`
+/// and syn's `Punctuated` make of one after stepping it.
+///
+/// Demand-spliced, not floor text: `hello` names no iterator type and must not
+/// parse it. The checker builds the value where a `.iter()` sits in a position
+/// that names the type (`typeck`'s `slice_iter_value`).
+const CORE_SLICE_ITER: &str = r#"
+    /// `core::slice`: the borrowed walk of a slice, as a value a program can name.
+    pub mod slice {
+        /// `core::slice::Iter`: a slice and the offset the next `&T` sits at.
+        pub struct Iter<'a, T> {
+            data: &'a [T],
+            at: usize,
+        }
+
+        impl<'a, T> Iter<'a, T> {
+            /// The rest of the slice: what `as_str` is to `Chars`.
+            pub fn as_slice(&self) -> &'a [T] {
+                &self.data[self.at..]
+            }
+
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.data.len() - self.at
+            }
+        }
+
+        /// The walk a `for` loop drives: each turn is one `next`, and the item is
+        /// the element where it sits rather than a copy.
+        impl<'a, T> core::iter::Iterator for Iter<'a, T> {
+            type Item = &'a T;
+
+            fn next(&mut self) -> Option<&'a T> {
+                if self.at >= self.data.len() {
+                    return None;
+                }
+                let item = &self.data[self.at];
+                self.at += 1;
+                Some(item)
+            }
+        }
+    }
+"#;
+
 /// [`CORE_PRELUDE_AFTER_PTR`] after the `core::marker` module: `core::iter`.
 const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
     // `IntoIterator` has an item and an iterator type; this build declares both so a
@@ -3201,16 +3251,57 @@ pub mod __busty_alloc_crate {
 const ALLOC_VEC_MODULE: &str = r#"    pub mod vec {}
 "#;
 
+/// `alloc::vec::IntoIter` is a type a program can bind, hold in a field and step,
+/// so it is a declaration rather than the alias to `Vec` it used to be: the
+/// checker builds this value where a position names it (`typeck`'s
+/// `vec_into_iter_value`), and a `Struct`'s definition cannot be a `type` item.
+/// One name in one module — an alias beside the struct would be a second spelling
+/// of the same type, and `locate` would resolve whichever it found first.
 const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
-        /// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
-        /// iterator *is* the sequence it materialised — a chain carries a `Vec`,
-        /// not a cursor — so the name is an alias to that vector rather than a
-        /// second representation of it: `Vec::into_iter()` already answers a
-        /// `Vec`, and `next`/`next_back`/`len` on the value are the vector's own
-        /// takes from the front and the back and its own length. `anyhow` writes
-        /// the type in a field (`ChainState::Buffered`), which is why the name has
-        /// to resolve rather than only the methods.
-        pub type IntoIter<T> = Vec<T>;
+        /// `alloc::vec::IntoIter`: rustc's owned walk over a vector, holding the
+        /// vector it was made from. This build's iterator *is* the sequence it
+        /// materialised — a chain carries a `Vec`, not a cursor — so the value is
+        /// that vector: `next` takes the front element and the buffer is released
+        /// where the last element leaves, which is `Vec`'s own rule. `anyhow`
+        /// writes the type in a field (`ChainState::Buffered`) and proc-macro2
+        /// returns it from `Punctuated::into_iter`, so the name has to resolve as
+        /// something a program can bind and step, not only mention.
+        pub struct IntoIter<T> {
+            inner: Vec<T>,
+        }
+
+        impl<T> IntoIter<T> {
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.inner.len()
+            }
+
+            /// The elements left, as the view a caller reads them through.
+            pub fn as_slice(&self) -> &[T] {
+                &self.inner[..]
+            }
+        }
+
+        impl<T> core::iter::Iterator for IntoIter<T> {
+            type Item = T;
+
+            fn next(&mut self) -> Option<T> {
+                if self.inner.len() == 0 {
+                    return None;
+                }
+                Some(self.inner.remove(0))
+            }
+        }
+
+        /// The walk from the back: the same buffer, taken from its end. `.rev()`
+        /// over this value and a `for` loop over one are the calls a program
+        /// makes of a `DoubleEndedIterator`, and rustc's cursor answers both ends
+        /// of the one sequence.
+        impl<T> core::iter::DoubleEndedIterator for IntoIter<T> {
+            fn next_back(&mut self) -> Option<T> {
+                self.inner.pop()
+            }
+        }
     }
 "#;
 
@@ -3742,6 +3833,9 @@ pub(crate) struct Floor {
     /// 40 paired reps (8/40 negative) and two floor rows in the phase stamps; the
     /// splice takes both back.
     pub exact_size: bool,
+    /// `core::slice::Iter`, the borrowed walk of a slice: only a crate that writes
+    /// the name parses the module, and `hello` writes neither.
+    pub slice_iter: bool,
     /// `alloc::vec::IntoIter`, the owned walk of a vector: only a crate that writes
     /// the type parses it.
     pub vec_into_iter: bool,
@@ -3777,6 +3871,7 @@ impl Floor {
             debug_format: true,
             proc_macro: true,
             exact_size: true,
+            slice_iter: true,
             vec_into_iter: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
         }
@@ -3812,6 +3907,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("marker", CORE_MARKER, wants.marker),
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
+        ("slice_iter", CORE_SLICE_ITER, wants.slice_iter),
         ("hashers", CORE_HASHERS, wants.hash),
         ("scalars", CORE_SCALAR_ROWS, wants.scalar_rows),
         ("atomic", CORE_ATOMIC, wants.atomic),
@@ -3871,6 +3967,7 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_MARKER)
             + if wants.exact_size { stripped(CORE_EXACT_SIZE_ITER) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_EXACT_SIZE_ITER)
+            + if wants.slice_iter { stripped(CORE_SLICE_ITER) } else { 0 }
             + if wants.scalar_rows { stripped(CORE_SCALAR_ROWS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_SCALARS)
             + if wants.casemap { stripped(CORE_CASEMAP) } else { 0 }
@@ -3941,6 +4038,11 @@ fn splice_floor(wants: Floor) -> String {
     }
     if wants.marker {
         crate::prelude::push_without_comment_lines(&mut text, CORE_MARKER);
+    }
+    // `core::slice` is a module of `pub mod core`, so it sits before the const that
+    // opens `core::iter` rather than after the one that closes `core`.
+    if wants.slice_iter {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_SLICE_ITER);
     }
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE_AFTER_MARKER);
     if wants.exact_size {
@@ -5420,6 +5522,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
+                    slice_iter: crate::prelude::names_slice_iter(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
@@ -10424,6 +10527,32 @@ mod tests {
                 .contains(&"sync"),
             "the floor re-exports `crate::std::sync::atomic` but `sync` was demanded away"
         );
+    }
+
+    /// The two sequence walks a program can name are separate demand decisions: a
+    /// crate that writes `slice::Iter` parses that module and not the owned walk,
+    /// one that writes `IntoIter` parses the owned walk only, and one that writes
+    /// neither parses neither. A prelude change that is not demand-spliced is a
+    /// floor regression, so each half is proved absent from the elided floor.
+    #[test]
+    fn the_sequence_walk_types_are_spliced_only_when_a_crate_names_one() {
+        let without = core_prelude(alloc_surface());
+        assert!(!without.contains("pub struct Iter<'a, T>"), "the elided floor declares `slice::Iter`");
+        assert!(!without.contains("pub struct IntoIter<T>"), "the elided floor declares `vec::IntoIter`");
+
+        let slice = core_prelude(Floor { slice_iter: true, ..alloc_surface() });
+        assert!(slice.contains("pub struct Iter<'a, T>"), "the demanded floor lacks `slice::Iter`");
+        assert!(!slice.contains("pub struct IntoIter<T>"), "`slice::Iter`'s demand spliced `vec::IntoIter`");
+
+        let owned = core_prelude(Floor { vec_into_iter: true, ..alloc_surface() });
+        assert!(owned.contains("pub struct IntoIter<T>"), "the demanded floor lacks `vec::IntoIter`");
+        assert!(!owned.contains("pub struct Iter<'a, T>"), "`vec::IntoIter`'s demand spliced `slice::Iter`");
+
+        // `Iterator` is a different name and a different item: the trait's crate
+        // must not pay for the type, and the type's crate must be seen.
+        assert!(crate::prelude::names_slice_iter(std::iter::once("fn f(i: &mut slice::Iter<u8>) {}\n")));
+        assert!(!crate::prelude::names_slice_iter(std::iter::once("fn f<I: Iterator<Item = u8>>(i: I) {}\n")));
+        assert!(crate::prelude::names_vec_into_iter(std::iter::once("let it: vec::IntoIter<u8> = v.into_iter();\n")));
     }
 
     /// What a three-line `fn main()` materialises, pinned as a set: the `core` floor,

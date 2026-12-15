@@ -6408,11 +6408,20 @@ pub fn names_exact_size<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 
 /// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
 ///
-/// The name is rustc's type, which this build states as an alias to the `Vec` it
-/// already carries, so a crate that never writes it keeps the empty `alloc::vec`
-/// module `use alloc::vec::Vec;` still needs and nothing else.
+/// The name is rustc's type, declared in the demand-only `alloc::vec` module, so a
+/// crate that never writes it keeps the empty module `use alloc::vec::Vec;` still
+/// needs and nothing else.
 pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "IntoIter"))
+}
+
+/// Whether the crate names `core::slice::Iter`, the borrowed walk of a slice.
+///
+/// The word is `Iter` rather than `Iterator`, which is a different name and a
+/// different item: a crate that writes the trait keeps `core::iter`, and only one
+/// that spells the type parses the module that declares it.
+pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "Iter"))
 }
 
 
