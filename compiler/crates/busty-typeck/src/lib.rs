@@ -1659,9 +1659,10 @@ fn uncovered_value(
         // those payload patterns are alternatives for one value, so the arms naming
         // `Some` are unioned and asked once. The payload's type comes off `elem`
         // through the store because a payload can itself be out of line (a nested
-        // option), which an inline element cannot say. `Option<&T>` is the
-        // `OptRef` shape and is the same two tags.
-        Ty::Option { elem } | Ty::OptRef { elem, .. } => {
+        // option), which an inline element cannot say. `Option<&T>` keeps the same
+        // two tags in a one-word `OptRef`, and its `Some` carries the reference, so
+        // the payload question is `option_payload_ty`'s for both shapes.
+        Ty::Option { .. } | Ty::OptRef { .. } => {
             let mut some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
             if !some {
                 let mut inner: Vec<Cover> = Vec::new();
@@ -1671,7 +1672,9 @@ fn uncovered_value(
                     }
                 }
                 if !inner.is_empty() {
-                    some = uncovered_value(res, store, &inner, elem.ty(store), &[]).is_none();
+                    if let Some(payload) = option_payload_ty(store, ty) {
+                        some = uncovered_value(res, store, &inner, payload, &[]).is_none();
+                    }
                 }
             }
             let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
@@ -1693,6 +1696,22 @@ fn uncovered_value(
         // An integer has a range this build cannot enumerate, and no other type
         // has a literal or a variant to name: a `_` is what covers them.
         _ => Some("_".to_owned()),
+    }
+}
+
+/// The value a `Some` pattern binds for an option-shaped scrutinee: the payload
+/// itself for `Option<T>`, and the reference the option carries for the niche'd
+/// `Option<&T>` — the same rule the checker binds a payload by, asked here so
+/// exhaustiveness and binding cannot disagree about what a `Some(<pattern>)`
+/// arm is a pattern about.
+fn option_payload_ty(store: &busty_store::Store, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Option { elem } => Some(elem.ty(store)),
+        Ty::OptRef { elem, mutable } => Some(match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+            other => Ty::PrimRef { elem: other, mutable },
+        }),
+        _ => None,
     }
 }
 
@@ -4598,6 +4617,19 @@ impl<'a> Checker<'a> {
                 None => ty,
             },
             other => other,
+        }
+    }
+
+    /// The element an option-shaped type carries. `Option<T>` keeps a tag
+    /// beside its payload and `Option<&T>` is the niche'd [`Ty::OptRef`], but
+    /// both are options: `Some`/`None` are about the tag and the payload in
+    /// either, so the question is asked once here rather than re-spelled as
+    /// `Ty::Option` at every site that needs it.
+    fn option_elem(&self, ty: Ty) -> Option<ElemTy> {
+        match self.representative(ty) {
+            Ty::Option { elem } => Some(elem),
+            Ty::OptRef { elem, .. } => Some(elem),
+            _ => None,
         }
     }
 
@@ -27138,12 +27170,11 @@ self.is_place(base)
                 }
                 // `None` against this build's `Option` names its empty tag: the
                 // parser reads a bare path as a binding, and rustc's answer is a
-                // pattern rather than a shadowing binding. `Option<&T>` is the
-                // `OptRef` shape and carries the same tag.
-                if name == "None"
-                    && matches!(self.representative(scrutinee_ty), Ty::Option { .. } | Ty::OptRef { .. })
-                    && !*mutable
-                {
+                // pattern rather than a shadowing binding. `Option<&T>` is an
+                // option too, and read as a binding it would cover every value —
+                // so this question goes through `option_elem`, which knows both
+                // shapes.
+                if name == "None" && self.option_elem(scrutinee_ty).is_some() && !*mutable {
                     return Ok(TPat::OptionNone);
                 }
                 // A bare name a `use` bound to an enum's variant — one named by
@@ -27390,11 +27421,7 @@ self.is_place(base)
                 // not describe them.
                 // `Option<&T>` matches the same way: the payload binds as the
                 // reference the option carries.
-                let scrutinee_elem = match self.representative(scrutinee_ty) {
-                    Ty::Option { elem } => Some(elem),
-                    Ty::OptRef { elem, .. } => Some(elem),
-                    _ => None,
-                };
+                let scrutinee_elem = self.option_elem(scrutinee_ty);
                 if let Some(elem) = scrutinee_elem {
                     let qualified = path.len() > 1;
                     let wants_some = name == "Some" && *parens;
@@ -27460,7 +27487,7 @@ self.is_place(base)
                                 if written.is_none()
                                     && !*mutable
                                     && name == "None"
-                                    && matches!(self.representative(payload), Ty::Option { .. })
+                                    && self.option_elem(payload).is_some()
                                 {
                                     return self.some_nested_pattern(&args[0], payload, mode, *path_span).ok_or(());
                                 }
