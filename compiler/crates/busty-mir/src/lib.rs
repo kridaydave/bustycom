@@ -4299,9 +4299,14 @@ impl Builder<'_> {
                     // form: `&str` *is* the `{ ptr, len }` pair, and the checker
                     // gives the callee that same pair as its `self`, so the value
                     // is handed over as it stands.
-                    Some(_) if matches!(receiver.ty, Ty::Str) => {
+                    // A slice is the same shape for the same reason: `Ty::Slice`
+                    // is the `{ ptr, len }` pair, and `impl Serialize for [T]`
+                    // gives its callee that pair as `self`. Borrowing the place
+                    // instead would hand the callee the *address* of the pair, and
+                    // `self.len()` would read the address's low word.
+                    Some(_) if matches!(receiver.ty, Ty::Str | Ty::Slice { .. }) => {
                         let value = self.lower_expr(receiver)?;
-                        let temp = self.temp(Ty::Str);
+                        let temp = self.temp(receiver.ty);
                         self.assign(temp, Rvalue::Use(value));
                         Operand::Copy(temp)
                     }
