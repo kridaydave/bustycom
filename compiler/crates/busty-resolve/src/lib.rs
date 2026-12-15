@@ -10208,7 +10208,7 @@ pub fn register(
                 false => (None, None),
                 true => {
                     let mut seen = vec![*def];
-                    match const_data::fold(store, &mut res, *module, &value, &mut seen) {
+                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen) {
                         Ok(data) => (Some(data), None),
                         Err(LenMiss::Refused(reason)) => (None, Some(reason)),
                         Err(LenMiss::Waiting) => (None, Some("an initialiser this pass could not settle".to_owned())),

@@ -11,7 +11,7 @@
 //! shape it met. A wrong value is worse than a refusal, and a program this build
 //! accepts must be one rustc evaluates the same way.
 
-use busty_store::{AdtKind, ConstData, DefId, FieldName, Store};
+use busty_store::{AdtKind, ConstData, DefId, FieldName, Store, Ty};
 use busty_syntax::{BodyTree, ExprKind, ExprTree, StmtForm, UnOp};
 
 use crate::{LenMiss, LenVal, ModuleId, Namespace, Resolution};
@@ -29,6 +29,10 @@ type Env = Vec<(String, ConstData)>;
 struct Ctx {
     module: ModuleId,
     self_def: Option<DefId>,
+    /// Whether the value being folded is an **unsigned** integer: `>>`, `/`, `%`
+    /// and the ordering comparisons mean the unsigned operation then, and the
+    /// carrier is an `i128` bit pattern.
+    unsigned: bool,
 }
 
 /// Fold a `static`'s initialiser, declared in `module`.
@@ -36,11 +40,12 @@ pub(crate) fn fold(
     store: &mut Store,
     res: &mut Resolution,
     module: ModuleId,
+    ty: Ty,
     value: &ExprTree,
     seen: &mut Vec<busty_store::DefId>,
 ) -> Result<ConstData, LenMiss> {
     let mut env: Env = Vec::new();
-    let ctx = Ctx { module, self_def: None };
+    let ctx = Ctx { module, self_def: None, unsigned: is_unsigned(ty) };
     expr(store, res, ctx, value, &mut env, seen, 0)
 }
 
@@ -107,10 +112,23 @@ fn expr(
             _ => Err(LenMiss::Refused("a dereference of a value that is not a literal's bytes".to_owned())),
         },
         // A reference to anything but a literal's bytes has nowhere to point: this
-        // build places byte literals in read-only data and nothing else.
-        ExprKind::Ref { .. } => Err(LenMiss::Refused(
-            "a reference to a temporary (only a byte literal's bytes can be placed in read-only data)".to_owned(),
-        )),
+        // build places byte literals in read-only data and nothing else. A
+        // reference to a named constant or static is rustc's own E0013 and says so.
+        ExprKind::Ref { inner, .. } => {
+            let names_a_place = match &inner.kind {
+                ExprKind::Path(payload) => payload
+                    .segments
+                    .last()
+                    .and_then(|name| res.lookup_value(store, ctx.module, name))
+                    .and_then(|def| res.value_item(def))
+                    .is_some(),
+                _ => false,
+            };
+            Err(LenMiss::Refused(match names_a_place {
+                true => "a reference to a constant or static this build cannot place in read-only data".to_owned(),
+                false => "a reference to a temporary (only a byte literal's bytes can be placed in read-only data)".to_owned(),
+            }))
+        }
         // A parameter or a `let` binding of this evaluation, and — when the name
         // is not one — a module-level constant or a unit variant such as `None`.
         ExprKind::Path(payload) if payload.segments.len() == 1 => {
@@ -126,13 +144,19 @@ fn expr(
         // folded first, so `Self::splat64(v) >> 32` is an operator over a folded
         // call rather than the scalar folder meeting a call it cannot read.
         ExprKind::Binary(op, left, right) => {
+            let (left_expr, right_expr) = (&**left, &**right);
             let folded = (|| {
                 let left = expr(store, res, ctx, left, env, seen, depth)?;
                 let right = expr(store, res, ctx, right, env, seen, depth)?;
                 let (Some(left), Some(right)) = (len_of(&left), len_of(&right)) else {
                     return Err(LenMiss::Refused("an operand that is not a number".to_owned()));
                 };
-                crate::len_binary(*op, left, right).map(data_of)
+                // The operator's signedness is its *operands*', not the result's:
+                // `u128::MAX > 1` is unsigned even though the answer is a `bool`.
+                let unsigned = ctx.unsigned
+                    || operand_is_unsigned(store, res, ctx, left_expr) == Some(true)
+                    || operand_is_unsigned(store, res, ctx, right_expr) == Some(true);
+                binary(Ctx { unsigned, ..ctx }, *op, left, right)
             })();
             folded.or_else(|_| scalar(store, res, ctx, e))
         }
@@ -218,7 +242,9 @@ fn expr(
                         literal.path.join("::")
                     )));
                 };
-                let value = expr(store, res, ctx, written, env, seen, depth)?;
+                let field_ty = fields[index as usize].ty;
+                let field_ctx = Ctx { unsigned: is_unsigned(field_ty), ..ctx };
+                let value = expr(store, res, field_ctx, written, env, seen, depth)?;
                 members[index as usize] = Some(value);
             }
             let mut payload = Vec::with_capacity(fields.len());
@@ -242,6 +268,19 @@ fn expr(
                 }
             })
         }
+        // `[K, 2][1]`: an index into an array this evaluation already built.
+        ExprKind::Index { base, index } => {
+            let base = expr(store, res, ctx, base, env, seen, depth)?;
+            let at = expr(store, res, ctx, index, env, seen, depth)?;
+            let (ConstData::Agg(members) | ConstData::Variant(_, members), ConstData::Int(at)) = (&base, &at) else {
+                return Err(LenMiss::Refused("an index into a value that is not an array this evaluation built".to_owned()));
+            };
+            let at = usize::try_from(*at).map_err(|_| LenMiss::Refused("a negative index".to_owned()))?;
+            members
+                .get(at)
+                .cloned()
+                .ok_or_else(|| LenMiss::Refused(format!("an index of {at}, past the end of the array")))
+        }
         ExprKind::Call(call) => call_value(store, res, ctx, call, env, seen, depth),
         other => Err(LenMiss::Refused(format!(
             "`{other:?}` in a `static` this build evaluates"
@@ -251,12 +290,76 @@ fn expr(
 
 /// An associated constant of a primitive type, by `Type::NAME`: `u64::MAX` is a
 /// `ConstDef` whose self type is `u64`.
+fn primitive_ty(name: &str) -> Ty {
+    busty_store::IntTy::from_name(name).map(Ty::Int).unwrap_or(Ty::Unit)
+}
+
 fn primitive_const(res: &Resolution, segments: &[String]) -> Option<(crate::ConstInit, ModuleId)> {
     let ty = busty_store::IntTy::from_name(&segments[0])
         .map(busty_store::Ty::Int)
         .or_else(|| busty_store::FloatTy::from_name(&segments[0]).map(busty_store::Ty::Float))?;
     let found = res.consts.iter().find(|row| row.self_ty == ty && row.name == segments[1])?;
     Some((found.init.clone(), found.module))
+}
+
+/// Whether an operand's own type says the operation over it is unsigned — from a
+/// primitive's bound (`u128::MAX`), a cast (`x as u64`) or a named constant.
+fn operand_is_unsigned(store: &Store, res: &Resolution, ctx: Ctx, e: &ExprTree) -> Option<bool> {
+    match &e.kind {
+        ExprKind::Path(payload) if payload.segments.len() == 2 => {
+            let int = busty_store::IntTy::from_name(&payload.segments[0])?;
+            Some(!int.signed())
+        }
+        ExprKind::Path(payload) if payload.segments.len() == 1 => {
+            let def = res.lookup_value(store, ctx.module, &payload.segments[0])?;
+            let item = res.value_item(def)?;
+            match item.ty {
+                Ty::Int(int) => Some(!int.signed()),
+                _ => None,
+            }
+        }
+        ExprKind::Cast(cast) => match &cast.ty {
+            busty_syntax::TySrc::Int(int) => Some(!int.signed()),
+            busty_syntax::TySrc::Named(name) => busty_store::IntTy::from_name(name).map(|int| !int.signed()),
+            _ => None,
+        },
+        ExprKind::Binary(..) => None,
+        _ => None,
+    }
+}
+
+/// Whether `ty` is an unsigned integer — the widths whose `>>`, `/`, `%` and
+/// ordering are the unsigned operation.
+fn is_unsigned(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(int) if !int.signed())
+}
+
+/// One operator over two folded operands, in the carrier's own signedness. The
+/// bit-preserving operators (add, sub, mul, and, or, xor, shl) are the same either
+/// way; the four that are not are `>>`, `/`, `%` and the ordering comparisons.
+fn binary(ctx: Ctx, op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<ConstData, LenMiss> {
+    use busty_syntax::BinOp;
+    if !ctx.unsigned {
+        return crate::len_binary(op, left, right).map(data_of);
+    }
+    let (LenVal::Int(a), LenVal::Int(b)) = (left, right) else {
+        return crate::len_binary(op, left, right).map(data_of);
+    };
+    let (ua, ub) = (a as u128, b as u128);
+    let answer = match op {
+        BinOp::Div => ua.checked_div(ub).map(|v| v as i128).ok_or_else(|| LenMiss::Refused("a division by zero".to_owned()))?,
+        BinOp::Rem => ua.checked_rem(ub).map(|v| v as i128).ok_or_else(|| LenMiss::Refused("a remainder by zero".to_owned()))?,
+        BinOp::Shr => match u32::try_from(ub) {
+            Ok(shift) if shift < 128 => (ua >> shift) as i128,
+            _ => return Err(LenMiss::Refused(format!("a shift by `{ub}` bits"))),
+        },
+        BinOp::Lt => return Ok(ConstData::Bool(ua < ub)),
+        BinOp::Le => return Ok(ConstData::Bool(ua <= ub)),
+        BinOp::Gt => return Ok(ConstData::Bool(ua > ub)),
+        BinOp::Ge => return Ok(ConstData::Bool(ua >= ub)),
+        other => return crate::len_binary(other, LenVal::Int(a), LenVal::Int(b)).map(data_of),
+    };
+    Ok(ConstData::Int(answer))
 }
 
 /// One folded value as the arithmetic folder's own scalar, when it is one.
@@ -379,7 +482,7 @@ fn call_value(
     seen.push(def);
     let mut inner: Env = function.params.iter().cloned().zip(args).collect();
     // Inside the callee `Self` names its own impl's type; a free function has none.
-    let inner_ctx = Ctx { module: module_of(res, def), self_def: self_def_of(res, def) };
+    let inner_ctx = Ctx { module: module_of(res, def), self_def: self_def_of(res, def), unsigned: ctx.unsigned };
     let folded = body(store, res, inner_ctx, &function.body, &mut inner, seen, depth + 1);
     seen.pop();
     folded
@@ -512,8 +615,23 @@ fn path_value(
             _ => ConstData::Variant(tag, Vec::new()),
         });
     }
-    // `u64::MAX`, `i32::MIN`, `usize::BITS`: an associated constant of a primitive
-    // is a value a `static` may be initialised with, and it has no module path.
+    // `u64::MAX`, `i32::MIN`, `usize::BITS`: a primitive's own bound has no
+    // declaration to fold — the type answers it, exactly as the length folder
+    // reads one.
+    if segments.len() == 2 {
+        if let Some(int) = busty_store::IntTy::from_name(&segments[0]) {
+            let bits = i128::from(int.bits());
+            let bound = match segments[1].as_str() {
+                "MAX" => Some(int.max()),
+                "MIN" => Some(int.min()),
+                "BITS" => Some(bits),
+                _ => None,
+            };
+            if let Some(value) = bound {
+                return Ok(ConstData::Int(value));
+            }
+        }
+    }
     if segments.len() == 2 {
         if let Some((init, module)) = primitive_const(res, segments) {
             return match init {
@@ -522,7 +640,7 @@ fn path_value(
                 crate::ConstInit::Scalar(crate::ConstVal::Float(_)) => {
                     Err(LenMiss::Refused(format!("the float constant `{}`", segments.join("::"))))
                 }
-                crate::ConstInit::Inlined(expr) => fold(store, res, module, &expr, seen)
+                crate::ConstInit::Inlined(expr) => fold(store, res, module, primitive_ty(&segments[0]), &expr, seen)
                     .map_err(|miss| match miss {
                         LenMiss::Waiting => LenMiss::Waiting,
                         LenMiss::Refused(reason) => LenMiss::Refused(format!("`{}` is initialised with {reason}", segments.join("::"))),
@@ -549,7 +667,7 @@ fn path_value(
         return Err(LenMiss::Refused(format!("`{}` depends on itself", segments.join("::"))));
     }
     seen.push(def);
-    let folded = fold(store, res, item.module, &item.value, seen);
+    let folded = fold(store, res, item.module, item.ty, &item.value, seen);
     seen.pop();
     folded.map_err(|miss| match miss {
         LenMiss::Waiting => LenMiss::Waiting,

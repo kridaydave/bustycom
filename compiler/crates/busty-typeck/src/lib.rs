@@ -5565,6 +5565,10 @@ impl<'a> Checker<'a> {
         if self.no_move {
             return Ok(());
         }
+        // A whole-value read of a `static mut` is the use an `unsafe` block
+        // exists to permit, exactly as a write is.
+        let read_name = self.locals[local as usize].name.clone();
+        self.note_static_use(local, &read_name, span)?;
         self.read_initialized(local, span)?;
         // A `const` is a value, not a binding: every read of it is a copy of the
         // constant, so two reads are two values and the second is not a use of a
@@ -13675,6 +13679,7 @@ self.is_place(base)
                     // The argument is borrowed, not moved — but a binding that gave
                     // its value away holds nothing to borrow, and rustc says so with
                     // `E0382` before the macro expands.
+                    self.note_static_use(local, &segments[0], expr.span)?;
                     self.read_initialized(local, expr.span)?;
                     let decl = &self.locals[local as usize];
                     if decl.moved {
@@ -14011,10 +14016,13 @@ self.is_place(base)
         };
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
             ExprKind::Path(payload) if payload.segments.len() == 1 => match self.lookup_local(&payload.segments[0]) {
-                Some(local) => (
-                    TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
-                    Some(local),
-                ),
+                Some(local) => {
+                    self.note_static_use(local, &payload.segments[0], receiver.span)?;
+                    (
+                        TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
+                        Some(local),
+                    )
+                }
                 None => (self.check_expr(receiver, None)?, None),
             },
             // A bare range index as a receiver (`v[1..].iter()`): the unsized
