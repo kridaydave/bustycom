@@ -1258,8 +1258,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `Result`'s inside a `fmt` method. `use std::result::Result;` works and names
     the same enum; `use std::string::String;` does not — see the strings note.
   - **`Drop for File`.** A `File` is a descriptor and closing one is the
-    process's exit; nothing closes it early, and a `read_dir` handle is never
-    closed at all.
+    process's exit; nothing closes it early. A `ReadDir`'s descriptor does go
+    back: dropping the value runs one `closedir`, so a walk that ended, was
+    broken out of, was left half-read, or never started costs no descriptor that
+    outlives it. `fs::remove_dir_all` reads one directory at a time for the same
+    reason — a walk still open while its children are removed is one descriptor
+    per level of depth.
   - **The `Iterator` trait.** A `ReadDir` is walked by a `for` loop, which is
     lowered directly to one entry per turn; `.next()` on it does not exist, so
     the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets

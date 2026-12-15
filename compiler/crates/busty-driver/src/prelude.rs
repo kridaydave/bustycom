@@ -2332,6 +2332,18 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             handle: i64,
         }
 
+        /// A walk is one `opendir`, so it is one descriptor, and the descriptor is
+        /// the value's: it goes back when the walk ends, however it ends — an
+        /// exhausted directory, a `break`, a body that returns early, or a
+        /// `ReadDir` nobody ever walked. `closedir` gives back the block `opendir`
+        /// allocated as well as the descriptor; a `close(2)` on the same number
+        /// would leak the block and is not what this runs.
+        impl Drop for ReadDir {
+            fn drop(&mut self) {
+                __busty_dir_close(self.handle)
+            }
+        }
+
         pub fn metadata(path: &str) -> Result<Metadata, Error> {
             loop {}
         }
@@ -2356,31 +2368,60 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         /// is rustc's answer; rustc keeps removing after a failure and reports the
         /// first error, and this one stops at that error instead, which can only
         /// leave more behind, never less.
+        ///
+        /// The tree is read first and removed after, rather than recursing from
+        /// inside a walk. Two limits make the recursive shape fail on trees rustc
+        /// removes: a walk that is still open while its children are removed holds
+        /// one descriptor per level of depth, and a call per level holds one stack
+        /// frame per level. Reading one directory at a time and giving each walk
+        /// back before the next begins leaves one descriptor open at any moment,
+        /// and the removal loop is a loop: 300 levels cost the same as three.
         pub fn remove_dir_all(path: &str) -> Result<(), Error> {
-            let entries = match read_dir(path) {
-                Result::Ok(entries) => entries,
-                Result::Err(err) => return Result::Err(err),
-            };
-            for entry in entries {
-                let entry = match entry {
-                    Result::Ok(entry) => entry,
+            let mut directories: Vec<String> = Vec::new();
+            let mut files: Vec<String> = Vec::new();
+            let mut pending: Vec<String> = Vec::new();
+            pending.push(String::from(path));
+            while let Some(directory) = pending.pop() {
+                let entries = match read_dir(directory.as_str()) {
+                    Result::Ok(entries) => entries,
                     Result::Err(err) => return Result::Err(err),
                 };
-                let child = crate::std::path::Path::new(path).join(entry.file_name());
-                let text = match child.to_str() {
-                    Option::Some(text) => text,
-                    Option::None => path,
-                };
-                let outcome = match child.is_dir() {
-                    true => remove_dir_all(text),
-                    false => remove_file(text),
-                };
-                match outcome {
+                for entry in entries {
+                    let entry = match entry {
+                        Result::Ok(entry) => entry,
+                        Result::Err(err) => return Result::Err(err),
+                    };
+                    let child = crate::std::path::Path::new(directory.as_str()).join(entry.file_name());
+                    // `to_str` answering nothing leaves the parent's own path in
+                    // place, as the recursive form did: the entry is skipped
+                    // rather than removed under a name this build cannot spell.
+                    let text = match child.to_str() {
+                        Option::Some(text) => String::from(text),
+                        Option::None => String::from(directory.as_str()),
+                    };
+                    match child.is_dir() {
+                        true => pending.push(text),
+                        false => files.push(text),
+                    }
+                }
+                directories.push(directory);
+            }
+            for file in files {
+                match remove_file(file.as_str()) {
                     Result::Ok(_) => {}
                     Result::Err(err) => return Result::Err(err),
                 }
             }
-            remove_dir(path)
+            // A directory's own entries were read after it was popped and before
+            // its children were pushed, so this list is parents before children;
+            // popping it takes every child before its parent.
+            while let Some(directory) = directories.pop() {
+                match remove_dir(directory.as_str()) {
+                    Result::Ok(_) => {}
+                    Result::Err(err) => return Result::Err(err),
+                }
+            }
+            Result::Ok(())
         }
 
         pub fn remove_file(path: &str) -> Result<(), Error> {
@@ -2392,6 +2433,14 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         pub fn read_dir(path: &str) -> Result<ReadDir, Error> {
+            loop {}
+        }
+
+        /// The kernel call behind `ReadDir`'s destructor: one `closedir`, which
+        /// gives back both the descriptor and the block `opendir` allocated. Not
+        /// rustc's surface — no program names it, and a `Drop::drop` body is the
+        /// only caller.
+        pub fn __busty_dir_close(handle: i64) {
             loop {}
         }
     }
@@ -7357,6 +7406,7 @@ pub fn classify(
     // reach it without widening every other `&[u8]` parameter (TBE-380).
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
+    let dir_close = item(fs, "__busty_dir_close", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
@@ -7627,6 +7677,7 @@ pub fn classify(
         (fs_remove_file, Intrinsic::FsRemoveFile.code()),
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
+        (dir_close, Intrinsic::ReadDirClose.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),

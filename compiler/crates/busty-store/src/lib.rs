@@ -640,6 +640,11 @@ pub enum Intrinsic {
     /// answers `None` here and an id that moves breaks nothing. Appended last so
     /// no existing id moves.
     CharEncodeUtf8,
+    /// `__busty_dir_close(handle)`: one `closedir` of the `DIR *` an
+    /// `fs::read_dir` opened — the block `opendir` allocated goes back and the
+    /// descriptor with it. `ReadDir`'s destructor is the only caller. Appended
+    /// last so no existing id moves.
+    ReadDirClose,
 }
 
 impl Intrinsic {
@@ -834,6 +839,7 @@ impl Intrinsic {
             129 => Intrinsic::ThreadJoin,
             130 => Intrinsic::ThreadSleep,
             131 => Intrinsic::AvailableParallelism,
+            133 => Intrinsic::ReadDirClose,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -2977,6 +2983,7 @@ mod tests {
         assert_eq!(Intrinsic::CellSet.code(), 102);
         assert_eq!(Intrinsic::CurrentDir.code(), 127);
         assert_eq!(Intrinsic::CharEncodeUtf8.code(), 132);
+        assert_eq!(Intrinsic::ReadDirClose.code(), 133);
         assert_eq!(Intrinsic::ThreadStart.code(), 128);
         assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
         // `from_code` is where a moved id goes wrong *quietly*: a call decodes to the
