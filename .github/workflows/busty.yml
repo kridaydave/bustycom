@@ -917,6 +917,27 @@ jobs:
           ir-assembler: false
           cache-targets: false
       - uses: ./.github/actions/llvm-23
+      - name: Name the LLVM prefix the next step links
+        # A runner whose LLVM install did not land fails in the *build* below: `llvm-sys`
+        # exits 101 looking for a prefix and every gate behind it is skipped, which reads
+        # exactly like a codegen bug in the pull request. So the prefix is asked for and
+        # printed here, and its development headers are required. A failure at this line
+        # is provisioning; a failure after it is this tree's, because the build step's
+        # message says which of the two it was.
+        shell: bash
+        run: |
+          set -uo pipefail
+          prefix="$(llvm-config --prefix)"
+          echo "llvm-config: $(command -v llvm-config) $(llvm-config --version), prefix $prefix"
+          missing=''
+          for h in llvm/IR/LLVMContext.h llvm-c/Core.h; do
+            [ -f "$prefix/include/$h" ] || missing="$missing $prefix/include/$h"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::this runner carries LLVM but not the development headers the feature build links, so the LLVM arm cannot run here and nothing about this pull request was measured: missing$missing. That is the runner's provisioning, not this tree."
+            exit 1
+          fi
+
       - name: Build the compiler and the assembler helper with the `llvm` feature
         shell: bash
         env:
@@ -924,8 +945,15 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           cd compiler
-          cargo build -p busty-driver --bin bustc --features llvm
-          cargo build -p busty-codegen --bin busty-asm --features llvm
+          # A build failure is annotated with what the prefix step found, so the two cases
+          # never read alike: `llvm-sys` refusing the installation it was handed is
+          # provisioning, and anything else is the tree.
+          for bin in busty-driver:bustc busty-codegen:busty-asm; do
+            if ! cargo build -p "${bin%%:*}" --bin "${bin##*:}" --features llvm; then
+              echo "::error::cargo failed building ${bin##*:} --features llvm with LLVM $(llvm-config --version) at $(llvm-config --prefix), whose headers the step above required. The installation was readable, so read this as the tree's build."
+              exit 1
+            fi
+          done
 
       - name: Ask the compiler which backend it selected
         # The arm's own claim, read back from the compiler rather than inferred from
