@@ -6699,6 +6699,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A function pointer is concrete whatever its signature, like a scalar:
         // both sides named the same address type or the impls differ.
         ElemTy::FnPtr(_) => true,
+        // A raw pointer's row is the type itself, so the two sides compare as
+        // spellings of one address type.
+        ElemTy::RawPtr { pointee, .. } => store
+            .pointees
+            .get(pointee as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
@@ -15811,7 +15817,7 @@ pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi
 /// `Vec` are elements, and `Option<String>` is a payload, so a list naming four
 /// kinds told a reader their working program was impossible.
 pub const ELEMENT_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a struct, an enum, a `Vec` or an `Option`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a raw pointer, a struct, an enum, a `Vec` or an `Option`";
 
 /// What an `Option`'s payload may be: the element rows above, plus the one-word
 /// shapes an option carries beside its tag — a reference to a *sized* value (so

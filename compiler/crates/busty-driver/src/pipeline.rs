@@ -8379,6 +8379,10 @@ fn ty_to_meta(
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
             ElemTy::Vec(_) => None,
+            // A raw pointer crosses a boundary as itself: the image spells the
+            // pointee and the mood, and the row is the `Ty::RawPtr` the writer can
+            // already spell.
+            ElemTy::RawPtr { pointee, .. } => ty_to_meta(*store.pointees.get(pointee as usize)?, adt_name, store),
             // A nested option's row *is* a type this writer can spell, and a
             // `Option<Option<T>>` in a signature is one a dependent has to
             // recognise, so it is written down rather than dropped.
