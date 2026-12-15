@@ -317,6 +317,11 @@ impl<'a> Parser<'a> {
 
     fn stmt_list(&mut self) -> Result<BodyTree, Refusal> {
         let mut stmts: Vec<StmtTree> = Vec::new();
+        // The index of the statement that ended the block's statements when it was
+        // written bare, so that a `#[cfg]`-dropped statement after it can make it the
+        // tail: `{ #[cfg(all())] { true } #[cfg(any())] { false } }` is `true`, and
+        // the kept block would otherwise stay a statement whose value is dropped.
+        let mut bare_last: Option<usize> = None;
         loop {
             if self.at_close(Delim::Brace) || self.at_eof() {
                 break;
@@ -336,6 +341,7 @@ impl<'a> Parser<'a> {
                 let stmt = self.item_stmt(start)?;
                 if !gated_out {
                     stmts.push(stmt);
+                    bare_last = None;
                 }
                 continue;
             }
@@ -349,6 +355,7 @@ impl<'a> Parser<'a> {
                 let stmt = self.item_stmt(start)?;
                 if !gated_out {
                     stmts.push(stmt);
+                    bare_last = None;
                 }
                 continue;
             }
@@ -367,10 +374,17 @@ impl<'a> Parser<'a> {
                 let expr = if is_macro { ExprTree { span, kind: expr.kind } } else { expr };
                 if !gated_out {
                     stmts.push(StmtTree { span, form: StmtForm::Expr(expr) });
+                    bare_last = None;
                 }
             } else if self.at_close(Delim::Brace) || self.at_eof() {
-                let tail = if gated_out { None } else { Some(Box::new(expr)) };
-                return Ok(BodyTree { stmts, tail });
+                // The last statement written is the block's tail unless its `#[cfg]`
+                // dropped it: a dropped statement contributes nothing, so the block
+                // ends here and the statement the source wrote *before* it is the
+                // tail if it was written bare.
+                if !gated_out {
+                    return Ok(BodyTree { stmts, tail: Some(Box::new(expr)) });
+                }
+                break;
             } else if ends_statement_bare(&expr.kind) || brace_macro {
                 // Rust's block expressions and a brace-delimited macro are
                 // statements without a `;`. Everything else needs one, and no
@@ -379,12 +393,24 @@ impl<'a> Parser<'a> {
                 // here and the `syn` front end names the token.
                 if !gated_out {
                     stmts.push(StmtTree { span: expr.span, form: StmtForm::Expr(expr) });
+                    bare_last = Some(stmts.len() - 1);
                 }
             } else {
                 return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
             }
         }
-        Ok(BodyTree { stmts, tail: None })
+        // A statement the source wrote bare is the block's tail when nothing survives
+        // after it: rustc decides "statement or value" by the *surviving* position, so
+        // a kept block followed only by a `#[cfg]`-dropped one is the body's value.
+        let mut tail = None;
+        if let Some(index) = bare_last {
+            if index + 1 == stmts.len() {
+                if let Some(StmtTree { form: StmtForm::Expr(expr), .. }) = stmts.pop() {
+                    tail = Some(Box::new(expr));
+                }
+            }
+        }
+        Ok(BodyTree { stmts, tail })
     }
 
     /// Whether the current token opens one of rustc's block-like expressions,

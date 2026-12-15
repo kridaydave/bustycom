@@ -1,14 +1,17 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "`Wrap<&dyn E>` has no layout in this build"
+// kind = "pass"
 // stdout = "true\n"
 // exit = 0
 //
-// A return type naming an instantiation this build cannot lay out. A signature is
-// read by registration, before the declaration's own field walk, so this position
-// was answered `BUSTY001 `make` has no registered signature: registration and
-// lowering disagree` — an internal code on a program rustc compiles — rather than
-// by the refusal for the type the program wrote.
+// A return type naming an instantiation of `Wrap<T>`: `Option<Wrap<&'static dyn
+// E>>` is `struct Wrap<T> { inner: Vec<T> }` at a reference to a trait object,
+// which `#1046` made an element row, so the signature registers and the program
+// runs.
+//
+// A signature is read by registration, before the declaration's own field walk,
+// so this position was answered `BUSTY001 `make` has no registered signature:
+// registration and lowering disagree` — an internal code on a program rustc
+// compiles — and then `#1047` refused it by name. Neither is the answer now: the
+// row is a `pass` row and compares rustc 1.100.1's bytes.
 //
 // The three positions of one shape are kept apart because they are read by three
 // different walks: a parameter and a return type by registration

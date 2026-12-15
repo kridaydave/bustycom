@@ -1858,11 +1858,12 @@ def write_floor(floor, path):
 def rewrite_promoted_case(path, stdout, exit_code):
     """Flip a case's header from the `refuse` row it is to the `pass` row it now is.
 
-    Only the four keys that describe the demand move: `kind` becomes `pass`, `code` goes
-    (a pass row has none), and `stdout`/`exit` become what `rustc` actually printed and
-    returned in this run. Everything else -- the prose above the header and the source
-    below `// ---` -- is left byte for byte, because a promotion is a statement about the
-    compiler and not a licence to rewrite the case.
+    Only the keys that describe the demand move: `kind` becomes `pass`, `code` and
+    `phrase` go (a pass row has neither), and `stdout`/`exit` become what `rustc`
+    actually printed and returned in this run. Everything else -- the prose above
+    the header and the source below `// ---` -- is left byte for byte, because a
+    promotion is a statement about the compiler and not a licence to rewrite the
+    case.
     """
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -1878,7 +1879,10 @@ def rewrite_promoted_case(path, stdout, exit_code):
         stripped = line.strip()
         content = stripped[2:].strip() if stripped.startswith("//") else ""
         key = content.partition("=")[0].strip() if "=" in content else ""
-        if key == "code":
+        # `phrase` pins a refusal's sentence and a `pass` case may not carry one, so
+        # a promoted row that had one would fail to parse: the demand keys go with
+        # the kind that demanded them.
+        if key in ("code", "phrase"):
             continue
         if key in wanted:
             seen.add(key)
@@ -2460,6 +2464,12 @@ def union_of(paths, corpus=CORPUS):
     shards that measured different compilers or different corpora. Those are
     refusals rather than a merged total, because a total over a set nobody
     collected is the failure mode a floor exists to catch.
+
+    A build is the bytes in it, so a shard's `binary` block is read for the `md5`
+    and for nothing else: `written` and `newest_source` say when that copy landed on
+    its host and what was newest in its checkout, which is provenance and differs per
+    machine by seconds. A union that required them would refuse the sharded run of one
+    binary for the order its copies were made.
     """
     records = []
     for path in paths:
@@ -2486,11 +2496,18 @@ def union_of(paths, corpus=CORPUS):
     compilers = {json.dumps(record.get("compilers"), sort_keys=True) for _, record in records}
     if len(compilers) != 1:
         problems.append("these records measured different compilers: a union of two builds is not one run")
-    binaries = {json.dumps(record.get("binary"), sort_keys=True) for _, record in records}
-    if len(binaries) != 1:
+    # What makes two shards one build is the bytes, and the `md5` is them: the
+    # `compilers` block above already pins `bustc_sha256` to the same thing. `written`
+    # and `newest_source` are provenance — when that copy landed on its host and what
+    # was newest in its checkout — and two machines staging one binary a minute apart,
+    # or checking out the same tree a second apart, differ in exactly those and in
+    # nothing else, so comparing the whole block refused a union of one run.
+    # `binary_problems` below still holds every shard to its own copy being fresh.
+    md5s = [record["binary"].get("md5") if isinstance(record.get("binary"), dict) else None
+            for _, record in records]
+    if len(set(md5s)) != 1 or md5s[0] is None:
         problems.append("these records were measured by different binaries (%s): a union of two builds is not "
-                        "one run" % ", ".join(str(b.get("md5")) if isinstance(b, dict) else "none"
-                                              for b in (record.get("binary") for _, record in records)))
+                        "one run" % ", ".join(str(md5) for md5 in md5s))
     for path, record in records:
         for problem in binary_problems(record):
             problems.append("%s: %s" % (_label(path, "a shard record"), problem))
