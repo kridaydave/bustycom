@@ -1659,9 +1659,10 @@ fn uncovered_value(
         // those payload patterns are alternatives for one value, so the arms naming
         // `Some` are unioned and asked once. The payload's type comes off `elem`
         // through the store because a payload can itself be out of line (a nested
-        // option), which an inline element cannot say. `Option<&T>` is the
-        // `OptRef` shape and is the same two tags.
-        Ty::Option { elem } | Ty::OptRef { elem, .. } => {
+        // option), which an inline element cannot say. `Option<&T>` keeps the same
+        // two tags in a one-word `OptRef`, and its `Some` carries the reference, so
+        // the payload question is `option_payload_ty`'s for both shapes.
+        Ty::Option { .. } | Ty::OptRef { .. } => {
             let mut some = covered.iter().any(|cover| matches!(cover, Cover::Variant(0)));
             if !some {
                 let mut inner: Vec<Cover> = Vec::new();
@@ -1671,7 +1672,9 @@ fn uncovered_value(
                     }
                 }
                 if !inner.is_empty() {
-                    some = uncovered_value(res, store, &inner, elem.ty(store), &[]).is_none();
+                    if let Some(payload) = option_payload_ty(store, ty) {
+                        some = uncovered_value(res, store, &inner, payload, &[]).is_none();
+                    }
                 }
             }
             let none = covered.iter().any(|cover| matches!(cover, Cover::Variant(1)));
@@ -1693,6 +1696,22 @@ fn uncovered_value(
         // An integer has a range this build cannot enumerate, and no other type
         // has a literal or a variant to name: a `_` is what covers them.
         _ => Some("_".to_owned()),
+    }
+}
+
+/// The value a `Some` pattern binds for an option-shaped scrutinee: the payload
+/// itself for `Option<T>`, and the reference the option carries for the niche'd
+/// `Option<&T>` — the same rule the checker binds a payload by, asked here so
+/// exhaustiveness and binding cannot disagree about what a `Some(<pattern>)`
+/// arm is a pattern about.
+fn option_payload_ty(store: &busty_store::Store, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Option { elem } => Some(elem.ty(store)),
+        Ty::OptRef { elem, mutable } => Some(match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+            other => Ty::PrimRef { elem: other, mutable },
+        }),
+        _ => None,
     }
 }
 
@@ -2733,6 +2752,7 @@ fn primitive_from(src: busty_store::IntTy, dst: busty_store::IntTy) -> bool {
             Isize => matches!(dst, I128),
         }
 }
+
 
 fn castable(from: Ty, to: Ty) -> bool {
     match (from, to) {
@@ -4224,6 +4244,45 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A bare-name `let` head that is a pattern and has no initialiser: the
+    /// annotation is still the type it is read against, so `let None: Option<u8>;`
+    /// is rustc's `E0005` and `let U: u8;` its `E0308`. A pattern that covers the
+    /// whole annotation (`let U: U;`) binds nothing and is accepted, which is why
+    /// the caller keeps a binding path for it.
+    ///
+    /// The pattern is judged against a local typed as the annotation and holding
+    /// nothing: no value is written to match, and nothing is lowered from it.
+    fn check_let_head_without_value(&mut self, name: &str, span: Span, declared: Ty) -> Result<(), ()> {
+        let whole_ty = self.representative(declared);
+        let scrutinee = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl {
+            name: "<scrutinee>".to_owned(),
+            ty: whole_ty,
+            mutable: false,
+            param: false,
+            span,
+            scope: *self.scopes.last().unwrap_or(&0),
+            moved: false,
+            moved_paths: Vec::new(),
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
+        let pattern = PatTree::Binding { name: name.to_owned(), mutable: false, by_ref: None, span };
+        let checked = self.check_pattern(&pattern, whole_ty, whole_ty, scrutinee, BindMode::Value, None);
+        self.locals.truncate(scrutinee as usize);
+        let checked = checked?;
+        if !covers_every_value(self.res, self.store, &checked, whole_ty) {
+            self.diags.error(
+                Code::REFUTABLE_LET,
+                span,
+                "refutable pattern in local binding: `let` bindings require an irrefutable pattern".to_owned(),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// The enum and variant a *path* names, when the last segment is a variant
     /// some module bound: one answer for the bare name and for a module-qualified
     /// `m::V`, since a variant a module imported is a value under that module.
@@ -4597,6 +4656,19 @@ impl<'a> Checker<'a> {
                 None => ty,
             },
             other => other,
+        }
+    }
+
+    /// The element an option-shaped type carries. `Option<T>` keeps a tag
+    /// beside its payload and `Option<&T>` is the niche'd [`Ty::OptRef`], but
+    /// both are options: `Some`/`None` are about the tag and the payload in
+    /// either, so the question is asked once here rather than re-spelled as
+    /// `Ty::Option` at every site that needs it.
+    fn option_elem(&self, ty: Ty) -> Option<ElemTy> {
+        match self.representative(ty) {
+            Ty::Option { elem } => Some(elem),
+            Ty::OptRef { elem, .. } => Some(elem),
+            _ => None,
         }
     }
 
@@ -7305,47 +7377,70 @@ self.is_place(base)
                 // the `E0308` of a pattern over the wrong type. The front end parses
                 // both shapes as one identifier, so the statement goes to the
                 // pattern path here, where those codes are decided. A `mut` binding
-                // can never be a pattern: rustc refuses it as `E0530`, and a
-                // binding written with no initialiser has no value to match.
-                if ty.is_none() {
-                    match self.let_head_pattern(name) {
-                        // A name a binding may not take at all — a tuple variant,
-                        // a tuple struct, a built-in constructor — and a `mut`
-                        // binding over a pattern name: rustc's `E0530`, which names
-                        // the construct the name already belongs to.
-                        Some(LetHead::Shadowed(what)) => {
-                            self.diags.error(
-                                Code::SHADOWED_STRUCT,
-                                *name_span,
-                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
-                            );
-                            return Err(());
-                        }
-                        Some(LetHead::Pattern(what)) if *mutable => {
-                            self.diags.error(
-                                Code::SHADOWED_STRUCT,
-                                *name_span,
-                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
-                            );
-                            return Err(());
-                        }
-                        Some(LetHead::Pattern(_)) => {
-                            if let Some(init) = init {
-                                let pattern = PatTree::Binding {
-                                    name: name.clone(),
-                                    mutable: false,
-                                    by_ref: None,
-                                    span: *name_span,
-                                };
-                                let rewritten = StmtTree {
-                                    span: stmt.span,
-                                    form: StmtForm::LetPat(Box::new(LetPatStmt { pattern, init: init.clone(), otherwise: None })),
-                                };
-                                return self.check_stmt(&rewritten);
-                            }
-                        }
-                        None => {}
+                // can never be a pattern: rustc refuses it as `E0530`. A binding
+                // written with no initialiser has no value to match.
+                //
+                // A written type is no shelter from any of it: it is the type the
+                // pattern is read against, which is why `let None: Option<u8> = a;`
+                // is the same `E0005` and `let mut None: Option<u8> = a;` the same
+                // `E0530` as their unannotated spellings.
+                let declared = match ty {
+                    None => None,
+                    Some(ty) => match self.ty_of(ty, stmt.span) {
+                        Some(ty) => Some(ty),
+                        None => return Err(()),
+                    },
+                };
+                match self.let_head_pattern(name) {
+                    // A name a binding may not take at all — a tuple variant,
+                    // a tuple struct, a built-in constructor — and a `mut`
+                    // binding over a pattern name: rustc's `E0530`, which names
+                    // the construct the name already belongs to.
+                    Some(LetHead::Shadowed(what)) => {
+                        self.diags.error(
+                            Code::SHADOWED_STRUCT,
+                            *name_span,
+                            format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                        );
+                        return Err(());
                     }
+                    Some(LetHead::Pattern(what)) if *mutable => {
+                        self.diags.error(
+                            Code::SHADOWED_STRUCT,
+                            *name_span,
+                            format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                        );
+                        return Err(());
+                    }
+                    Some(LetHead::Pattern(_)) => match (init, declared) {
+                        (Some(init), _) => {
+                            let pattern = PatTree::Binding {
+                                name: name.clone(),
+                                mutable: false,
+                                by_ref: None,
+                                span: *name_span,
+                            };
+                            let rewritten = StmtTree {
+                                span: stmt.span,
+                                form: StmtForm::LetPat(Box::new(LetPatStmt {
+                                    pattern,
+                                    ty: ty.clone(),
+                                    init: init.clone(),
+                                    otherwise: None,
+                                })),
+                            };
+                            return self.check_stmt(&rewritten);
+                        }
+                        // `let U: U;` binds nothing and is a pattern that covers
+                        // its own type; `let None: Option<u8>;` is `E0005` and
+                        // `let U: u8;` `E0308`, decided against the annotation
+                        // because no value is written to match.
+                        (None, Some(declared)) => {
+                            self.check_let_head_without_value(name, *name_span, declared)?;
+                        }
+                        (None, None) => {}
+                    },
+                    None => {}
                 }
                 // A binding is a place with a size, so an annotation that holds the
                 // unsized type by value is `E0277` in rustc — `let x: Option<CStr> =
@@ -7365,13 +7460,6 @@ self.is_place(base)
                         return Err(());
                     }
                 }
-                let declared = match ty {
-                    None => None,
-                    Some(ty) => match self.ty_of(ty, stmt.span) {
-                        Some(ty) => Some(ty),
-                        None => return Err(()),
-                    },
-                };
                 // `let x;` — the binding exists now and holds nothing; an
                 // assignment in a later statement of the block (or of a branch
                 // every path takes) is what fills it, and reading it before then
@@ -7441,16 +7529,59 @@ self.is_place(base)
             }
             }
             StmtForm::LetPat(payload) => {
-                let LetPatStmt { pattern, init, otherwise } = &**payload;
+                let LetPatStmt { pattern, ty, init, otherwise } = &**payload;
 {
+                // A `let … else` head is a pattern, and its `else` is exactly what
+                // makes a refutable one legal — `let None = a else { return; };`
+                // compiles. The name alone is another matter: one that belongs to
+                // a constructor is no binding's to take, and an `else` clause does
+                // not make it one. rustc decides that before the pattern is read,
+                // as `E0530`, and answers the tuple-struct spelling with the `let`
+                // sentence the pattern path would have given the `match` one.
+                if let PatTree::Binding { name, mutable, span, .. } = pattern {
+                    match self.let_head_pattern(name) {
+                        Some(LetHead::Shadowed(what)) => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        Some(LetHead::Pattern(what)) if *mutable => {
+                            self.diags.error(
+                                Code::SHADOWED_STRUCT,
+                                *span,
+                                format!("let bindings cannot shadow {what}s: `{name}` already names one"),
+                            );
+                            return Err(());
+                        }
+                        _ => {}
+                    }
+                }
                 // `let _ = expr;` binds nothing, and rustc's wildcard moves
                 // nothing either: the value a temporary holds is dropped where the
                 // statement ends, and a *place* is left untouched and usable. The
                 // move flags are put back so nothing is recorded as moved; MIR
                 // decides what to emit for each of the two shapes.
+                // A written type is the pattern's type as much as the
+                // initialiser's, and a bare pattern head reaches here with one:
+                // `let None: Option<u8> = a;` matches against the annotation, not
+                // against whatever `a` happens to be.
+                let declared = match ty {
+                    None => None,
+                    Some(ty) => match self.ty_of(ty, stmt.span) {
+                        Some(ty) => Some(ty),
+                        None => return Err(()),
+                    },
+                };
                 let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
-                let init = self.check_expr(init, None)?;
+                let init = self.check_expr(init, declared)?;
+                let init = match declared {
+                    Some(want) => self.coerce(stmt.span, want, init)?,
+                    None => init,
+                };
                 if wildcard {
                     // A wildcard cannot fail, so its clause can never run — but
                     // rustc still requires it to diverge, and a block that
@@ -11112,6 +11243,154 @@ self.is_place(base)
         Err(())
     }
 
+    /// `S::g(&mut s, 5)`: a method named through its type's path, whose first
+    /// argument is the receiver. The qualifier has to name the type that argument
+    /// actually has — `S::g(&mut t)` on a `T` with its own `g` is not `S`'s method —
+    /// and the dispatch is the ordinary method call's, run on that first argument, so
+    /// the autoref, the bound check and the `&mut` receiver rule are the ones a
+    /// method call already has.
+    ///
+    /// What the argument is, is read without checking it: a bare local names its
+    /// type, and a struct literal names it in the source, which is the one non-local
+    /// shape that can be dispatched without a speculative read (a literal has no
+    /// local to move). A method whose row has no receiver is an associated function
+    /// through its path — `S::consume(s)` — and the value lookup below answers those;
+    /// a generic instantiation's method through its template's name is not read here
+    /// and behaves as it does without this function (`E0599` both ways).
+    fn assoc_fn_call(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        type_args: &[TySrc],
+        span: Span,
+        callee_span: Span,
+        hint: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some((name, qualifier)) = callee.split_last() else { return Ok(None) };
+        if qualifier.is_empty() || args.is_empty() {
+            return Ok(None);
+        }
+        // The first argument is the receiver *as a reference* — `S::g(&mut s, …)` —
+        // and the method's own autoref is what builds that reference from a place.
+        // So the dispatch runs on what the borrow names, which is what keeps a
+        // `&mut self` method's place rules: `&v` names an immutable place and the
+        // method refuses it exactly as `v.push(..)` would.
+        let target = match &args[0].kind {
+            ExprKind::Ref { inner, .. } => inner,
+            _ => &args[0],
+        };
+        // The dispatch is the ordinary method call's, read once: a receiver this
+        // build cannot check, a method that does not exist, or one whose receiver
+        // rules refuse the argument all leave the diagnostics to the value lookup
+        // below, which reports what the path really is.
+        // A bare local names its type outright, so the qualifier is checked before
+        // the dispatch and the method's **own** diagnostics stand when it matches:
+        // `Counter::bump(&c, 4)` is `E0596` ("cannot borrow `c` as mutable"), which
+        // is what the method call reports and what a reader needs — not a rewound
+        // "no such item", which would claim the method does not exist.
+        // What the receiver is, read without checking it: a bare local names its
+        // type, and a **struct literal** names it in the source — `S::get(&S { n: 4 })`
+        // is a temporary rustc accepts, and a literal has no local to move, so it is
+        // the one non-local shape this can dispatch without a speculative read.
+        let local_type = match &target.kind {
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                self.lookup_local(&path.segments[0]).map(|local| self.locals[local as usize].ty)
+            }
+            ExprKind::StructLit(lit) => {
+                let named = lit.path.last().map(String::as_str) == qualifier.last().map(String::as_str);
+                match named {
+                    true => self.type_path_of(&lit.path, lit.path_span).map(Ty::Adt),
+                    false => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(ty) = local_type {
+            if !self.qualifier_names(qualifier, ty) {
+                return Ok(None);
+            }
+            // A name the type has as an **associated function** is not a method
+            // through its path: `S::consume(s)` with `fn consume(s: S) -> i64` takes
+            // its argument by value and has no receiver, so the value lookup below
+            // is what answers it, exactly as `Rc::downgrade(&rc)` is answered. The
+            // row itself says which it is — `res.method` answers both, so the test
+            // is the receiver, not the name.
+            let declared = match self.representative(ty) {
+                Ty::Adt(def) => self.res.method(def, name).map(|method| method.receiver),
+                _ => None,
+            };
+            let Some(Some(receiver)) = declared else {
+                return Ok(None);
+            };
+            // **The written argument must have the shape the receiver declares.**
+            // rustc does no autoref on a path-form argument: `S::get(s)` for
+            // `fn get(&self)` is `E0308` (a `S` where a `&S` is wanted),
+            // `S::bump(s, 4)` for `fn bump(&mut self, ..)` must not write through a
+            // copy, and `S::take(&mut s)` for `fn take(self)` may not move out of a
+            // borrow. Peeling the `&` and letting the autoref rebuild it compiled all
+            // three — a refusal turned into a silent accept, which is the direction no
+            // corpus row can see and the one that ships wrong programs.
+            let written = match &args[0].kind {
+                ExprKind::Ref { mutable: false, .. } => Some(busty_syntax::ReceiverKind::Ref),
+                ExprKind::Ref { mutable: true, .. } => Some(busty_syntax::ReceiverKind::MutRef),
+                _ => None,
+            };
+            if written != Some(receiver) && !(written.is_none() && receiver == busty_syntax::ReceiverKind::Value) {
+                let wanted = match receiver {
+                    busty_syntax::ReceiverKind::Ref => "a `&` reference",
+                    busty_syntax::ReceiverKind::MutRef => "a `&mut` reference",
+                    busty_syntax::ReceiverKind::Value => "a value",
+                };
+                let found = match written {
+                    Some(busty_syntax::ReceiverKind::Ref) => "a `&` reference",
+                    Some(busty_syntax::ReceiverKind::MutRef) => "a `&mut` reference",
+                    _ => "a value",
+                };
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    args[0].span,
+                    format!("mismatched types: `{name}` takes its receiver as {wanted}, and the argument is {found}"),
+                );
+                return Err(());
+            }
+            return match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
+                Ok(call) => Ok(Some(call)),
+                Err(()) => Err(()),
+            };
+        }
+        // Anything but a bare local is left to the value lookup below: checking a
+        // receiver twice is not free even when the diagnostics are rewound — a read
+        // that moved a local stays moved — and the prelude's own bodies pay for it.
+        Ok(None)
+    }
+
+
+    /// Whether a path's qualifier names the type a value has: the last segment is
+    /// the type's own name, and for a builtin the name this build spells it by.
+    fn qualifier_names(&self, qualifier: &[String], ty: Ty) -> bool {
+        let last = qualifier.last().map(String::as_str).unwrap_or_default();
+        // The first argument is the receiver, so it arrives as the reference the
+        // method's `self` is: `S::g(&mut s, …)` names `S` and the value is a
+        // `&mut S`. What the qualifier has to match is what that reference points at.
+        let ty = self.reference_pointee(ty).unwrap_or(ty);
+        match ty {
+            // An instantiation's own name carries its arguments; the name the path
+            // writes is the **template's**, so a `Wrap<i64>` receiver answers `Wrap`.
+            Ty::Adt(def) => {
+                let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
+                self.res.adt_name(template).or_else(|| self.res.adt_name(def)).is_some_and(|name| name == last)
+            }
+            Ty::Vec { .. } => last == "Vec",
+            Ty::String => last == "String",
+            Ty::Option { .. } | Ty::OptRef { .. } => last == "Option",
+            Ty::Box(_) | Ty::BoxStr | Ty::BoxSlice { .. } => last == "Box",
+            Ty::App(id) => self.res.apps.get(id as usize).is_some_and(|(def, _)| {
+                self.res.adt_name(*def).is_some_and(|name| name == last)
+            }),
+            _ => false,
+        }
+    }
+
     /// One call, as written: a bare name (`f(…)`, `Point(…)`) or a qualified one
     /// (`Point::new(…)`, `Shape::Circle(…)`).
     fn check_call(
@@ -11160,6 +11439,15 @@ self.is_place(base)
                 }
                 return self.check_value_call(&callee_expr, args, span);
             }
+        }
+        // `S::g(&mut s, 5)`, `Vec::push(&mut v, 7)`, `BinaryHeap::push(&mut h, 7)`:
+        // a method named through its **type's path**. rustc resolves the qualifier in
+        // the type namespace and binds the method's `self` to the *first argument*, so
+        // the call writes one more argument than the method's own list. The receiver
+        // rules are the method call's own, which is what makes `Vec::push(&v, 7)` the
+        // same `E0596` an immutable `v.push(7)` is.
+        if let Some(call) = self.assoc_fn_call(callee, args, type_args, span, callee_span, hint)? {
+            return Ok(call);
         }
         // A path the *type* namespace answers with something that is not a
         // constructor: a trait, a type alias, an enum. It is not the callee and it
@@ -13547,6 +13835,11 @@ self.is_place(base)
         // widening table, and no floor impl spells them one by one. A pair in
         // the table is a value-preserving cast, so the call is that cast; a
         // pair outside it keeps the trait lookup's refusal below.
+        //
+        // `u64::from(flag)` is the table's neighbour: core also has
+        // `impl From<bool> for` every integer width, the flag as `1` or `0`,
+        // which is the same cast. `zmij` writes it at `src/lib.rs:190`,
+        // `u64::from(lo < p as u64)`.
         if item == "from" && args.len() == 1 {
             if let Ty::Int(dst) = self.representative(self_ty) {
                 let value = self.check_expr(&args[0], None)?;
@@ -13560,6 +13853,14 @@ self.is_place(base)
                             kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
                         });
                     }
+                } else if self.representative(value.ty) == Ty::Bool {
+                    let value = self.coerce(span, Ty::Bool, value)?;
+                    let ty = self.expect(span, Ty::Int(dst), hint)?;
+                    return Ok(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
+                    });
                 }
             }
         }
@@ -15237,10 +15538,19 @@ self.is_place(base)
         // `Cow` now carries the `Deref<Target = str>` impl those are read beside.
         // Walking that step for them would hand the lookup the text instead of the
         // `Cow` and report `as_ref` missing on `&str`, which rustc has.
+        //
+        // The same step is wrong for any name the type itself answers: rustc looks
+        // an impl's methods up on the receiver before it derefs, so `c.clone()` is
+        // `Clone for Cow`'s — the impl #875 registers — and walking the deref first
+        // handed the lookup `str` and reported `Borrowed` missing on the clone's
+        // type. The question is asked of the impl table, not of a name list, so a
+        // method-landing beside a `Deref<Target = str>` cannot reopen it.
         if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
             let derefs_to_text = name != "deref"
                 && name != "deref_mut"
-                && !(matches!(name, "as_ref" | "into_owned") && self.cow_text(Ty::Adt(def)))
+                && !(self.cow_text(Ty::Adt(def))
+                    && (matches!(name, "as_ref" | "into_owned" | "to_mut")
+                        || !self.res.candidates(Ty::Adt(def), name).is_empty()))
                 && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| row.target == Ty::Str);
             if derefs_to_text {
                 if let Some((call, target)) = self.deref_call(receiver_expr.clone(), Ty::Adt(def), span, false) {
@@ -19381,6 +19691,26 @@ self.is_place(base)
         let sequence = self.representative(ty);
         match sequence {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
+            // `boxed[i]` where the box holds an array: the box's one word is the
+            // allocation's address, so this is `(*boxed)[i]` — the star's own
+            // dereference and no field in front of it.
+            Ty::Box(pointee) => {
+                let target = self.store.pointee_of(pointee).map(|target| self.representative(target));
+                match target {
+                    Some(inner @ (Ty::Array { elem, .. } | Ty::Slice { elem, .. })) => {
+                        place.projections.push(TProjection::Deref);
+                        Ok((place, elem, inner))
+                    }
+                    _ => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("indexing `{}`: only an array, a slice and a vector have an index", self.shown(sequence)),
+                        );
+                        Err(())
+                    }
+                }
+            }
             other => {
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
@@ -25146,6 +25476,17 @@ self.is_place(base)
             }
             return Ok(TExpr { ty: Ty::BoxStr, span, kind: TExprKind::BoxStrFrom(Box::new(source)) });
         }
+        // `Box::from([T; N])`: rustc's `Box<[T; N]>`, one block holding the array
+        // itself. Not the `Box<[T]>` a borrowed slice makes — that spelling carries
+        // a length word beside the address, and here the length is the array's own,
+        // so the value is what `Box::new([T; N])` already builds.
+        let array_source = self.probe_rolled_back(|checked| checked.check_expr(&args[0], None).map(|value| value.ty));
+        if matches!(array_source.map(|ty| self.representative(ty)), Ok(Ty::Array { .. })) {
+            let source = self.check_expr(&args[0], None)?;
+            let pointee = self.representative(source.ty);
+            let ty = self.store.intern_box(pointee);
+            return Ok(TExpr { ty, span, kind: TExprKind::BoxNew(Box::new(source)) });
+        }
         // The written `[T]`: a `Box::<[u8]>::from(…)` names the slice the box is
         // over, and nothing else in the spelling does.
         let written = match type_args {
@@ -26862,6 +27203,32 @@ self.is_place(base)
                     );
                     return Err(());
                 }
+                // The other direction, which no case saw: a `&` pattern takes a
+                // *shared* borrow, so it does not match a `&mut` one — rustc's
+                // `match r { &x => .. }` over `r: &mut u8` is `E0308`. Reading the
+                // pointee through it would hand the program a value the writable
+                // borrow was not allowed to give away.
+                // The mutability can also be on the scrutinee's own type: the
+                // entry point peels a reference for the binding mode, so
+                // `scrutinee_ty` is already the pointee for `match r` and
+                // `whole_ty` is what still names `&mut`.
+                let writable = mutable_ref
+                    || matches!(
+                        self.representative(whole_ty),
+                        Ty::Ref { mutable: true, .. }
+                            | Ty::PrimRef { mutable: true, .. }
+                            | Ty::AppRef { mutable: true, .. }
+                            | Ty::RefTo { mutable: true, .. }
+                            | Ty::GenRef { mutable: true, .. }
+                    );
+                if !*written_mut && writable {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        "mismatched types: a `&` pattern takes a shared borrow, and the value matched here is a `&mut`",
+                    );
+                    return Err(());
+                }
                 if !self.res.is_copy(self.store, self.representative(pointee)) {
                     refusal(
                         self.diags,
@@ -26901,12 +27268,11 @@ self.is_place(base)
                 }
                 // `None` against this build's `Option` names its empty tag: the
                 // parser reads a bare path as a binding, and rustc's answer is a
-                // pattern rather than a shadowing binding. `Option<&T>` is the
-                // `OptRef` shape and carries the same tag.
-                if name == "None"
-                    && matches!(self.representative(scrutinee_ty), Ty::Option { .. } | Ty::OptRef { .. })
-                    && !*mutable
-                {
+                // pattern rather than a shadowing binding. `Option<&T>` is an
+                // option too, and read as a binding it would cover every value —
+                // so this question goes through `option_elem`, which knows both
+                // shapes.
+                if name == "None" && self.option_elem(scrutinee_ty).is_some() && !*mutable {
                     return Ok(TPat::OptionNone);
                 }
                 // A bare name a `use` bound to an enum's variant — one named by
@@ -27153,11 +27519,7 @@ self.is_place(base)
                 // not describe them.
                 // `Option<&T>` matches the same way: the payload binds as the
                 // reference the option carries.
-                let scrutinee_elem = match self.representative(scrutinee_ty) {
-                    Ty::Option { elem } => Some(elem),
-                    Ty::OptRef { elem, .. } => Some(elem),
-                    _ => None,
-                };
+                let scrutinee_elem = self.option_elem(scrutinee_ty);
                 if let Some(elem) = scrutinee_elem {
                     let qualified = path.len() > 1;
                     let wants_some = name == "Some" && *parens;
@@ -27223,7 +27585,7 @@ self.is_place(base)
                                 if written.is_none()
                                     && !*mutable
                                     && name == "None"
-                                    && matches!(self.representative(payload), Ty::Option { .. })
+                                    && self.option_elem(payload).is_some()
                                 {
                                     return self.some_nested_pattern(&args[0], payload, mode, *path_span).ok_or(());
                                 }
@@ -28075,10 +28437,17 @@ self.is_place(base)
                     // truncating it leaves the tree naming a local that no longer
                     // exists, which is the panic `let (Some(1) | Some(2)) = a;` and
                     // `match a { Some(1) | Some(2) => … }` used to reach.
-                    let unshared_payload = pattern_locals(&pattern)
-                        .into_iter()
-                        .any(|local| self.locals[local as usize].name.is_empty());
-                    if !unshared_payload {
+                    //
+                    // The keep is per local, and a named one in the same alternative
+                    // keeps its slot but not its name: a name left standing beside a
+                    // kept slot would shadow the shared binding the tree now reads.
+                    // `Some((1, x) | (x, 2))` — which rustc accepts — is the shape
+                    // where that local would win.
+                    if self.locals[mark..].iter().any(|local| local.name.is_empty()) {
+                        for local in &mut self.locals[mark..] {
+                            local.name.clear();
+                        }
+                    } else {
                         self.locals.truncate(mark);
                     }
                     checked.push(pattern);
@@ -28270,6 +28639,15 @@ self.is_place(base)
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+        // The covers are read against the type the *patterns* name: an arm written
+        // `&false` covers the `bool` behind the borrow, not the reference to it, so
+        // `match &t { &false, &true }` is exhaustive. This is the type question
+        // only — what an arm binds is decided where the arm is checked.
+        let scrutinee_ty = match self.representative(scrutinee_ty) {
+            Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(scrutinee_ty),
+            other => other,
+        };
         // The variants a value cannot have, read off the shape *with* its
         // arguments — `Result<T, Infallible>`'s `Err` is dead and the declaration's
         // own `E` is a parameter that could be anything. Reading them needs the
@@ -28993,6 +29371,20 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
+        // `Cow<str>::to_mut`: a `&mut String` built out of the borrowed half is a
+        // promotion this build has no lowering for, so the name is answered with
+        // that sentence rather than by whatever the text answers. Reached by type
+        // — the pre-deref leaves a `Cow`'s own names on the `Cow` — so the refusal
+        // names the surface and not `&str`.
+        if name == "to_mut" && args.is_empty() {
+            let cow = self.res.builtins.cow?;
+            let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
+            if template != cow || cargs.len() != 1 || !self.representative(cargs[0]).is_text() {
+                return None;
+            }
+            refusal(self.diags, span, "`Cow::to_mut` (a `&mut String` built from the half a `Cow` borrows)");
+            return Some(Err(()));
+        }
         // `Cow<str>::into_owned`: the owned half, or a copy of the borrowed
         // text. By value, like rustc's; the `CowView`+`StrToString` lowering
         // is the of-copy half, done in MIR over the tag.

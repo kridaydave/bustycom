@@ -2,9 +2,23 @@
 use super::lower::FxHashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RelocKind { Plt32, Pc32, Abs64 }
+pub enum RelocKind {
+    Plt32,
+    Pc32,
+    Abs64,
+    /// `R_X86_64_REX_GOTPCRELX`: the disp32 is an offset to an entry of the global
+    /// offset table that holds the symbol's address. A shared object reaches a
+    /// symbol it does not define through the GOT and not by a PC-relative
+    /// reference, because the loader may place it anywhere: `ld` refuses a
+    /// `PC32` against a symbol that is not bound in the same object, and the
+    /// relaxed form (`41`) lets the linker turn the load back into an `lea` when
+    /// the symbol turns out to be local after all.
+    GotPcRel,
+}
 impl RelocKind {
-    pub fn code(&self) -> u32 { match self { RelocKind::Plt32 => 4, RelocKind::Pc32 => 2, RelocKind::Abs64 => 1 } }
+    pub fn code(&self) -> u32 {
+        match self { RelocKind::Plt32 => 4, RelocKind::Pc32 => 2, RelocKind::Abs64 => 1, RelocKind::GotPcRel => 41 }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Reloc { pub offset: u32, pub kind: RelocKind, pub sym: String, pub addend: i32 }
