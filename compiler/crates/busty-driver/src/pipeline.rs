@@ -3289,10 +3289,25 @@ impl Clone for f32 { fn clone(&self) -> f32 { *self } }
 impl Clone for f64 { fn clone(&self) -> f64 { *self } }
 impl Clone for bool { fn clone(&self) -> bool { *self } }
 impl Clone for char { fn clone(&self) -> char { *self } }
-// No `Clone`/`Hash` for `String` here: a `&self` receiver on `String` is
-// not a reference this build spells, so both are dispatched by the
-// checker at the call (`clone` through `as_str`, `hash` through
-// `write_str`) rather than through an impl row.
+// The two container rows rustc's core writes and a *bound* asks about:
+// `Option<T>: Clone` holds only when `T: Clone` holds, and `Option<String>:
+// Clone` only when `String: Clone` does. A call on a concrete `String`
+// (`s.clone()`) is still the checker's at the call — through `as_str` —
+// because `&self` on a `String` is a row this build reads as a place, and
+// the impl is what a generic body and a bound read instead. The option row
+// is the one the `Some(v)` arm of a generic body needs: `v` is the payload
+// behind the borrow, so its clone is `T`'s.
+impl Clone for String { fn clone(&self) -> String { String::from(self.as_str()) } }
+impl<T: Clone> Clone for Option<T> {
+fn clone(&self) -> Option<T> {
+match self {
+Some(v) => Some(v.clone()),
+None => None,
+}
+}
+}
+// `Hash for String` stays the checker's at the call (`hash` through
+// `write_str`) rather than an impl row.
 impl Default for i8 { fn default() -> i8 { 0 } }
 impl Default for i16 { fn default() -> i16 { 0 } }
 impl Default for i32 { fn default() -> i32 { 0 } }

@@ -5807,7 +5807,7 @@ impl Resolution {
                 // rustc's `E0507` instead of a copy this build would emit for an
                 // element it cannot know is `Copy` — the refusal
                 // `index_move_out_of_open_element` pins.
-                Some(row @ (Ty::Array { elem: ElemTy::Param(_), .. } | Ty::Box(_))) => {
+                Some(row @ (Ty::Array { elem: ElemTy::Param(_), .. } | Ty::Box(_) | Ty::Param(_) | Ty::Option { elem: ElemTy::Param(_) })) => {
                     let mapped = self.subst_ty(store, row, args)?;
                     Some(Ty::RefTo { pointee: store.intern_pointee(mapped), mutable })
                 }
