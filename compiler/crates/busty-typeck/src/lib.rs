@@ -1436,6 +1436,13 @@ pub enum TPat {
     /// `Some(A | B)` as covering every `Some(_)` and compile a `match` that falls
     /// through on the payload it does not name — a crash, not a diagnostic.
     OptionNested { payload: LocalId, inner: Box<TPat>, covers_all: bool, by_ref: bool },
+    /// `&P`: the value is a reference and `P` matches what it names. `local`
+    /// holds the named value, read out of the reference at the match — a pattern
+    /// reads a reference's pointee by value, which rustc allows only for a `Copy`
+    /// pointee and the checker refuses by name otherwise, so the reference keeps
+    /// its owner and nothing here releases it twice. A reference pattern always
+    /// matches, so `covers_all` is the inner pattern's own answer.
+    RefDeref { local: LocalId, inner: Box<TPat>, covers_all: bool },
 }
 
 /// One field of a variant matched by a pattern rather than by a binding: the
@@ -1686,6 +1693,9 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
             }
         },
         TPat::OptionNone => covered.push(Cover::Variant(1)),
+        // A reference pattern always matches, so it covers exactly what `P`
+        // covers of the value the reference names.
+        TPat::RefDeref { inner, .. } => note_cover(covered, inner),
         // A slice pattern covers everything only when its type fixes the
         // length and the pattern names every element possible — an array with
         // a rest — or when it asks for no particular length (`[..]`, which is
@@ -2467,6 +2477,10 @@ fn shift_pat(pattern: &mut TPat) {
             shift_local(payload);
             shift_pat(inner);
         }
+        TPat::RefDeref { local, inner, .. } => {
+            shift_local(local);
+            shift_pat(inner);
+        }
         TPat::Or(alternatives) => {
             for alternative in alternatives.iter_mut() {
                 shift_pat(alternative);
@@ -2579,6 +2593,10 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
             retarget(payload);
             retarget_locals(inner, map);
         }
+        TPat::RefDeref { local, inner, .. } => {
+            retarget(local);
+            retarget_locals(inner, map);
+        }
         TPat::Or(alternatives) => {
             for alternative in alternatives.iter_mut() {
                 retarget_locals(alternative, map);
@@ -2622,6 +2640,10 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
         TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
         TPat::OptionNested { payload, inner, .. } => {
             out.push(*payload);
+            out.extend(pattern_locals(inner));
+        }
+        TPat::RefDeref { local, inner, .. } => {
+            out.push(*local);
             out.extend(pattern_locals(inner));
         }
         TPat::Or(alternatives) => {
@@ -17946,7 +17968,14 @@ self.is_place(base)
         // when the view is read — rustc's E0716 for the same program. A slice
         // return is where that mistake would be easiest to make, because the two
         // words it hands back are just an address and a length.
-        if matches!(args_sig.ret, Ty::Slice { .. }) && receiver_local.is_none() && !self.is_place(receiver) {
+        // A receiver that is a *view* of a place is that place: `o.as_os_str()`
+        // answers a borrow of `o`, so `.as_bytes()` on it has the same something to
+        // point at as a two-step `let s = o.as_os_str(); s.as_bytes()`. What the
+        // rule refuses is a view of a value this build materialised for the
+        // statement, and [`Self::receiver_place`] answers exactly that question —
+        // a local, a read of a place, or a borrow of one is a place; a call's own
+        // value is not.
+        if matches!(args_sig.ret, Ty::Slice { .. }) && self.receiver_place(&receiver_expr).is_none() {
             refusal(
                 self.diags,
                 span,
@@ -26120,6 +26149,10 @@ self.is_place(base)
             // The payload is moved out of the option whatever it holds, as
             // `Some(x)` moves it; the nested pattern binds no names.
             TPat::OptionNested { payload, .. } => !self.local_copies(*payload),
+            // A reference pattern reads its pointee by value and the checker
+            // admits only a `Copy` pointee, so nothing is moved out of the
+            // reference the arm matched.
+            TPat::RefDeref { inner, .. } => self.pattern_moves(inner),
         }
     }
 
@@ -26355,6 +26388,89 @@ self.is_place(base)
             PatTree::Unsupported { what, span } => {
                 refusal(self.diags, *span, what);
                 Err(())
+            }
+            // `&P`: the value is a reference and `P` matches what it names, so
+            // the pointee is read into a local and the inner pattern sees that.
+            // rustc binds through a reference pattern by value, which a move out
+            // of a borrow allows only for a `Copy` pointee — a non-`Copy` one is
+            // its `E0507` and is refused here by name rather than copied into a
+            // second owner.
+            PatTree::Reference { pattern, mutable: written_mut, span } => {
+                // `whole_ty` is the scrutinee's own type: the entry point peels a
+                // reference for the binding mode, so `scrutinee_ty` here is already
+                // the pointee and it is `whole_ty` that still names the reference
+                // this written `&` consumes.
+                let Some(pointee) = self.reference_pointee(whole_ty).or_else(|| self.reference_pointee(scrutinee_ty)) else {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        format!("mismatched types: expected `{}`, found a reference pattern", self.shown(scrutinee_ty)),
+                    );
+                    return Err(());
+                };
+                // `&P { .. }` over a `&P`: a named struct's fields bound out of a
+                // place the borrow still owns is a copy of what the reference
+                // keeps. rustc runs it — a `Copy` struct's fields can be read out
+                // of the borrow — and this build refuses it by name rather than
+                // give the bindings a second owner, which is the widening this
+                // arm does not carry. A binding, a wildcard and a tuple pointee
+                // all bind what the borrow names and are matched below.
+                if matches!(self.representative(pointee), Ty::Adt(_)) {
+                    refusal(
+                        self.diags,
+                        *span,
+                        &format!(
+                            "a reference pattern whose scrutinee `{}` is already read through by the binding mode",
+                            self.shown(scrutinee_ty)
+                        ),
+                    );
+                    return Err(());
+                }
+                // `&mut P` requires a mutable reference; `&P` reads either.
+                let mutable_ref = match self.representative(scrutinee_ty) {
+                    Ty::Ref { mutable, .. }
+                    | Ty::PrimRef { mutable, .. }
+                    | Ty::AppRef { mutable, .. }
+                    | Ty::RefTo { mutable, .. }
+                    | Ty::GenRef { mutable, .. } => mutable,
+                    _ => false,
+                };
+                if *written_mut && !mutable_ref {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        format!("mismatched types: expected a mutable reference, found `{}`", self.shown(scrutinee_ty)),
+                    );
+                    return Err(());
+                }
+                if !self.res.is_copy(self.store, self.representative(pointee)) {
+                    refusal(
+                        self.diags,
+                        *span,
+                        &format!(
+                            "a reference pattern whose pointee `{}` is not `Copy` (matching it by value would move out of a borrow)",
+                            self.shown(pointee)
+                        ),
+                    );
+                    return Err(());
+                }
+                self.locals.push(LocalDecl {
+                    name: String::new(),
+                    ty: pointee,
+                    mutable: false,
+                    param: false,
+                    span: *span,
+                    scope: *self.scopes.last().unwrap_or(&0),
+                    moved: false,
+                    moved_paths: Vec::new(),
+                    init: true,
+                    assigned: true,
+                    untyped: false,
+                });
+                let local = (self.locals.len() - 1) as LocalId;
+                let inner = self.check_pattern(pattern, pointee, pointee, local, BindMode::Value, None)?;
+                let covers_all = covers_every_value(self.res, self.store, &inner, pointee);
+                Ok(TPat::RefDeref { local, inner: Box::new(inner), covers_all })
             }
             PatTree::Binding { name, mutable, by_ref: written, span } => {
                 // `ref y` over the whole scrutinee is a borrow of the matched value
