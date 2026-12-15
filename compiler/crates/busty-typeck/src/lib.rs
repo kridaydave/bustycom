@@ -44,7 +44,7 @@ use busty_syntax::{
     AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, DynBound, ExprKind, ExprTree, FieldExpr, FmtExpr,
     FmtKind, FmtPiece, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr, MatchExpr,
     MethodCallExpr, PatTree, PlaceTree,
-    PathExpr, QualifiedPathExpr, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
+    PathExpr, QualifiedPathExpr, SliceRest, StmtForm, StmtTree, StructLitExpr, TySrc, UnOp, Vis, WhileExpr,
 };
 
 pub use busty_store::BodyId;
@@ -464,6 +464,9 @@ pub enum TExprKind {
     /// `TProjection` — the index is a runtime value — so the borrow carries
     /// the base place and the index instead of folding into `Borrow`.
     IndexRef { base: TPlace, index: Box<TExpr>, mutable: bool },
+    /// An enum value's tag: the discriminant its variant was declared with. It is
+    /// what `E::B as u8` reads, and the type this build's tag has is `i32`.
+    Discriminant { value: Box<TExpr> },
     /// `o.unwrap_or(d)`: `d` when the option is empty, the payload otherwise. Both
     /// a `get`'s `Option<&T>` and a `checked_*`'s `Option<iN>` are this shape.
     UnwrapOr { value: Box<TExpr>, default: Box<TExpr> },
@@ -1415,10 +1418,27 @@ pub enum TPat {
     /// pattern is structure — `Ok((a, b))`, `Ok(Some(x))`, `Ok(Point { .. })` —
     /// lives in `nested`, which is what makes a pattern a tree rather than one
     /// level deep under `Option`.
-    Variant { variant: u32, bindings: Vec<(u32, LocalId, bool)>, nested: Vec<VariantField>, tagged: bool },
-    /// `[a, b, ..]`: a length test, and the elements it binds by their index from
-    /// the start of the slice.
-    Slice { test: SliceTest, bindings: Vec<(u64, LocalId)> },
+    Variant {
+        variant: u32,
+        bindings: Vec<(u32, LocalId, bool)>,
+        nested: Vec<VariantField>,
+        tagged: bool,
+        /// The tag value this variant's values carry — its declared discriminant,
+        /// not its position — which is what the test compares.
+        tag: i128,
+    },
+    /// `[a, b, ..]`: a length test, the elements it binds by their index from the
+    /// start of the slice, and — for `rest @ ..` — the run the `..` stands for as
+    /// `(start, how many elements follow it, local)`.
+    Slice {
+        test: SliceTest,
+        /// `(written position, how many elements follow it, local)`, each element
+        /// the pattern names. One after a `..` is read from the end — the length
+        /// less that count — because the run the `..` stands for is the value's
+        /// own length, not the pattern's.
+        bindings: Vec<(u64, Option<u64>, LocalId)>,
+        rest: Option<(u64, u64, LocalId)>,
+    },
     /// `Some(x)` on an `Option`, which is a tag beside a payload rather than a
     /// variant of an `Adt`: the tag is an `i1` and the payload is member one.
     ///
@@ -1787,7 +1807,7 @@ fn register_environment(
         busty_store::AdtDef {
             name: name.to_owned(),
             kind: AdtKind::Struct,
-            variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false }],
+            variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false, value: 0 }],
             transparent: false,
             // A tuple this build synthesises has no `repr` to read an alignment from.
             align: 0,
@@ -2148,7 +2168,9 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(ptr);
             shift_expr(value);
         }
-        TExprKind::Cast { value, .. } | TExprKind::TempRef { value, .. } => shift_expr(value),
+        TExprKind::Cast { value, .. } | TExprKind::TempRef { value, .. } | TExprKind::Discriminant { value } => {
+            shift_expr(value)
+        }
         TExprKind::SliceGet { base, index, .. } | TExprKind::IndexRef { base, index, .. } => {
             shift_place(base);
             shift_expr(index);
@@ -2542,8 +2564,11 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_local(local);
             }
         }
-        TPat::Slice { bindings, .. } => {
-            for (_, local) in bindings.iter_mut() {
+        TPat::Slice { bindings, rest, .. } => {
+            for (_, _, local) in bindings.iter_mut() {
+                shift_local(local);
+            }
+            if let Some((_, _, local)) = rest {
                 shift_local(local);
             }
         }
@@ -2624,8 +2649,11 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
                 retarget_locals(&mut field.inner, map);
             }
         }
-        TPat::Slice { bindings, .. } => {
-            for (_, local) in bindings.iter_mut() {
+        TPat::Slice { bindings, rest, .. } => {
+            for (_, _, local) in bindings.iter_mut() {
+                retarget(local);
+            }
+            if let Some((_, _, local)) = rest {
                 retarget(local);
             }
         }
@@ -2677,7 +2705,10 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
                 out.extend(pattern_locals(&field.inner));
             }
         }
-        TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
+        TPat::Slice { bindings, rest, .. } => {
+            out.extend(bindings.iter().map(|(_, _, local)| *local));
+            out.extend(rest.iter().map(|(_, _, local)| *local));
+        }
         TPat::OptionNested { payload, inner, .. } => {
             out.push(*payload);
             out.extend(pattern_locals(inner));
@@ -20107,6 +20138,74 @@ self.is_place(base)
         local
     }
 
+    /// A binding the checker makes for itself, with a name no source can write:
+    /// the field values and the base of a functional update are held in these
+    /// between the two evaluations rustc orders.
+    fn fresh_literal_local(&mut self, ty: Ty, span: Span) -> LocalId {
+        self.locals.push(LocalDecl {
+            name: format!("__busty_literal_field_{}", self.locals.len()),
+            ty,
+            mutable: false,
+            param: false,
+            span,
+            scope: self.next_scope,
+            moved: false,
+            moved_paths: Vec::new(),
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
+        (self.locals.len() - 1) as LocalId
+    }
+
+    /// A field of one of those bindings, taken by value: a copy when the value
+    /// owns nothing, and a move — which cuts the slot it came from — when it does.
+    /// The restrictions are the ones a `base.field` write has: no move out of a
+    /// value behind a reference, none out of a type with a `Drop`, and none out
+    /// of a place something is still borrowing.
+    fn take_fields_out(&mut self, place: &mut TPlace, ty: Ty, written: &str, span: Span) -> Result<TExpr, ()> {
+        if !self.owns_a_read_value(ty) {
+            return Ok(TExpr { ty, span, kind: TExprKind::Read { place: place.clone() } });
+        }
+        let place = place.clone();
+        if self.place_behind_ref(&place).is_some() {
+            self.diags.error(
+                Code::MOVE_OUT_OF_REF,
+                span,
+                format!(
+                    "cannot move out of `{written}` which is behind a reference: the borrow promises \
+                     the storage stays where it is, and a move would empty it"
+                ),
+            );
+            return Err(());
+        }
+        if let Some(parent) = self.parent_with_drop(&place) {
+            self.diags.error(
+                Code::MOVE_OUT_OF_DROP,
+                span,
+                format!(
+                    "cannot move out of type `{}`, which implements the `Drop` trait",
+                    self.shown(Ty::Adt(parent))
+                ),
+            );
+            return Err(());
+        }
+        if !self.cut_from_place(ty) {
+            refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
+            return Err(());
+        }
+        if self.live_borrow_of(&place).is_some() {
+            self.diags.error(
+                Code::MOVE_WHILE_BORROWED,
+                span,
+                format!("cannot move out of `{written}` because it is borrowed"),
+            );
+            return Err(());
+        }
+        self.note_field_move(&place, written, span)?;
+        Ok(TExpr { ty, span, kind: TExprKind::Move { place } })
+    }
+
     /// `for x in … { … }`, over a range or over a slice. Both are lowered with the
     /// loop machinery `while` already uses; what is new is the step at the head
     /// `operand?`: the operand must be a `Result<T, E>` whose `E` is the enclosing
@@ -22168,7 +22267,7 @@ self.is_place(base)
         };
         let arms = vec![
             ArmTree {
-                pattern: PatTree::Variant { path: vec!["Some".to_owned()], path_span: span, args: vec![payload], parens: true },
+                pattern: PatTree::Variant { path: vec!["Some".to_owned()], path_span: span, args: vec![payload], parens: true, rest: None },
                 guard: None,
                 body: ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) },
                 span,
@@ -22341,6 +22440,7 @@ self.is_place(base)
                     path_span: span,
                     args: vec![PatTree::Binding { name: item_name.to_owned(), mutable: false, by_ref: None, span }],
                     parens: true,
+                    rest: None,
                 },
                 guard: None,
                 body: arm_body,
@@ -24294,6 +24394,7 @@ self.is_place(base)
                 fields: Vec::new(),
                 tuple: true,
                 named: false,
+                value: 0,
             }],
             transparent: false,
             align: 0,
@@ -24865,6 +24966,24 @@ self.is_place(base)
     /// The name every caller uses for [`Self::holds_buffer`] — the index read, the
     /// field read, the destructuring read and the star through a reference all ask
     /// this one question, so there is one answer to keep right.
+    /// The tag of a fieldless enum value, as the `i32` a cast to an integer reads.
+    /// A shape with one variant has no tag — rustc gives it no discriminant slot,
+    /// so the value is the variant's own discriminant — and one with several reads
+    /// the tag it stores. `None` for anything that is not a fieldless enum, which
+    /// is rustc's E0605.
+    fn enum_tag(&mut self, value: TExpr, span: Span) -> Option<TExpr> {
+        let Ty::Adt(def) = self.representative(value.ty) else { return None };
+        let adt = self.res.adt(def)?;
+        if adt.kind != AdtKind::Enum || adt.variants.iter().any(|variant| !variant.fields.is_empty()) {
+            return None;
+        }
+        if let [only] = adt.variants.as_slice() {
+            let sole = only.value;
+            return Some(TExpr { ty: Ty::Int(IntTy::I32), span, kind: TExprKind::Int(sole) });
+        }
+        Some(TExpr { ty: Ty::Int(IntTy::I32), span, kind: TExprKind::Discriminant { value: Box::new(value) } })
+    }
+
     fn owns_a_read_value(&self, ty: Ty) -> bool {
         self.holds_buffer(ty)
     }
@@ -27242,6 +27361,7 @@ self.is_place(base)
                         path_span: *span,
                         args: Vec::new(),
                         parens: false,
+                        rest: None,
                     };
                     return self.check_pattern(&variant, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
                 }
@@ -27456,7 +27576,7 @@ self.is_place(base)
                 }
                 Ok(TPat::IntRange { lo: low, hi: high, inclusive: *inclusive, span: *span })
             }
-            PatTree::Variant { path, path_span, args, parens } => {
+            PatTree::Variant { path, path_span, args, parens, rest } => {
                 let name = path.last().cloned().unwrap_or_default();
                 // `Some(x)` and `None` against this build's own `Option`: a tag
                 // and a payload, not an `Adt`, so the variant machinery below does
@@ -27795,14 +27915,73 @@ self.is_place(base)
                     );
                     return Err(());
                 };
-                if self.res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct) {
-                    refusal(self.diags, *path_span, "a tuple struct pattern");
+                // A tuple struct is a one-variant shape the same binder reads:
+                // `P(a, b)` binds by position exactly as `E::A(a, b)` does. What it
+                // cannot be is a struct with *named* fields — rustc finds no tuple
+                // struct by that path at all — and the checks below are the ones a
+                // tuple variant gets.
+                let struct_name =
+                    self.res.adt(def).filter(|adt| adt.kind == AdtKind::Struct).map(|adt| adt.name.clone());
+                let tuple_struct = self
+                    .res
+                    .adt(def)
+                    .and_then(|adt| adt.variants.first())
+                    .is_some_and(|variant| variant.tuple);
+                if struct_name.is_some() && !tuple_struct {
+                    self.diags.error(
+                        Code::PATTERN_MISSING_ARGS,
+                        *path_span,
+                        format!("cannot find tuple struct or tuple variant `{name}` in this scope"),
+                    );
                     return Err(());
                 }
                 // The pattern names the enum it is qualified with, and that name
                 // has to be the scrutinee's: `E2::A` against an `E1` is a mismatch,
                 // not a match on `E1::A` because the two variants share a name.
-                if path.len() > 1 {
+                if struct_name.is_some() {
+                    // A tuple struct's path may be the module it lives in —
+                    // `m::P(a)` — which no enum arm reads, so the qualifier is
+                    // accepted as a module path and every other answer keeps its
+                    // own code and words.
+                    if path.len() > 1 {
+                        let qualifier = &path[..path.len() - 1];
+                        match self.try_type_path(qualifier, *path_span) {
+                            Some(named) if named != def => {
+                                self.diags.error(
+                                    Code::TYPE_MISMATCH,
+                                    *path_span,
+                                    format!(
+                                        "mismatched types: expected `{}`, found `{}`",
+                                        self.res.adt_name(def).unwrap_or("this type"),
+                                        self.res.adt_name(named).unwrap_or("that type")
+                                    ),
+                                );
+                                return Err(());
+                            }
+                            Some(_) => {}
+                            None if self
+                                .res
+                                .module_path(self.store, self.module, qualifier, false, *path_span)
+                                .is_ok() => {}
+                            None => {
+                                match self.res.item_path(self.store, self.module, qualifier, false, Namespace::Type, *path_span)
+                                {
+                                    Err(error) if error.code == Code::NAME_NOT_FOUND || error.code == Code::TYPE_NOT_FOUND => {
+                                        let written = qualifier.join("::");
+                                        self.diags.error(
+                                            Code::RESOLVE_FAILED,
+                                            *path_span,
+                                            format!("cannot find type `{written}` in this scope"),
+                                        );
+                                    }
+                                    Err(error) => self.diags.error(error.code, *path_span, error.message),
+                                    Ok(_) => {}
+                                }
+                                return Err(());
+                            }
+                        }
+                    }
+                } else if path.len() > 1 {
                     let qualifier = &path[..path.len() - 1];
                     match self.try_type_path(qualifier, *path_span) {
                         Some(named) if named != def => {
@@ -27841,7 +28020,7 @@ self.is_place(base)
                         }
                     }
                 }
-                let Some(variant) = self.variant_of(def, &name) else {
+                let Some(variant) = (if struct_name.is_some() { Some(0) } else { self.variant_of(def, &name) }) else {
                     // A variant of a *different* enum is a type mismatch; a name
                     // that no enum declares is a missing variant.
                     let qualifier = &path[..path.len().saturating_sub(1)];
@@ -27892,12 +28071,16 @@ self.is_place(base)
                 // makes `E::A()` on a unit variant rustc's E0532 rather than a
                 // match on nothing.
                 if *parens != tuple {
-                    let message = match tuple {
-                        true => format!(
+                    let message = match (tuple, struct_name.is_some()) {
+                        (true, _) => format!(
                             "expected unit struct, unit variant or constant, found tuple variant `{}::{name}`",
                             self.res.adt_name(def).unwrap_or("this enum")
                         ),
-                        false => format!(
+                        // A tuple struct's everything is unqualified: `U()` on the
+                        // unit struct `U` names no enum, and rustc names the unit
+                        // struct it found.
+                        (false, true) => format!("expected tuple struct or tuple variant, found unit struct `{name}`"),
+                        (false, false) => format!(
                             "expected tuple struct or tuple variant, found unit variant `{}::{name}`",
                             self.res.adt_name(def).unwrap_or("this enum")
                         ),
@@ -27905,13 +28088,20 @@ self.is_place(base)
                     self.diags.error(Code::PATTERN_MISSING_ARGS, *path_span, message);
                     return Err(());
                 }
-                if args.len() != field_tys.len() {
+                // `..` leaves out a run of fields, so a pattern that writes one may
+                // bind fewer than the shape has — never more.
+                let allowed = match rest {
+                    None => args.len() == field_tys.len(),
+                    Some(_) => args.len() <= field_tys.len(),
+                };
+                if !allowed {
                     let plural = |count: usize| if count == 1 { "" } else { "s" };
+                    let noun = if struct_name.is_some() { "tuple struct" } else { "tuple variant" };
                     self.diags.error(
                         Code::PATTERN_FIELD_COUNT,
                         *path_span,
                         format!(
-                            "this pattern has {} field{}, but the corresponding tuple variant has {} field{}",
+                            "this pattern has {} field{}, but the corresponding {noun} has {} field{}",
                             args.len(),
                             plural(args.len()),
                             field_tys.len(),
@@ -27924,7 +28114,13 @@ self.is_place(base)
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
                 let mut bindings = Vec::new();
                 let mut nested: Vec<VariantField> = Vec::new();
-                for (index, (arg, ty)) in args.iter().zip(field_tys).enumerate() {
+                // The fields after a `..` are counted from the end of the shape.
+                let skipped = field_tys.len() - args.len();
+                for (written, (arg, ty)) in args.iter().zip(field_tys).enumerate() {
+                    let index = match rest {
+                        Some(at) if written >= *at => written + skipped,
+                        _ => written,
+                    };
                     let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
                     let mut projections = Vec::new();
                     if mode != BindMode::Value {
@@ -27974,7 +28170,8 @@ self.is_place(base)
                         },
                     }
                 }
-                Ok(TPat::Variant { variant, bindings, nested, tagged })
+                let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
+                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
             }
             // `P { x, y: only, .. }`: the named fields of a struct, or of an
             // enum's struct variant. A field the pattern leaves out is left alone
@@ -28099,7 +28296,8 @@ self.is_place(base)
                     }
                 }
                 let tagged = self.res.adt(def).is_none_or(|adt| adt.variants.len() > 1);
-                Ok(TPat::Variant { variant, bindings, nested, tagged })
+                let tag = self.res.layout(def).and_then(|layout| layout.variants.get(variant as usize).map(|v| v.tag)).unwrap_or(variant as i128);
+                Ok(TPat::Variant { variant, bindings, nested, tagged, tag })
             }
             // `(a, b)`: a tuple has one shape, so the pattern needs no test —
             // it is the struct arm's one-variant case with the tuple's own
@@ -28171,13 +28369,13 @@ self.is_place(base)
                         }
                     }
                 }
-                Ok(TPat::Variant { variant: 0, bindings, nested, tagged: false })
+                Ok(TPat::Variant { variant: 0, bindings, nested, tagged: false, tag: 0 })
             }
             // `[a, b, ..]`: the length is the test, and each element is read out
             // of the slice at its own index. A rest binding (`rest @ ..`) is a
             // subslice, and a rest with elements after it needs an index counted
             // from the end; both are refused by name rather than approximated.
-            PatTree::Slice { elems, rest, span } => {
+            PatTree::Slice { elems, rest, bound, span } => {
                 // A slice whose length the expression fixed — `&arr` over an array
                 // of known size — tests as an array does; `&vec` and `&arr[..]`
                 // carry no length and stay refutable.
@@ -28193,12 +28391,6 @@ self.is_place(base)
                         return Err(());
                     }
                 };
-                if let Some(at) = rest {
-                    if *at != elems.len() {
-                        refusal(self.diags, *span, "a slice pattern with elements after `..`");
-                        return Err(());
-                    }
-                }
                 // A shape the parser could not turn into an element is refused
                 // before the length arithmetic: `[f, rest @ ..]` is not two
                 // elements, so answering `E0527` for an array of one would state
@@ -28247,8 +28439,16 @@ self.is_place(base)
                     return Err(());
                 }
                 let elem_ty = elem.ty(self.store);
+                // An element after a `..` sits at its distance from the *end* of
+                // the value, which is what `[a, .., b]` means: the run the `..`
+                // stands for is however long the value is, so the position is the
+                // length less the elements written after it.
                 let mut bindings = Vec::new();
-                for (index, element) in elems.iter().enumerate() {
+                for (position, element) in elems.iter().enumerate() {
+                    let from_end = match rest {
+                        Some(at) if position >= *at => Some((elems.len() - position) as u64),
+                        _ => None,
+                    };
                     match element {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, by_ref: written, span } => {
@@ -28274,7 +28474,7 @@ self.is_place(base)
                                 untyped: false,
                             });
                             let local = (self.locals.len() - 1) as LocalId;
-                            bindings.push((index as u64, local));
+                            bindings.push((position as u64, from_end, local));
                         }
                         other => {
                             let (what, span) = match other {
@@ -28286,7 +28486,33 @@ self.is_place(base)
                         }
                     }
                 }
-                Ok(TPat::Slice { test, bindings })
+                // `rest @ ..`: the run the `..` stands for, as a slice of its own.
+                // It is the same fat pointer shape a `&[T]` is, whose length the
+                // pattern's own length test has already fixed.
+                let rest_binding = match bound {
+                    None => None,
+                    Some(SliceRest { name, mutable, span: at }) => {
+                        let ty = Ty::Slice { elem, mutable: false };
+                        self.locals.push(LocalDecl {
+                            name: name.clone(),
+                            ty,
+                            mutable: *mutable,
+                            param: false,
+                            span: *at,
+                            scope: *self.scopes.last().unwrap_or(&0),
+                            moved: false,
+                            moved_paths: Vec::new(),
+                            init: true,
+                            assigned: true,
+                            untyped: false,
+                        });
+                        let local = (self.locals.len() - 1) as LocalId;
+                        let at_index = rest.unwrap_or(elems.len()) as u64;
+                        let trailing = elems.len() as u64 - at_index;
+                        Some((at_index, trailing, local))
+                    }
+                };
+                Ok(TPat::Slice { test, bindings, rest: rest_binding })
             }
 
             // `A | B`: each alternative is checked against the same value, and
@@ -31006,6 +31232,24 @@ self.function_item_of(segments)
             ExprKind::Cast(payload) => {
                 let CastExpr { value, ty: to_src } = &**payload;
 {
+                // `E::B as u8`: a fieldless enum's tag *is* its discriminant, so
+                // the cast reads it where the value lives rather than moving the
+                // value out — rustc reads the place, which is why the enum is
+                // still usable afterwards.
+                if let Some(to) = self.ty_of(to_src, span) {
+                    if let Ty::Int(_) = to {
+                        if self.is_place(value) {
+                            let place = self.check_place(value);
+                            if let Ok((place, ty)) = place {
+                                let read = TExpr { ty, span, kind: TExprKind::Read { place } };
+                                if let Some(tag) = self.enum_tag(read, span) {
+                                    let ty = self.expect(span, to, expected)?;
+                                    return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
+                                }
+                            }
+                        }
+                    }
+                }
                 // A float literal with no suffix takes its type from the cast, so
                 // `1e39 as f32` is judged at the literal — rustc refuses it as out
                 // of range, while `1e39f64 as f32` is an explicit `f64` that the
@@ -31035,6 +31279,13 @@ self.function_item_of(segments)
                         let message = format!("literal out of range for `f32`: {written}");
                         self.diags.error(Code::LITERAL_OUT_OF_RANGE, value.span, message);
                         return Err(());
+                    }
+                }
+                // The same read for a value that is not a place: `make() as u8`.
+                if let Ty::Int(_) = to {
+                    if let Some(tag) = self.enum_tag(value.clone(), span) {
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(tag), to } });
                     }
                 }
                 if !castable(from, to) {
@@ -32758,7 +33009,7 @@ self.function_item_of(segments)
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
             }
             ExprKind::StructLit(payload) => {
-                let StructLitExpr { path, fields, type_args, .. } = &**payload;
+                let StructLitExpr { path, fields, type_args, rest, .. } = &**payload;
 {
                 let (def, variant) = self.struct_lit_target(path, span)?;
                 let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
@@ -32818,6 +33069,10 @@ self.function_item_of(segments)
                 // declaration order: a missing field is E0063, an unknown one
                 // E0560, a repeated one E0062 — rustc's three.
                 let mut slots: Vec<Option<TExpr>> = vec![None; variant_def.fields.len()];
+                // The initialisers in the order they are written, which is the
+                // order rustc evaluates them in when a base follows: `S { a: f(),
+                // ..g() }` runs `f` and then `g`.
+                let mut written_in_source_order: Vec<usize> = Vec::with_capacity(fields.len());
                 for (field, init, field_span) in fields {
                     let position = variant_def.fields.iter().enumerate().find_map(|(index, candidate)| {
                         let matched = match (&candidate.name, field) {
@@ -32860,6 +33115,7 @@ self.function_item_of(segments)
                     // into a field whose readers take two words.
                     let value = self.check_expr(init, Some(ty))?;
                     slots[index] = Some(self.coerce(*field_span, ty, value)?);
+                    written_in_source_order.push(index);
                 }
                 // A union's one field is the whole value: it is written at offset
                 // 0 through the field's position, and every other field's bytes
@@ -32876,10 +33132,23 @@ self.function_item_of(segments)
                         kind: TExprKind::UnionLit { def, inst, field, value: Box::new(value) },
                     });
                 }
+                // Every field the literal leaves out comes from the base of a
+                // functional update (`S { a: 1, ..base }`), which rustc refuses
+                // for anything but a struct: a union or a variant has no "the
+                // rest of the value" to take.
+                if rest.is_some() && adt.kind != AdtKind::Struct {
+                    self.diags.error(Code::FRU_NOT_A_STRUCT, span, "functional record update syntax requires a struct");
+                    return Err(());
+                }
                 let mut checked = Vec::with_capacity(slots.len());
+                let mut missing = Vec::new();
                 for (index, slot) in slots.into_iter().enumerate() {
                     match slot {
-                        Some(value) => checked.push(value),
+                        Some(value) => checked.push(Some(value)),
+                        None if rest.is_some() => {
+                            missing.push(index);
+                            checked.push(None);
+                        }
                         None => {
                             self.diags.error(
                                 Code::MISSING_FIELD,
@@ -32906,7 +33175,72 @@ self.function_item_of(segments)
                     AdtKind::Struct | AdtKind::Union => None,
                     AdtKind::Enum => Some(variant),
                 };
-                (self.res.app(def, inst.clone()), TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
+                let literal_ty = self.res.app(def, inst.clone());
+                // Neither shape returns early: the arm's own `expect` below is what
+                // unifies the literal's type with the expected one, and a generic
+                // literal is exactly the shape that needs it.
+                match rest {
+                None => {
+                    let fields = checked.into_iter().flatten().collect();
+                    let kind = TExprKind::Struct { def, inst, variant: variant_kind, fields };
+                    (literal_ty, kind)
+                }
+                Some(base) => {
+                // `S { a: f(), ..g() }` is rustc's: every written field is
+                // evaluated first, in the order it is written, and the base last.
+                // The written values are bound so the base's own evaluation can
+                // sit between them and the aggregate, which is what makes the
+                // order in the MIR the order in the source.
+                let layout = self.res.layout(def).ok_or(())?.clone();
+                let mut stmts: Vec<TStmt> = Vec::with_capacity(checked.len() + 1);
+                let mut held: Vec<Option<LocalId>> = vec![None; checked.len()];
+                for index in written_in_source_order {
+                    let value = checked[index].take().ok_or(())?;
+                    let local = self.fresh_literal_local(value.ty, span);
+                    stmts.push(TStmt::Let { local, init: Some(value) });
+                    held[index] = Some(local);
+                }
+                let base_ty = literal_ty;
+                // A base that is a place is partially moved out of, field by field,
+                // exactly as `base.field` is: `let t = S { ..s }` moves what `s`
+                // owns and copies what it does not, and `s` keeps the rest. One
+                // rustc reads as a value — a call, a literal — is bound first.
+                let base_local = if self.is_place(base) {
+                    let (place, ty) = self.check_place(base)?;
+                    let base_ty = self.expect(span, ty, Some(base_ty))?;
+                    Some((place, base_ty))
+                } else {
+                    let value = self.check_expr(base, Some(base_ty))?;
+                    let value = self.coerce(span, base_ty, value)?;
+                    let local = self.fresh_literal_local(base_ty, span);
+                    stmts.push(TStmt::Let { local, init: Some(value) });
+                    Some((TPlace { local, projections: Vec::new() }, base_ty))
+                }
+                .ok_or(())?;
+                let mut fields = Vec::with_capacity(checked.len());
+                for (index, slot) in held.into_iter().enumerate() {
+                    let ty = variant_def.fields[index].ty;
+                    let at = layout.llvm_index(variant, index as u32).ok_or(())?;
+                    let mut place = match slot {
+                        Some(local) => TPlace { local, projections: Vec::new() },
+                        None => {
+                            let mut place = base_local.0.clone();
+                            place.projections.push(TProjection::Field(at));
+                            place
+                        }
+                    };
+                    let written = variant_def.fields[index].name.clone().unwrap_or_else(|| index.to_string());
+                    fields.push(self.take_fields_out(&mut place, ty, &written, span)?);
+                }
+                let tail = TExpr {
+                    ty: literal_ty,
+                    span,
+                    kind: TExprKind::Struct { def, inst, variant: variant_kind, fields },
+                };
+                let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: literal_ty, diverges: false };
+                (literal_ty, TExprKind::Block(block))
+                }
+                }
             }
             }
             // `*place`: reading what the place points at. The place walk does the
@@ -34949,6 +35283,7 @@ impl Finalize<'_> {
                 self.expr(index, false);
             }
             TExprKind::StringViewTemporary { value, .. } => self.expr(value, false),
+            TExprKind::Discriminant { value } => self.expr(value, false),
             TExprKind::Try { operand, .. } => self.expr(operand, false),
             TExprKind::Int(value) => {
                 if negated_literal {
