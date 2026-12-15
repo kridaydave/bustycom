@@ -5518,6 +5518,18 @@ impl Resolution {
             // no element type). A vector's, a slice's and an array's elements are
             // substituted by the arms below.
             Ty::Option { elem } => {
+                // An option of a trait object is its own substitution: the
+                // `ElemTy::Dyn` row carries the object's `AutoTraits`, and
+                // `elem.ty(store)` cannot return them, so re-deriving the element
+                // from the type alone dropped them and the substitution answered
+                // `None`. That made the instantiation of `Error::source` — the one
+                // method in the surface returning `Option<&dyn Error>` —
+                // impossible, and every `Box<dyn Error>` coercion in its crate
+                // report a definition "that is not a function or a type this build
+                // instantiates".
+                if matches!(elem, ElemTy::Dyn { .. }) {
+                    return Some(ty);
+                }
                 let inner = self.subst_ty(store, elem.ty(store), args)?;
                 match inner {
                     Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),

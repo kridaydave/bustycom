@@ -3075,6 +3075,10 @@ const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
             fn description(&self) -> &str {
                 "description() is deprecated; use Display"
             }
+
+            fn source(&self) -> Option<&dyn Error> {
+                None
+            }
         }
     }
 
