@@ -91,6 +91,11 @@ pub struct MirBody {
     pub ret: Ty,
     /// One entry per local, parameters first. Index is the [`Local`]'s number.
     pub locals: Vec<Ty>,
+    /// Each `static` this body names: the local that stands for it and the row of
+    /// [`busty_store::Store::globals`] it stands for. The local has no frame slot;
+    /// its place is the global's address, so codegen emits no `alloca` for it and
+    /// every read and write through it reaches that one place.
+    pub globals: Vec<(Local, u32)>,
     pub params: u32,
     pub blocks: Vec<BasicBlock>,
     pub literals: Vec<Literal>,
@@ -737,6 +742,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             owner: checked.owner,
             ret: checked.sig.ret,
             locals: checked.locals.iter().map(|local| local.ty).collect(),
+            globals: checked.statics.iter().map(|(local, row)| (Local(*local), *row)).collect(),
             params: checked.params.len() as u32,
             blocks: vec![BasicBlock::default()],
             literals: Vec::new(),
@@ -7310,6 +7316,7 @@ mod tests {
             params: Vec::new(),
             block: TBlock { stmts: stmt.into_iter().collect(), tail: None, ty: Ty::Unit, diverges: false },
             closure: None,
+            statics: Vec::new(),
             generic: Vec::new(),
             closures: Vec::new(),
             opaque_needed: false,
