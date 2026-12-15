@@ -34058,7 +34058,17 @@ self.function_item_of(segments)
                 }
             }
             ExprKind::Unary(op, inner) => {
-                let inner = self.check_expr(inner, None)?;
+                // `!a` and `-a` have their operand's type, so the position's
+                // expectation is the operand's too. Without it a shift under the
+                // operator settles its literal on the `i32` fallback — `let m: u16
+                // = 5; m & !(1 << 1)` — where rustc reads the `1` as the `u16` the
+                // value is bound to. A dereference is the pointer's pointee and
+                // takes no expectation from the value's type, so it is left alone.
+                let hint = match (op, expected.map(|ty| self.representative(ty))) {
+                    (UnOp::Not | UnOp::Neg, Some(ty)) if ty.is_numeric() || ty == Ty::Bool => Some(ty),
+                    _ => None,
+                };
+                let inner = self.check_expr(inner, hint)?;
                 let inner_ty = self.representative(inner.ty);
                 // `-a` on a type that implements `Neg` is `Neg::neg(a)`, the same
                 // shape the binary operators take above.
