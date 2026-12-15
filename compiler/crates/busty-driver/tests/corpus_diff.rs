@@ -66,6 +66,72 @@ fn cargo_build(corpus: &Path, target: &Path, rustc: &Path) -> Output {
         .expect("cargo runs")
 }
 
+/// Whether cargo failed for want of disk rather than for anything in the corpus.
+///
+/// The corpus is built twice, once per arm, into `scratch()`: two target trees of
+/// ~950 programs. On a host whose `/tmp` is a small tmpfs the second arm dies with
+/// `Disk quota exceeded (os error 122)` after ten minutes, cargo says nothing about
+/// the programs, and the assertion that follows used to read the whole thing as
+/// "the corpus does not build with rustc" — infrastructure wearing a defect's shape.
+fn out_of_disk(stderr: &str) -> bool {
+    ["Disk quota exceeded", "No space left on device", "os error 122", "os error 28"]
+        .iter()
+        .any(|marker| stderr.contains(marker))
+}
+
+/// The base filesystem's free space at `path`, in MB, from `df` rather than a crate.
+fn free_mb(path: &Path) -> Option<u64> {
+    let output = Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    // `Filesystem 1024-blocks Used Available Capacity Mounted-on`, one row per mount.
+    let available_kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(available_kb / 1024)
+}
+
+/// What `path` already occupies, in MB: the measurement of what one arm costs.
+fn size_mb(path: &Path) -> Option<u64> {
+    fn walk(dir: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| match entry.metadata() {
+                Ok(meta) if meta.is_dir() => walk(&entry.path()),
+                Ok(meta) => meta.len(),
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    path.is_dir().then(|| walk(path) / (1024 * 1024))
+}
+
+/// The sentence a failed corpus build earns.
+///
+/// A disk that ran out is named as the host, with the free space at the scratch
+/// directory and what the other arm already cost — never as a defect in the corpus.
+fn build_failure(work: &Path, compiler: &str, stderr: &str) -> String {
+    if !out_of_disk(stderr) {
+        return format!("the corpus does not build with {compiler}:\n{stderr}");
+    }
+    let free = match free_mb(work) {
+        Some(mb) => format!("{mb} MB free"),
+        None => "no free-space reading".to_owned(),
+    };
+    let cost = [work.join("busty"), work.join("rustc")]
+        .iter()
+        .find_map(|arm| size_mb(arm).map(|mb| format!("{} holds {mb} MB", arm.display())))
+        .unwrap_or_else(|| "the other arm's tree is gone".to_owned());
+    format!(
+        "the corpus could not be built with {compiler}: the host ran out of disk in {}, not a \
+         corpus that will not compile. {free}, and {cost} — two arms are built there, so a host \
+         needs room for both. Point TMPDIR at a filesystem with more of it and re-run, e.g. \
+         `TMPDIR=$HOME/.capy/work/tmp cargo test`:\n{stderr}",
+        work.display()
+    )
+}
+
 /// Every program in the corpus, by its binary's name.
 ///
 /// A program is one file, or a directory whose root source is `main.rs` — a crate
@@ -193,14 +259,14 @@ fn every_corpus_program_prints_what_rustc_prints() {
     let built = cargo_build(&corpus, &busty_target, &bustc());
     assert!(
         built.status.success(),
-        "the corpus does not build with this compiler:\n{}",
-        String::from_utf8_lossy(&built.stderr)
+        "{}",
+        build_failure(&work, "this compiler", &String::from_utf8_lossy(&built.stderr))
     );
     let reference = cargo_build(&corpus, &rustc_target, Path::new("rustc"));
     assert!(
         reference.status.success(),
-        "the corpus does not build with rustc, so it is not a corpus:\n{}",
-        String::from_utf8_lossy(&reference.stderr)
+        "{}",
+        build_failure(&work, "rustc", &String::from_utf8_lossy(&reference.stderr))
     );
 
     let mut printed_lines = 0usize;
@@ -592,4 +658,38 @@ fn the_corpus_page_publishes_no_program_count() {
             word.chars().rev().collect::<String>()
         );
     }
+}
+
+/// A build that ran out of disk is the host's answer, and a compile error is not.
+///
+/// The corpus is built twice into one scratch directory, so a host whose `/tmp` is a
+/// small tmpfs fails the second arm with `Disk quota exceeded (os error 122)` and
+/// nothing in cargo's output is about the programs. The message names the disk, the
+/// space that is left and what the first arm already cost; a real rustc diagnostic
+/// still reads as the corpus's.
+#[test]
+fn a_build_that_ran_out_of_disk_names_the_host_and_not_the_corpus() {
+    let work = std::env::temp_dir().join(format!("bustc-corpus-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("rustc").join("debug")).expect("a scratch directory");
+    // The arm's own tree, at a size this test can read back: the message quotes this
+    // measurement rather than a constant somebody has to keep in step with it.
+    std::fs::write(work.join("rustc").join("debug").join("artifact"), vec![0u8; 3 * 1024 * 1024])
+        .expect("an arm's artifact");
+    let stderr = "error: could not compile `corpus` (bin \"p41_fmt_drop\"); 1 warning emitted\n\n\
+                  Caused by:\n  Disk quota exceeded (os error 122)\n";
+    let message = build_failure(&work, "rustc", stderr);
+    let _ = std::fs::remove_dir_all(&work);
+
+    assert!(message.contains("ran out of disk"), "{message}");
+    assert!(message.contains("not a corpus that will not compile"), "{message}");
+    assert!(message.contains("MB free"), "the free space is named: {message}");
+    assert!(message.contains("holds 3 MB"), "the arm's own cost is measured: {message}");
+    assert!(message.contains("TMPDIR"), "the host fix is named: {message}");
+    assert!(message.ends_with(stderr), "cargo's output is kept verbatim: {message}");
+    assert!(!message.contains("does not build with rustc"), "a disk is not a corpus defect: {message}");
+
+    let refused = build_failure(&work, "rustc", "error[E0308]: mismatched types");
+    assert!(refused.contains("the corpus does not build with rustc"), "{refused}");
+    assert!(!refused.contains("ran out of disk"), "{refused}");
 }

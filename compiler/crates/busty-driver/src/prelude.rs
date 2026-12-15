@@ -20,8 +20,10 @@
 //! the rest of rustc's versions of them is absent. What else is absent is named in
 //! `compiler/corpus/README.md` beside the surface that is present, with the
 //! reason: `Vec` and `String` (so `fs::read` and `read_to_string` have no return
-//! type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`),
-//! `Iterator` (`for` walks a `ReadDir` directly), and `Drop for File`.
+//! type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`), and
+//! `Iterator` (`for` walks a `ReadDir` directly). `Drop for File` is not on that
+//! list any more: the type releases its descriptor through a destructor of its
+//! own, and a program that opens files in a loop keeps its descriptors.
 
 use busty_diag::Diags;
 use busty_syntax::{Frontend, ItemTree, ParsedFile};
@@ -1189,6 +1191,73 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
         }
 
+        /// `std::sync::Once`: one run of a closure, and a word that remembers it ran.
+        ///
+        /// rustc's `Once` is a four-byte state word — `0` incomplete, `1` running,
+        /// `2` complete — and this one is the same word, because the word is the
+        /// whole type. The load is acquire and each store release, so the writes a
+        /// closure made are visible to the caller that then reads `is_completed`.
+        ///
+        /// Two runs it cannot reproduce, and neither is a program this build can
+        /// hold: rustc *blocks* a second thread that arrives at a `Once` in the
+        /// running state, where a store this build made is simply seen; and a call
+        /// made from inside the closure (`o.call_once` in `o.call_once(…)`) blocks
+        /// forever under rustc, where here the running word makes the inner call
+        /// skip. A `Once` in the poisoned state — the third word rustc reaches
+        /// when a closure unwinds — is likewise a state nothing here writes: a
+        /// panic in this build ends the process rather than unwinding a closure.
+        pub struct Once {
+            state: atomic::AtomicU32,
+        }
+
+        /// The state a closure is handed: rustc's `OnceState`, which is what
+        /// `call_once_force` is called with. rustc's is a platform handle and this
+        /// one is the state word it was read from, which is what `is_poisoned`
+        /// answers from — the word nothing here writes (see [`Once`]), so a program
+        /// cannot tell a forced call from an ordinary one.
+        pub struct OnceState {
+            state: u32,
+        }
+
+        impl OnceState {
+            pub fn is_poisoned(&self) -> bool {
+                self.state == 3
+            }
+        }
+
+        impl Once {
+            pub fn new() -> Once {
+                Once { state: atomic::AtomicU32::new(0) }
+            }
+
+            /// Whether the closure has run — `state == COMPLETE`, the test rustc's
+            /// own `is_completed` makes. `false` inside the closure itself, because
+            /// the word there is the running one, and that is the answer rustc gives
+            /// at the same point.
+            pub fn is_completed(&self) -> bool {
+                self.state.load(atomic::Ordering::Acquire) == 2
+            }
+
+            pub fn call_once(&self, f: fn()) {
+                if self.state.load(atomic::Ordering::Acquire) == 0 {
+                    self.state.store(1, atomic::Ordering::Release);
+                    f();
+                    self.state.store(2, atomic::Ordering::Release);
+                }
+            }
+
+            /// rustc's forced form: the closure runs even for a poisoned `Once`. Since
+            /// nothing here poisons one, this is `call_once` that also hands the
+            /// closure the state it started from — the reason `OnceState` exists.
+            pub fn call_once_force(&self, f: fn(&OnceState)) {
+                if self.state.load(atomic::Ordering::Acquire) != 2 {
+                    let state = OnceState { state: self.state.load(atomic::Ordering::Acquire) };
+                    f(&state);
+                    self.state.store(2, atomic::Ordering::Release);
+                }
+            }
+        }
+
         fn __busty_arc_new<T>(value: T) -> Arc<T> {
             loop {}
         }
@@ -1801,6 +1870,109 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub struct VecDeque<T> {
             p: __ptr<u8>,
         }
+
+        // `BinaryHeap`: rustc's max-heap, and the one table in this module whose
+        // *order* a program can see — `pop` answers the greatest element, whatever
+        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>` this
+        // declaration lays out, and every method below is a real body, so a heap of
+        // any element type is monomorphised like any other generic type.
+        //
+        // It is a **sift**, the shape std's is: `push` puts the element at the end
+        // and walks it up while it is greater than its parent, `pop` moves the last
+        // element into the root and walks it down. `Vec::swap(i, j)` takes the two
+        // indices in one call, so no borrow of the buffer is alive across a write.
+        // The complexity is the contract — `push` and `pop` are `O(log n)` and
+        // `peek` is the root — and a scan for the greatest element would be `O(n)`
+        // in both while printing exactly the same bytes, which is a shape no
+        // conformance case can see and a `while let Some(&t) = h.peek()` loop turns
+        // quadratic.
+        //
+        // The impl blocks split the way rustc's do: `len`, `is_empty`, `clear`,
+        // `reserve`, `new`, `with_capacity` and `peek` are `impl<T>`, so a
+        // `BinaryHeap<String>` has a length even though `String` is not `Ord` here
+        // yet, and only `push`/`pop` ask for the ordering they use.
+        pub struct BinaryHeap<T> {
+            data: Vec<T>,
+        }
+
+        impl<T> BinaryHeap<T> {
+            pub fn new() -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::new() }
+            }
+
+            pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::with_capacity(capacity) }
+            }
+
+            pub fn len(&self) -> usize {
+                self.data.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.data.is_empty()
+            }
+
+            pub fn clear(&mut self) {
+                self.data.clear()
+            }
+
+            pub fn reserve(&mut self, additional: usize) {
+                self.data.reserve(additional)
+            }
+
+            pub fn peek(&self) -> Option<&T> {
+                if self.data.len() == 0 {
+                    None
+                } else {
+                    Some(&self.data[0])
+                }
+            }
+        }
+
+        impl<T: Ord> BinaryHeap<T> {
+            pub fn push(&mut self, value: T) {
+                self.data.push(value);
+                let mut i = self.data.len() - 1;
+                while i > 0 {
+                    let parent = (i - 1) / 2;
+                    if self.data[i] > self.data[parent] {
+                        self.data.swap(i, parent);
+                        i = parent;
+                    } else {
+                        i = 0;
+                    }
+                }
+            }
+
+            pub fn pop(&mut self) -> Option<T> {
+                let n = self.data.len();
+                if n == 0 {
+                    return None;
+                }
+                self.data.swap(0, n - 1);
+                let out = self.data.pop();
+                let last = self.data.len();
+                let mut i = 0;
+                loop {
+                    let left = 2 * i + 1;
+                    if left >= last {
+                        break;
+                    }
+                    let mut big = left;
+                    let right = left + 1;
+                    if right < last && self.data[right] > self.data[left] {
+                        big = right;
+                    }
+                    if self.data[big] > self.data[i] {
+                        self.data.swap(i, big);
+                        i = big;
+                    } else {
+                        break;
+                    }
+                }
+                out
+            }
+        }
     }
 
 "#),
@@ -1847,6 +2019,21 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 Borrowed(&'a B),
                 Owned(String),
             }
+
+            /// `Clone`: the borrowed variant copies its reference, the owned one its
+            /// bytes. A kernel body, because the pattern that would write it —
+            /// `match self { Cow::Borrowed(b) => b, ... }` — binds a payload through
+            /// a reference, which this build refuses at the binding.
+            impl<'a, B: ?Sized> Clone for Cow<'a, B> {
+                fn clone(&self) -> Cow<'a, B> {
+                    __busty_cow_clone(self)
+                }
+            }
+
+            fn __busty_cow_clone<'a, B: ?Sized>(each: &Cow<'a, B>) -> Cow<'a, B> {
+                loop {}
+            }
+
 
             /// `Display`: the text of whichever half is live, which is the view
             /// `as_ref` answers — a `Cow` is written as the string it borrows or
@@ -2273,6 +2460,25 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
 
         pub struct File {
             fd: i64,
+        }
+
+        /// One `close`, on the descriptor a `File` owns. Declared and never
+        /// compiled: a call to it is the backend's `close(2)`, and the value's
+        /// destructor below is its only caller.
+        fn __busty_close(fd: i64) {
+            loop {}
+        }
+
+        /// A `File` gives its descriptor back when the value is dropped — at the
+        /// end of the binding's scope, or at an explicit `drop`, never before the
+        /// last `read`, `write` or `seek` that borrowed it. The one thing the type
+        /// owns is that number, so the destructor is the whole of its release:
+        /// nothing is buffered here (`write` is one `write(2)`) and there is no
+        /// other resource to hand back.
+        impl Drop for File {
+            fn drop(&mut self) {
+                __busty_close(self.fd)
+            }
         }
 
         impl File {
@@ -5919,7 +6125,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }
@@ -7376,6 +7582,11 @@ pub fn classify(
     // reach it without widening every other `&[u8]` parameter (TBE-380).
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
+    // `File`'s destructor hands its descriptor back through this one call. It is a
+    // declared item rather than a method of the type because the destructor takes
+    // the descriptor by value, and an item named `__busty_` is how the prelude says
+    // "this surface is the backend's".
+    let fs_close = item(fs, "__busty_close", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
     let str_from_utf8_unchecked = item(str_mod, "from_utf8_unchecked", false);
     let env_var_os = item(env_mod, "var_os", false);
@@ -7646,6 +7857,7 @@ pub fn classify(
         (fs_remove_file, Intrinsic::FsRemoveFile.code()),
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
+        (fs_close, Intrinsic::FileClose.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (str_from_utf8_unchecked, Intrinsic::StrFromUtf8Unchecked.code()),
         (core_from_utf8_unchecked.unwrap_or(0), Intrinsic::StrFromUtf8Unchecked.code()),
