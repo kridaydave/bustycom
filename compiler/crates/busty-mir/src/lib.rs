@@ -1195,6 +1195,13 @@ impl Builder<'_> {
                     // binding with length 0.
                     let held = self.fmt_argument(value, pending)?;
                     let place = Place { local: held, projections: Vec::new() };
+                    // The payload is read out of the one local the whole value
+                    // was materialised into. Read from the argument expression
+                    // instead, a `Result` the statement built was *re-evaluated*
+                    // per arm — `println!("{:?}", f())` ran `f` twice — and the
+                    // copy each read took was a second owner of whatever the
+                    // payload held.
+                    let held_value = TExpr { ty: value.ty, span: value.span, kind: TExprKind::Local(held.0) };
                     let prelude = self.store.prelude.ok_or(())?;
                     let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
                     let err_slot = self.payload_slot(value.ty, prelude.err)?;
@@ -1208,7 +1215,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
                     self.switch_to(ok_bb);
                     self.append_lit(formatter, "Ok(");
-                    let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: ok_slot } };
+                    let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: ok_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     // A `String` payload borrows here; a numeric one lowers plain.
                     self.write_debug_payload(formatter, payload_op, *ok_ty)?;
@@ -1216,7 +1223,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(err_bb);
                     self.append_lit(formatter, "Err(");
-                    let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: err_slot } };
+                    let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: err_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     self.write_debug_payload(formatter, payload_op, *err_ty)?;
                     self.append_lit(formatter, ")");
