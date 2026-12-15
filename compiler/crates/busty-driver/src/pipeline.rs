@@ -4528,12 +4528,22 @@ const ALLOC_CRATE_MEMBERS: &str = r#"
         pub trait ToOwned {
             type Owned;
             fn to_owned(&self) -> Self::Owned;
+            /// rustc's provided body is an assignment into the target through a
+            /// `&mut` of an associated type, a shape this build does not lower as a
+            /// default, so the two impls below answer it and the trait declares the
+            /// name. `shipped/borrow.rs` has listed it in the `ToOwned` row since the
+            /// tables were split, and a row that names a method the trait does not
+            /// carry is a name that resolves and cannot run.
+            fn clone_into(&self, target: &mut Self::Owned);
         }
 
         impl ToOwned for str {
             type Owned = String;
             fn to_owned(&self) -> String {
                 String::from(self)
+            }
+            fn clone_into(&self, target: &mut String) {
+                *target = String::from(self);
             }
         }
 
@@ -4547,6 +4557,9 @@ const ALLOC_CRATE_MEMBERS: &str = r#"
             type Owned = String;
             fn to_owned(&self) -> String {
                 self.clone()
+            }
+            fn clone_into(&self, target: &mut String) {
+                *target = self.clone();
             }
         }
 
