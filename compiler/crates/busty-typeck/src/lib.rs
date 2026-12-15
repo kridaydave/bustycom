@@ -31557,6 +31557,9 @@ self.function_item_of(segments)
                 };
                 let builtins = fallback.clone();
                 let mut parts = Vec::with_capacity(pieces.len());
+                // The arguments read more than once, each bound to a place of its
+                // own before the first part runs.
+                let mut hoisted: Vec<TStmt> = Vec::new();
                 let mut spec_of = specs.iter();
                 for piece in pieces {
                     match piece {
@@ -31576,6 +31579,40 @@ self.function_item_of(segments)
                             let arg = self.check_format_arg(expr)?;
                             let ty = self.representative(arg.ty);
                             self.check_format_spec(spec, &ty, span)?;
+                            // `{:?}` of a tuple is one part per element, and every
+                            // one of them reads the tuple the argument names. A
+                            // tuple this statement built has no place to read, so
+                            // each part re-lowered the argument: `(make(1), make(2))`
+                            // ran both calls twice, and — the write that found this
+                            // — an element that owns a buffer was released by the
+                            // copy each read made *and* by the temporary the
+                            // argument became, so `println!("{:?}", (String::from("q"),
+                            // 1i64))` printed its line and aborted with `free():
+                            // double free detected in tcache 2`. Bound once, the
+                            // elements are read through a place: the reads borrow,
+                            // and the one temporary the statement holds is released
+                            // once, where rustc releases it.
+                            let arg = match (self.is_place(expr), ty) {
+                                (false, Ty::Tuple(_)) if *debug => {
+                                    let local = self.locals.len() as LocalId;
+                                    self.locals.push(LocalDecl {
+                                        name: "<format arg>".to_owned(),
+                                        ty,
+                                        mutable: false,
+                                        param: false,
+                                        span,
+                                        scope: *self.scopes.last().unwrap_or(&0),
+                                        moved: false,
+                                        moved_paths: Vec::new(),
+                                        init: true,
+                                        assigned: true,
+                                        untyped: false,
+                                    });
+                                    hoisted.push(TStmt::Let { local, init: Some(arg) });
+                                    TExpr { ty, span, kind: TExprKind::Local(local) }
+                                }
+                                _ => arg,
+                            };
                             let made = self.fmt_parts(arg, ty, *debug, span)?;
                             let made = self.spec_parts(spec, made, ty, span)?;
                             parts.extend(made);
@@ -31669,7 +31706,22 @@ self.function_item_of(segments)
                         (Ty::Adt(result), target)
                     }
                 };
-                (out, TExprKind::Fmt { target, parts })
+                let kind = TExprKind::Fmt { target, parts };
+                if hoisted.is_empty() {
+                    (out, kind)
+                } else {
+                    // The bindings the arguments needed run before the formatter
+                    // opens, and the block's scope is where their temporaries die —
+                    // the end of the format expression, which is the end of the
+                    // statement it stands in.
+                    let block = TBlock {
+                        stmts: hoisted,
+                        tail: Some(Box::new(TExpr { ty: out, span, kind })),
+                        ty: out,
+                        diverges: out == Ty::Never,
+                    };
+                    (out, TExprKind::Block(block))
+                }
             }
             }
             // A panic never returns, and it is typed the way rustc types it:
