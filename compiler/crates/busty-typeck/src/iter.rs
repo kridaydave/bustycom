@@ -392,13 +392,17 @@ impl<'a> Checker<'a> {
                     // A vector bound to a name whose element owns a buffer is this
                     // build's *owned* iterator: `let it = v.into_iter()` binds the
                     // vector itself, so an adapter above it reads each element out
-                    // of its slot rather than borrowing it, exactly as `next` does,
-                    // and the binding is spent. A chain over a borrowed sequence
-                    // materialises into a vector of the addresses it hands on, so
-                    // its element never owns one — and an element that copies is
-                    // read where it sits either way, which leaves `it.map(..)` over
-                    // a `Vec<&T>` as reusable as rustc's `slice::Iter` is.
-                    let by_move = bound.is_some() && self.copy_is_a_second_owner(elem.ty(self.store), 0);
+                    // of its slot rather than borrowing it, and the binding is
+                    // spent. A chain over a borrowed sequence materialises into a
+                    // vector of the addresses it hands on, so its element never owns
+                    // one, and an element that copies is read where it sits either
+                    // way — which leaves `it.map(..)` over a `Vec<&T>` exactly as it
+                    // was. A consumer keeps the borrowing source: `next` takes from
+                    // the front of the binding through `take_first`, which needs the
+                    // binding still whole.
+                    let by_move = bound.is_some()
+                        && is_adapter(name)
+                        && self.copy_is_a_second_owner(elem.ty(self.store), 0);
                     let source = self.vec_source(&mut prelude, &receiver, elem, by_move, span)?;
                     let item = match (&bound, name) {
                         (Some(_), "next") => elem,
