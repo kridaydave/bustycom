@@ -151,9 +151,17 @@ impl ServeHost {
 
     fn ensure_loaded(&mut self, path: &Path) -> Result<(), MacroError> {
         if !self.crates.contains_key(path) {
-            // SAFETY: the path arrived from the compiler that spawned this host,
-            // which is the trust boundary a linker uses for the same file. This
-            // process exists to run the dylib's code; loading it is its whole job.
+            // SAFETY: both preconditions of `ProcMacroCrate::load` are met here.
+            // (1) The path arrived from the compiler that spawned this host, which is
+            // the trust boundary a linker uses for the same file; this process exists
+            // to run the dylib's code, and loading it is its whole job. (2) The dylib
+            // was built by the same rustc generation as this host: the compiler only
+            // hands over artifacts it produced against the pinned toolchain's own
+            // `proc_macro` crate, and this host was built from that same pin. Nothing
+            // verifies (2) at run time — the dylib's protocol carries no release to
+            // read, so the pin is enforced by the measurement, not by the compiler
+            // (`docs/proc-macro-hosting.md`, "The pin is enforced by the measurement
+            // and not by the compiler").
             let krate = unsafe { ProcMacroCrate::load(path) }?;
             if self.load_vm_hwm_kb.is_none() {
                 self.load_vm_hwm_kb = Some(vm_kb().0);

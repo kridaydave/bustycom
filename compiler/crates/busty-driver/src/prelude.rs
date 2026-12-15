@@ -1189,6 +1189,73 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
         }
 
+        /// `std::sync::Once`: one run of a closure, and a word that remembers it ran.
+        ///
+        /// rustc's `Once` is a four-byte state word — `0` incomplete, `1` running,
+        /// `2` complete — and this one is the same word, because the word is the
+        /// whole type. The load is acquire and each store release, so the writes a
+        /// closure made are visible to the caller that then reads `is_completed`.
+        ///
+        /// Two runs it cannot reproduce, and neither is a program this build can
+        /// hold: rustc *blocks* a second thread that arrives at a `Once` in the
+        /// running state, where a store this build made is simply seen; and a call
+        /// made from inside the closure (`o.call_once` in `o.call_once(…)`) blocks
+        /// forever under rustc, where here the running word makes the inner call
+        /// skip. A `Once` in the poisoned state — the third word rustc reaches
+        /// when a closure unwinds — is likewise a state nothing here writes: a
+        /// panic in this build ends the process rather than unwinding a closure.
+        pub struct Once {
+            state: atomic::AtomicU32,
+        }
+
+        /// The state a closure is handed: rustc's `OnceState`, which is what
+        /// `call_once_force` is called with. rustc's is a platform handle and this
+        /// one is the state word it was read from, which is what `is_poisoned`
+        /// answers from — the word nothing here writes (see [`Once`]), so a program
+        /// cannot tell a forced call from an ordinary one.
+        pub struct OnceState {
+            state: u32,
+        }
+
+        impl OnceState {
+            pub fn is_poisoned(&self) -> bool {
+                self.state == 3
+            }
+        }
+
+        impl Once {
+            pub fn new() -> Once {
+                Once { state: atomic::AtomicU32::new(0) }
+            }
+
+            /// Whether the closure has run — `state == COMPLETE`, the test rustc's
+            /// own `is_completed` makes. `false` inside the closure itself, because
+            /// the word there is the running one, and that is the answer rustc gives
+            /// at the same point.
+            pub fn is_completed(&self) -> bool {
+                self.state.load(atomic::Ordering::Acquire) == 2
+            }
+
+            pub fn call_once(&self, f: fn()) {
+                if self.state.load(atomic::Ordering::Acquire) == 0 {
+                    self.state.store(1, atomic::Ordering::Release);
+                    f();
+                    self.state.store(2, atomic::Ordering::Release);
+                }
+            }
+
+            /// rustc's forced form: the closure runs even for a poisoned `Once`. Since
+            /// nothing here poisons one, this is `call_once` that also hands the
+            /// closure the state it started from — the reason `OnceState` exists.
+            pub fn call_once_force(&self, f: fn(&OnceState)) {
+                if self.state.load(atomic::Ordering::Acquire) != 2 {
+                    let state = OnceState { state: self.state.load(atomic::Ordering::Acquire) };
+                    f(&state);
+                    self.state.store(2, atomic::Ordering::Release);
+                }
+            }
+        }
+
         fn __busty_arc_new<T>(value: T) -> Arc<T> {
             loop {}
         }
@@ -1846,6 +1913,19 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             pub enum Cow<'a, B: ?Sized> {
                 Borrowed(&'a B),
                 Owned(String),
+            }
+
+            /// `Display`: the text of whichever half is live, which is the view
+            /// `as_ref` answers — a `Cow` is written as the string it borrows or
+            /// owns, never as the enum. rustc declares this once over
+            /// `B: Display + ToOwned + ?Sized`; the only `B` this build lays out is
+            /// `str`, so the one instantiation is the whole of it and a `Cow` of
+            /// anything else is a bound that fails rather than an answer invented.
+            impl<'a> crate::core::fmt::Display for Cow<'a, str> {
+                pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                    f.write_str(self.as_ref());
+                    crate::core::fmt::Result::Ok(())
+                }
             }
 
         }
