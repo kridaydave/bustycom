@@ -77,7 +77,11 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
             out.push('[');
             dec(out, len);
             out.push_str(" x ");
-            self::ty(out, item, elem_ty(item, elem));
+            // The element is a *value* position: `[3 x void]` is not a type, so a
+            // zero-sized element is `[3 x {}]`. This is the array's own spelling, not
+            // a load or a store, which is why the element-site fix above did not
+            // reach it.
+            value_ty(out, item, elem_ty(item, elem));
             out.push(']');
         }
         Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
