@@ -346,3 +346,96 @@ fn main() {
     );
     assert_eq!(out, "250 251 253 18\n");
 }
+
+/// The three shapes a table generator reads its seeds with: a `const` declared
+/// inside the body, `*ARR.as_ptr().add(k)` (which is `ARR[k]`), and a field of a
+/// struct the body built — read and written. `zmij`'s `Pow10SignificandTable`
+/// uses all three in one `const fn`.
+#[test]
+fn a_body_reads_its_seeds_through_a_pointer_and_writes_a_field() {
+    let out = same_as_rustc(
+        r#"
+struct Pair {
+    hi: u64,
+    lo: u64,
+}
+
+const SEEDS: [u64; 4] = [10, 20, 30, 40];
+
+struct Table {
+    data: [u64; 3],
+    pair: Pair,
+}
+
+impl Table {
+    const fn new() -> Table {
+        const STRIDE: usize = 2;
+        let mut data = [0u64; 3];
+        let mut i = 0;
+        while i < 3 {
+            data[i] = unsafe { *SEEDS.as_ptr().add(i % STRIDE) };
+            i += 1;
+        }
+        let mut pair = Pair { hi: 1, lo: 2 };
+        pair.hi += unsafe { *SEEDS.as_ptr().add(3) };
+        pair.lo *= 5;
+        data[0] += pair.hi;
+        Table { data, pair }
+    }
+}
+
+static TABLE: Table = Table::new();
+
+fn main() {
+    println!("{} {} {}", TABLE.data[0], TABLE.data[1], TABLE.data[2]);
+    println!("{} {}", TABLE.pair.hi, TABLE.pair.lo);
+}
+"#,
+        "pointer-seeds",
+    );
+    assert_eq!(out, "51 20 10\n41 10\n");
+}
+
+/// Two shapes `zmij`'s table generator needs that the first cut of the interpreter
+/// got wrong, each pinned by a value rustc produced:
+///
+/// - `u128 * u128` is `2**64 * 2**64 = 2**128` in the middle of a 128-bit
+///   multiply. The carrier is an `i128`, and folding the product as a *signed*
+///   checked multiply answered "its value overflows an `i128`" for a program rustc
+///   builds — so the bit-preserving operators are the unsigned operation at the
+///   operand width.
+/// - a field of a struct a `const fn` **returned** (`let p = make(); p.hi`) — the
+///   field list is the callee's return type's.
+#[test]
+fn a_128_bit_multiply_and_a_returned_structs_fields_fold() {
+    let out = same_as_rustc(
+        r#"
+struct Pair {
+    hi: u64,
+    lo: u64,
+}
+
+const fn mul(x: u128, y: u128) -> u128 {
+    x * y
+}
+
+const fn make() -> Pair {
+    Pair { hi: 3, lo: 4 }
+}
+
+const fn f() -> u128 {
+    let big = mul(0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff);
+    let p = make();
+    (big >> 64) + (p.hi * 10 + p.lo) as u128
+}
+
+static R: u128 = f();
+
+fn main() {
+    println!("{}", R);
+}
+"#,
+        "wide-mul",
+    );
+    assert_eq!(out, "18446744073709551648\n");
+}
