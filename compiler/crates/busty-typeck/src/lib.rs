@@ -505,6 +505,12 @@ pub enum TExprKind {
     /// bytes — every other one is a view or a cast of a `str` that already
     /// exists — so the pair of words is built where the write is.
     CharEncodeUtf8 { value: Box<TExpr>, dst: Box<TExpr> },
+    /// A `char` where a `str` method's pattern position takes a `P: Pattern`: the
+    /// scalar's own UTF-8 bytes, written into a slot of the frame's and read back
+    /// as the text they spell. A `char` *literal* is folded to a text literal by
+    /// the checker, so only a variable needs this: the byte kernels read a
+    /// `{ptr, i64}` and a `char` is one `i32`.
+    CharText(Box<TExpr>),
     /// `String::from("abc").as_bytes()`: the same view of a string the statement
     /// built, which takes a temporary place for the statement's length and is
     /// released where the statement ends. The view is read inside that window, which
@@ -2240,6 +2246,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
             shift_expr(dst);
         }
+        TExprKind::CharText(inner) => shift_expr(inner),
         TExprKind::StringNew => {}
         TExprKind::StringFrom(inner) | TExprKind::StringWithCapacity(inner) | TExprKind::OsStrFromBytes { bytes: inner, .. } => shift_expr(inner),
         TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
@@ -6559,11 +6566,15 @@ impl<'a> Checker<'a> {
             };
             return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::Str(ch.to_string()) });
         }
-        // A `char` variable as the pattern (see `pattern_arg`): carried as the
-        // scalar it is, and the runtime encodes it at the test.
+        // A `char` variable as the pattern is the scalar's own encoding, made
+        // where the test runs. A `char` is one `i32` and every kernel below reads
+        // a `{ptr, i64}`: handing the scalar back from here left a `char` place
+        // where the byte pair belongs, and codegen refused the program as a
+        // `BUSTY001` — proc-macro2's `self.rest.starts_with(ch)` on the `&str`
+        // field of a cursor was eight lines of this.
         let pat = self.check_expr(arg, None)?;
         if matches!(self.representative(pat.ty), Ty::Char) {
-            return Ok(pat);
+            return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CharText(Box::new(pat)) });
         }
         self.coerce(span, Ty::Str, pat)
     }
@@ -34523,6 +34534,9 @@ impl Finalize<'_> {
             // a buffer the body wrote into is a place this frame owns, and
             // returning the view of one is the reference rustc's E0515 refuses.
             TExprKind::CharEncodeUtf8 { dst, .. } => self.value_sourced(dst, depth + 1),
+            // The text a `char` pattern spells lives in the slot the statement
+            // made for it, so it is a value the frame built: nothing sourced.
+            TExprKind::CharText(_) => false,
             // A view of a *value* — `String::from("ab").trim()`, or the `&String`
             // element a `StrViewOf` names — points into whichever of the two it was
             // taken from: a place this frame may hand out, or a slot the frame built
@@ -34877,6 +34891,7 @@ impl Finalize<'_> {
                 self.expr(value, false);
                 self.expr(dst, false);
             }
+            TExprKind::CharText(inner) => self.expr(inner, false),
             TExprKind::StringNew => {}
             TExprKind::StringFrom(inner) => self.expr(inner, false),
             TExprKind::StringWithCapacity(inner) => self.expr(inner, false),
