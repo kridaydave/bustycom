@@ -283,11 +283,11 @@ fn a_missing_host_binary_is_a_coded_refusal_not_a_silent_fallback() {
         .expect("the compiler runs");
     // A host that could not be started is the machine, so the run has no verdict
     // about the crate and exits 2 — rustc's status for an invocation that could not
-    // be served. `BUSTY006` is the code, not `BUSTY004` (the macro failing) and not
+    // be served. `BUSTY007` is the code, not `BUSTY004` (the macro failing) and not
     // `BUSTY002` (a surface this build lacks).
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("BUSTY006"), "{stderr}");
+    assert!(stderr.contains("BUSTY007"), "{stderr}");
     assert!(!stderr.contains("BUSTY004"), "{stderr}");
     assert!(!stderr.contains("BUSTY002"), "{stderr}");
     assert!(stderr.contains("/nonexistent/busty-macro-host"), "{stderr}");

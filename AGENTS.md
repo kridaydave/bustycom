@@ -36,7 +36,7 @@ tool; humans read `results/report.md`, agents drive `./busty`.
 - `./busty doctor` — host, toolchain, load, available profilers.
 - `./busty stats <run>`, `./busty compare <a> <b>`, `./busty baseline save <run> --as <name>`.
 - The full agent contract: `skills/busty-profile/SKILL.md`.
-- `docs/exit-codes.md` — what each coded refusal means and which actor it names: `BUSTY006` is the
+- `docs/exit-codes.md` — what each coded refusal means and which actor it names: `BUSTY007` is the
   machine (a full disk, a missing linker) and `bustc` exits 2 with it, `BUSTY002` is a surface this
   build lacks and exits 1, `BUSTY001` is a defect, `BUSTY003` is a program rustc refuses with no
   code. `./busty run` keeps its own 0/3/2 contract; a host failure inside one case is a `failed` row,

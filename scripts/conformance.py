@@ -165,7 +165,7 @@ CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
 # could not be written, a file that could not be read, a linker that would not
 # start. `bustc` exits 2 with it, because it has no verdict about the crate. Kept
 # beside `SURFACE_CODE` because the two are the pair a verdict has to tell apart.
-HOST_FAILURE_CODE = "BUSTY006"
+HOST_FAILURE_CODE = "BUSTY007"
 # The one refusal code that means "this surface is not implemented yet". A `pass`
 # case busty stops on is a refusal — a case not asked — only under this code; every
 # other code is a failure of a program that must compile, and counting an internal
@@ -2486,7 +2486,7 @@ def host_failures(artifact):
                             % (row["case"], reference, (row.get("rustc") or {}).get("detail")
                                or row.get("detail") or "no detail"))
     # And the direct statement of it: a row where `bustc` itself said the host failed
-    # (`BUSTY006`, exit 2) is not a refusal and not a failure of the program. One is
+    # (`BUSTY007`, exit 2) is not a refusal and not a failure of the program. One is
     # enough to say the run measured the host, because nothing it recorded about that
     # case is a measurement.
     for row in rows:

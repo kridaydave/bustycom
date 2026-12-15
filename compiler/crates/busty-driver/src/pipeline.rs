@@ -5072,7 +5072,7 @@ pub trait Linker {
 /// which one it is holding.
 pub enum LinkFailure {
     /// The machine: a tool that could not be started, or an output that could not
-    /// be written. `BUSTY006`, exit 2 — nothing about the program was decided.
+    /// be written. `BUSTY007`, exit 2 — nothing about the program was decided.
     Host(String),
     /// A shape this linker declines to build. `BUSTY002` — the sibling of
     /// `busty_codegen::CODEGEN_REFUSAL`, and the one failure that is not a failure.
@@ -10783,7 +10783,7 @@ fn read_input(inv: &Invocation) -> Result<(String, String), InputFailure> {
     // caller named and this process could not read is not a verdict about a
     // program, so it is reported under a code that says which actor failed —
     // `BUSTY003` when the file is there but is not text (rustc's uncoded "stream
-    // did not contain valid UTF-8"), `BUSTY006` when the machine said no.
+    // did not contain valid UTF-8"), `BUSTY007` when the machine said no.
     let failed = |path: &std::path::Path, e: std::io::Error| match busty_diag::read_failure(&e) {
         busty_diag::ReadFailure::Host => InputFailure::Host(format!("could not read {}: {e}", path.display())),
         busty_diag::ReadFailure::Missing | busty_diag::ReadFailure::NotText => {

@@ -6,14 +6,14 @@ caller acts on them differently:
 
 | actor | what a caller should do | code | `bustc` exit |
 |---|---|---|---|
-| the machine | fix the host, retry the same crate | `BUSTY006` | 2 |
+| the machine | fix the host, retry the same crate | `BUSTY007` | 2 |
 | this compiler lacks a surface | stop asking this compiler; use another, or wait | `BUSTY002` | 1 |
 | this compiler has a defect | file a bug here; do not rewrite the crate | `BUSTY001` | 1 |
 | the program is invalid | show the diagnostic; do not retry as-is | rustc's `E0xxx`, or `BUSTY003` | 1 |
 | a proc macro failed | the macro's error, or this build's macro support | `BUSTY004` | 1 |
 | an instantiation never ends | rustc reports it uncoded; this build names it | `BUSTY005` | 1 |
 
-Before `BUSTY006` existed, six sites answered `BUSTY002` to a full disk, a
+Before `BUSTY007` existed, six sites answered `BUSTY002` to a full disk, a
 read-only output directory and a host with no linker. A build system reading
 `BUSTY002` concludes "this construct is not implemented" and goes looking for a
 different compiler — over a failing disk. That is the bug this document closes:
@@ -33,7 +33,7 @@ already answered a compile thread that could not be spawned (`main.rs`) and a
 doctest scratch directory that could not be created (`doctest.rs`); both are the
 same statement as a full disk: *the build did not run*. rustc's contract for 0, 1
 and 101 is untouched, and cargo treats 2 as a failed build with the diagnostic on
-stderr, as it does 1. `--error-format=json` carries `"code":{"code":"BUSTY006"}`
+stderr, as it does 1. `--error-format=json` carries `"code":{"code":"BUSTY007"}`
 on the same diagnostic, so a caller that classifies on codes never has to read the
 status at all.
 
@@ -64,7 +64,7 @@ the other says a run plan was not served.
 ## The conformance gate
 
 `scripts/conformance.py` reads cargo's `--message-format=json`, classifies on
-`code.code`, and gives `BUSTY006` its own status, `host-failure`:
+`code.code`, and gives `BUSTY007` its own status, `host-failure`:
 
 - the row's verdict is `failed` with reason `host-failure`, so the gate fails;
 - `host_failures()` names the row in the problems list, so `--gate`, a shard and
@@ -82,33 +82,33 @@ process operation, with the actor it named before this change and after. Sites
 that already named the right actor (`E0583` for a `mod` with no file) are listed
 so the table is a census rather than a diff.
 
-### The machine — now `BUSTY006`, exit 2
+### The machine — now `BUSTY007`, exit 2
 
 | where | the operation | before | after |
 |---|---|---|---|
-| `pipeline.rs`, `--out-dir` | `create_dir_all` | `BUSTY002` "could not create" | `BUSTY006` |
-| `pipeline.rs`, metadata | `fs::write` of `lib*.rmeta` | `BUSTY002` "could not write" | `BUSTY006` |
-| `pipeline.rs`, dep-info | `fs::write` of `*.d` | `BUSTY002` "could not write" | `BUSTY006` |
-| `pipeline.rs`, `write_object` | `fs::write` of one object | `BUSTY002` "could not write" | `BUSTY006` |
-| `pipeline.rs`, `runtime_object` | scratch dir for the C runtime object | `BUSTY002` "could not create/write" | `BUSTY006` |
-| `pipeline.rs`, `record_object` | streaming pack create/append | `BUSTY002` | `BUSTY006` |
-| `pipeline.rs`, `single_object_dir` | scratch dir for `--emit=obj -o` | `BUSTY002` | `BUSTY006` |
-| `pipeline.rs`, `Linker::archive` | `ar` could not be run, or the archive could not be written | `BUSTY002` "linking failed" | `BUSTY006` |
-| `pipeline.rs`, `CcLinker::link` | `cc` could not be run, or the output could not be replaced | `BUSTY002` "linking failed" | `BUSTY006` |
-| `pipeline.rs`, `CcLinker::merge_relocatable` | `cc -r` could not be run | `BUSTY002` "linking failed" | `BUSTY006` |
-| `pipeline.rs`, `read_externs` | a `--extern` metadata image could not be read | `BUSTY002` | `BUSTY006` |
-| `pipeline.rs`, `read_externs` | the image is from another build (rebuild the dependency) | `BUSTY002` | `BUSTY006` |
-| `pipeline.rs`, `load_module` / `load_module_at` | a `mod` file that exists could not be read (permission, a device) | `E0583` | `BUSTY006` |
-| `pipeline.rs`, `read_input` | the crate root could not be read (permission, a device) | `BUSTY002` | `BUSTY006` |
-| `codegen`, `assemble` (child) | the `.ll` could not be written | `BUSTY001` | `BUSTY006` |
-| `codegen`, `assemble` (child) | `llc`/`clang` could not be run | `BUSTY001` | `BUSTY006` |
-| `codegen`, `assemble` (child) | the assembler wrote no object | `BUSTY001` | `BUSTY006` |
-| `codegen`, LLVM target machine | no machine for the triple | `BUSTY001` | `BUSTY006` |
-| `codegen/helper.rs` | the assembler helper is missing, would not start, or its pipe broke | `BUSTY001` | `BUSTY006` |
-| `busty-macro-host`, `HostProcess::spawn` | the proc-macro host could not be started | `BUSTY002` | `BUSTY006` |
-| `busty-macro-host`, `ProcMacroCrate::load` | the dylib could not be read or `dlopen`ed | `BUSTY002` | `BUSTY006` |
-| `main.rs` | the compile thread could not be spawned (exit 2, uncoded) | — | `BUSTY006`, exit 2 |
-| `doctest.rs` | the doc-test scratch directory could not be created (exit 2, uncoded) | — | `BUSTY006`, exit 2 |
+| `pipeline.rs`, `--out-dir` | `create_dir_all` | `BUSTY002` "could not create" | `BUSTY007` |
+| `pipeline.rs`, metadata | `fs::write` of `lib*.rmeta` | `BUSTY002` "could not write" | `BUSTY007` |
+| `pipeline.rs`, dep-info | `fs::write` of `*.d` | `BUSTY002` "could not write" | `BUSTY007` |
+| `pipeline.rs`, `write_object` | `fs::write` of one object | `BUSTY002` "could not write" | `BUSTY007` |
+| `pipeline.rs`, `runtime_object` | scratch dir for the C runtime object | `BUSTY002` "could not create/write" | `BUSTY007` |
+| `pipeline.rs`, `record_object` | streaming pack create/append | `BUSTY002` | `BUSTY007` |
+| `pipeline.rs`, `single_object_dir` | scratch dir for `--emit=obj -o` | `BUSTY002` | `BUSTY007` |
+| `pipeline.rs`, `Linker::archive` | `ar` could not be run, or the archive could not be written | `BUSTY002` "linking failed" | `BUSTY007` |
+| `pipeline.rs`, `CcLinker::link` | `cc` could not be run, or the output could not be replaced | `BUSTY002` "linking failed" | `BUSTY007` |
+| `pipeline.rs`, `CcLinker::merge_relocatable` | `cc -r` could not be run | `BUSTY002` "linking failed" | `BUSTY007` |
+| `pipeline.rs`, `read_externs` | a `--extern` metadata image could not be read | `BUSTY002` | `BUSTY007` |
+| `pipeline.rs`, `read_externs` | the image is from another build (rebuild the dependency) | `BUSTY002` | `BUSTY007` |
+| `pipeline.rs`, `load_module` / `load_module_at` | a `mod` file that exists could not be read (permission, a device) | `E0583` | `BUSTY007` |
+| `pipeline.rs`, `read_input` | the crate root could not be read (permission, a device) | `BUSTY002` | `BUSTY007` |
+| `codegen`, `assemble` (child) | the `.ll` could not be written | `BUSTY001` | `BUSTY007` |
+| `codegen`, `assemble` (child) | `llc`/`clang` could not be run | `BUSTY001` | `BUSTY007` |
+| `codegen`, `assemble` (child) | the assembler wrote no object | `BUSTY001` | `BUSTY007` |
+| `codegen`, LLVM target machine | no machine for the triple | `BUSTY001` | `BUSTY007` |
+| `codegen/helper.rs` | the assembler helper is missing, would not start, or its pipe broke | `BUSTY001` | `BUSTY007` |
+| `busty-macro-host`, `HostProcess::spawn` | the proc-macro host could not be started | `BUSTY002` | `BUSTY007` |
+| `busty-macro-host`, `ProcMacroCrate::load` | the dylib could not be read or `dlopen`ed | `BUSTY002` | `BUSTY007` |
+| `main.rs` | the compile thread could not be spawned (exit 2, uncoded) | — | `BUSTY007`, exit 2 |
+| `doctest.rs` | the doc-test scratch directory could not be created (exit 2, uncoded) | — | `BUSTY007`, exit 2 |
 
 `busty_codegen` and the driver hand errors back as one `String`, so the class
 travels as a prefix (`busty_codegen::HOST_FAILURE_PREFIX`, `"host: "`), exactly as
@@ -126,15 +126,15 @@ and anything else is the machine.
 |---|---|---|---|
 | `pipeline.rs`, crate root | missing | `BUSTY002` | `BUSTY003` (rustc: "couldn't read …", no code) |
 | `pipeline.rs`, crate root | not UTF-8 | `BUSTY002` | `BUSTY003` (rustc: "stream did not contain valid UTF-8", no code) |
-| `pipeline.rs`, crate root | permission, device | `BUSTY002` | `BUSTY006` |
+| `pipeline.rs`, crate root | permission, device | `BUSTY002` | `BUSTY007` |
 | `pipeline.rs`, stdin | unreadable | `BUSTY002` | `BUSTY003` |
 | `pipeline.rs`, `mod` | missing | `E0583` | `E0583` (rustc's "file not found for module") |
 | `pipeline.rs`, `mod` | not UTF-8 | `E0583` | `BUSTY003` |
-| `pipeline.rs`, `mod` | permission, device | `E0583` | `BUSTY006` |
+| `pipeline.rs`, `mod` | permission, device | `E0583` | `BUSTY007` |
 | `syntax`, `mod` in a macro's output | all three | `E0583` | same split |
 | `syntax`, `include!` (item and statement) | missing | `BUSTY002` | `BUSTY003` (rustc: "couldn't read", no code) |
-| `syntax`, `include!` | not text / permission | `BUSTY002` | `BUSTY003` / `BUSTY006` |
-| `syntax`, `include_str!` / `include_bytes!` | all three | `BUSTY002` | `BUSTY003` / `BUSTY006` |
+| `syntax`, `include!` | not text / permission | `BUSTY002` | `BUSTY003` / `BUSTY007` |
+| `syntax`, `include_str!` / `include_bytes!` | all three | `BUSTY002` | `BUSTY003` / `BUSTY007` |
 | `syntax`, `resolve_include` | the path names no file | `BUSTY002` | `BUSTY003` |
 
 ### This compiler — `BUSTY001`, a defect
@@ -148,7 +148,7 @@ A linker rejection is our defect and not the machine's: the only thing in that
 link is the object files this compiler produced, and `cc`'s own words are carried
 in the sentence, so `undefined reference to busty_map_insert` (ours) and
 `cannot find -lc` (the host's) are both readable in one line. A tool that could
-not be *started* is the machine and takes `BUSTY006`.
+not be *started* is the machine and takes `BUSTY007`.
 
 ## The refusal table, re-read
 

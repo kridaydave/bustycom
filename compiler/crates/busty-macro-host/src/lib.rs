@@ -115,7 +115,7 @@ pub enum ErrorCode {
     /// The machine failed, not the program and not the macro: the host process
     /// could not be started, or the dylib could not be read off the disk it was
     /// named on. Distinct from [`ErrorCode::Load`], which is about what the
-    /// artifact *is*; the driver reports this one as `BUSTY006` and the run exits
+    /// artifact *is*; the driver reports this one as `BUSTY007` and the run exits
     /// 2, because nothing was learned about the crate.
     HostFailure,
     /// The file could not be read at all.

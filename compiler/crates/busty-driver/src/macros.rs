@@ -290,7 +290,7 @@ pub fn host_binary() -> Result<PathBuf, String> {
 
 /// Turn a host refusal into a coded diagnostic. `BUSTY004` is the macro itself
 /// failing; `BUSTY002` is this build not implementing what the macro asked for;
-/// `BUSTY006` is the machine — a host that would not start, or a dylib that would
+/// `BUSTY007` is the machine — a host that would not start, or a dylib that would
 /// not come off the disk — which is the one of the three that says nothing about
 /// the crate and is answered by fixing the host rather than the source.
 pub fn report(diags: &mut Diags, error: &MacroError, span: Span) {

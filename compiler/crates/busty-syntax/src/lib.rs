@@ -11800,7 +11800,7 @@ pub fn invalid_program_code(what: &str) -> Option<busty_diag::Code> {
 /// [`busty_diag::Code::UNCODED`]). A file that is there and is not
 /// text keeps that code too: rustc refuses it with no code as well. Anything else —
 /// permission, a directory, a device — is the machine, and the sentence says
-/// `BUSTY006` so the run answers 2 instead of claiming a verdict about the crate.
+/// `BUSTY007` so the run answers 2 instead of claiming a verdict about the crate.
 fn report_file_read(
     diags: &mut Diags,
     span: Span,

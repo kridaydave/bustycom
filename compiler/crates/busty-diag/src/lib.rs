@@ -360,7 +360,12 @@ impl Code {
     /// run carries no verdict about the program, so it exits 2 (see
     /// [`crate::`]'s `Status::Unusable`) rather than 1, and the answer to it is to
     /// fix the host and retry, not to change the crate.
-    pub const HOST_FAILURE: Code = Code("BUSTY006");
+    ///
+    /// `BUSTY006` was this code's first number, and a landing on master had
+    /// already given that number to `DEFAULT_VARIANT_MISPLACED` — two consts with
+    /// one string compile and print the same code for two different actors, which
+    /// the `every_busty_code_is_distinct` test below now refuses.
+    pub const HOST_FAILURE: Code = Code("BUSTY007");
     /// An instantiation chain that never ends: a generic that asks for a new
     /// instantiation of itself at every step. rustc reports the same condition
     /// uncoded ("reached the recursion limit while instantiating"); a build system
@@ -885,5 +890,37 @@ pub fn read_failure(error: &io::Error) -> ReadFailure {
         io::ErrorKind::NotFound => ReadFailure::Missing,
         io::ErrorKind::InvalidData => ReadFailure::NotText,
         _ => ReadFailure::Host,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Two constants with one `BUSTY###` string compile, print and compare alike,
+    /// so a code assigned twice is two actors wearing one name and nothing in the
+    /// type system objects. `BUSTY006` was exactly that: this branch's host
+    /// failure and a landed derive row both took it, and the conformance gate read
+    /// a `#[derive(Default)]` refusal as a host that had failed.
+    ///
+    /// The list is read from this file's own text rather than written out a second
+    /// time, so a constant added tomorrow is checked without anybody remembering
+    /// this test exists.
+    #[test]
+    fn every_busty_code_is_distinct() {
+        let source = include_str!("lib.rs");
+        let mut seen: Vec<&str> = Vec::new();
+        let mut rest = source;
+        while let Some(at) = rest.find("Code(\"BUSTY") {
+            let after = &rest[at + "Code(\"".len()..];
+            let end = after.find('"').expect("a closed string literal");
+            let code = &after[..end];
+            assert!(
+                !seen.contains(&code),
+                "`{code}` is defined twice, and two actors sharing a code is the one thing a \
+                 build system cannot untangle"
+            );
+            seen.push(code);
+            rest = &after[end..];
+        }
+        assert!(seen.len() >= 7, "the scan found {} codes, which is too few to be reading the file", seen.len());
     }
 }

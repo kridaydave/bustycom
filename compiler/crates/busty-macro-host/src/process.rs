@@ -262,7 +262,7 @@ impl HostProcess {
             .map_err(|e| {
                 // The host never ran, so nothing about the macro failed and nothing
                 // about the crate was learned: the machine could not start a
-                // process. `BUSTY006` — not `BUSTY004` (the macro failed) and not
+                // process. `BUSTY007` — not `BUSTY004` (the macro failed) and not
                 // `BUSTY002` (the construct is unimplemented), neither of which is
                 // true here.
                 MacroError::new(

@@ -171,9 +171,9 @@ pub fn run(argv: &[OsString]) -> Status {
         }
     };
     let Some(work) = Work::create() else {
-        // The machine failed, not the crate: `BUSTY006`, and `CANNOT_RUN` is the
+        // The machine failed, not the crate: `BUSTY007`, and `CANNOT_RUN` is the
         // status that says so — this stage measured nothing.
-        eprintln!("error[BUSTY006]: bustc could not create a scratch directory for the doc tests");
+        eprintln!("error[BUSTY007]: bustc could not create a scratch directory for the doc tests");
         return CANNOT_RUN;
     };
 

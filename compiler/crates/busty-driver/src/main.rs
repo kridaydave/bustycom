@@ -63,7 +63,7 @@ fn main() -> ExitCode {
             Err(_) => 101,
         },
         // A thread that cannot be spawned is an environment failure, not a refusal:
-        // the build did not run. It carries `BUSTY006` like every other host
+        // the build did not run. It carries `BUSTY007` like every other host
         // failure, so a build system reading codes sees the machine and not the
         // crate, and exits 2 because no verdict about the program exists.
         Err(e) => {
@@ -78,7 +78,7 @@ fn main() -> ExitCode {
                     let rendered = busty_diag::render_human(&diagnostic, None);
                     let _ = busty_diag::write_json(&mut std::io::stderr(), &diagnostic, Some(&rendered));
                 }
-                false => eprintln!("error[BUSTY006]: {message}"),
+                false => eprintln!("error[BUSTY007]: {message}"),
             }
             2
         }

@@ -682,7 +682,7 @@ impl Backend for RefuseBackend {
 /// on. A prefixed error is reported as the build's refusal code (`BUSTY002`), which
 /// a build system reads as "declined"; an unprefixed one is an internal invariant
 /// (`BUSTY001`), which it reads as a bug in this compiler; one carrying
-/// [`HOST_FAILURE_PREFIX`] is the machine (`BUSTY006`), which it reads as neither.
+/// [`HOST_FAILURE_PREFIX`] is the machine (`BUSTY007`), which it reads as neither.
 pub const CODEGEN_REFUSAL: &str = "refused: ";
 
 /// The prefix an error carries when the **machine** failed and the program was
