@@ -346,6 +346,41 @@ impl<'a> Checker<'a> {
                 // `last` is a copy of the element, which is `v.iter().last()`'s
                 // answer and stays that path's — a chain carried to a vector.
                 Ty::Vec { .. } if name == "last" => return Ok(None),
+                // `.collect()` on a vector value is that vector handed on, moved.
+                // The sequence was materialised by the adapter below it — an
+                // iterator bound to a name is materialised where it is bound — so
+                // what a `collect` above it gathers is a finished sequence, and
+                // rustc never reaches this shape at all (its `Map` is still an
+                // iterator). Gathering it means carrying the same buffer with the
+                // same elements in the same order: a loop over it would read each
+                // element out of a slot the source still releases, which is two
+                // owners of one buffer for an element that owns one. One binding,
+                // emptied into the answer, is the move rustc's `IntoIterator for
+                // Vec<T>` makes.
+                Ty::Vec { elem } if name == "collect" => {
+                    self.iter_no_args(args, span)?;
+                    match &receiver.kind {
+                        TExprKind::Local(local) => self.locals[*local as usize].moved = true,
+                        TExprKind::Read { place } if place.projections.is_empty() => {
+                            self.locals[place.local as usize].moved = true;
+                        }
+                        // The block an adapter above already lowered: its own tail
+                        // local is marked moved where the block is built, so the
+                        // buffer travels with the value and no frame releases it
+                        // twice.
+                        TExprKind::Block(_) => {}
+                        _ => {
+                            refusal(
+                                self.diags,
+                                span,
+                                "a `collect` on a sequence that is not a name (bind it to a `let` first, because gathering it moves its buffer)",
+                            );
+                            return Err(());
+                        }
+                    }
+                    let ty = Ty::Vec { elem };
+                    return Ok(Some(TExpr { ty, span, kind: receiver.kind }));
+                }
                 Ty::Vec { elem } => {
                     let source = self.vec_source(&mut prelude, &receiver, elem, false, span)?;
                     let bound = match &receiver.kind {

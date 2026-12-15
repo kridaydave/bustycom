@@ -571,6 +571,69 @@ class CorpusTest(unittest.TestCase):
             sorted(staged), ["a.rs", "a/main.rs", "a/main/leaf.rs"]
         )
 
+    def test_a_path_attribute_reaches_the_file_it_names(self):
+        """`#[path = "renamed.rs"] mod shapes;` reaches `renamed.rs` and not the
+        `shapes.rs` a by-name search would look for: staging a file neither compiler
+        reads is an error, and calling one they both read unreachable is the same
+        defect from the other side."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "renamed.rs"]\nmod shapes;\nfn main() {}\n')
+            with open(os.path.join(case, "renamed.rs"), "w") as f:
+                f.write("pub fn area() -> i32 { 1 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), ["renamed.rs"])
+
+    def test_a_path_attribute_is_read_against_the_declaring_files_directory(self):
+        """A `#[path]` inside `a.rs` is relative to the directory `a.rs` is in, not to
+        the `a/` its own `mod leaf;` would search: reading it the other way calls
+        `b.rs` unreachable, which is what this scan did before the loader was fixed."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nmod a;\nfn main() {}\n')
+            with open(os.path.join(case, "a.rs"), "w") as f:
+                f.write('#[path = "b.rs"]\npub mod inner;\n')
+            with open(os.path.join(case, "b.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 2 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), ["a.rs", "b.rs"])
+
+    def test_a_path_modules_children_are_searched_beside_that_file(self):
+        """`#[path = "x/impl.rs"] mod x;` puts the module in `x/`, so its `mod y;` is
+        `x/y.rs`; the stem directory `x/impl/` is not searched, and a case shipping
+        only that file is one rustc never reads."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "x"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "x/impl.rs"]\nmod x;\nfn main() {}\n')
+            with open(os.path.join(case, "x", "impl.rs"), "w") as f:
+                f.write("pub mod y;\n")
+            with open(os.path.join(case, "x", "y.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 3 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), [os.path.join("x", "impl.rs"), os.path.join("x", "y.rs")])
+
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "x", "impl"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "x/impl.rs"]\nmod x;\nfn main() {}\n')
+            with open(os.path.join(case, "x", "impl.rs"), "w") as f:
+                f.write("pub mod y;\n")
+            with open(os.path.join(case, "x", "impl", "y.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 4 }\n")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.case_files(case)
+        self.assertIn("not reachable", str(caught.exception))
+
     def test_a_case_directory_holding_a_non_source_is_an_error(self):
         with tempfile.TemporaryDirectory() as corpus:
             case = os.path.join(corpus, "slice", "multi")

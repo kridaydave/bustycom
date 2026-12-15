@@ -28,13 +28,13 @@ class FragmentRule(unittest.TestCase):
         self.assertEqual(cd.fragment_problem("w.n.take()"), "member-call")
 
     def test_an_assignment_is_hand_written(self):
-        self.assertEqual(cd.fragment_problem("s.name = s.other"), "assign")
+        self.assertEqual(cd.fragment_problem("x = 1"), "assign")
 
     def test_an_index_is_hand_written(self):
         self.assertEqual(cd.fragment_problem("a[1..3]"), "index")
 
     def test_a_dereference_is_hand_written(self):
-        self.assertEqual(cd.fragment_problem("*h.b"), "deref")
+        self.assertEqual(cd.fragment_problem("*w"), "deref")
 
     def test_a_placeholder_is_the_program(self):
         self.assertIsNone(cd.fragment_problem("{}"))
@@ -52,6 +52,27 @@ class FragmentRule(unittest.TestCase):
 
     def test_a_command_line_flag_is_not_rust(self):
         self.assertIsNone(cd.fragment_problem("--emit=obj -o {}"))
+
+    def test_every_shape_that_used_to_slip_is_caught(self):
+        # The narrow first pass anchored on a lowercase identifier directly
+        # followed by the operator, so every one of these read clean. Each is a
+        # shape the wide rules must now reject, with the rule that rejects it.
+        shapes = {
+            "f().take()": "member-call",
+            "Box::new(1).take()": "member-call",
+            "W.take()": "member-call",
+            ".take()": "member-call",
+            "w . n . take ( )": "member-call",
+            "s.name": "field",
+            "x = Some(1)": "assign",
+            "x -= 1": "assign",
+            "V[0]": "index",
+            "make(1)[0]": "index",
+            "*Box::new(1)": "deref",
+        }
+        for shape, rule in shapes.items():
+            with self.subTest(shape=shape):
+                self.assertEqual(cd.fragment_problem(shape), rule)
 
 
 class SourceScan(unittest.TestCase):
@@ -91,6 +112,15 @@ class SourceScan(unittest.TestCase):
         source = "/// see `refusal(` `w.n.take()` `)` in prose\nfn f() {}\n"
         problems, read = scan(source)
         self.assertEqual((read, problems), (0, []))
+
+    def test_an_err_string_return_is_read(self):
+        source = (
+            "fn probe() -> Result<(), String> {\n"
+            "    return Err(\"a set operation over `w.n.take()`\".to_owned());\n"
+            "}\n"
+        )
+        problems, read = scan(source)
+        self.assertEqual([p["fragment"] for p in problems], ["w.n.take()"])
 
     def test_a_message_field_still_reaches_its_literal(self):
         source = 'struct E { message: String }\nfn f() { let _ = E { message: "a `a[1..3]`".to_owned() }; }\n'

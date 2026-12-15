@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail on the shapes of hand-written expression that have occurred in a message.
+"""Fail on a hand-written Rust expression inside a diagnostic message.
 
 BUST-227: a refusal read `a by-value method receiver on a place that is not a
 local (`w.n.take()`)`. No program contained `w.n.take()`; it was written by hand
@@ -10,30 +10,34 @@ that describes a different program.
 A backticked fragment in a diagnostic literal should hold a placeholder
 (`{}`/`{name}`) filled from the program, a type or syntax form naming a
 construct (`Box<[T]>`, `#[repr(transparent)]`, `fn main()`), or a suggestion
-(`write the type: ...`). This check rejects four concrete shapes:
+(`write the type: ...`). This check rejects five expression shapes:
 
-  member-call   `w.n.take()`, `self.it.count(`   a call through a member access
-  assign        `s.name = s.other`, `*w = v`     an assignment to a lowercase name
-  index         `a[1..3]`, `v[0]`                an index into a lowercase name
-  deref         `*w`, `*h.b`, `*make()`          a dereference of a lowercase name
+  member-call   `w.n.take()`, `f().take()`, `.rev()`   any call reached through a dot
+  field         `s.name`, `self.it`                    any field or path access with a dot
+  assign        `s.name = s.other`, `x -= 1`           any assignment
+  index         `a[1..3]`, `V[0]`, `make(1)[0]`        any index
+  deref         `*w`, `*Box::new(1)`                   any dereference but a type pointer
 
-**This is a regression guard for the shapes that have occurred, not a proof that
-no message quotes a hand-written expression.** It misses, among others: a
-receiver that is a call (`f().take()`), a path (`Box::new(1).take()`), an
-uppercase name (`W.take()`), or spaced out (`w . n . take ( )`); a bare field
-access with no operator (`s.name`); an assignment whose right side starts
-uppercase (`x = Some(1)`); a compound assignment (`x -= 1`); an index on a
-non-lowercase base (`V[0]`, `make(1)[0]`); and a dereference of an uppercase
-name (`*Box::new(1)`). A wide pass that closes these, with a test per shape, is
-its own change.
+The rules do not depend on the receiver's shape or spacing: a call reached
+through a dot (`w.n.take()`, `f().take()`, `Box::new(1).take()`, `W.take()`,
+`.take()`, `w . n . take ( )`), a field access (`s.name`), an assignment of
+any operator (`x = Some(1)`, `x -= 1`), an index on any base (`V[0]`,
+`make(1)[0]`), and a dereference of anything but a type pointer
+(`*Box::new(1)`) are all read the same way. The fragments the tree legitimately
+carries — a named method (`.rev()`), a type or syntax form (`&mut [T]`,
+`Variant = value`), a suggested spelling — are in `ALLOW`, each with the reason
+it is not a quote of a program.
+
+**This is a lexical check, not a proof.** A fragment that is a bare identifier,
+a literal, or an expression no rule names is not judged; the guarantee is over
+the expression shapes above, and a new shape belongs in `RULES` with a test.
 
 What it reads: `refusal(`, `Diagnostic::error`/`.error`/`.not_built`/`.lint`/
-`.warn`, `message:` fields, `Err(format!`, `.refuse`, plus the `phrase =` header
-of every refusal corpus case. What it does not read: an `Err("...".to_owned())`
-string return (several in `busty-codegen`), and any message built off this list.
-Line and block comments are masked before scanning, so a `refusal` written in
-prose is never read; IR strings and test fixtures are not messages and are not
-read either.
+`.warn`, `message:` fields, every `Err(...)` (so `Err("...".to_owned())` returns
+and `Err(format!(...))` alike), `.refuse`, plus the `phrase =` header of every
+refusal corpus case. Line and block comments are masked before scanning, so a
+`refusal` written in prose is never read; IR strings and test fixtures are not
+messages and are not read either.
 
   ./scripts/check_diagnostics.py               # check the tree at this head
   ./scripts/check_diagnostics.py --text        # human reading
@@ -60,30 +64,40 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # parse or lex error that becomes a diagnostic one layer up.
 CARRIERS = re.compile(
     r"(?:\brefusal\b|\bDiagnostic::error\b|\B\.error\b|\B\.not_built\b|"
-    r"\B\.lint_with_label\b|\B\.lint\b|\B\.warn\b|\bmessage:|\bErr\s*\(\s*format!|\B\.refuse\b)\s*"
+    r"\B\.lint_with_label\b|\B\.lint\b|\B\.warn\b|\bmessage:|\bErr\b|\B\.refuse\b)\s*"
 )
 
 # A backticked fragment that is a concrete expression rather than a placeholder,
 # a type/syntax form, or a suggestion. Each rule is the smallest shape that
 # cannot be anything but a hand-written expression.
 RULES = [
-    # `w.n.take()`, `self.it.count(` — a call through at least one member access.
-    ("member-call", re.compile(r"\b[a-z_]\w*(?:\.[a-z_]\w*)+\(")),
-    # `s.name = s.other`, `*w = v` — an assignment to a lowercase identifier.
-    ("assign", re.compile(r"\b[a-z_]\w*(?:\.[a-z_]\w*)*\s*=\s*[a-z0-9\"']")),
-    # `a[1..3]`, `v[0]`, `a[i]` — an index into a lowercase identifier.
-    ("index", re.compile(r"\b[a-z_]\w*\[\s*(?:[0-9]|[a-z_]\w*\s*[.\]\-])")),
-    # `*w`, `*h.b`, `*make()` — a dereference of a lowercase identifier. `*const`
-    # and `*mut` are type pointers, not dereferences.
-    ("deref", re.compile(r"(?<![&\w*])\*(?!const\b|mut\b)[a-z_]\w*")),
+    # `w.n.take()`, `f().take()`, `Box::new(1).take()`, `.rev()`, `w . n . take ( )`
+    # — any call reached through a dot, whatever the receiver is or how it is spaced.
+    ("member-call", re.compile(r"\.\s*[A-Za-z_]\w*\s*\(")),
+    # `s.name`, `self.it` — any field or path access through a dot.
+    ("field", re.compile(r"\b[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*")),
+    # `s.name = s.other`, `x = Some(1)`, `x -= 1` — an assignment of any kind.
+    ("assign", re.compile(r"\b[A-Za-z_]\w*\s*(?:[-+*/%&|^]=|<<=|>>=|=(?!=))\s*\S")),
+    # `a[1..3]`, `v[0]`, `V[0]`, `make(1)[0]` — an index into any base.
+    ("index", re.compile(r"(?:[A-Za-z_]\w*|\]|\))\s*\[")),
+    # `*w`, `*h.b`, `*Box::new(1)` — a dereference of anything but a type pointer.
+    ("deref", re.compile(r"(?<![&\w*])\*\s*(?!const\b|mut\b)[A-Za-z_]")),
 ]
 
 # Fragments that are a real program's text or a language form that a rule above
 # would otherwise flag. A new entry must say why it is not a fabrication.
 ALLOW = {
-    # A type pointer, not a dereference: the lookahead already excludes these,
-    # but the entry documents the exemption for a reader.
-    "&mut [T]",
+    # A method named, not a call site: the names below are the operations the
+    # message is describing, and no program text is quoted.
+    ".rev()": "names the method a `rev` on a field would call",
+    "try_into().unwrap()": "names the pattern a slice-to-array conversion would be written as",
+    "try_into().unwrap_or(..)": "names the pattern an integer conversion would be written as",
+    "{}.iter()": "names the method a `for` loop over a sequence calls",
+    # Rust syntax a message describes, not a program expression.
+    "&mut [T]": "a type pointer and a slice type, not a dereference or an index",
+    "Variant = value": "the shape of an explicit enum discriminant, not a program statement",
+    "ref y =>": "the shape of a `ref` binding in a match arm",
+    "type {} = …": "the shape of an associated type binding",
 }
 
 
