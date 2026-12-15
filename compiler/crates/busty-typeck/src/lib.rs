@@ -2716,6 +2716,31 @@ fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
     }
 }
 
+/// The loop surfaces take a `for` head as the one name (or the two names of a
+/// pair) they bind while they walk. This is the head shape that answers them —
+/// a bare name, a `mut` one, `_`, or a tuple of two bare names — and `None` for
+/// every other head, which is a pattern the binder in `check_pattern` lowers.
+/// A `ref x` head is not one of these, because a binding by reference is a
+/// pattern question and not a name the loop can bind by value.
+fn simple_for_head(
+    head: &PatTree,
+) -> Option<(Option<(String, Span, bool)>, Option<(String, Span, bool)>)> {
+    fn name(pattern: &PatTree) -> Option<(String, Span, bool)> {
+        match pattern {
+            PatTree::Binding { name, mutable, by_ref: None, span } => Some((name.clone(), *span, *mutable)),
+            _ => None,
+        }
+    }
+    match head {
+        PatTree::Wild => Some((None, None)),
+        PatTree::Binding { by_ref: None, .. } => name(head).map(|binding| (Some(binding), None)),
+        PatTree::Tuple { elems, .. } if elems.len() == 2 => {
+            Some((Some(name(&elems[0])?), Some(name(&elems[1])?)))
+        }
+        _ => None,
+    }
+}
+
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -8002,37 +8027,86 @@ self.is_place(base)
         Some(target)
     }
 
-    /// Whether a written call type-argument names an unsized type by its *def* —
-    /// through an alias or a `use` as well as a written path. The written-path
-    /// test ([`names_unsized_cstr`]) misses `type C = core::ffi::CStr;` and a bare
-    /// `use core::ffi::CStr;`, both of which reach the same shipped def; a refusal
-    /// keyed on the def cannot be escaped by renaming.
-    fn type_arg_is_unsized(&self, arg: &TySrc, span: Span) -> bool {
-        if names_unsized_cstr(arg) {
-            return true;
-        }
-        // The recursive half: a tuple, an array or a generic argument that holds
-        // the unsized type by value is unsized too, so `size_of::<(CStr, u8)>()`
-        // is `E0277` rather than the `1` this build's layout would answer.
-        if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, arg, span).is_some() {
-            return true;
-        }
-        let def = match arg {
-            TySrc::Named(name) => self.lookup_type(name),
-            TySrc::Path(segments) => {
-                self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+    /// The written call type-argument that names a type with **no size at all**,
+    /// as rustc spells it, when the parameter it binds kept the implicit `Sized`.
+    ///
+    /// The question is rustc's: every type parameter promises `Sized` unless it is
+    /// written `?Sized`, and an argument that has no size cannot keep that promise.
+    /// `size_of::<[u8]>()` and `size_of::<dyn Tr>()` are both rustc's `E0277`; this
+    /// build read the first as the two-word reference it spells a slice with and
+    /// the second as the zero its object type is, so a program rustc refuses
+    /// compiled and printed a width.
+    ///
+    /// A reference, a raw pointer and a `Box` are an *address* whatever they point
+    /// at — `&str`, `&[u8]`, `&dyn Tr` and `Box<str>` are the pointers' own widths
+    /// and never this case — so only the bare spellings answer.
+    fn unsized_type_argument(&self, callee: Option<DefId>, args: &[TySrc], span: Span) -> Option<String> {
+        let params = callee.map(|def| self.res.params(def).to_vec()).unwrap_or_default();
+        for (index, arg) in args.iter().enumerate() {
+            // A parameter that wrote `?Sized` takes an unsized argument: that is
+            // what `Cow<'a, str>` and every `Wrapper<B: ?Sized>` field is.
+            if params.get(index).is_some_and(|param| param.markers.iter().any(|marker| marker == "?Sized")) {
+                continue;
             }
-            _ => None,
-        };
-        let Some(def) = def else { return false };
-        if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
-            return true;
+            if let Some(name) = self.unsized_written_type(arg, span) {
+                return Some(name);
+            }
         }
-        // An alias expands to the type it names; a chain of aliases ends at the
-        // same def the head predicate reads.
-        match self.res.aliases.get(def).copied() {
-            Some(alias) => self.ty_head_is_unsized(alias.rhs),
-            None => false,
+        None
+    }
+
+    /// The spelling of the type a written type names when it has no size, by its
+    /// shape rather than by its name — the def-based half ([`names_unsized_cstr`],
+    /// [`busty_resolve::written_type_holds_unsized`]) covers `core::ffi::CStr` and
+    /// anything holding one, through a `use` or an alias as well as a written path.
+    fn unsized_written_type(&self, ty: &TySrc, span: Span) -> Option<String> {
+        // The recursive half: a tuple, an array or a generic argument that holds
+        // an unsized type by value is unsized too, so `size_of::<(CStr, u8)>()` is
+        // `E0277` rather than the `1` this build's layout would answer.
+        if names_unsized_cstr(ty) {
+            return Some(ty.spelling());
+        }
+        match ty {
+            // One address, whatever the pointee's size: rustc sizes `&str` at 16
+            // bytes and `*const [u8]` at 16, so a reference is never this case.
+            TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+            // `str` with no `&` in front of it.
+            TySrc::Str => Some("str".to_owned()),
+            // A bare `[T]`: the `&` was not written, so there is no pair of words
+            // to be — the slice's length has nowhere to live.
+            TySrc::Slice { bare: true, of, .. } => Some(format!("[{}]", of.spelling())),
+            // `dyn Trait` with no `&` or `Box` in front of it.
+            TySrc::Dyn { .. } => Some(ty.spelling()),
+            TySrc::Tuple(items) => items.iter().find_map(|item| self.unsized_written_type(item, span)),
+            TySrc::Array { elem, .. } => self.unsized_written_type(elem, span),
+            // `Box<T>` declares its parameter `?Sized` in rustc for exactly the
+            // reason it is exempt here; every other application keeps its
+            // arguments' rule.
+            TySrc::App { name, args } => match name.rsplit("::").next().unwrap_or(name) {
+                "Box" => None,
+                _ => args.iter().find_map(|arg| self.unsized_written_type(arg, span)),
+            },
+            _ => {
+                if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, ty, span).is_some() {
+                    return Some(ty.spelling());
+                }
+                let def = match ty {
+                    TySrc::Named(name) => self.lookup_type(name),
+                    TySrc::Path(segments) => {
+                        self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+                    }
+                    _ => None,
+                }?;
+                if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+                    return Some(ty.spelling());
+                }
+                // An alias expands to the type it names; a chain of aliases ends
+                // at the same def the head predicate reads.
+                match self.res.aliases.get(def).copied() {
+                    Some(alias) if self.ty_head_is_unsized(alias.rhs) => Some(ty.spelling()),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -8564,7 +8638,7 @@ self.is_place(base)
                     }
                 }
             }
-            TySrc::Slice { mutable, of } => {
+            TySrc::Slice { mutable, of, .. } => {
                 let inner = self.ty_of(of, span)?;
                 match ElemTy::of(self.store, inner) {
                     Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
@@ -10181,6 +10255,13 @@ self.is_place(base)
             return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
+        // `fn(..) -> ..`'s `Debug` is the address rustc's `Pointer` impl writes,
+        // the same one word and the same `0x…` spelling a `*const T` takes above.
+        // A function *item* is a different type in rustc (`fn(u8) -> u8 {one}`,
+        // whose `{:?}` is rustc's `E0277`) and is not admitted here: only the
+        // pointer spelling has the impl. `Display` has none for either, so the
+        // arm is `debug`'s only and `{}` keeps the refusal below.
+        Ty::FnPtr(_) if debug => TFmtPart::Ptr(Box::new(arg)),
         // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
         // payload's own, read through the pointer. A struct payload prints
         // through its own `Debug::fmt` with the address the payload already is,
@@ -23108,8 +23189,7 @@ self.is_place(base)
             span,
             kind: ExprKind::For(Box::new(ForExpr {
                 label: None,
-                binding: Some((item.to_owned(), span, false)),
-                second: None,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
                 iter: Box::new(walk.clone()),
                 body: BodyTree {
                     stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
@@ -23852,15 +23932,68 @@ self.is_place(base)
         )))
     }
 
-    fn check_for(
+    /// `for PAT in iter { body }` where the head destructures the item: the loop
+    /// binds the item to a name only the desugaring can write and the head becomes
+    /// a `match` arm over it, which is rustc's own desugaring
+    /// (`loop { match it.next() { Some(PAT) => body, None => break } }`). The
+    /// reference, tuple and struct patterns are therefore `check_pattern`'s work
+    /// once, and nothing about a head is decided twice.
+    fn for_head_pattern(
         &mut self,
         label: Option<String>,
-        binding: &Option<(String, Span, bool)>,
-        second: &Option<(String, Span, bool)>,
+        head: &PatTree,
         iter: &ExprTree,
         body: &BodyTree,
         span: Span,
-    ) -> Result<TExpr, ()> {        // `for (i, x) in it.enumerate()` over a value with its own `impl Iterator`:
+    ) -> Result<TExpr, ()> {
+        let item = "<the item of this for loop>";
+        let read = ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+        };
+        let destructured = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr {
+                scrutinee: Box::new(read),
+                arms: vec![ArmTree {
+                    pattern: head.clone(),
+                    guard: None,
+                    body: ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) },
+                    span,
+                }],
+            })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::For(Box::new(ForExpr {
+                // The label stays on the loop the body still sits inside, so a
+                // `break 'a` reaches the same loop it names.
+                label,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
+                iter: Box::new(iter.clone()),
+                body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(destructured)) },
+            })),
+        };
+        self.check_expr(&desugared, Some(Ty::Unit))
+    }
+
+    fn check_for(
+        &mut self,
+        label: Option<String>,
+        head: &PatTree,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        // A `for` head is a pattern. The shapes below are the loops that bind a
+        // bare name — or a pair of them — while they walk, so they read those names
+        // out of the head; every other head (`for &b in bytes`, `for (i, &b) in
+        // bytes.iter().enumerate()`) is destructured by the binder `match` uses
+        // rather than by a second copy of it here.
+        let Some((binding, second)) = simple_for_head(head) else {
+            return self.for_head_pattern(label, head, iter, body, span);
+        };
+        let (binding, second) = (&binding, &second);
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
@@ -31583,19 +31716,21 @@ self.is_place(base)
                 return Err(());
             }
             // An unsized type argument is rustc's `E0277`: every item here carries
-            // rustc's implicit `T: Sized`, and `core::ffi::CStr` is the one type in
-            // the prelude whose body is unsized — rustc's is a slice of `c_char`
-            // behind a reference, and this build has no unsized type to give it one.
-            // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
-            // them instead of being answered with the 0 that this build's sized
-            // stand-in would otherwise report.
-            if !type_args.is_empty() && type_args.iter().any(|arg| self.type_arg_is_unsized(arg, span)) {
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    span,
-                    "the size for values of type `[i8]` cannot be known at compilation time: `core::ffi::CStr` is an unsized slice of `c_char`, and a call's type argument is `Sized`".to_owned(),
-                );
-                return Err(());
+            // rustc's implicit `T: Sized`, with a reference's pointee the exception
+            // rustc itself makes. `size_of::<[u8]>()`, `size_of::<dyn Trait>()` and
+            // `size_of::<CStr>()` are refused where rustc refuses them instead of
+            // being answered with the width this build spells the type with.
+            if !type_args.is_empty() {
+                if let Some(sizeless) = self.unsized_type_argument(callee_def, type_args, span) {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!(
+                            "the size for values of type `{sizeless}` cannot be known at compilation time: a call's type argument is `Sized`, and `{sizeless}` has no size of its own"
+                        ),
+                    );
+                    return Err(());
+                }
             }
             // `Some(value)` is the built-in option's constructor: it is not an
             // item, so it is read here, at the expected type.
@@ -33626,9 +33761,9 @@ self.function_item_of(segments)
                 (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
             }
             ExprKind::For(payload) => {
-                let ForExpr { label, binding, second, iter, body } = &**payload;
+                let ForExpr { label, head, iter, body } = &**payload;
 {
-                return self.check_for(label.clone(), binding, second, iter, body, span)
+                return self.check_for(label.clone(), head, iter, body, span)
             }
             }
             ExprKind::IndexAssign { base, index, value } => {

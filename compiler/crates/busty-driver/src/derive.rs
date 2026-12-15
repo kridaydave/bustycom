@@ -255,7 +255,7 @@ fn copied(ty: &TySrc) -> bool {
         TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char => true,
         TySrc::Str => true,
         TySrc::Ref { mutable: false, .. } => true,
-        TySrc::Slice { mutable: false, .. } => true,
+        TySrc::Slice { mutable: false, bare: false, .. } => true,
         TySrc::Ptr { .. } => true,
         TySrc::Fn { .. } => true,
         TySrc::Array { elem, .. } => copied(elem),
@@ -1478,9 +1478,10 @@ fn type_name_text(ty: &TySrc) -> Option<String> {
         TySrc::Ref { mutable, of } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, type_name_text(of)?)
         }
-        TySrc::Slice { mutable, of } => {
-            format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?)
-        }
+        TySrc::Slice { bare, mutable, of } => match bare {
+            true => format!("[{}]", type_name_text(of)?),
+            false => format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?),
+        },
         TySrc::Ptr { mutable, of } => {
             format!("*{} {}", if *mutable { "mut" } else { "const" }, type_name_text(of)?)
         }
@@ -1543,6 +1544,13 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
         }
         None => match ty {
             TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
+            // A function pointer's `{:?}` is the function's address, which the
+            // formatter writes through the same one-word leaf a `*const T` takes
+            // — clap_builder's `deferred: Option<fn(Self) -> Self>`. Nothing
+            // about the signature has to be read: the address is the value, and
+            // how a caller reads the two ends of it is the type's business, not
+            // the printer's.
+            TySrc::Fn { .. } => Ok(()),
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.

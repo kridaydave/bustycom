@@ -15237,7 +15237,10 @@ fn ty_of(
                 }
             }
         }
-        TySrc::Slice { mutable, of } => {
+        // A bare `[T]` is read as the slice's pair here because the two are one
+        // shape; the positions that need a size refuse it from the written type,
+        // which is the only place that knows the `&` was left off.
+        TySrc::Slice { mutable, of, .. } => {
             let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
             match ElemTy::of(store, inner) {
                 Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
