@@ -1915,7 +1915,7 @@ match name.as_str() {
                 body.push(if_stmt(
                     spent,
                     TBlock {
-                        stmts: vec![TStmt::Expr(diverging(TExprKind::Break, span))],
+                        stmts: vec![TStmt::Expr(diverging(TExprKind::Break { label: None }, span))],
                         tail: None,
                         ty: Ty::Unit,
                         diverges: true,
@@ -1957,7 +1957,7 @@ match name.as_str() {
                     body.push(if_stmt(
                         cond,
                         TBlock {
-                            stmts: vec![TStmt::Expr(diverging(TExprKind::Continue, span))],
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Continue { label: None }, span))],
                             tail: None,
                             ty: Ty::Unit,
                             diverges: true,
@@ -1977,7 +1977,7 @@ match name.as_str() {
                     body.push(if_stmt(
                         within,
                         TBlock {
-                            stmts: vec![TStmt::Expr(diverging(TExprKind::Continue, span))],
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Continue { label: None }, span))],
                             tail: None,
                             ty: Ty::Unit,
                             diverges: true,
@@ -2026,7 +2026,7 @@ match name.as_str() {
                     body.push(if_stmt(
                         spent,
                         TBlock {
-                            stmts: vec![TStmt::Expr(diverging(TExprKind::Break, span))],
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Break { label: None }, span))],
                             tail: None,
                             ty: Ty::Unit,
                             diverges: true,
@@ -2085,7 +2085,7 @@ match name.as_str() {
             }
             Terminal::Next { r } => {
                 body.push(assign(*r, self.some_of(value, item, span), span));
-                body.push(TStmt::Expr(diverging(TExprKind::Break, span)));
+                body.push(TStmt::Expr(diverging(TExprKind::Break { label: None }, span)));
             }
             Terminal::Find { r, f, f_ty } => {
                 let arg = self.closure_item(*f_ty, cur, cur_ty, span);
@@ -2095,7 +2095,7 @@ match name.as_str() {
                     TBlock {
                         stmts: vec![
                             assign(*r, self.some_of(value, item, span), span),
-                            TStmt::Expr(diverging(TExprKind::Break, span)),
+                            TStmt::Expr(diverging(TExprKind::Break { label: None }, span)),
                         ],
                         tail: None,
                         ty: Ty::Unit,
@@ -2120,7 +2120,7 @@ match name.as_str() {
                 body.push(if_stmt(
                     hit,
                     TBlock {
-                        stmts: vec![assign(*r, flag(true, span), span), TStmt::Expr(diverging(TExprKind::Break, span))],
+                        stmts: vec![assign(*r, flag(true, span), span), TStmt::Expr(diverging(TExprKind::Break { label: None }, span))],
                         tail: None,
                         ty: Ty::Unit,
                         diverges: false,
@@ -2137,7 +2137,7 @@ match name.as_str() {
                 body.push(if_stmt(
                     hit,
                     TBlock {
-                        stmts: vec![assign(*r, flag(false, span), span), TStmt::Expr(diverging(TExprKind::Break, span))],
+                        stmts: vec![assign(*r, flag(false, span), span), TStmt::Expr(diverging(TExprKind::Break { label: None }, span))],
                         tail: None,
                         ty: Ty::Unit,
                         diverges: false,
@@ -2156,7 +2156,7 @@ match name.as_str() {
                 body.push(if_stmt(
                     hit,
                     TBlock {
-                        stmts: vec![assign(*r, at, span), TStmt::Expr(diverging(TExprKind::Break, span))],
+                        stmts: vec![assign(*r, at, span), TStmt::Expr(diverging(TExprKind::Break { label: None }, span))],
                         tail: None,
                         ty: Ty::Unit,
                         diverges: false,
@@ -2176,10 +2176,10 @@ match name.as_str() {
                 // keeps the sequence's own element, so the stride a `getelementptr`
                 // walks is unchanged.
                 let by_ref = *elem != first;
-                TExprKind::ForSlice { var, slice: Box::new(value.clone()), by_ref, body: block }
+                TExprKind::ForSlice { label: None, var, slice: Box::new(value.clone()), by_ref, body: block }
             }
             Input::Source(Source::Vec { value, .. }) => {
-                TExprKind::ForVec { var, vec: Box::new(value.clone()), body: block }
+                TExprKind::ForVec { label: None, var, vec: Box::new(value.clone()), body: block }
             }
             // A text iterator owns its cursor, so the loop is the one
             // `while let Some(item) = it.next() {}` builds: the iterator bound
@@ -2202,18 +2202,18 @@ match name.as_str() {
                 let step = TStmt::LetPat {
                     pattern: TPat::OptionSome { local: var, by_ref: false },
                     init: TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![recv] } },
-                    otherwise: Some(diverging(TExprKind::Break, span)),
+                    otherwise: Some(diverging(TExprKind::Break { label: None }, span)),
                 };
                 let mut stmts = vec![step];
                 stmts.extend(block.stmts);
-                TExprKind::Loop { body: TBlock { stmts, tail: block.tail, ty: Ty::Unit, diverges: false } }
+                TExprKind::Loop { label: None, body: TBlock { stmts, tail: block.tail, ty: Ty::Unit, diverges: false } }
             }
             Input::Source(Source::Range { start, end, inclusive, .. }) => {
-                TExprKind::ForRange { var, start: Box::new(start.clone()), end: Box::new(end.clone()), inclusive: *inclusive, reversed: false, body: block }
+                TExprKind::ForRange { label: None, var, start: Box::new(start.clone()), end: Box::new(end.clone()), inclusive: *inclusive, reversed: false, body: block }
             }
             Input::Vec { local, elem } => {
                 self.locals[*local as usize].moved = true;
-                TExprKind::ForVec { var, vec: Box::new(read(*local, Ty::Vec { elem: *elem }, span)), body: block }
+                TExprKind::ForVec { label: None, var, vec: Box::new(read(*local, Ty::Vec { elem: *elem }, span)), body: block }
             }
         };
         out.push(TStmt::Expr(TExpr { ty: Ty::Unit, span, kind }));
@@ -2277,7 +2277,7 @@ match name.as_str() {
             ty: Ty::Unit,
             diverges: false,
         };
-        out.push(TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::While { cond: Box::new(cond), body } }));
+        out.push(TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::While { label: None, cond: Box::new(cond), body } }));
         to
     }
 

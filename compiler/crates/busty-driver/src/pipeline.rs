@@ -1520,6 +1520,12 @@ fn fmt(&self, f: &mut Formatter) -> Result {
 f.write_str_debug(self.as_bytes());
 Result::Ok(())
 }
+}
+impl Debug for Box<str> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str_debug(self.as_bytes());
+Result::Ok(())
+}
 }"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the scalar `Debug` impls: the close of `core::fmt`.
@@ -3289,10 +3295,25 @@ impl Clone for f32 { fn clone(&self) -> f32 { *self } }
 impl Clone for f64 { fn clone(&self) -> f64 { *self } }
 impl Clone for bool { fn clone(&self) -> bool { *self } }
 impl Clone for char { fn clone(&self) -> char { *self } }
-// No `Clone`/`Hash` for `String` here: a `&self` receiver on `String` is
-// not a reference this build spells, so both are dispatched by the
-// checker at the call (`clone` through `as_str`, `hash` through
-// `write_str`) rather than through an impl row.
+// The two container rows rustc's core writes and a *bound* asks about:
+// `Option<T>: Clone` holds only when `T: Clone` holds, and `Option<String>:
+// Clone` only when `String: Clone` does. A call on a concrete `String`
+// (`s.clone()`) is still the checker's at the call — through `as_str` —
+// because `&self` on a `String` is a row this build reads as a place, and
+// the impl is what a generic body and a bound read instead. The option row
+// is the one the `Some(v)` arm of a generic body needs: `v` is the payload
+// behind the borrow, so its clone is `T`'s.
+impl Clone for String { fn clone(&self) -> String { String::from(self.as_str()) } }
+impl<T: Clone> Clone for Option<T> {
+fn clone(&self) -> Option<T> {
+match self {
+Some(v) => Some(v.clone()),
+None => None,
+}
+}
+}
+// `Hash for String` stays the checker's at the call (`hash` through
+// `write_str`) rather than an impl row.
 impl Default for i8 { fn default() -> i8 { 0 } }
 impl Default for i16 { fn default() -> i16 { 0 } }
 impl Default for i32 { fn default() -> i32 { 0 } }
@@ -6375,6 +6396,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         })
         .collect();
     let mut externs_index: busty_codegen::ByDef<String> = resolution.extern_symbols.iter().cloned().collect();
+    // The `extern "C"` declarations: a call to one is a SysV call to a symbol this
+    // crate does not define, which is the one fact the module text carries as
+    // `declare ccc`.
+    let mut c_abi_index: busty_codegen::ByDef<()> = resolution.c_abi.iter().cloned().collect();
     let mut position = 0usize;
     // The object stem every item's file/member name carries, built once
     // rather than formatted per item.
@@ -6526,6 +6551,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // earlier error already failed the build, and its silence is that
             // failure's consequence rather than a body lost from a build that
             // otherwise succeeded.
+            // Unreachable from a program. A checker that answers `None` has pushed
+            // the diagnostic that made it stop; the one shape that reached this —
+            // an annotation naming a type whose declaration has no layout,
+            // `let w: Option<Wrap<&dyn E>> = None` — resolved to `None` with
+            // nothing said, and resolution refuses that written type now. The guard
+            // stays so a silent `None` from a future path cannot read as a body
+            // that was merely dropped.
             if diagnosed_before == 0 && s.diags.errors() == 0 {
                 s.diags.error(
                     Code::NOT_BUILT,
@@ -6733,6 +6765,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             builtin: &builtin,
             drops: &drops,
             externs: &externs_index,
+            c_abi: &c_abi_index,
             instance_args: &instance_args,
         };
         let owner = job.instance;
@@ -6771,6 +6804,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 builtin: &builtin,
                 drops: &drops,
                 externs: &externs_index,
+                c_abi: &c_abi_index,
                 instance_args: &instance_args,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -6815,6 +6849,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     builtin_index.clear();
     drops_index.clear();
     externs_index.clear();
+    c_abi_index.clear();
     // The item pass freed every body's tree as it went; returning those
     // pages now keeps the archive's transient buffers (symbol harvest,
     // index strings) from stacking on top of parse-era retention.
@@ -7469,6 +7504,22 @@ fn metadata_image(
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
             let path = item_path.join("::");
+            // A declaration in an `extern "C"` block names the symbol another object
+            // provides, and this crate defines nothing under its own name for one: an
+            // image that published the mangled symbol would name a function no object
+            // holds. A dependent reaches a C function by declaring it itself, which
+            // is the reading this build supports.
+            if res.c_abi.get(def).is_some() {
+                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Foreign });
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public function `{path}` is not in this crate's metadata image: it is declared in an `extern \"C\"` block, so the symbol it names belongs to another object and a dependent declares it itself"
+                    ),
+                ));
+                continue;
+            }
             let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name, store)).collect::<Option<Vec<_>>>() else {
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
                 diags.push(busty_diag::Diagnostic::warning(
@@ -8379,6 +8430,10 @@ fn ty_to_meta(
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
             ElemTy::Vec(_) => None,
+            // A raw pointer crosses a boundary as itself: the image spells the
+            // pointee and the mood, and the row is the `Ty::RawPtr` the writer can
+            // already spell.
+            ElemTy::RawPtr { pointee, .. } => ty_to_meta(*store.pointees.get(pointee as usize)?, adt_name, store),
             // A nested option's row *is* a type this writer can spell, and a
             // `Option<Option<T>>` in a signature is one a dependent has to
             // recognise, so it is written down rather than dropped.
@@ -9084,6 +9139,12 @@ fn lower(s: &mut Session, items: &mut [ItemTree]) {
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::FN_ITEM, span: item.span, def });
+                // A declaration in an `extern` block names another object's
+                // symbol and has no body: its def row is all there is to write, and
+                // a body row for it would be a body nothing ever checks or emits.
+                if f.foreign {
+                    continue;
+                }
                 let params: Vec<ParamName> = f
                     .params
                     .iter()
@@ -10232,7 +10293,7 @@ fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
         (!f.generics.params.is_empty() || f.where_clause || f.generics.unsupported.is_some(), def_sig::GENERICS),
         (f.ret != busty_syntax::TySrc::Unit, def_sig::RET),
         (f.unsafety, def_sig::UNSAFE),
-        (f.abi, def_sig::ABI),
+        (!matches!(f.abi, busty_syntax::Abi::Rust), def_sig::ABI),
         (f.constness, def_sig::CONST),
         (f.asyncness, def_sig::ASYNC),
     ] {
@@ -11899,6 +11960,28 @@ mod tests {
         assert!(message.contains("an item of a kind this front end does not name"), "{message}");
     }
 
+    /// An `extern "C"` block declares another object's symbols, and the forms of
+    /// that declaration this build cannot pass across the C ABI are refused by
+    /// name where the declaration is written — never lowered into a call that
+    /// would read the wrong registers. `extern "C"` itself is compiled; see the
+    /// `ffi/external_c_call` conformance case for the direction that runs.
+    #[test]
+    fn a_c_abi_form_this_build_cannot_pass_is_refused_by_name() {
+        for (source, named) in [
+            ("extern \"system\" { fn abs(i: i32) -> i32; }\nfn main() { let _ = unsafe { abs(-1) }; }", "`extern \"system\"` block"),
+            ("struct Pair { a: i32, b: i32 }\nextern \"C\" { fn take(p: Pair) -> i32; }\nfn main() { let _ = unsafe { take(Pair { a: 1, b: 2 }) }; }", "parameter 1"),
+            ("extern \"C\" { static ERRNO: i32; }\nfn main() { }", "declaration that is not a function"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
     /// A signature qualifier is carried from the source and refused by name.
     /// Dropping one would be the silent-acceptance class: `unsafe`/`extern`/
     /// `async` decide what calling the function means, so a build that ignored them
@@ -11917,11 +12000,12 @@ mod tests {
             ("extern \"C\" fn main() { println!(\"x\"); }", "an `extern` function"),
             ("async fn main() { println!(\"x\"); }", "an `async fn`"),
             ("#![no_main]\nfn main() { println!(\"x\"); }", "crate-level `#![no_main]`"),
-            // A `#[cfg(any())]` on a statement is dropped with its statement
-            // (`any()` is false on every target), so it compiles; a kept
-            // statement still carries its attribute into the body and is
-            // refused by name.
-            ("fn main() { #[cfg(all())] println!(\"x\"); }", "a statement attribute"),
+            // A `#[cfg]` on a statement is a decision of its own and no longer
+            // lands here: see [`a_cfg_on_a_kept_statement_is_dropped_with_the_attribute`].
+            // An attribute whose only effect this build does not have — a lint on
+            // one statement — is still refused by name, and the name is the
+            // attribute's own.
+            ("fn main() { #[allow(unused)] println!(\"x\"); }", "the attribute `allow(unused)` on a statement"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -11931,6 +12015,109 @@ mod tests {
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
+    }
+
+    /// A `#[cfg]` on a statement decides whether the statement is written at all,
+    /// and the statement that survives carries no attribute it still has to answer
+    /// for — rustc drops the `#[cfg]` once the predicate is settled. `proc-macro2`
+    /// writes `#[cfg(not(span_locations))] let _ = cursor;` on every target, so a
+    /// kept statement refused for carrying its own attribute refused the crate.
+    /// The dropped half names a binding that does not exist: a build that kept it
+    /// fails on the name rather than passing quietly.
+    #[test]
+    fn a_cfg_on_a_kept_statement_is_dropped_with_the_attribute() {
+        let source = concat!(
+            "fn main() {\n",
+            "    #[cfg(feature = \"span_locations\")]\n",
+            "    let lo = missing_on_this_host;\n",
+            "    #[cfg(not(feature = \"span_locations\"))]\n",
+            "    let lo = 9u32;\n",
+            "    #[cfg(not(feature = \"span_locations\"))]\n",
+            "    println!(\"{} kept\", lo);\n",
+            "}\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+    }
+
+    /// `cfg_attr` is a meta-attribute: its job is to write another attribute or
+    /// nothing, so it has to be resolved before a statement decides anything, and
+    /// whatever it wrote is what the statement answers for. `all()` holds on every
+    /// target, so each of these really writes the attribute named — and this build
+    /// has no rule for it on a `let` or a macro statement, so the refusal names
+    /// what the predicate produced rather than the `cfg_attr` that produced it.
+    /// A `cfg_attr` written inside a `cfg_attr` resolves the same way, and a list
+    /// of two names the first.
+    #[test]
+    fn a_cfg_attr_on_a_statement_names_the_attribute_it_produced() {
+        for (source, named) in [
+            ("fn main() { #[cfg_attr(all(), repr(C))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
+            ("fn main() { #[cfg_attr(all(), allow(unused))] println!(\"x\"); }", "`allow(unused)`"),
+            ("fn main() { #[cfg_attr(all(), cfg_attr(all(), repr(C)))] let y = 1; println!(\"{}\", y); }", "`repr(C)`"),
+            ("fn main() { #[cfg_attr(all(), allow(unused), inline)] let y = 1; println!(\"{}\", y); }", "`allow(unused)`"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+            assert!(!first.message.contains("cfg_attr"), "{source}: {}", first.message);
+        }
+    }
+
+    /// The other predicate direction: `any()` is false on every target, so no
+    /// attribute is produced and the position is written as it stands. `zmij`
+    /// writes exactly this in the true-branch position —
+    /// `#[cfg_attr(not(all(any(target_arch = "x86_64", target_arch = "aarch64"),
+    /// not(miri))), allow(unused_mut))] let mut p = …`. A `cfg_attr` that writes a
+    /// `#[cfg]` is judged by it too: a false inner predicate drops the statement,
+    /// and the dropped half names a binding that does not exist, so a build that
+    /// kept it fails on the name rather than passing quietly.
+    #[test]
+    fn a_cfg_attr_whose_predicate_does_not_hold_writes_nothing() {
+        let source = concat!(
+            "fn main() {\n",
+            "    #[cfg_attr(any(), repr(C))]\n",
+            "    let y = 1u32;\n",
+            "    #[cfg_attr(any(), allow(unused), inline)]\n",
+            "    let z = 2u32;\n",
+            "    #[cfg_attr(all(), cfg(any()))]\n",
+            "    let hidden = missing_on_this_host;\n",
+            "    #[cfg_attr(all(), cfg(all()))]\n",
+            "    let kept = 3u32;\n",
+            "    #[cfg_attr(all(), cfg_attr(any(), repr(C)))]\n",
+            "    println!(\"{} {} {}\", y, z, kept);\n",
+            "}\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+    }
+
+    /// The same resolution on an item, where a `cfg_attr` that writes a `#[cfg]`
+    /// decides whether the item exists — rustc expands the meta-attribute and
+    /// judges what it wrote. Carrying the written `cfg` to the checker instead
+    /// refuses an item whose predicate says it is not there.
+    #[test]
+    fn a_cfg_attr_on_an_item_is_judged_by_the_cfg_it_writes() {
+        let source = concat!(
+            "#[cfg_attr(all(), cfg(any()))]\n",
+            "fn dead() { missing_on_this_host(); }\n",
+            "#[cfg_attr(all(), cfg(all()))]\n",
+            "fn kept() -> u32 { 4 }\n",
+            "#[cfg_attr(all(), repr(transparent))]\n",
+            "struct W(u32);\n",
+            "fn main() { println!(\"{} {}\", kept(), core::mem::size_of::<W>()); }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
     }
 
     /// A `where` clause whose subject is a type of its own is judged rather than

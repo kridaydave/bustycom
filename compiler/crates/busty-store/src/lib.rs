@@ -1464,6 +1464,17 @@ pub enum ElemTy {
     /// `OptRef`: that element is one word with a tag beside it, and an object is
     /// two even when it is borrowed.
     Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// A raw pointer as an element: `Vec<*const u8>`, `[*mut T; 2]`, by the row in
+    /// [`Store::pointees`] that holds its [`Ty::RawPtr`]. One word for a sized
+    /// pointee and two for a `no_size` one, so the width is the `Ty::RawPtr`'s own
+    /// and the element carries the row rather than a copy of the pointee.
+    ///
+    /// It is an id rather than a payload for the reason [`ElemTy::Vec`] is: an
+    /// element is `Copy` and a raw pointer's pointee is itself an element, so the
+    /// type cannot sit inside one. The slot the sequence lays out is the row
+    /// verbatim — `ptr`, or `{ ptr, usize }` over a pointee with no size — and the
+    /// address it holds is not the sequence's, so nothing here is released.
+    RawPtr { pointee: u32, mutable: bool },
     /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
     /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
     /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
@@ -1491,6 +1502,12 @@ impl ElemTy {
             // `Copy`, so the pointee cannot travel inline.
             other if other.is_reference() && !matches!(other, Ty::Ref { .. }) => {
                 Some(ElemTy::RefTo(store.intern_pointee(other)))
+            }
+            // A raw pointer's element is its own row in the pointee table: an
+            // element carries no second element, and the pointee is a `Ty` the
+            // table already names.
+            Ty::RawPtr { elem, mutable } => {
+                Some(ElemTy::RawPtr { pointee: store.intern_pointee(Ty::RawPtr { elem, mutable }), mutable })
             }
             other => ElemTy::inline_of(other),
         }
@@ -1553,7 +1570,7 @@ impl ElemTy {
     /// payload it has no `Store` to intern through.
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RefTo(_) => return None,
+            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => return None,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
@@ -1585,8 +1602,12 @@ impl ElemTy {
         match self.inline() {
             Some(ty) => ty,
             None => match self {
-                ElemTy::Vec(id) | ElemTy::Option(id) | ElemTy::RefTo(id) => {
-                    pointees.get(id as usize).copied().unwrap_or(Ty::Unit)
+                ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                // A reference row and a raw pointer's row are the type itself,
+                // mutable flag and all, so the type this element stands for is the
+                // row verbatim.
+                ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
+                    pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
                 }
                 _ => unreachable!("only a container element is out of line"),
             },
@@ -1667,7 +1688,12 @@ impl ElemTy {
             // placeholder `{struct}` and `{tuple}` already are.
             ElemTy::Vec(_) => "{vec}".to_owned(),
             ElemTy::Option(_) => "{option}".to_owned(),
+            // The reference row and a raw pointer's row are the store's too, and
+            // the mood is part of a raw pointer's identity while its pointee is not
+            // readable without the table.
             ElemTy::RefTo(_) => "{ref}".to_owned(),
+            ElemTy::RawPtr { mutable: true, .. } => "*mut {pointee}".to_owned(),
+            ElemTy::RawPtr { mutable: false, .. } => "*const {pointee}".to_owned(),
             other => other.ty_ignoring_store().name(),
         }
     }
@@ -2222,6 +2248,12 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(inner) => size_of(*inner, layouts, tuples, pointees),
                 None => 0,
             },
+            // A raw pointer's width is its own `Ty::RawPtr` — one word, or two
+            // for a pointee with no size — so the row is read rather than guessed.
+            ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => size_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
             // A vector is three words whatever it holds.
             _ => 24,
         },
@@ -2236,6 +2268,10 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
             ElemTy::Option(id) => match pointees.get(id as usize) {
                 Some(inner) => align_of(*inner, layouts, tuples, pointees),
                 None => 1,
+            },
+            ElemTy::RawPtr { pointee, .. } => match pointees.get(pointee as usize) {
+                Some(ty) => align_of(*ty, layouts, tuples, pointees),
+                None => 8,
             },
             _ => 8,
         },
