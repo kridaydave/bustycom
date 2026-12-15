@@ -8837,7 +8837,7 @@ self.is_place(base)
         refusal(
             self.diags,
             span,
-            "formatting a vector element that is itself a vector (`v[0]` where the outer vector holds `Vec<T>`)",
+            "formatting a vector element that is itself a vector (an outer vector whose element type is `Vec<T>`)",
         );
         return Err(());
     }
@@ -24225,7 +24225,7 @@ self.is_place(base)
                 if self.smart_pointer_word(starred).is_none()
                     && self.res.deref_impl(starred, false).is_some()
                 {
-                    refusal(self.diags, expr.span, "a place use of `*w` through a user `Deref` (`&*w`, `*w = v`)");
+                    refusal(self.diags, expr.span, "a place use of a dereference through a user `Deref` (a read or a write through it)");
                     return Err(());
                 }
                 let (word, target) = self.smart_deref_target(ty, expr.span)?;
@@ -24375,7 +24375,7 @@ self.is_place(base)
             refusal(
                 self.diags,
                 place.span,
-                "a write through a place that mixes stars and fields (`*h.b = v`)",
+                "a write through a place that mixes stars and fields",
             );
             return Err(());
         }
@@ -24444,7 +24444,7 @@ self.is_place(base)
                 }
                 other => {
                     if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
-                        refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
+                        refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut`");
                         return Err(());
                     }
                     self.diags.error(
@@ -30654,7 +30654,7 @@ self.function_item_of(segments)
                     refusal(
                         self.diags,
                         span,
-                        "a slice that is not borrowed (`a[1..3]`): borrow it (`&a[1..3]`), because a bare slice has no size",
+                        "a slice that is not borrowed (a range index read as a value): borrow the range, because a bare slice has no size",
                     );
                     return Err(());
                 }
@@ -30771,7 +30771,7 @@ self.function_item_of(segments)
             }
             ExprKind::IndexAssign { base, index, value } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
-                    refusal(self.diags, span, "a slice assignment (`a[1..3] = …`)");
+                    refusal(self.diags, span, "a slice assignment (a range on the left of `=`)");
                     return Err(());
                 }
                 let (base, elem, _) = self.check_index_base(base, span)?;
@@ -31021,7 +31021,7 @@ self.function_item_of(segments)
                         )
                     });
                     if starred_borrow && self.owns_a_read_value(ty) {
-                        refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                        refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
                         return Err(());
                     }
                     // A read through a shared handle copies the word the pointer
@@ -31087,7 +31087,7 @@ self.function_item_of(segments)
                                     self.move_out(place.local, expr.span)?;
                                     return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
                                 }
-                                refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                                refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
                                 return Err(());
                             }
                             // A box reached through a field (`*c.v`) or another box
@@ -31100,7 +31100,7 @@ self.function_item_of(segments)
                                 refusal(
                                     self.diags,
                                     span,
-                                    "moving a value out of a box reached through a field or another box (`*h.b`, `**b`)",
+                                    "moving a value out of a box reached through a field or another box",
                                 );
                                 return Err(());
                             }
@@ -31108,7 +31108,7 @@ self.function_item_of(segments)
                             // and a `Copy` pointee are handled above — so a pointee
                             // that owns a buffer still has to be refused by name.
                             if self.owns_a_read_value(reads) {
-                                refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                                refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
                                 return Err(());
                             }
                         }
@@ -31133,8 +31133,8 @@ self.function_item_of(segments)
                             self.diags,
                             span,
                             match reaches_index(inner) {
-                                true => "a dereference of a place reached through an index (`*a[0]`)",
-                                false => "a dereference of a value that is not a place (`*make()`)",
+                                true => "a dereference of a place reached through an index",
+                                false => "a dereference of a value that is not a place",
                             },
                         );
                         return Err(());
@@ -31275,7 +31275,7 @@ self.function_item_of(segments)
                             refusal(
                                 self.diags,
                                 span,
-                                "a field write whose value is read from the same value (`s.name = s.other`, `s.name = s.name`)",
+                                "a field write whose value is read from the same value",
                             );
                             return Err(());
                         }
