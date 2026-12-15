@@ -29956,7 +29956,13 @@ self.function_item_of(segments)
                     let array = matches!(inner.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. });
                     let call_borrow = matches!(inner.kind, ExprKind::Call(_) | ExprKind::MethodCall(_))
                         && expected.is_some_and(|e| matches!(self.representative(e), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Dyn { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }));
-                    if (self.temp_ref_ok || (!*mutable && (literal || array)) || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
+                    // A literal's or an array literal's slot is a place either
+                    // way, and `*r = 4` through a mutable one already lowers in an
+                    // argument position (`set(&mut 3u32)`), so the borrow's
+                    // mutability is not what the slot's life depends on: a `&mut`
+                    // slot holds nothing that needs a drop, exactly as an immutable
+                    // one does not.
+                    if (self.temp_ref_ok || literal || array || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
                         // The expected reference's pointee settles an unsuffixed
                         // literal (`unwrap_or(&0)` against `&i64`): checked with
                         // no expectation it stays an open variable and has no
