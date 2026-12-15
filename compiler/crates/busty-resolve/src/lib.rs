@@ -7296,6 +7296,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     fields,
                     tuple: variant.tuple,
                     named: variant.named,
+                    value: variants.len() as i128,
                 });
             }
             let kind = match structure.kind {
@@ -8008,6 +8009,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
             kind: AdtKind::Struct,
             variants: vec![VariantDef {
                 name: String::new(),
+                value: 0,
                 // A zero-sized layout is a struct with **no field at all**, not a
                 // field of `[u8; 0]` or `()`: either one gives the placeholder a
                 // byte in this build's layout, and a struct holding it then comes
@@ -10848,6 +10850,61 @@ pub fn register(
                 fold_refusal,
                 span,
             });
+        }
+    }
+
+    // 7b-bis. Enum discriminants: the tag each variant's values carry.
+    //
+    //     A discriminant may name a module-level constant (`V = FLAG as i8`), and
+    //     this pass is the first with those values read, so the tag chain is
+    //     settled here rather than at registration: explicit values as folded,
+    //     every later variant as the previous value plus one. `E0081` — two
+    //     variants with one tag — is reported where the second is written.
+    for (def, item, module) in &pending {
+        let PendingItem::Enum(e) = item else { continue };
+        if !e.variants.iter().any(|variant| variant.discriminant.is_some()) {
+            continue;
+        }
+        let mut next = 0i128;
+        let mut values: Vec<i128> = Vec::with_capacity(e.variants.len());
+        let mut failed = false;
+        for variant in &e.variants {
+            let mut value = next;
+            if let Some(expr) = &variant.discriminant {
+                let mut seen = Vec::new();
+                match const_expr(*module, store, &res, expr, Ty::Unit, &mut seen) {
+                    Some(ConstVal::Int(written)) => value = written,
+                    _ => {
+                        refusal(
+                            diags,
+                            variant.name_span,
+                            &format!(
+                                "the discriminant of `{}` (this build folds an integer constant there, and this one names something it cannot read yet)",
+                                variant.name
+                            ),
+                        );
+                        failed = true;
+                    }
+                }
+            }
+            if let Some(earlier) = values.iter().position(|seen| *seen == value) {
+                diags.error(
+                    Code::DUPLICATE_DISCRIMINANT,
+                    variant.name_span,
+                    format!("discriminant value `{value}` already exists (it is `{}`'s)", e.variants[earlier].name),
+                );
+                failed = true;
+            }
+            values.push(value);
+            next = value + 1;
+        }
+        if failed {
+            continue;
+        }
+        if let Some(row) = res.adts.get_mut(*def) {
+            for (variant, value) in row.variants.iter_mut().zip(values) {
+                variant.value = value;
+            }
         }
     }
 
@@ -15343,6 +15400,7 @@ fn resolve_adt(
                     fields,
                     tuple: s.style == FieldsStyle::Tuple,
                     named: s.style == FieldsStyle::Named,
+                    value: 0,
                 }],
                 align: repr_align(&s.attrs),
             })
@@ -15370,6 +15428,7 @@ fn resolve_adt(
                     fields,
                     tuple: false,
                     named: true,
+                    value: 0,
                 }],
                 // `#[repr(C)]` and `#[repr(transparent)]` say nothing a union
                 // does not already mean — every field starts at offset 0 — and
@@ -15380,15 +15439,15 @@ fn resolve_adt(
             })
         }
         PendingItem::Enum(e) => {
-            let mut variants = Vec::with_capacity(e.variants.len());
+            let mut variants: Vec<VariantDef> = Vec::with_capacity(e.variants.len());
             let mut duplicate = false;
             for variant in &e.variants {
-                if variant.discriminant {
-                    // An explicit discriminant changes the tag, and a `match` on
-                    // the tag would then be wrong if the value were dropped.
-                    refusal(diags, variant.name_span, "an explicit enum discriminant (`Variant = value`)");
-                    return None;
-                }
+                // The tag value is settled by `resolve_discriminants` once the
+                // module's constants have their values — a discriminant may name
+                // one, and this pass runs before they are read. Until then the
+                // variant's position stands in, which is what an enum that writes
+                // no discriminant gets anyway.
+                let value = variants.len() as i128;
                 if variants.iter().any(|seen: &VariantDef| seen.name == variant.name) {
                     diags.error(
                         Code::DUPLICATE_DEFINITION,
@@ -15425,6 +15484,7 @@ fn resolve_adt(
                     fields,
                     tuple: variant.style == FieldsStyle::Tuple,
                     named: variant.style == FieldsStyle::Named,
+                    value,
                 });
             }
             if duplicate {
@@ -15603,7 +15663,7 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         // that binds it to `()` count the same width, and a later variant's payload
         // lands on the member the declaration gives it.
         let width = fields.len() as u32;
-        layout.variants.push(VariantLayout { first, fields });
+        layout.variants.push(VariantLayout { first, fields, tag: variant.value });
         first += width;
     }
     layout
@@ -16013,7 +16073,7 @@ fn transparent_layout(
     Some(AdtLayout {
         has_tag: false,
         union: false,
-        variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect() }],
+        variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect(), tag: 0 }],
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
@@ -19356,6 +19416,17 @@ fn const_expr(
                 (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_mul(b)?)),
                 (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_div(b)?)),
                 (BinOp::Rem, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_rem(b)?)),
+                // The bit forms a discriminant is commonly written with: flag
+                // enums spell `1 << 3`, masks `A | B`.
+                (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Some(ConstVal::Int(a.checked_shl(u32::try_from(b).ok()?)?))
+                }
+                (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Some(ConstVal::Int(a.checked_shr(u32::try_from(b).ok()?)?))
+                }
+                (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
+                (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
+                (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
                 (BinOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a + b)),
                 (BinOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a - b)),
                 (BinOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a * b)),
@@ -19370,6 +19441,17 @@ fn const_expr(
                 (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
                 _ => None,
             }
+        }
+        // A constant of this module by its bare name: `enum E { V = FLAG as i8 }`
+        // is how a status code is declared next to the flag it stands for.
+        ExprKind::Path(path) if path.segments.len() == 1 => {
+            let def = res.lookup_value(store, module, &path.segments[0])?;
+            let item = res.value_item(def)?;
+            if item.is_static {
+                return None;
+            }
+            let at = item.module;
+            const_expr(at, store, res, &item.value, self_ty, seen)
         }
         ExprKind::Path(path) if path.segments.len() == 2 => {
             let (head, name) = (&path.segments[0], &path.segments[1]);

@@ -2550,6 +2550,11 @@ pub struct VariantDef {
     /// Whether the variant was written with braces. A struct variant has no name in
     /// the value namespace at all, and only `V { … }` patterns it.
     pub named: bool,
+    /// The tag value this variant is written as: the declared discriminant
+    /// (`A = 7`), or the previous variant's value plus one. It is what an enum
+    /// value holds in its tag, what `E::A as u8` answers and what a `match`
+    /// compares — so it is the one place the two could disagree.
+    pub value: i128,
 }
 
 /// One struct or enum declaration, after registration resolved its field types.
@@ -2625,6 +2630,9 @@ impl FieldName {
 pub struct VariantLayout {
     pub first: u32,
     pub fields: Vec<Ty>,
+    /// The tag value this variant's value carries, which is its declared
+    /// discriminant rather than its position.
+    pub tag: i128,
 }
 
 /// An ADT's layout, computed once at registration and read by type checking (to

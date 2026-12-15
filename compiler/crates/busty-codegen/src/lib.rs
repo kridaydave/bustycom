@@ -1255,8 +1255,11 @@ fn const_data_ir(
                 (true, ConstData::Variant(tag, fields)) => (Some(*tag), fields.as_slice()),
                 _ => return Err(format!("a static of def {def} whose value is not the aggregate its layout describes")),
             };
+            // A constant's tag is the chosen variant's own value, as the runtime
+            // aggregate writes it.
+            let declared = layout.variants.get(tag.unwrap_or(0) as usize).map(|v| v.tag);
             let mut members = Vec::new();
-            if let Some(tag) = tag {
+            if let Some(tag) = declared.filter(|_| layout.has_tag) {
                 members.push(format!("i32 {tag}"));
             }
             // A struct has one variant and no tag: its fields are the value. An
@@ -2879,10 +2882,13 @@ impl LlvmBackend {
                         } else {
                             let adt_ty = item.llvm(dest_ty);
                             let variant_index = variant.unwrap_or(0);
+                            // The tag written is the variant's own value — the
+                            // discriminant it was declared with, or its position.
+                            let tag = layout.variants.get(variant_index as usize).map(|v| v.tag).unwrap_or(variant_index as i128);
                             let mut current = if layout.has_tag {
                                 let temp = temps.next();
                                 ir.push_str(&format!(
-                                    "  %{temp} = insertvalue {adt_ty} undef, i32 {variant_index}, 0\n"
+                                    "  %{temp} = insertvalue {adt_ty} undef, i32 {tag}, 0\n"
                                 ));
                                 irwrite::ssa(&temp)
                             } else {
@@ -13866,8 +13872,8 @@ mod tests {
                 has_tag: true,
                 union: false,
                 variants: vec![
-                    VariantLayout { first: 1, fields: Vec::new() },
-                    VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool] },
+                    VariantLayout { first: 1, fields: Vec::new(), tag: 0 },
+                    VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool], tag: 1 },
                 ],
                 align: 0,
                 no_size: false,
@@ -13910,7 +13916,7 @@ mod tests {
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)] }], align: 0, no_size: false })].into_iter().collect();
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
