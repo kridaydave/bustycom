@@ -1965,6 +1965,37 @@ impl Resolution {
         }
     }
 
+    /// [`Resolution::ty_name`] with the store in reach, for the two shapes whose names
+    /// live in a table this function can read: a tuple's members and an array whose
+    /// element is itself a tuple. Everything else delegates, because a decl order that
+    /// names a `Box`, a closure or a captured address is better served by whichever
+    /// caller wants it — an arm no call site can reach is a claim nobody checks.
+    ///
+    /// A caller without a store asks [`Resolution::ty_name`] and gets `{tuple}` for a
+    /// tuple rather than a wrong name; the bound-failure sentence is the caller that
+    /// can always have one, and rustc names the members there.
+    pub fn ty_name_with(&self, store: &Store, ty: Ty) -> String {
+        match ty {
+            Ty::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => {
+                    let listed: Vec<String> = elements.iter().map(|element| self.ty_name_with(store, *element)).collect();
+                    match elements.len() {
+                        1 => format!("({},)", listed[0]),
+                        _ => format!("({})", listed.join(", ")),
+                    }
+                }
+                None => "{tuple}".to_owned(),
+            },
+            // An element carried inline is the only one `ty_name_in` can see, so a
+            // tuple element is where `[{tuple}; 2]` came from.
+            Ty::Array { elem, len } => match elem.inline_ty() {
+                Some(element) => format!("[{}; {len}]", self.ty_name_with(store, element)),
+                None => format!("[{}; {len}]", self.ty_name(elem.ty(store))),
+            },
+            other => self.ty_name(other),
+        }
+    }
+
     pub fn ty_name(&self, ty: Ty) -> String {
         match ty {
             Ty::Adt(def) => self.adt_name(def).unwrap_or("{struct}").to_owned(),
@@ -10051,6 +10082,38 @@ pub fn register(
         alias_pending = next;
     }
 
+    // 4c. The fields that waited for an alias. The field pass above runs before
+    //     the alias pass because an alias may name a struct whose fields are laid
+    //     out there (`type R<T> = Result<T, Error>`), and the alias pass runs to a
+    //     fixpoint for the reason it gives. The two orders are both needed, so a
+    //     struct whose field names a generic alias applied to its own parameter
+    //     (`type Buf<T> = Vec<T>; struct Bufs<T> { buf: Buf<T> }`) was deferred by
+    //     the field pass and had no row when an `impl` below instantiated it at
+    //     step 7 — refused as `an instantiation of `Bufs`, a type declared without a
+    //     layout`. Every alias has a row now, so the wait is over here.
+    //     A field still unresolved after this names something this pass cannot lay
+    //     out — a length written as an associated constant is the shape — and it
+    //     keeps waiting for the pass after the impls, which is where `deferred` goes.
+    let mut still_deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::with_capacity(deferred.len());
+    for (def, item, module) in deferred {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None);
+        let mut scratch = Diags::new();
+        res.building.push(def);
+        let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
+        res.building.pop();
+        match resolved {
+            Some(adt_def) => res.adts.push(def, adt_def),
+            None if scratch.has_errors() => {
+                for diagnostic in scratch.items() {
+                    diags.push(diagnostic.clone());
+                }
+            }
+            None => still_deferred.push((def, item, module)),
+        }
+    }
+    let deferred = still_deferred;
+
     // 5. Signatures, now that `Ty` can name a struct or an enum.
     for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
@@ -13471,7 +13534,7 @@ fn option_ty(
             refusal(
                 diags,
                 span,
-                &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+                &format!("an `Option` of `{}` (a payload here is {}, and `{}` is not)", res.ty_name(inner), PAYLOAD_ROWS, res.ty_name(inner)),
             );
             None
         }
@@ -13871,7 +13934,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("a vector of `{}` (a vector element is a number, a bool, a char, a `&str`, a `String`, a struct or an enum; a container element is carried without indirection, so a vector of vectors is its own change)", res.ty_name(inner)),
+                            &format!("a vector of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)),
                         );
                         None
                     }
@@ -14092,7 +14155,7 @@ fn ty_of(
                     ArrayLength::Param(param) => Ty::ArrayParam { elem, param },
                 }),
                 None => {
-                    refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
+                    refusal(diags, span, &format!("an array of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)));
                     None
                 }
             }
@@ -14106,7 +14169,7 @@ fn ty_of(
                 }
                 Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                 None => {
-                    refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
+                    refusal(diags, span, &format!("a slice of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)));
                     None
                 }
             }
@@ -14640,6 +14703,21 @@ fn resolve_fields(
 /// annotation or `Box::new` (the checker). One string, because a wall is only a
 /// wall where every path meets the same one.
 pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
+
+/// The element types a container here carries in a slot of its own row, spelled
+/// for a refusal — one string, because a container's element list was restated in
+/// a dozen messages and outgrew most of them: a `String`, a tuple, a `&str` and a
+/// `Vec` are elements, and `Option<String>` is a payload, so a list naming four
+/// kinds told a reader their working program was impossible.
+pub const ELEMENT_ROWS: &str =
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a struct, an enum, a `Vec` or an `Option`";
+
+/// What an `Option`'s payload may be: the element rows above, plus the one-word
+/// shapes an option carries beside its tag — a reference to a *sized* value (so
+/// not to a slice or a `str`, which the payload holds whole), a raw pointer, and
+/// a `Box<dyn Trait>`.
+pub const PAYLOAD_ROWS: &str =
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a struct, an enum, a `Vec`, an `Option` or a `Box<dyn Trait>`";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
