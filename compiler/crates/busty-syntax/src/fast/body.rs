@@ -2013,6 +2013,17 @@ impl<'a> Parser<'a> {
     }
 
     fn pattern_single(&mut self) -> Result<PatTree, Refusal> {
+        let start = self.pos;
+        // `&P` / `&mut P`: a reference pattern. `mut` here is the reference's,
+        // not the binding's (`&mut b` binds a value through a mutable reference),
+        // so it is eaten before the inner pattern is read — otherwise `&mut b`
+        // would parse as a reference over a mutable binding.
+        if self.at_punct("&") {
+            self.bump();
+            let mutable = self.eat_kw("mut");
+            let pattern = self.pattern_single()?;
+            return Ok(PatTree::Reference { pattern: Box::new(pattern), mutable, span: self.span_from(start) });
+        }
         // `_` is lexed as an identifier (it is an identifier in the Rust grammar),
         // so the wildcard is matched by text, not as punctuation.
         if self.cur().kind == Kind::Ident && self.cur_text() == "_" {

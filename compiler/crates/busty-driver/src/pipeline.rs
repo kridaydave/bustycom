@@ -3321,7 +3321,7 @@ const ALLOC_CRATE_SYNC: &str = r#"
 
 const ALLOC_CRATE_COLLECTIONS: &str = r#"
     pub mod collections {
-        pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
+        pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};
 
         /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
         /// serde_json imports the path itself — `use alloc::collections::{btree_map,
@@ -3484,6 +3484,26 @@ pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
             /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
             pub fn into_inner(slot: ManuallyDrop<T>) -> T {
                 __busty_manually_drop_into_inner_not_built()
+            }
+        }
+
+        // rustc's own two impls: the wrapper reads and writes through to the value
+        // it is keeping alive without taking ownership of it, which is the only way
+        // a program touches the payload short of a move out. The dereference is the
+        // field itself, so nothing here runs the payload's release — the wrapper
+        // still declines the end of scope, and `&*m`/`&mut *m` see exactly the value
+        // a `T` at that address is.
+        impl<T> core::ops::Deref for ManuallyDrop<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &self.value
+            }
+        }
+
+        impl<T> core::ops::DerefMut for ManuallyDrop<T> {
+            fn deref_mut(&mut self) -> &mut T {
+                &mut self.value
             }
         }
 
@@ -10698,7 +10718,7 @@ mod tests {
         // `std::sync::atomic`, so the module path alone would prove nothing.
         let elided = [
             "pub use crate::std::sync::Arc;",
-            "pub use crate::std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};",
+            "pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};",
             "pub use crate::std::ffi::CString;",
         ];
         let floor = core_prelude(alloc_surface());

@@ -1189,6 +1189,73 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
         }
 
+        /// `std::sync::Once`: one run of a closure, and a word that remembers it ran.
+        ///
+        /// rustc's `Once` is a four-byte state word — `0` incomplete, `1` running,
+        /// `2` complete — and this one is the same word, because the word is the
+        /// whole type. The load is acquire and each store release, so the writes a
+        /// closure made are visible to the caller that then reads `is_completed`.
+        ///
+        /// Two runs it cannot reproduce, and neither is a program this build can
+        /// hold: rustc *blocks* a second thread that arrives at a `Once` in the
+        /// running state, where a store this build made is simply seen; and a call
+        /// made from inside the closure (`o.call_once` in `o.call_once(…)`) blocks
+        /// forever under rustc, where here the running word makes the inner call
+        /// skip. A `Once` in the poisoned state — the third word rustc reaches
+        /// when a closure unwinds — is likewise a state nothing here writes: a
+        /// panic in this build ends the process rather than unwinding a closure.
+        pub struct Once {
+            state: atomic::AtomicU32,
+        }
+
+        /// The state a closure is handed: rustc's `OnceState`, which is what
+        /// `call_once_force` is called with. rustc's is a platform handle and this
+        /// one is the state word it was read from, which is what `is_poisoned`
+        /// answers from — the word nothing here writes (see [`Once`]), so a program
+        /// cannot tell a forced call from an ordinary one.
+        pub struct OnceState {
+            state: u32,
+        }
+
+        impl OnceState {
+            pub fn is_poisoned(&self) -> bool {
+                self.state == 3
+            }
+        }
+
+        impl Once {
+            pub fn new() -> Once {
+                Once { state: atomic::AtomicU32::new(0) }
+            }
+
+            /// Whether the closure has run — `state == COMPLETE`, the test rustc's
+            /// own `is_completed` makes. `false` inside the closure itself, because
+            /// the word there is the running one, and that is the answer rustc gives
+            /// at the same point.
+            pub fn is_completed(&self) -> bool {
+                self.state.load(atomic::Ordering::Acquire) == 2
+            }
+
+            pub fn call_once(&self, f: fn()) {
+                if self.state.load(atomic::Ordering::Acquire) == 0 {
+                    self.state.store(1, atomic::Ordering::Release);
+                    f();
+                    self.state.store(2, atomic::Ordering::Release);
+                }
+            }
+
+            /// rustc's forced form: the closure runs even for a poisoned `Once`. Since
+            /// nothing here poisons one, this is `call_once` that also hands the
+            /// closure the state it started from — the reason `OnceState` exists.
+            pub fn call_once_force(&self, f: fn(&OnceState)) {
+                if self.state.load(atomic::Ordering::Acquire) != 2 {
+                    let state = OnceState { state: self.state.load(atomic::Ordering::Acquire) };
+                    f(&state);
+                    self.state.store(2, atomic::Ordering::Release);
+                }
+            }
+        }
+
         fn __busty_arc_new<T>(value: T) -> Arc<T> {
             loop {}
         }
@@ -1801,6 +1868,109 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub struct VecDeque<T> {
             p: __ptr<u8>,
         }
+
+        // `BinaryHeap`: rustc's max-heap, and the one table in this module whose
+        // *order* a program can see — `pop` answers the greatest element, whatever
+        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>` this
+        // declaration lays out, and every method below is a real body, so a heap of
+        // any element type is monomorphised like any other generic type.
+        //
+        // It is a **sift**, the shape std's is: `push` puts the element at the end
+        // and walks it up while it is greater than its parent, `pop` moves the last
+        // element into the root and walks it down. `Vec::swap(i, j)` takes the two
+        // indices in one call, so no borrow of the buffer is alive across a write.
+        // The complexity is the contract — `push` and `pop` are `O(log n)` and
+        // `peek` is the root — and a scan for the greatest element would be `O(n)`
+        // in both while printing exactly the same bytes, which is a shape no
+        // conformance case can see and a `while let Some(&t) = h.peek()` loop turns
+        // quadratic.
+        //
+        // The impl blocks split the way rustc's do: `len`, `is_empty`, `clear`,
+        // `reserve`, `new`, `with_capacity` and `peek` are `impl<T>`, so a
+        // `BinaryHeap<String>` has a length even though `String` is not `Ord` here
+        // yet, and only `push`/`pop` ask for the ordering they use.
+        pub struct BinaryHeap<T> {
+            data: Vec<T>,
+        }
+
+        impl<T> BinaryHeap<T> {
+            pub fn new() -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::new() }
+            }
+
+            pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::with_capacity(capacity) }
+            }
+
+            pub fn len(&self) -> usize {
+                self.data.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.data.is_empty()
+            }
+
+            pub fn clear(&mut self) {
+                self.data.clear()
+            }
+
+            pub fn reserve(&mut self, additional: usize) {
+                self.data.reserve(additional)
+            }
+
+            pub fn peek(&self) -> Option<&T> {
+                if self.data.len() == 0 {
+                    None
+                } else {
+                    Some(&self.data[0])
+                }
+            }
+        }
+
+        impl<T: Ord> BinaryHeap<T> {
+            pub fn push(&mut self, value: T) {
+                self.data.push(value);
+                let mut i = self.data.len() - 1;
+                while i > 0 {
+                    let parent = (i - 1) / 2;
+                    if self.data[i] > self.data[parent] {
+                        self.data.swap(i, parent);
+                        i = parent;
+                    } else {
+                        i = 0;
+                    }
+                }
+            }
+
+            pub fn pop(&mut self) -> Option<T> {
+                let n = self.data.len();
+                if n == 0 {
+                    return None;
+                }
+                self.data.swap(0, n - 1);
+                let out = self.data.pop();
+                let last = self.data.len();
+                let mut i = 0;
+                loop {
+                    let left = 2 * i + 1;
+                    if left >= last {
+                        break;
+                    }
+                    let mut big = left;
+                    let right = left + 1;
+                    if right < last && self.data[right] > self.data[left] {
+                        big = right;
+                    }
+                    if self.data[big] > self.data[i] {
+                        self.data.swap(i, big);
+                        i = big;
+                    } else {
+                        break;
+                    }
+                }
+                out
+            }
+        }
     }
 
 "#),
@@ -1846,6 +2016,19 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             pub enum Cow<'a, B: ?Sized> {
                 Borrowed(&'a B),
                 Owned(String),
+            }
+
+            /// `Display`: the text of whichever half is live, which is the view
+            /// `as_ref` answers — a `Cow` is written as the string it borrows or
+            /// owns, never as the enum. rustc declares this once over
+            /// `B: Display + ToOwned + ?Sized`; the only `B` this build lays out is
+            /// `str`, so the one instantiation is the whole of it and a `Cow` of
+            /// anything else is a bound that fails rather than an answer invented.
+            impl<'a> crate::core::fmt::Display for Cow<'a, str> {
+                pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                    f.write_str(self.as_ref());
+                    crate::core::fmt::Result::Ok(())
+                }
             }
 
         }
@@ -5906,7 +6089,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }

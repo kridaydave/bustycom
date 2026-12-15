@@ -988,6 +988,30 @@ fn option_payload_place(place: &Place) -> Place {
     Place { local: place.local, projections }
 }
 
+/// The dereferences a reference scrutinee is read through before the patterns see
+/// it: rustc's default binding mode peels every reference layer, so a pattern over
+/// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
+/// payload's own address rather than the address of a pointer to it.
+fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
+    let mut projections = Vec::new();
+    let mut ty = ty;
+    loop {
+        let pointee = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::PrimRef { elem, .. } => elem.ty(store),
+            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
+                Some(pointee) => pointee,
+                None => break,
+            },
+            _ => break,
+        };
+        projections.push(Projection::Deref);
+        ty = pointee;
+    }
+    projections
+}
+
 /// Whether a pattern takes the matched value over: some binding of it by value
 /// that owns something, of the whole scrutinee (`x => …`) or of one of its fields
 /// (`E::A(n) => …`). A `_`, a tag-only variant arm (`E::B => …`) and a literal
@@ -1017,6 +1041,9 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
             (!*payload_by_ref && owns(payload)) || elements.iter().any(|(local, by_ref)| !*by_ref && owns(local))
         }
         TPat::OptionNested { payload, inner, .. } => owns(payload) || pattern_moves_owned(store, locals, inner),
+        // The pointee a reference pattern binds into a local is `Copy` — the
+        // checker admits nothing else — so the reference keeps its owner.
+        TPat::RefDeref { inner, .. } => pattern_moves_owned(store, locals, inner),
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
@@ -2031,10 +2058,7 @@ impl Builder<'_> {
                             }
                         },
                     };
-                    let through = match init.ty {
-                        Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
-                        _ => Vec::new(),
-                    };
+                    let through = scrutinee_derefs(self.store, init.ty);
                     let place = Place { local: scrutinee_local, projections: through.clone() };
                     let bound_bb = self.new_block();
                     let otherwise_bb = self.new_block();
@@ -2108,6 +2132,28 @@ impl Builder<'_> {
         let Some(scope) = self.scopes.pop() else { return };
         for local in scope.locals.into_iter().rev() {
             self.drop_local(local);
+        }
+    }
+
+    /// The bindings a guard refused, handed back instead of released.
+    ///
+    /// rustc takes a payload out of the scrutinee in the arm that runs, and no
+    /// other: an arm whose guard came out false never owned what it bound. The
+    /// binding here holds a copy of a field the scrutinee still has, and the arm
+    /// after it reads that same field again. Releasing the copy would free the
+    /// buffer the next arm is about to read, and leaving it alone leaves two
+    /// owners of one buffer, which the frame's exit then frees twice. So the copy
+    /// is emptied without being freed — its words zeroed and its drop flag cleared,
+    /// exactly the state a move leaves behind — and the scrutinee keeps the value.
+    fn give_back_innermost_scope(&mut self) {
+        let locals = self.scopes.last().map(|scope| scope.locals.clone()).unwrap_or_default();
+        for local in locals.into_iter().rev() {
+            let Some(ty) = self.mir.locals.get(local.0 as usize).copied() else { continue };
+            if !releases_on_drop(self.store, ty) {
+                continue;
+            }
+            self.emit(Statement::Inert(Place { local, projections: Vec::new() }));
+            self.set_flag(local, false);
         }
     }
 
@@ -6293,10 +6339,11 @@ impl Builder<'_> {
     fn lower_match(&mut self, expr: &TExpr, scrutinee: &TExpr, arms: &[TArm]) -> Result<Operand, ()> {
         // One copy of the scrutinee: every arm reads that value, and it is
         // evaluated once. A match whose arms only read leaves its scrutinee where
-        // it is — rustc marks the value moved only for an arm that binds it by
-        // value, and a wildcard or a tag-only arm leaves the owner's own scope to
-        // drop it, in that scope's order.
-        let moved_out = arms.iter().any(|arm| pattern_moves_owned(self.store, &self.mir.locals, &arm.pattern));
+        // it is — rustc marks the value moved only for an arm that binds a
+        // `Copy`-less payload by value, and a wildcard, a tag-only arm or a
+        // `Some(x)` over a `u64` leaves the owner's own scope to drop it, in that
+        // scope's order.
+        let moved_out = arms.iter().any(|arm| self.pattern_takes_payload(&arm.pattern));
         let reads_only = matches!(scrutinee.kind, TExprKind::Local(_)) && !moved_out;
         let (scrutinee_local, own_temp) = match (&scrutinee.kind, reads_only) {
             (TExprKind::Local(local), true) => (Local(*local), false),
@@ -6326,14 +6373,14 @@ impl Builder<'_> {
         // that row is walked too — the option rvalues read through the operand's
         // own type and ignore this projection, which is why it was not needed until
         // a payload was borrowed rather than copied.
-        let through = match scrutinee.ty {
-            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } => vec![Projection::Deref],
-            _ => Vec::new(),
-        };
+        let through = scrutinee_derefs(self.store, scrutinee.ty);
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
         // A payload taken out of a place is a move: the place no longer holds it,
         // so the scope that owns the place does not release it a second time.
-        // rustc's `match s.inner { Some(x) => .. }` leaves `s.inner` empty.
+        // rustc's `match s.inner { Some(x) => .. }` leaves `s.inner` empty — for
+        // the arm that takes the payload by value, and only for that arm. An arm
+        // whose binding copies a `Copy` payload, or that holds the payload's
+        // address, moves nothing and the field keeps its value.
         let moved_from = match (&scrutinee.kind, &scrutinee.ty) {
             (TExprKind::Read { place }, Ty::Option { elem }) => Some((self.place(place), *elem)),
             _ => None,
@@ -6384,22 +6431,31 @@ impl Builder<'_> {
             // is the arm that runs. False is not the pattern-did-not-match edge —
             // the bindings are already made — so it goes to the next arm's own
             // test, and the scrutinee keeps the value the next arm will match.
+            //
+            // The bindings this arm made are handed back on that edge before the
+            // next arm tests the value: a `Some(x) if …` bound a copy of the
+            // payload, and the arm that follows binds a second copy of the same
+            // payload out of the scrutinee, so leaving both copies owned reached the
+            // frame's exit with one buffer in two hands — the shape that aborted
+            // `match s.v { Some(x) if x.len() > 100 => …, Some(x) => x }` with
+            // `free(): double free detected`.
             if let Some(guard) = &arm.guard {
                 let temps = self.temps.len();
                 let cond = self.lower_expr(guard)?;
                 self.flush_temps_since(temps);
                 if self.open {
                     let taken = self.new_block();
+                    let untaken = self.new_block();
                     let next = arm_entries.get(index).copied().unwrap_or(fallthrough);
-                    self.terminate(Terminator::Switch { cond, then_bb: taken, else_bb: next });
+                    self.terminate(Terminator::Switch { cond, then_bb: taken, else_bb: untaken });
+                    self.switch_to(untaken);
+                    self.give_back_innermost_scope();
+                    self.terminate(Terminator::Goto(next));
                     self.switch_to(taken);
                 }
             }
             if let Some((place, elem)) = &moved_from {
-                if matches!(
-                    arm.pattern,
-                    TPat::OptionSome { .. } | TPat::OptionTuple { .. } | TPat::OptionNested { .. }
-                ) {
+                if self.pattern_takes_payload(&arm.pattern) {
                     let empty = self.temp(Ty::Option { elem: *elem });
                     self.assign(empty, Rvalue::OptionNone { elem: *elem });
                     self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
@@ -6443,6 +6499,40 @@ impl Builder<'_> {
                     entry = next;
                 }
                 self.switch_to(on_fail);
+                Ok(())
+            }
+            // `&P`: the pointee is read out of the reference into a local, and `P`
+            // is matched against that local — an always-matching step, so there is
+            // no test and the failure edge is unreachable until the inner pattern
+            // makes one. The read is a copy, which the checker's `Copy` requirement
+            // makes a copy rather than a second owner.
+            TPat::RefDeref { local, inner, .. } => {
+                // A reference scrutinee is already read through before the
+                // patterns see it (the match and let lowerings push the `Deref`
+                // themselves), so a written `&` there consumes that reference
+                // rather than naming a second one: the place is already the value
+                // the pattern matches. A reference *inside* a value — a `Some(&b)`
+                // payload, a tuple element — has no such projection, and that is
+                // where this arm reads the pointee out.
+                let already_read_through = matches!(place.projections.last(), Some(Projection::Deref))
+                    && matches!(
+                        self.mir.locals.get(place.local.0 as usize).copied(),
+                        Some(
+                            Ty::Ref { .. }
+                                | Ty::PrimRef { .. }
+                                | Ty::AppRef { .. }
+                                | Ty::RefTo { .. }
+                                | Ty::GenRef { .. }
+                        )
+                    );
+                let mut projections = place.projections.clone();
+                if !already_read_through {
+                    projections.push(Projection::Deref);
+                }
+                let pointee_place = Place { local: place.local, projections };
+                self.assign(Local(*local), Rvalue::Read(pointee_place));
+                let held = Place { local: Local(*local), projections: Vec::new() };
+                self.lower_pattern(inner, &held, on_match, on_fail)?;
                 Ok(())
             }
             // `Some(A | B)`: the payload is read out of the option into a local and
@@ -6524,7 +6614,10 @@ impl Builder<'_> {
     /// disjunction of its alternatives', which is a `bool` `|` and not a `||`:
     /// both sides are a read of the same place and neither can fail.
     fn pattern_test(&mut self, pattern: &TPat, place: &Place) -> Option<Operand> {
-        if matches!(pattern, TPat::Wild | TPat::Bind(_)) {
+        // A reference pattern always matches: its test is the inner pattern's,
+        // made against the value read out of the reference, which `lower_pattern`
+        // does after this call.
+        if matches!(pattern, TPat::Wild | TPat::Bind(_) | TPat::RefDeref { .. }) {
             return None;
         }
         // A slice pattern the type already answered has no test either, and
@@ -6537,7 +6630,7 @@ impl Builder<'_> {
         }
         let yes = self.temp(Ty::Bool);
         match pattern {
-            TPat::Wild | TPat::Bind(_) => return None,
+            TPat::Wild | TPat::Bind(_) | TPat::RefDeref { .. } => return None,
             // A shape with one variant — a struct, or an enum that has only the
             // one — has nothing to tell apart, so there is no test.
             TPat::Variant { tagged: false, .. } => return None,
@@ -6613,6 +6706,42 @@ impl Builder<'_> {
             }
         }
         Some(Operand::Copy(yes))
+    }
+
+    /// Whether this pattern takes a `Copy`-less value out of the scrutinised
+    /// place by value, which is the move rustc makes and the only one it makes.
+    /// `Some(x)` binding a `u64` copies the payload and leaves the field where it
+    /// is; the same pattern binding a `String` moves it, so the place it came from
+    /// is emptied and its own owner no longer frees what the binding now holds. A
+    /// binding written `ref` holds the payload's address and takes nothing.
+    ///
+    /// This is the question the type checker answers in its own `pattern_moves`,
+    /// from the same `Copy` rows, so a field this lowering empties is a field that
+    /// checker refuses to read afterwards — and a field it leaves alone is one the
+    /// program is free to read again, which is what makes leaving it alone the
+    /// right answer rather than conservative bookkeeping.
+    fn pattern_takes_payload(&self, pattern: &TPat) -> bool {
+        let takes = |local: &u32| {
+            let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
+            !self.res.is_copy(self.store, ty)
+        };
+        match pattern {
+            TPat::Bind(local) => takes(local),
+            TPat::OptionSome { local, by_ref } => !*by_ref && takes(local),
+            TPat::OptionTuple { payload, elements, payload_by_ref } => {
+                (!*payload_by_ref && takes(payload)) || elements.iter().any(|(local, by_ref)| !*by_ref && takes(local))
+            }
+            // The payload is moved into its own local whatever the nested pattern
+            // then binds out of it, so the payload's own type is the question.
+            TPat::OptionNested { payload, by_ref, .. } => !*by_ref && takes(payload),
+            TPat::Variant { bindings, nested, .. } => {
+                bindings.iter().any(|(_, local, by_ref)| !*by_ref && takes(local))
+                    || nested.iter().any(|field| self.pattern_takes_payload(&field.inner))
+            }
+            TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| takes(local)),
+            TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
+            TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
+        }
     }
 
     /// Empty the slot a pattern binding took a buffer out of, so the value the
@@ -6722,6 +6851,9 @@ impl Builder<'_> {
                 }
             }
             TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
+            // The reference's pointee is read by `lower_pattern`, which then
+            // matches the inner pattern against the local holding it.
+            TPat::RefDeref { .. } => {}
             // `lower_pattern` sends each alternative here on its own path, so no
             // or-pattern and no `Some(or)` payload reaches this walk.
             TPat::Or(_) | TPat::OptionNested { .. } => {
