@@ -2085,8 +2085,11 @@ pub struct CastExpr {
 pub struct ForExpr {
     /// The loop's label, `for`'s name without its quote: `'a: for … in …`.
     pub label: Option<String>,
-    pub binding: Option<(String, Span, bool)>,
-    pub second: Option<(String, Span, bool)>,
+    /// The head: a pattern, exactly as `match`'s arms take one. `for &b in
+    /// bytes` destructures the reference and `for (i, &b) in it` takes the pair
+    /// apart, so the head is a [`PatTree`] and the checker's binder is what
+    /// lowers it; the loop surfaces that bind a bare name read one out of it.
+    pub head: PatTree,
     pub iter: Box<ExprTree>,
     pub body: BodyTree,
 }
@@ -4341,12 +4344,7 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 }
             }
             ExprKind::For(f) => {
-                if let Some((_, span, _)) = &mut f.binding {
-                    shift(span, base);
-                }
-                if let Some((_, span, _)) = &mut f.second {
-                    shift(span, base);
-                }
+                pat(&mut f.head, base);
                 expr(&mut f.iter, base);
                 rebase(&mut f.body, base);
             }
@@ -8579,56 +8577,13 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             // A label names the loop a `break` leaves; it is kept on the head and
             // resolved by the check.
             let label = label_name(for_loop.label.as_ref());
-            // `for (k, v) in &map`: a pair of plain names. Every other pattern is
-            // refused by name, and the pair is refused where the iterable is not a
-            // map.
-            let pair = |pat: &syn::Pat| -> Option<(String, Span, bool)> {
-                match pat {
-                    syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
-                        ident.ident.to_string(),
-                        lines.span_of(ident.ident.span(), file),
-                        ident.mutability.is_some(),
-                    )),
-                    _ => None,
-                }
-            };
-            let (binding, second) = match &*for_loop.pat {
-                syn::Pat::Ident(ident) if ident.subpat.is_none() => (
-                    Some((
-                        ident.ident.to_string(),
-                        lines.span_of(ident.ident.span(), file),
-                        ident.mutability.is_some(),
-                    )),
-                    None,
-                ),
-                syn::Pat::Tuple(tuple) if tuple.elems.len() == 2 => {
-                    match (pair(&tuple.elems[0]), pair(&tuple.elems[1])) {
-                        (Some(key), Some(value)) => (Some(key), Some(value)),
-                        _ => {
-                            return ExprTree {
-                                span,
-                                kind: ExprKind::Unsupported(
-                                    "a `for` loop over a pair whose elements are not both bindings".to_owned(),
-                                ),
-                            }
-                        }
-                    }
-                }
-                syn::Pat::Wild(_) => (None, None),
-                other => {
-                    return ExprTree {
-                        span,
-                        kind: ExprKind::Unsupported(format!(
-                            "a `for` loop whose pattern is not a binding (`{}`)",
-                            quote::quote!(#other)
-                        )),
-                    };
-                }
-            };
+            // `for (k, v) in &map`, `for &b in bytes`: the head is a pattern, and
+            // the checker lowers it with the binder `match` uses. The shape of the
+            // head is not decided here, so a pattern this build does not implement
+            // is refused by the binder that cannot read it, at its own span.
             ExprKind::For(Box::new(ForExpr {
                 label,
-                binding,
-                second,
+                head: pat_tree(&for_loop.pat, lines, file),
                 iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
                 body: block_tree(&for_loop.body, lines, file),
             }))
@@ -10860,11 +10815,10 @@ impl BuiltinExpansion {
                 inclusive: *inclusive,
             }),
             ExprKind::For(payload) => {
-                let ForExpr { label, binding, second, iter, body } = &**payload;
+                let ForExpr { label, head, iter, body } = &**payload;
                 keep(ExprKind::For(Box::new(ForExpr {
                 label: label.clone(),
-                binding: binding.clone(),
-                second: second.clone(),
+                head: head.clone(),
                 iter: Box::new(self.expr(iter, diags, failed, depth)),
                 body: self.block(body, diags, failed, depth),
             })))
@@ -14165,10 +14119,8 @@ mod tests {
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
             ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
-            // `for (k, v) in …` parses now: a two-name pair is what a `HashMap`
-            // iterates, and the checker refuses it over an iterable that is not a
-            // map. Three names are still carried by name.
-            ("fn main() { for (a, b, c) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
+            // `for (k, v) in …` and `for (a, b, c) in …` both parse now: a `for`
+            // head is a pattern and the checker is what holds it to the item.
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let f = async { 1 }; }", "an `async` block"),
             ("fn main() { let x = 1; let y = x.await; }", "an `.await`"),
@@ -14180,17 +14132,20 @@ mod tests {
         }
     }
     #[test]
-    fn a_pair_binding_in_a_for_loop_is_two_names() {
-        // `for (k, v) in &map` is the one pattern beyond a single name this build
-        // parses: a `HashMap` iterates a key and a value, and the checker is where
-        // the iterable is held to being one.
-        let parsed = parsed("fn main() { for (k, v) in &m {} }");
-        let f = fn_of(&parsed);
-        let text = format!("{:?}", f.body);
-        assert!(text.contains("binding: Some"), "{text}");
-        assert!(text.contains("second: Some"), "{text}");
+    fn a_for_head_is_the_pattern_it_is_written_as() {
+        // `for (k, v) in &map`, `for &b in bytes`: the head is a pattern, carried
+        // as one, so the checker destructures it with the binder `match` uses
+        // instead of the loop taking names apart itself.
+        let pair = parsed("fn main() { for (k, v) in &m {} }");
+        let text = format!("{:?}", fn_of(&pair).body);
+        assert!(text.contains("Tuple"), "{text}");
         assert!(text.contains("\"k\""), "{text}");
         assert!(text.contains("\"v\""), "{text}");
+
+        let by_reference = parsed("fn main() { for &b in bytes {} }");
+        let text = format!("{:?}", fn_of(&by_reference).body);
+        assert!(text.contains("Reference"), "{text}");
+        assert!(text.contains("\"b\""), "{text}");
     }
 
     #[test]

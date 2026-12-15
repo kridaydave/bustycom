@@ -1750,54 +1750,17 @@ impl<'a> Parser<'a> {
 
     fn for_expr(&mut self, start: usize, label: Option<String>) -> Result<ExprTree, Refusal> {
         self.bump(); // for
-        // A `(k, v)` head is a pair binding here, not the tuple-pattern
-        // refusal `pattern()` answers elsewhere: read it as the two-binding
-        // pair `syn`'s front end builds for a `for` loop.
-        let pat = if self.at_open(Delim::Paren) {
-            let inner_start = self.pos;
-            self.bump();
-            let mut args = Vec::new();
-            while !self.at_close(Delim::Paren) {
-                args.push(self.pattern()?);
-                if !self.eat_punct(",") { break; }
-            }
-            self.expect_close(Delim::Paren)?;
-            PatTree::Variant { path: vec![String::new(), String::new()], path_span: self.span_from(inner_start), args, parens: true, rest: None }
-        } else {
-            self.pattern()?
-        };
+        // The head is a pattern and the checker lowers it as one, so it is read
+        // here the way a `match` arm's is: `&b`, `(i, &b)` and a bare name are the
+        // same shape to this layer.
+        let head = self.pattern()?;
         if !self.eat_kw("in") {
             return Err(self.unexpected("`in`"));
         }
         let iter = self.without_struct(|p| p.expr())?;
         let body = self.block_as_body()?;
         let span = self.span_from(start);
-        let (binding, second) = match &pat {
-            PatTree::Binding { name, mutable, span, .. } => (Some((name.clone(), *span, *mutable)), None),
-            PatTree::Variant { path, args, parens: true, .. } if path.len() == 2 && args.len() == 2 => {
-                let pair = |p: &PatTree| match p {
-                    PatTree::Binding { name, mutable, span, .. } => Some((name.clone(), *span, *mutable)),
-                    _ => None,
-                };
-                match (pair(&args[0]), pair(&args[1])) {
-                    (Some(k), Some(v)) => (Some(k), Some(v)),
-                    _ => {
-                        return Ok(ExprTree {
-                            span,
-                            kind: ExprKind::Unsupported("a `for` loop over a pair whose elements are not both bindings".to_owned()),
-                        })
-                    }
-                }
-            }
-            PatTree::Wild => (None, None),
-            _ => {
-                return Ok(ExprTree {
-                    span,
-                    kind: ExprKind::Unsupported("a `for` loop whose pattern is not a binding".to_owned()),
-                })
-            }
-        };
-        Ok(ExprTree { span, kind: ExprKind::For(Box::new(ForExpr { label, binding, second, iter: Box::new(iter), body })) })
+        Ok(ExprTree { span, kind: ExprKind::For(Box::new(ForExpr { label, head, iter: Box::new(iter), body })) })
     }
 
     /// The `#[…]` run in front of a position an attribute gates — a struct-literal
