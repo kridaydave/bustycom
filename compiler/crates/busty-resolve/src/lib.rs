@@ -5305,6 +5305,19 @@ impl Resolution {
                 }
                 _ => false,
             },
+            // A slice binds its element the way a vector's does — the same call, not
+            // a slice-shaped special case — and the mutability has to agree, because
+            // `&[T]` and `&mut [T]` are two impls rustc keeps apart. The *header* is
+            // refused today (see `open_container_element`'s caller), so this arm is
+            // what a settled slice receiver will need the day the receiver has a
+            // representation; it is here rather than in that unit because it cannot
+            // regress the container battery.
+            Ty::Slice { elem, mutable } => match actual {
+                Ty::Slice { elem: theirs, mutable: mutability } if mutability == mutable => {
+                    self.match_template_elem(elem, theirs, binds)
+                }
+                _ => false,
+            },
             other => other == actual,
         }
     }
@@ -17207,6 +17220,24 @@ fn register_impl(
     // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
     // this build cannot answer.
     if trait_def.is_some() && open_container_element(store, self_ty) {
+        // A slice is the one container whose refusal is about the **receiver** rather
+        // than the header: `self` in `impl M for &[T]` is `&&[T]`, a reference to a
+        // slice reference, and this build has no representation for that — mapping
+        // the receiver onto the slice made `self.len()` read the pair's bytes as a
+        // length (`impl M for &[u8]` compiled and printed a garbage number). So the
+        // sentence names the missing shape rather than the container, because the
+        // container is not what is missing.
+        if let Ty::Slice { .. } = self_ty {
+            refusal(
+                diags,
+                tree.self_ty_span,
+                &format!(
+                    "a trait `impl` for `{}`: its methods' `self` would be a reference to a slice reference (`&&[_]`), and this build has no representation for one — a `Box<T>` or a `Vec<T>` impl is an ordinary container header and does not need it",
+                    res.ty_name(self_ty)
+                ),
+            );
+            return;
+        }
         refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
         return;
     }
