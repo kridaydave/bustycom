@@ -1052,6 +1052,12 @@ class GateTest(unittest.TestCase):
         a pull request where the same file is trivially present on master. The claim
         is about the path from `main` to the report, and that path does not need a
         git ref to be exercised.
+
+        The compiler is stubbed for the same reason: `--gate` prints
+        `binary_identity(args.bustc)` beside the verdict, so it resolves the default
+        `compiler/target/debug/bustc` even when the measurement was stubbed — a
+        host with only a release build failed this test over a file the stubbed
+        measurement never opens.
         """
         with open(ARTIFACT) as f:
             recorded = json.load(f)
@@ -1065,8 +1071,13 @@ class GateTest(unittest.TestCase):
         conformance.master_text = from_tree
         out = io.StringIO()
         try:
-            with contextlib.redirect_stdout(out):
-                code = conformance.main(["--gate", "--text"])
+            with tempfile.TemporaryDirectory() as tmp:
+                stub = os.path.join(tmp, "bustc")
+                with open(stub, "w") as f:
+                    f.write("#!/bin/sh\nexit 1\n")
+                os.chmod(stub, 0o755)
+                with contextlib.redirect_stdout(out):
+                    code = conformance.main(["--gate", "--text", "--bustc", stub])
         finally:
             conformance.measure = real_measure
             conformance.master_text = real_master
