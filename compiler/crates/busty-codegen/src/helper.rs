@@ -237,6 +237,11 @@ fn read_exact_deadline<R: Read>(input: &mut R, fd: i32, buf: &mut [u8], deadline
         }
         let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
         let mut polled = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `poll` reads and writes `nfds` elements of the array it is given,
+        // and this passes one stack `pollfd` with `nfds = 1`. `fd` came from
+        // `input.as_raw_fd()` and `input` is exclusively borrowed for the whole call,
+        // so the descriptor cannot be closed under it. `millis` is in `1..=i32::MAX`:
+        // `remaining` is non-zero (checked above) and clamped to `i32::MAX`.
         let ready = unsafe { libc::poll(&mut polled, 1, millis) };
         match ready {
             0 => return Err(io::Error::new(io::ErrorKind::TimedOut, "the assembler helper did not reply in time")),

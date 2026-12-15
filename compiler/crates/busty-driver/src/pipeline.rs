@@ -3578,6 +3578,26 @@ pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
             }
         }
 
+        // rustc's own two impls: the wrapper reads and writes through to the value
+        // it is keeping alive without taking ownership of it, which is the only way
+        // a program touches the payload short of a move out. The dereference is the
+        // field itself, so nothing here runs the payload's release — the wrapper
+        // still declines the end of scope, and `&*m`/`&mut *m` see exactly the value
+        // a `T` at that address is.
+        impl<T> core::ops::Deref for ManuallyDrop<T> {
+            type Target = T;
+
+            fn deref(&self) -> &T {
+                &self.value
+            }
+        }
+
+        impl<T> core::ops::DerefMut for ManuallyDrop<T> {
+            fn deref_mut(&mut self) -> &mut T {
+                &mut self.value
+            }
+        }
+
         fn __busty_manually_drop_into_inner_not_built<T>() -> T {
             loop {}
         }
