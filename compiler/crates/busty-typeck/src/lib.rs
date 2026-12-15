@@ -10315,12 +10315,43 @@ self.is_place(base)
             // is what answers it, exactly as `Rc::downgrade(&rc)` is answered. The
             // row itself says which it is — `res.method` answers both, so the test
             // is the receiver, not the name.
-            let has_method = match self.representative(ty) {
-                Ty::Adt(def) => self.res.method(def, name).is_some_and(|method| method.receiver.is_some()),
-                _ => false,
+            let declared = match self.representative(ty) {
+                Ty::Adt(def) => self.res.method(def, name).map(|method| method.receiver),
+                _ => None,
             };
-            if !has_method {
+            let Some(Some(receiver)) = declared else {
                 return Ok(None);
+            };
+            // **The written argument must have the shape the receiver declares.**
+            // rustc does no autoref on a path-form argument: `S::get(s)` for
+            // `fn get(&self)` is `E0308` (a `S` where a `&S` is wanted),
+            // `S::bump(s, 4)` for `fn bump(&mut self, ..)` must not write through a
+            // copy, and `S::take(&mut s)` for `fn take(self)` may not move out of a
+            // borrow. Peeling the `&` and letting the autoref rebuild it compiled all
+            // three — a refusal turned into a silent accept, which is the direction no
+            // corpus row can see and the one that ships wrong programs.
+            let written = match &args[0].kind {
+                ExprKind::Ref { mutable: false, .. } => Some(busty_syntax::ReceiverKind::Ref),
+                ExprKind::Ref { mutable: true, .. } => Some(busty_syntax::ReceiverKind::MutRef),
+                _ => None,
+            };
+            if written != Some(receiver) && !(written.is_none() && receiver == busty_syntax::ReceiverKind::Value) {
+                let wanted = match receiver {
+                    busty_syntax::ReceiverKind::Ref => "a `&` reference",
+                    busty_syntax::ReceiverKind::MutRef => "a `&mut` reference",
+                    busty_syntax::ReceiverKind::Value => "a value",
+                };
+                let found = match written {
+                    Some(busty_syntax::ReceiverKind::Ref) => "a `&` reference",
+                    Some(busty_syntax::ReceiverKind::MutRef) => "a `&mut` reference",
+                    _ => "a value",
+                };
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    args[0].span,
+                    format!("mismatched types: `{name}` takes its receiver as {wanted}, and the argument is {found}"),
+                );
+                return Err(());
             }
             return match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
                 Ok(call) => Ok(Some(call)),
