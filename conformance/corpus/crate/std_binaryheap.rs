@@ -1,32 +1,25 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "3 3 2 1 \n0\n"
 // exit = 0
 //
-// `std::collections::BinaryHeap` is not built: `std::collections` ships as a
-// module and `BinaryHeap` is not in it. A heap's observable contract is its pop
-// order — greatest first, until empty — not its internal shape, so this case pins
-// that order plus the four calls `serde_core` makes on the type (`with_capacity`,
-// `push`, `reserve`, `clear`) and no layout at all.
+// `std::collections::BinaryHeap`: a heap's observable contract is its pop order —
+// greatest first, until empty — not its internal shape, so this case pins that order
+// plus the four calls `serde_core` makes on the type (`with_capacity`, `push`,
+// `reserve`, `clear`) and no layout at all; `binary_heap_order.rs` pins the widths.
 //
-// The wall was measured on 2026-12-13, not assumed, because `Ord` on a bare type
-// parameter is not it: `fn less<T: Ord>(a: &T, b: &T) -> bool { *a < *b }` and a
-// generic struct's own `self.a < self.b` both answer rustc's ordering at two
-// instantiations (`i32` and `&str`). What refuses is the storage a heap needs.
-// A generic struct cannot be built with a container field — `Holder { d:
-// Vec::new() }` as `Holder<i32>` is `E0308 expected {type parameter}, found
-// i32`, `[T; 4]` the same — a `&Vec<T>` parameter cannot be called with a
-// `&Vec<i32>` (`E0308 expected &Vec<{type parameter}>, found &[i32]`), and a
-// `Vec<T>` field that does get past typeck reaches codegen as the open type
-// `Vec<{type parameter}>` (`BUSTY001`). So this case is written as the `pass` it
-// becomes — same path, with `kind` flipped to `pass` — in the commit that gives
-// a generic container field its per-instantiation layout.
+// It was written as the `refuse` it was on 2026-12-13, when `std::collections` had no
+// `BinaryHeap`: the type is declared now and the row is the `pass` its own header
+// promised. The program is unchanged except for one line — the values arrive in a
+// `Vec` rather than an array literal, because `for v in [3, 1, 2]` is a *different*
+// wall (a `for` over an array by value) that this build still refuses and this unit
+// does not touch.
 // ---
 use std::collections::BinaryHeap;
 
 fn main() {
     let mut h: BinaryHeap<i32> = BinaryHeap::with_capacity(4);
-    for v in [3, 1, 2] {
+    let values: Vec<i32> = vec![3, 1, 2];
+    for v in values {
         h.push(v);
     }
     h.reserve(8);
