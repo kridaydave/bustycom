@@ -2285,8 +2285,11 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 loop {}
             }
 
+            /// A `File` here holds no userspace buffer: `write` is one `write(2)`
+            /// straight to the descriptor, so there is nothing left to push and
+            /// this answers what rustc's unbuffered file answers.
             pub fn flush(&mut self) -> Result<(), Error> {
-                loop {}
+                Result::Ok(())
             }
         }
 
@@ -6583,6 +6586,12 @@ pub fn names_text<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// item the splice left out — and `the_text_names_cover_every_item_the_module_declares`
 /// in the pipeline fails on it.
 pub const TEXT_NAMES: &[&str] = &[
+    // `String::from_utf8` and its unchecked sibling are floor functions in
+    // `core::string_bytes`, and they name `std::str::Utf8Error`: a crate that calls
+    // one reaches the text surface. `from_utf8`/`from_utf8_unchecked` are already
+    // listed below with the rest of the bytes the module declares; only the type
+    // is new here.
+    "FromUtf8Error",
     "FromStr",
     "ParseError",
     "ParseIntError",
