@@ -13644,6 +13644,30 @@ fn arg_of(
                 None
             }
         }
+        // `dyn Trait` is a type without a size, for the same reason `str` is, so it
+        // is a legal argument exactly at a slot that relaxed the bound to `?Sized`
+        // — `Ref<'a, dyn StdError>` is the object type inside a transparent struct
+        // — and rustc's `E0277` at every other. `ty_of` refuses a bare `dyn`
+        // wherever a *value* would have to sit; a `?Sized` slot is the one place no
+        // sized value sits, and the row it carries is `Ty::DynPointee`, the type
+        // `type Target = dyn Trait;` already names.
+        TySrc::Dyn { path, bounds } => {
+            if slot.markers.iter().any(|marker| marker == "?Sized") {
+                let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
+                Some(Ty::DynPointee { def, markers })
+            } else {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the size for values of type `{}` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and an object type is not",
+                        dyn_spelling(path, bounds),
+                        slot.name
+                    ),
+                );
+                None
+            }
+        }
         other => ty_of(store, res, module, other, scope, what, span, diags),
     }
 }
@@ -15245,6 +15269,14 @@ fn ty_of(
             },
             None => None,
         },
+        // `*const dyn Trait` / `*mut dyn Trait`: a pointer to an unsized object is
+        // the object's own two words, exactly as `&dyn Trait` is, and for the same
+        // reason — the pointee has no size for a thin word to address.
+        TySrc::Ptr { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
+            let TySrc::Dyn { path, bounds } = of.as_ref() else { unreachable!("guarded above") };
+            let (def, markers) = dyn_object(store, res, module, path, bounds, what, span, diags)?;
+            Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
+        }
         TySrc::Ptr { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             // A fat pointer: `*const [T]` is the slice's own pair of words and
             // `*const str` the string's — the pointee's type is the pointer's.
