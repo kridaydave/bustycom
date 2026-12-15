@@ -5980,6 +5980,12 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
             let ty = type_id_pointee(item, row)?;
             type_id_spelling(item, ty, out)?;
         }
+        // A raw pointer's row is the `Ty::RawPtr` itself, and `TypeId::of` spells
+        // it the way every other pointer is spelled.
+        ElemTy::RawPtr { pointee, .. } => {
+            let ty = type_id_pointee(item, pointee)?;
+            type_id_spelling(item, ty, out)?;
+        }
         other => {
             return Err(format!(
                 "`TypeId::of` of an element `{}` the instantiation reached the backend unsettled",
@@ -6906,6 +6912,9 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
         ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A raw pointer's row is the `Ty::RawPtr` itself, so the slot's type is read
+        // from the table rather than guessed at: `ptr` for a sized pointee.
+        ElemTy::RawPtr { pointee, .. } => item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit),
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -6918,6 +6927,14 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
         Ty::Option { .. } => {
             item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
         }
+        // A raw pointer is an element by its own row, which the item already
+        // carries: the slot is one word (two for a `no_size` pointee) and the
+        // element must not decay to the thing it points at.
+        Ty::RawPtr { .. } => item
+            .pointees
+            .iter()
+            .position(|row| *row == ty)
+            .map(|index| ElemTy::RawPtr { pointee: index as u32, mutable: matches!(ty, Ty::RawPtr { mutable: true, .. }) }),
         other => ElemTy::inline_of(other),
     }
 }
