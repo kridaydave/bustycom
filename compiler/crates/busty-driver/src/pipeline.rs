@@ -2435,9 +2435,14 @@ const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for
             fn next(&mut self) -> Option<Self::Item>;
         }
 
+        /// rustc's declaration carries a bound on `IntoIter`, and the bound is
+        /// what makes a *projection* an iterator: `<Vec<T> as
+        /// IntoIterator>::IntoIter: Iterator` has no impl row of this build's to
+        /// be found in — the iterator types a `for` loop walks are the lowering's
+        /// — so the declaration's promise is the only answer there is.
         pub trait IntoIterator {
             type Item;
-            type IntoIter;
+            type IntoIter: Iterator<Item = Self::Item>;
             fn into_iter(self) -> Self::IntoIter;
         }
 
