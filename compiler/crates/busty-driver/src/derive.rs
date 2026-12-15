@@ -596,8 +596,9 @@ fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
     }
     let mut lines = Vec::new();
     let mut names = Names::default();
+    let params: Vec<String> = shape.generics().params.iter().filter(|param| !param.is_const).map(|param| param.name.clone()).collect();
     for field in struct_fields(shape) {
-        eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names)?;
+        eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names, &params)?;
     }
     let body = match lines.is_empty() {
         true => "        true".to_owned(),
@@ -625,6 +626,7 @@ fn eq_value(
     lines: &mut Vec<String>,
     depth: usize,
     names: &mut Names,
+    params: &[String],
 ) -> Result<(), Refusal> {
     let pad = " ".repeat(8 + depth * 4);
     if let Some(container) = container_of(ty) {
@@ -639,14 +641,14 @@ fn eq_value(
                 lines.push(format!("{pad}if {left}.len() != {right}.len() {{ return false; }}"));
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() {{"));
-                eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names)?;
+                eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names, params)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
             }
             Container::Array(_, len) => {
                 comparable(holder, inner, "PartialEq")?;
                 for index in 0..len {
-                    eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names)?;
+                    eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names, params)?;
                 }
             }
             Container::Option(_) => {
@@ -657,7 +659,7 @@ fn eq_value(
                 lines.push(format!("{pad}match {left} {{"));
                 lines.push(format!("{pad}    Some({a}) => match {right} {{"));
                 lines.push(format!("{pad}        Some({b}) => {{"));
-                eq_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                eq_value(holder, inner, &a, &b, lines, depth + 2, names, params)?;
                 lines.push(format!("{pad}        }}"));
                 lines.push(format!("{pad}        None => {{}}"));
                 lines.push(format!("{pad}    }},"));
@@ -665,7 +667,7 @@ fn eq_value(
                 lines.push(format!("{pad}}}"));
             }
             Container::Boxed(_) => {
-                eq_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)?;
+                eq_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names, params)?;
             }
         }
         return Ok(());
@@ -682,7 +684,22 @@ fn eq_value(
             Ok(())
         }
         TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
-            eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
+            eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names, params)
+        }
+        // A named type's value is compared through its place, not out of it:
+        // `self.items[i]` is behind `&self`, and an element that owns a buffer
+        // cannot be read out of an index at all (`E0507`), while `&a != &b` is the
+        // element's own `PartialEq` forwarded — the same shape the reference arm
+        // above writes. A scalar, a reference and a type parameter keep the direct
+        // spelling: a parameter's `==` is its bound's, and a borrow of it is not the
+        // same comparison.
+        TySrc::Named(name) if !params.contains(name) => {
+            lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
+            Ok(())
+        }
+        TySrc::Path(_) => {
+            lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
+            Ok(())
         }
         _ => {
             lines.push(format!("{pad}if {left} != {right} {{ return false; }}"));
