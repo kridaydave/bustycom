@@ -181,6 +181,12 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a ByDef<String>,
+    /// Every `extern "C"` declaration in this crate, by def. A callee here is
+    /// another object's function, so the `declare` beside its call names the C
+    /// calling convention — the fact the native encoder reads to emit a SysV call
+    /// rather than one this compiler's own convention would pass the wrong
+    /// registers for.
+    pub c_abi: &'a ByDef<()>,
     /// Every `static` with storage, by the row a body's global local names: the
     /// declared type and the value the initialiser folded to. A static is one
     /// place for the program, so each body that names it emits the same
@@ -697,6 +703,10 @@ pub fn codegen_item(
         Err(reason) => {
             match reason.strip_prefix(CODEGEN_REFUSAL) {
                 Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                // Reached only by a backend failure that does not carry the
+                // `refused: ` prefix, which is a backend defect rather than a
+                // construct: every refusal a program can provoke is classified
+                // above. Kept so an unclassified failure cannot pass as a build.
                 None => diags.error(
                     Code::NOT_BUILT,
                     span,
@@ -727,6 +737,13 @@ static EMPTY_LAYOUTS: std::sync::OnceLock<busty_resolve::Table<AdtLayout>> = std
 #[cfg(test)]
 fn empty_sigs() -> &'static busty_resolve::Table<FnSig> {
     EMPTY_SIGS.get_or_init(busty_resolve::Table::new)
+}
+
+/// No `extern "C"` declaration: a test body calls nothing across the C ABI.
+#[cfg(test)]
+fn empty_c_abi() -> &'static ByDef<()> {
+    static ONCE: std::sync::OnceLock<ByDef<()>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(ByDef::new)
 }
 
 #[cfg(test)]
@@ -1613,6 +1630,7 @@ impl LlvmBackend {
                     name,
                     "__busty_arc_new"
                         | "__busty_mutex_new"
+                        | "__busty_rwlock_new"
                         | "__busty_once_lock_store"
                         | "__busty_once_lock_init"
                         | "__busty_release"
@@ -1823,8 +1841,17 @@ impl LlvmBackend {
                             .filter(|ty| moves_bytes(item, **ty))
                             .map(|ty| format!("{} noundef", item.llvm(*ty)))
                             .collect();
+                        // `ccc` is LLVM's own token for the C calling convention,
+                        // and it is written only where the callee is another
+                        // object's C function: a declaration in an `extern "C"`
+                        // block. The native encoder reads it back to choose SysV;
+                        // for LLVM it is the convention it already assumed.
+                        let convention = match item.c_abi.get(*def) {
+                            Some(()) => "ccc ",
+                            None => "",
+                        };
                         declares.push_str(&format!(
-                            "declare {} @{}({})\n",
+                            "declare {convention}{} @{}({})\n",
                             item.llvm(sig.ret),
                             symbol_of_with(&self.prefix, item.externs, *def),
                             params.join(", ")
@@ -5791,8 +5818,16 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
-        Ty::OptRef { elem, mutable } => {
-            out.push_str(if mutable { "optrefmut(" } else { "optref(" });
+        // The payload's spelling is part of the type: `Option<&u8>` and
+        // `Option<*const u8>` are the same `{ i1, ptr }` layout and two types,
+        // so one instantiation apiece gets one mangled name apiece.
+        Ty::OptRef { elem, mutable, raw } => {
+            out.push_str(match (raw, mutable) {
+                (false, false) => "optref(",
+                (false, true) => "optrefmut(",
+                (true, false) => "optraw(",
+                (true, true) => "optrawmut(",
+            });
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
@@ -5974,6 +6009,12 @@ fn type_id_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Resul
         // written anywhere else has.
         ElemTy::Vec(row) => {
             let ty = type_id_pointee(item, row)?;
+            type_id_spelling(item, ty, out)?;
+        }
+        // A raw pointer's row is the `Ty::RawPtr` itself, and `TypeId::of` spells
+        // it the way every other pointer is spelled.
+        ElemTy::RawPtr { pointee, .. } => {
+            let ty = type_id_pointee(item, pointee)?;
             type_id_spelling(item, ty, out)?;
         }
         other => {
@@ -6532,15 +6573,26 @@ fn intrinsic_call(
                 emit_drop(item, value_ty, irwrite::ssa(&slot), temps, ir, glues)?;
             }
         }
-        // A `Mutex` is one pointer to the value it holds. There is no exclusion to
-        // take: this build's programs are single-threaded, so `lock` hands out a
-        // guard that points at the value and dropping the guard frees nothing.
-        "__busty_mutex_new" => {
+        // A `Mutex`/`RwLock` is a block holding the value, beside the word that says
+        // whether it is taken. The word is a field of the handle, not of the block, so
+        // a guard borrows the word its lock holds rather than a copy of it — a copy
+        // would be a lock each guard alone could see, and two guards of one handle
+        // would both win.
+        "__busty_mutex_new" | "__busty_rwlock_new" => {
             let value_ty = param(0);
             let (value, _) = argument(0, temps, ir)?;
             let block = temps.next();
-            let mutex = temps.next();
-            let mutex_ty = item.llvm(item.mir.ret);
+            let lock_ty = item.llvm(item.mir.ret);
+            let Ty::Adt(lock_def) = item.mir.ret else {
+                return Err("a lock's `new` did not return the lock".to_owned());
+            };
+            let Some(layout) = item.layout(lock_def) else {
+                return Err("a lock's `new` returned a type with no layout".to_owned());
+            };
+            let Some(word_ty) = layout.variants.first().and_then(|variant| variant.fields.get(1).copied()) else {
+                return Err("a lock has no word field".to_owned());
+            };
+            let word_llvm = item.llvm(word_ty);
             let bytes = size_of(item, value_ty).max(1);
             ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
             ir.push_str(&format!(
@@ -6548,34 +6600,13 @@ fn intrinsic_call(
                 item.llvm(value_ty),
                 align_of(item, value_ty)
             ));
-            ir.push_str(&format!("  %{mutex} = insertvalue {mutex_ty} undef, ptr %{block}, 0\n"));
-            store_result(ir, &mutex_ty, &irwrite::ssa(&mutex));
-        }
-        "__busty_mutex_lock" => {
-            let (this, _) = argument(0, temps, ir)?;
-            let result_ty = item.mir.ret;
-            let Ty::Adt(result_def) = result_ty else {
-                return Err("`lock` did not return a `Result`".to_owned());
-            };
-            let Some(layout) = item.layout(result_def) else {
-                return Err("`lock`'s `Result` has no layout".to_owned());
-            };
-            let Some(guard_ty) = layout.variants.first().and_then(|variant| variant.fields.first().copied()) else {
-                return Err("`lock`'s `Result` has no `Ok` payload".to_owned());
-            };
-            let block = temps.next();
-            let guard = temps.next();
-            let tagged = temps.next();
-            let result = temps.next();
-            let result_llvm = item.llvm(result_ty);
-            let guard_llvm = item.llvm(guard_ty);
-            irwrite::load_ty(ir, &block, "ptr", &this);
-            ir.push_str(&format!("  %{guard} = insertvalue {guard_llvm} undef, ptr %{block}, 0\n"));
-            ir.push_str(&format!("  %{tagged} = insertvalue {result_llvm} undef, i32 0, 0\n"));
+            let held = temps.next();
+            let lock = temps.next();
+            ir.push_str(&format!("  %{held} = insertvalue {lock_ty} undef, ptr %{block}, 0\n"));
             ir.push_str(&format!(
-                "  %{result} = insertvalue {result_llvm} %{tagged}, {guard_llvm} %{guard}, 1\n"
+                "  %{lock} = insertvalue {lock_ty} %{held}, {word_llvm} zeroinitializer, 1\n"
             ));
-            store_result(ir, &result_llvm, &irwrite::ssa(&result));
+            store_result(ir, &lock_ty, &irwrite::ssa(&lock));
         }
         // A `OnceLock` is the address of a value (null until it has one) beside a
         // flag. Both are the struct's own storage, so `set` on a `&self` receiver is
@@ -6902,6 +6933,11 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
         ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A reference row and a raw pointer's row are the type itself, so the slot's
+        // type is read from the table rather than guessed at.
+        ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
+            item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
+        }
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -6914,6 +6950,14 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
         Ty::Option { .. } => {
             item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
         }
+        // A raw pointer is an element by its own row, which the item already
+        // carries: the slot is one word (two for a `no_size` pointee) and the
+        // element must not decay to the thing it points at.
+        Ty::RawPtr { .. } => item
+            .pointees
+            .iter()
+            .position(|row| *row == ty)
+            .map(|index| ElemTy::RawPtr { pointee: index as u32, mutable: matches!(ty, Ty::RawPtr { mutable: true, .. }) }),
         other => ElemTy::inline_of(other),
     }
 }
@@ -6981,7 +7025,10 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             // pointer, so the layout walk below reads it as inert and the value leaks
             // whole; nothing a conformance gate looks at can see that, and a valgrind
             // run on one program can.
-            if item.builtin_kind(def).is_some_and(busty_store::BuiltinKind::owns_storage) {
+            if item
+                .builtin_kind(def)
+                .is_some_and(|kind| kind.owns_storage() || kind.releases_lock())
+            {
                 return true;
             }
             // `ManuallyDrop` is the one kind that answers for its payload's glue as
@@ -7739,13 +7786,17 @@ enum BuiltinRelease {
     SharedBorrow,
     /// A `Ref`'s exclusive counterpart: its release clears the count to zero.
     ExclusiveBorrow,
+    /// A lock guard's word put back: `shared` gives one reader's count back and the
+    /// exclusive arm clears the word. Nothing is freed — a guard owns no block.
+    Unlock { shared: bool },
 }
 
 fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
     use busty_store::BuiltinKind;
     match kind {
+        BuiltinKind::MutexGuard | BuiltinKind::RwLockWriteGuard => BuiltinRelease::Unlock { shared: false },
+        BuiltinKind::RwLockReadGuard => BuiltinRelease::Unlock { shared: true },
         BuiltinKind::Ordering
-        | BuiltinKind::MutexGuard
         | BuiltinKind::PoisonError
         | BuiltinKind::Result
         | BuiltinKind::Option
@@ -7760,7 +7811,7 @@ fn builtin_release(kind: busty_store::BuiltinKind) -> BuiltinRelease {
         BuiltinKind::VecDeque => BuiltinRelease::Deque,
         BuiltinKind::Rc | BuiltinKind::Weak => BuiltinRelease::Counted { arc: false },
         BuiltinKind::Arc => BuiltinRelease::Counted { arc: true },
-        BuiltinKind::Mutex => BuiltinRelease::Cell,
+        BuiltinKind::Mutex | BuiltinKind::RwLock => BuiltinRelease::Cell,
         BuiltinKind::RefGuard => BuiltinRelease::SharedBorrow,
         BuiltinKind::RefMutGuard => BuiltinRelease::ExclusiveBorrow,
         // A `OnceLock` is the same cell, and null until `set` writes one: `new()`
@@ -7827,6 +7878,25 @@ fn emit_adt_glue(
         // (`Ref`) or clears it (`RefMut`). The count is a `Cell<isize>` — an
         // eight-byte field at the cell's address — so the store is `i64` at the
         // reference the guard holds, with no type knowledge the guard lacks.
+        // A lock guard gives its lock's word back and gives nothing else: the guard's
+        // second field is a reference to the handle's own word, so the release is one
+        // atomic at the address that field names. A reader's arm gives one count back,
+        // and a writer's clears the word — the same store a `Mutex` guard's release
+        // makes, because a `Mutex` is a word with the top bit alone.
+        BuiltinRelease::Unlock { shared } => {
+            let guard_ty = item.llvm(ty);
+            let word = temps.next();
+            let slot = temps.next();
+            ir.push_str(&format!("  %{word} = getelementptr {guard_ty}, ptr {pointer}, i32 0, i32 1\n"));
+            ir.push_str(&format!("  %{slot} = load ptr, ptr %{word}\n"));
+            if shared {
+                let previous = temps.next();
+                ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
+            } else {
+                ir.push_str(&format!("  store atomic i64 0, ptr %{slot} seq_cst, align 8\n"));
+            }
+            return Ok(());
+        }
         BuiltinRelease::SharedBorrow | BuiltinRelease::ExclusiveBorrow => {
             let field = temps.next();
             let cell = temps.next();
@@ -8267,8 +8337,9 @@ fn sequence_parts(
         }
         // A boxed slice is the same two words again, with the block's address in
         // the first: `boxed.len()`, `boxed[i]` and a subslice of it read them
-        // exactly as a slice's fat pointer is read.
-        Ty::BoxSlice { elem } => {
+        // exactly as a slice's fat pointer is read. `Box<str>` is that pair whose
+        // bytes are text, so `boxed.as_bytes()` reads through the same arm.
+        Ty::BoxSlice { .. } | Ty::BoxStr => {
             let slot = temps.next();
             irwrite::gep(ir, &slot, item, ty, &pointer);
             ir.push_str(", i32 0, i32 0\n");
@@ -8280,7 +8351,11 @@ fn sequence_parts(
             ));
             let length = temps.next();
             irwrite::load_ty(ir, &length, "i64", &irwrite::ssa(&length_slot));
-            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem_ty(item, elem)))
+            let elem = match ty {
+                Ty::BoxSlice { elem } => elem_ty(item, elem),
+                _ => Ty::Int(busty_store::IntTy::U8),
+            };
+            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
@@ -13762,7 +13837,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: empty_drops(),
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         }
@@ -13921,7 +13996,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -13946,7 +14021,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -13967,7 +14042,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -13998,7 +14073,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), instance_args: empty_instance_args() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -14048,7 +14123,7 @@ mod tests {
             intrinsics: empty_strings(),
             builtin: empty_builtins(),
             drops: &drops,
-            externs: empty_strings(),
+            externs: empty_strings(), c_abi: empty_c_abi(),
             globals: &[],
             instance_args: empty_instance_args(),
         };
@@ -14115,7 +14190,7 @@ mod builtin_release_tests {
     #[test]
     fn every_builtin_kind_says_where_its_storage_goes() {
         for &kind in BuiltinKind::ALL {
-            let owns = kind.owns_storage();
+            let owns = kind.owns_storage() || kind.releases_lock();
             let release = builtin_release(kind);
             let released = release != BuiltinRelease::Nothing;
             let exemption = KNOWN_UNRELEASED.iter().find(|(known, _)| *known == kind);
