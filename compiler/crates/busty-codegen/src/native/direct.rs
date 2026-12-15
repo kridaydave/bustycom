@@ -285,7 +285,7 @@ impl Builder<'_, '_> {
         let rows: Vec<u32> = item.mir.globals.iter().map(|(_, row)| *row).collect();
         for row in rows {
             let global = item.globals.get(row as usize)?;
-            let symbol = crate::global_symbol(item, global.def);
+            let symbol = crate::global_symbol(item, global);
             if self.module.globals.iter().any(|row| row.name == symbol) {
                 continue;
             }
@@ -487,7 +487,7 @@ impl Builder<'_, '_> {
             // A `static`'s local is not a frame slot: it is the address of the
             // one global the whole program shares.
             if let Some(row) = item.mir.globals.iter().find(|(slot, _)| slot.0 == index as u32).map(|(_, row)| *row) {
-                let symbol = crate::global_symbol(item, item.globals[row as usize].def);
+                let symbol = crate::global_symbol(item, &item.globals[row as usize]);
                 entry.push(Instr::Gep { dest, ty: IrTy::I8, base: Operand::Global(symbol), indices: vec![(IrTy::I64, Operand::Int(0))] });
                 continue;
             }

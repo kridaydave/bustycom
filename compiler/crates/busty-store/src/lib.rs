@@ -2538,13 +2538,20 @@ pub enum ConstData {
     Bytes(Vec<u8>),
 }
 
-/// One module-level `static` with real storage: its declared type and the value
-/// it is initialised with.
+/// One `static` with real storage: its declared type and the value it is
+/// initialised with.
 #[derive(Clone, Debug)]
 pub struct Global {
+    /// The item behind the storage. For a promoted temporary this is `0` and
+    /// names nothing: there is no source item, only a `&` on a constant value.
     pub def: DefId,
     pub ty: Ty,
     pub value: ConstData,
+    /// A **promoted** temporary: a constant value a `&` borrow put in read-only
+    /// data rather than a frame, which is what makes that reference `'static`.
+    /// It is the row's own index plus one, so two promotions of the same value
+    /// are two places, and `0` is a `static` the source declared.
+    pub promoted: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -2890,14 +2897,28 @@ impl Store {
 
     /// Give a `static` storage, or answer the row it already has. A static is
     /// evaluated once, where it is declared; a second reader names the same row.
+    /// A promoted temporary has no item to be counted by, so every promotion is
+    /// its own row.
     pub fn add_global(&mut self, global: Global) -> u32 {
-        match self.global_of(global.def) {
-            Some(index) => index,
-            None => {
+        match global.promoted {
+            0 => match self.global_of(global.def) {
+                Some(index) => index,
+                None => {
+                    self.globals.push(global);
+                    (self.globals.len() - 1) as u32
+                }
+            },
+            _ => {
                 self.globals.push(global);
                 (self.globals.len() - 1) as u32
             }
         }
+    }
+
+    /// The number the next promoted temporary takes, so its row is the only one
+    /// with that number.
+    pub fn next_promoted(&self) -> u32 {
+        self.globals.len() as u32 + 1
     }
 
     pub fn push_hir(&mut self, node: HirNode) -> HirId {
