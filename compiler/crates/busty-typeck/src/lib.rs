@@ -27530,6 +27530,13 @@ self.is_place(base)
         let mutable = mode == BindMode::Mutable;
         let borrowed = match self.representative(ty) {
             Ty::Dyn { .. } | Ty::StrMut | Ty::StrPointee => Ty::Unit,
+            // A payload whose type is the body's own parameter borrows as the `&T`
+            // a signature writes: the reference's pointee is open, and the refusal
+            // below is about a pointee no borrow can name at all. Without this arm
+            // no generic impl could read a container's payload behind a reference,
+            // so `impl<T: Clone> Clone for Option<T>` could not bind `Some(v)` out
+            // of `&Option<T>`.
+            payload @ Ty::Param(_) => Ty::RefTo { pointee: self.store.intern_pointee(payload), mutable },
             payload => match self.closed_pointee(payload) {
                 Some(_) => self.reference_of(payload, mutable),
                 None => Ty::Unit,
