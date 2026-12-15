@@ -5583,18 +5583,14 @@ fn intrinsic_call(
                 return Err("no layout for the `Cow` `clone` returns".to_owned());
             };
             let adt_ty = item.llvm(ret_ty);
+            // The two *write* indices, which only this arm needs: everything it
+            // reads — which variant is which, and how the tag is compared — comes
+            // from `cow_halves`, so the convention lives in one place.
             let borrowed_at = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
             let owned_at = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
             let value = temps.next();
             ir.push_str(&format!("  %{value} = load {adt_ty}, ptr {pointer}\n"));
-            let tag = temps.next();
-            ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} %{value}, 0\n"));
-            let owned_flag = temps.next();
-            ir.push_str(&format!("  %{owned_flag} = icmp ne i32 %{tag}, 0\n"));
-            let borrowed = temps.next();
-            ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} %{value}, {borrowed_at}\n"));
-            let owned = temps.next();
-            ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} %{value}, {owned_at}\n"));
+            let (borrowed, owned, owned_flag) = cow_halves(item, ret_ty, &format!("%{value}"), temps, ir)?;
             let (copy_lbl, owned_lbl, empty_lbl, copy_owned_lbl, done_lbl) =
                 (label(temps), label(temps), label(temps), label(temps), label(temps));
             ir.push_str(&format!("  br i1 %{owned_flag}, label %{owned_lbl}, label %{copy_lbl}\n"));
