@@ -482,7 +482,11 @@ fn call_value(
     seen.push(def);
     let mut inner: Env = function.params.iter().cloned().zip(args).collect();
     // Inside the callee `Self` names its own impl's type; a free function has none.
-    let inner_ctx = Ctx { module: module_of(res, def), self_def: self_def_of(res, def), unsigned: ctx.unsigned };
+    // The callee's own signature decides its arithmetic: a `u32` static holding
+    // `clamp(-8) as u32` must fold `x < 0` and `x / 2` at the `i64` the function
+    // declares, not at the type of the item it is being folded into.
+    let callee_unsigned = res.sig(def).map(|sig| is_unsigned(sig.ret)).unwrap_or(ctx.unsigned);
+    let inner_ctx = Ctx { module: module_of(res, def), self_def: self_def_of(res, def), unsigned: callee_unsigned };
     let folded = body(store, res, inner_ctx, &function.body, &mut inner, seen, depth + 1);
     seen.pop();
     folded

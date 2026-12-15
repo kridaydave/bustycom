@@ -5547,6 +5547,42 @@ impl<'a> Checker<'a> {
         found
     }
 
+    /// The two literal checks a body's finalise walk makes, over a value that never
+    /// enters a body: a negated unsigned operand (E0600) and a literal that does
+    /// not fit the type it lands in (`BUSTY003`).
+    fn check_static_literals(&mut self, e: &TExpr) {
+        match &e.kind {
+            TExprKind::Unary(UnOp::Neg, inner) => {
+                if let (TExprKind::Int(value), Ty::Int(int)) = (&inner.kind, e.ty) {
+                    if !int.signed() {
+                        self.diags.error(
+                            Code::BAD_UNARY_OPERAND,
+                            e.span,
+                            format!("cannot apply unary operator `-` to type `{}`", int.name()),
+                        );
+                    } else if !fits_int(int, value.checked_neg().unwrap_or(*value)) {
+                        self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("literal out of range for `{}`: -{}", int.name(), value));
+                    }
+                }
+                self.check_static_literals(inner);
+            }
+            TExprKind::Int(value) => {
+                if let Ty::Int(int) = e.ty {
+                    if !fits_int(int, *value) {
+                        self.diags.error(Code::LITERAL_OUT_OF_RANGE, e.span, format!("literal out of range for `{}`: {value}", int.name()));
+                    }
+                }
+            }
+            TExprKind::Struct { fields, .. } | TExprKind::Tuple(fields) | TExprKind::Array(fields) => {
+                for field in fields {
+                    self.check_static_literals(field);
+                }
+            }
+            TExprKind::Some(inner) | TExprKind::Cast { value: inner, .. } => self.check_static_literals(inner),
+            _ => {}
+        }
+    }
+
     /// A use of a `static mut` is an `unsafe` operation — the read, the write and
     /// the borrow alike — because the place it names is one the whole program
     /// shares and a data race is not something a type can rule out.
@@ -24102,13 +24138,14 @@ self.is_place(base)
         // evaluated where it was declared, and the body names that one place: no
         // copy of the initialiser belongs in a frame, and two functions that read
         // the name must see one address.
-        if is_static {
-            self.materialize_static(def, name, scope);
+        // Already refused, at the item pass or earlier in this body: the error is
+        // reported once. A `static` whose initialiser was refused lands here too,
+        // or the item pass and the body each report it.
+        if self.failed_consts.contains(&def) {
             return;
         }
-        // Already refused, at the item pass or earlier in this body: the error is
-        // reported once.
-        if self.failed_consts.contains(&def) {
+        if is_static {
+            self.materialize_static(def, name, scope);
             return;
         }
         if self.expanding_consts.contains(&def) {
@@ -24191,13 +24228,15 @@ self.is_place(base)
     /// reach, and rustc's rule is the one this build states: a write — and a read
     /// of a `static mut` — is an `unsafe` operation.
     fn materialize_static(&mut self, def: DefId, name: &str, scope: usize) {
-        let Some(item) = self.res.value_item(def) else { return };
-        let (ty, item_span, mutable) = (item.ty, item.span, item.mutable);
-        let Some(data) = item.folded.clone() else {
+        let Some(item) = self.res.value_item(def).cloned() else { return };
+        let (module, ty, item_span, mutable, value, folded) =
+            (item.module, item.ty, item.span, item.mutable, item.value.clone(), item.folded.clone());
+        let Some(data) = folded else {
             // The reason the item's initialiser could not be computed is the one
             // refusal: rustc's "constant expression required", naming the shape.
             if !self.failed_consts.contains(&def) {
-                let reason = item.fold_refusal.clone().unwrap_or_else(|| "an expression that is not a constant".to_owned());
+                let reason = self.res.value_item(def).and_then(|item| item.fold_refusal.clone())
+                    .unwrap_or_else(|| "an expression that is not a constant".to_owned());
                 self.diags.error(
                     Code::UNSUPPORTED,
                     item_span,
@@ -24207,6 +24246,29 @@ self.is_place(base)
             }
             return;
         };
+        // rustc type-checks a `static`'s initialiser whether or not anything reads
+        // it, and the folded value is not a substitute for that: `1u8` where an
+        // `i64` is declared is E0308, `-1` for a `u32` is E0600, `300` for an
+        // `i8` is a literal that does not fit, and `"text"` for an `i64` is a
+        // mismatch. The fold answers *what value*, never *is it the type*.
+        let outer_module = std::mem::replace(&mut self.module, module);
+        let outer_self = self.self_ty.take();
+        let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        let checked = self.check_expr(&value, Some(ty));
+        self.in_const = outer_in_const;
+        self.module = outer_module;
+        self.self_ty = outer_self;
+        let checked = checked.and_then(|checked| self.expect(item_span, checked.ty, Some(ty)).map(|ty| (checked, ty)));
+        let Ok((checked, checked_ty)) = checked else {
+            self.failed_consts.push(def);
+            return;
+        };
+        let ty = checked_ty;
+        // A `static`'s initialiser never becomes a statement in a body, so the
+        // finalise walk — which is where `-1` for a `u32` is E0600 and `300` for an
+        // `i8` is a literal out of range — never sees it. Run those two checks over
+        // the value here, or a static silently wraps what a `const` refuses.
+        self.check_static_literals(&checked);
         let global = self.store.add_global(busty_store::Global { def, ty, value: data });
         let local = self.locals.len() as LocalId;
         self.locals.push(LocalDecl {
