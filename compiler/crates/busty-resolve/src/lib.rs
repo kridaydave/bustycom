@@ -1522,11 +1522,16 @@ pub struct Resolution {
     /// impls are in and the answer is known.
     pub pending_sites: HashMap<DefId, Span>,
     /// The last template whose instantiation failed because one of its *fields*
-    /// names a type this build cannot form. The field walk of the declaration that
-    /// wrote the field names the field and its variant; this marker is how
-    /// [`report_instantiation_failure`] knows to leave that sentence to it instead
-    /// of answering with the wrapper's own member.
+    /// names a type this build cannot form: the field that stopped it, so a
+    /// refusal can say which one.
     pub unlaid_field: Option<(DefId, String)>,
+    /// Whether the caller asking for an instantiation is a declaration's own field
+    /// walk. That walk names the field the program wrote (`field `rest` of variant
+    /// `Buffered``), so it speaks for a type it cannot lay out and
+    /// [`report_instantiation_failure`] leaves the sentence to it. Every other
+    /// caller — a parameter, a return type, an annotation, a type argument — has
+    /// no field of the program's to name and is refused at the type it wrote.
+    pub in_layout_walk: bool,
     /// The enclosing item's own type while a length is folded: `Self::N` in a
     /// body is the impl's type, which only the checker knows.
     pub len_self_ty: Option<Ty>,
@@ -3052,7 +3057,7 @@ impl Resolution {
                 Some(Ty::Adt(clone))
             }
             None => {
-                report_instantiation_failure(store, self, def, span, diags);
+                report_instantiation_failure(store, self, def, concrete, span, diags);
                 None
             }
         }
@@ -10408,6 +10413,7 @@ pub fn register(
         impls_read: false,
         instantiation_settled: false,
         unlaid_field: None,
+        in_layout_walk: false,
         pending_sites: HashMap::new(),
         len_self_ty: None,
         builtin: Builtins::default(),
@@ -11114,9 +11120,10 @@ pub fn register(
                         let what = format!("a field of `{adt_name}`");
                         // An instantiation inside this field may fail on a type
                         // the wrapper cannot form (`Wrap<T>` at `Wrap<&dyn E>`),
-                        // which records its own sentence in the scratch. This walk
-                        // is the one that can name the field the program wrote, so
-                        // it speaks whether or not that inner sentence was made.
+                        // which is refused where it is written. This walk is the
+                        // one caller that can name the field the program wrote, so
+                        // it says so instead of that sentence: it speaks whether or
+                        // not the inner one was made.
                         res.unlaid_field = None;
                         let field_ty = ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch);
                         let inner_unlaid = res.unlaid_field.is_some();
@@ -15234,7 +15241,14 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
     })
 }
 
-pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
+pub fn report_instantiation_failure(
+    store: &Store,
+    res: &mut Resolution,
+    template: DefId,
+    args: &[Ty],
+    span: Span,
+    diags: &mut Diags,
+) {
     // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would
     // otherwise print the same recursion twice.
@@ -15311,18 +15325,10 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     // Wrap<T> { inner: Vec<T> }` at `Wrap<&dyn E>`, or the shipped
     // `vec::IntoIter<&dyn E>` — is a construct missing from the language, not an
     // invariant this build broke, so it is answered under the code for a surface
-    // this build does not have. A caller that wrote the field (an aggregate's own
-    // field walk) says so at that field and drops this sentence; every other
-    // position — a parameter, an annotation — has no field of the program's to
-    // name, and this is the closest true sentence it can read.
-    if res.unlaid_field.take().map(|(unlaid, _)| unlaid) == Some(template) {
-        return;
-    }
-    // Say what is missing, not only what was asked for, and say it under the code
-    // for a surface this build does not have: a type declared without a layout is a
-    // construct missing from the language, not an invariant this compiler broke.
-    // The rest of this function's fallbacks are the compiler's own disagreement and
-    // stay `BUSTY001`.
+    // this build does not have. The declaration's own field walk is the one caller
+    // that can name the field the program wrote, and it says so itself; every
+    // other position is refused here, at the type it wrote.
+    //
     // The kind is read through the *origin* of the def: `instantiate` mints a clone
     // per argument list and the clone's own row is an instance rather than a
     // `struct`, which is what made the internal code below reachable for every
@@ -15330,6 +15336,7 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     // (`struct Wrap<T> { inner: Vec<T> }` at `Wrap<&dyn E>`) — a shape any crate can
     // write, not only one this build ships.
     let origin = res.instance(template).map(|row| row.template).unwrap_or(template);
+    let unlaid = res.unlaid_field.take().filter(|(unlaid, _)| *unlaid == template).is_some();
     let declared_without_layout = match store.defs.get(origin as usize).map(|row| row.kind) {
         Some(busty_store::def_kind::STRUCT)
         | Some(busty_store::def_kind::UNION)
@@ -15339,14 +15346,33 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     if std::env::var("BUSTY_DEBUG_INST").is_ok() {
         eprintln!("[dbg] template={template} origin={origin} kind={:?} adt={} isinst={} settled={}", store.defs.get(origin as usize).map(|r| r.kind), res.adt(template).is_some(), res.instance(template).is_some(), res.instantiation_settled);
     }
-    if declared_without_layout {
-        // A declaration whose layout never settled is a construct this build does
-        // not have, and the sentence belongs to the declaration that wrote the
-        // field: the field walk one layer out names the field and its variant
-        // (`field `rest` of variant `Buffered``), which is a sentence about the
-        // program. Saying it here would name this declaration's own member instead
-        // (`inner`), a field the program never wrote — so this returns quietly and
-        // leaves that walk to speak.
+    if declared_without_layout || unlaid {
+        // A type whose declaration has no layout is a construct this build does
+        // not have, and the sentence is about the type the program wrote. Reporting
+        // it as silence instead is what made a written type answer `BUSTY001` one
+        // phase later: `ty_of` returned `None` with nothing said, so a signature
+        // was never registered (`registration and lowering disagree`) and a body
+        // was dropped with no diagnostic at all.
+        //
+        // Two callers keep this quiet, and neither is a defect. A declaration's own
+        // field walk names the field the program wrote, which is the better
+        // sentence. And before the field/alias fixpoint has settled, an
+        // instantiation can be missing its layout because the alias it names is
+        // read after the struct that uses it — `type Bytes = Bag<u8>` where `Bag`'s
+        // field is another alias — which is ordering rather than a program this
+        // build cannot form; `instantiation_settled` is exactly that line.
+        if res.in_layout_walk || !res.instantiation_settled {
+            return;
+        }
+        let written = match res.adt_name(origin) {
+            Some(_) => res.adt_name_given(origin, args),
+            None => named.clone(),
+        };
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("`{written}` has no layout in this build: a field of its declaration names a type this build cannot lay out"),
+        );
         return;
     }
     diags.error(
@@ -15749,7 +15775,14 @@ fn resolve_fields(
         if !visibility_is_plain(res, &field.visibility, module, field.span, diags) {
             return None;
         }
-        let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A declaration's own field walk is the one caller that can name the
+        // field the program wrote, so a type it cannot lay out is answered with
+        // that field's sentence (`the type of field `b` of `W` has no layout in
+        // this build`) rather than by the refusal for the type alone.
+        let outer_walk = std::mem::replace(&mut res.in_layout_walk, true);
+        let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags);
+        res.in_layout_walk = outer_walk;
+        let Some(ty) = ty else { return None };
         // A field whose *written* type holds the shipped unsized type by value has
         // no place: rustc is `E0277` for `a: [CStr; 1]` and for `a: (CStr, u8)`,
         // and the same rule reaches one level down through a generic argument. A

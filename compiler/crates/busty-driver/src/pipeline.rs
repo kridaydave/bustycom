@@ -6532,6 +6532,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // earlier error already failed the build, and its silence is that
             // failure's consequence rather than a body lost from a build that
             // otherwise succeeded.
+            // Unreachable from a program. A checker that answers `None` has pushed
+            // the diagnostic that made it stop; the one shape that reached this —
+            // an annotation naming a type whose declaration has no layout,
+            // `let w: Option<Wrap<&dyn E>> = None` — resolved to `None` with
+            // nothing said, and resolution refuses that written type now. The guard
+            // stays so a silent `None` from a future path cannot read as a body
+            // that was merely dropped.
             if diagnosed_before == 0 && s.diags.errors() == 0 {
                 s.diags.error(
                     Code::NOT_BUILT,
