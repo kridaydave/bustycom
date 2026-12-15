@@ -275,6 +275,11 @@ pub enum Rvalue {
     /// `ptr::copy[_nonoverlapping](src, dst, count)`; `overlapping` is the
     /// `copy` spelling, whose regions may overlap.
     PtrCopy { src: Operand, dst: Operand, count: Operand, overlapping: bool },
+    /// `ptr::write_bytes(dst, val, count)`: `count` elements of the pointee set
+    /// to the byte `val`. The count is in elements, so the length handed to a
+    /// `memset` is `count * size_of::<T>()` — the same scaling `PtrCopy` does,
+    /// with a value in place of a source.
+    PtrWriteBytes { dst: Operand, value: Operand, count: Operand },
     Call { callee: Callee, args: Vec<Operand> },
     /// A struct or enum value. `variant` is `Some` for an enum constructor, and
     /// `fields` are the payload in declaration order; codegen places each field
@@ -600,6 +605,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         },
         Rvalue::PtrOffset { value, count } => vec![value, count],
         Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
+        Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
         Rvalue::ArrayLiteral(items) => items.iter().collect(),
         Rvalue::ArrayRepeat { value, .. } => vec![value],
         Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
@@ -3581,6 +3587,14 @@ impl Builder<'_> {
                 let count = self.lower_expr(count)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::PtrCopy { src, dst, count, overlapping: *overlapping });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::PtrWriteBytes { dst, value, count } => {
+                let dst = self.lower_expr(dst)?;
+                let value = self.lower_expr(value)?;
+                let count = self.lower_expr(count)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::PtrWriteBytes { dst, value, count });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Borrow { place, .. } => {
@@ -7399,6 +7413,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::PtrCopy { src, dst, count, .. } => {
                             read.extend(operand_local(src));
                             read.extend(operand_local(dst));
+                            read.extend(operand_local(count));
+                        }
+                        Rvalue::PtrWriteBytes { dst, value, count } => {
+                            read.extend(operand_local(dst));
+                            read.extend(operand_local(value));
                             read.extend(operand_local(count));
                         }
                         Rvalue::MakeSlice { place, .. } => read.push(place.local),

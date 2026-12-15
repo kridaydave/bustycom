@@ -3178,10 +3178,17 @@ fn lower_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, ar
             return Ok(());
         }
         Callee::Sym(name) if name.starts_with("llvm.memset") => {
+            // (dst, value, len, isvolatile). libc's `memset` is
+            // `void *memset(void *s, int c, size_t n)`, so the length is the
+            // third argument and lands in `rdx`: with it in `rcx` the fourth
+            // held whatever the pointer load left behind, and a
+            // `write_bytes(.., 2)` filled words.
             ctx.load_ptr_operand(&args[0].1)?; ctx.mov_to_reg(RDI,RAX);
-            ctx.load_val(&args[1].1,&Ty::I64); ctx.mov_to_reg(RSI,RAX);
-            ctx.load_val(&args[2].1,&Ty::I64); ctx.mov_to_reg(RCX,RAX);
-            // memset(rdi,rsi,rcx) via PLT
+            // The fill is an `i8` whatever the pointee is; loaded at its own
+            // width so the byte is the whole value, not the low byte of a
+            // wider read over a one-byte slot.
+            ctx.load_val(&args[1].1,&args[1].0); ctx.mov_to_reg(RSI,RAX);
+            ctx.load_val(&args[2].1,&Ty::I64); ctx.mov_to_reg(RDX,RAX);
             ctx.asm.call_sym("memset");
             return Ok(());
         }
