@@ -964,6 +964,13 @@ pub enum TExprKind {
     /// the same number as its capacity. The source is a slice value, place or
     /// not, so a view this build just made (`s.as_bytes()`) is one too.
     VecFromSlice(Box<TExpr>),
+    /// `CString::into_boxed_c_str(self)`: the payload's block and its length plus
+    /// the terminator — the pair a `Box<CStr>` is — moved out of the `CString`,
+    /// whose own words are emptied in the same step so one block has one owner.
+    CStrBox { place: TPlace },
+    /// `CStr::to_bytes(&self)`: the pair's address beside its length less the
+    /// terminator, as the `&[u8]` a serialiser reads.
+    CStrBytes { place: TPlace },
     /// `*b` where the pointee is not `Copy`: the value is moved out of the
     /// allocation and a new binding owns it, so the box is released without
     /// running the pointee's glue a second time.
@@ -2045,7 +2052,11 @@ fn shift_block(block: &mut TBlock) {
 fn shift_expr(expr: &mut TExpr) {
     match &mut expr.kind {
         TExprKind::Local(local) => shift_local(local),
-        TExprKind::Read { place } | TExprKind::Move { place } | TExprKind::Borrow { place, .. } => shift_place(place),
+        TExprKind::Read { place }
+        | TExprKind::Move { place }
+        | TExprKind::Borrow { place, .. }
+        | TExprKind::CStrBox { place }
+        | TExprKind::CStrBytes { place } => shift_place(place),
         TExprKind::Assign { place, value } => {
             shift_place(place);
             shift_expr(value);
@@ -8199,13 +8210,13 @@ self.is_place(base)
                         return None;
                     }
                     // The prelude's `CStr` is zero-sized here and unsized in
-                    // rustc, and it is the one shape a `Box` of a type with no size
-                    // is refused for: the same rule and the same sentence the
-                    // declaration paths use, so a written type argument meets the
-                    // wall the README states rather than a second, older wording.
+                    // rustc, and a `Box` of it is rustc's box of an unsized type: the
+                    // block's address beside the pointee's length, the same two words
+                    // `&CStr` already measures. It is its own variant rather than a
+                    // `Ty::Box`, because every path that loads, stores or releases one
+                    // takes two words where the thin box takes one.
                     Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def) => {
-                        refusal(self.diags, span, busty_resolve::BOX_OF_UNSIZED);
-                        return None;
+                        return Some(self.store.intern_box_unsized(Ty::Adt(def)));
                     }
                     // `Box<Z>` for a zero-sized `Z` is a box of nothing that has an
                     // address: the value occupies no bytes, so no block is allocated
@@ -15497,8 +15508,18 @@ self.is_place(base)
         // receiver — rustc unifies the collection with the iterator's item. Without
         // this the chain at the receiver settles its open literal on the fallback
         // first, and a program rustc runs is refused with types it never had.
+        // A shipped text iterator's item is already fixed — `bytes()` yields `u8`,
+        // `chars()` a `char`, `char_indices()` the pair — so `collect`'s element has
+        // nothing to settle down there. Pushing the collection's own type into the
+        // constructor is the mismatch `expected Vec<u8>, found Bytes`.
+        let text_iterator_receiver = matches!(&receiver.kind, ExprKind::MethodCall(payload)
+            if matches!(payload.name.as_str(), "bytes" | "chars" | "char_indices"));
         let receiver_expected = match (name, expected.map(|ty| self.representative(ty))) {
-            ("collect", Some(Ty::Vec { .. })) if matches!(receiver.kind, ExprKind::MethodCall(_)) => expected,
+            ("collect", Some(Ty::Vec { .. }))
+                if matches!(receiver.kind, ExprKind::MethodCall(_)) && !text_iterator_receiver =>
+            {
+                expected
+            }
             _ => None,
         };
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
@@ -15896,6 +15917,86 @@ self.is_place(base)
                                 self.diags,
                                 span,
                                 &format!("`{name}` on a `CString` that is not a place (the view would outlive it)"),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
+            }
+        }
+        // `CStr::to_bytes(&self) -> &[u8]`: the pair's address and its length less
+        // the terminator. rustc's `CStr` is a slice of `c_char` whose length counts
+        // the NUL, so the bytes a program reads are `len - 1` of them — the one
+        // place this build's model of the type needs the subtraction written down,
+        // because the pair carries the count the allocation has rather than the
+        // text's. The source is the pair itself, not a struct field, so no
+        // `SliceRange` over a place can express it: the view is its own lowering.
+        if name == "to_bytes" && args.is_empty() {
+            if let Some(cstr) = busty_resolve::shipped_cstr(self.store, self.res) {
+                // The receiver is read as the *pair*, so the place is its own
+                // storage: a `&CStr`'s two words, or a `Box<CStr>`'s — both are a
+                // retype in the place walk, and neither carries a `Deref` this
+                // lowering would have to follow to reach the length.
+                let behind_a_pair = match base_ty {
+                    Ty::Adt(def) => def == cstr,
+                    Ty::BoxUnsized(id) => self.store.pointee_of(id) == Some(Ty::Adt(cstr)),
+                    _ => false,
+                };
+                if behind_a_pair {
+                    let view_place = match &receiver_expr.kind {
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                        TExprKind::Read { place } => Some(place.clone()),
+                        _ => None,
+                    };
+                    match view_place {
+                        Some(place) => {
+                            let elem = ElemTy::Int(IntTy::U8);
+                            let ty = self.expect(span, Ty::Slice { elem, mutable: false }, expected)?;
+                            return Ok(TExpr { ty, span, kind: TExprKind::CStrBytes { place } });
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `CStr` that is not a place (the view would outlive it)"),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
+            }
+        }
+        // `CString::into_boxed_c_str(self) -> Box<CStr>`: the payload's buffer
+        // beside its length *plus one*, because the box owns the terminator the
+        // `CString` keeps in its spare capacity — the same pair rustc's box holds,
+        // and what makes `Box<CStr>`'s `Deref` the reference `to_bytes` reads. The
+        // receiver is consumed: its vector is emptied in the same step, so the one
+        // block has one owner.
+        if name == "into_boxed_c_str" && args.is_empty() {
+            if let (Some(prelude), Some(cstr)) = (self.store.prelude, busty_resolve::shipped_cstr(self.store, self.res)) {
+                if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
+                    // The pair names the payload vector itself, field 0 of the
+                    // `CString`, because that is the block the box takes over.
+                    let place = match &receiver_expr.kind {
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Field(0)] }),
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Field(0));
+                            Some(place)
+                        }
+                        _ => None,
+                    };
+                    match place {
+                        Some(place) => {
+                            let ty = self.store.intern_box_unsized(Ty::Adt(cstr));
+                            let ty = self.expect(span, ty, expected)?;
+                            return Ok(TExpr { ty, span, kind: TExprKind::CStrBox { place } });
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `CString` that is not a place (the box would take a copy's buffer)"),
                             );
                             return Err(());
                         }
@@ -17330,7 +17431,7 @@ self.is_place(base)
                     });
                 }
                 if let ("unwrap", 0) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     return Ok(TExpr {
                         ty: elem.ty(self.store),
                         span,
@@ -17338,7 +17439,7 @@ self.is_place(base)
                     });
                 }
                 if let ("unwrap_or", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let default = self.check_expr_temp_ok(&args[0], Some(elem_ty))?;
                     let default = self.coerce(span, elem_ty, default)?;
@@ -17354,7 +17455,7 @@ self.is_place(base)
                 // written out; a payload whose default is a body this build cannot
                 // run is refused by name instead.
                 if let ("unwrap_or_default", 0) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let Some(default) = self.default_value(elem_ty, span) else {
                         refusal(
@@ -17377,7 +17478,7 @@ self.is_place(base)
                 // option has a payload, `d` where it has none. The default and the
                 // function's answer are one type, settled from whichever side names it.
                 if let ("map_or", 2) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let default = self.check_expr_temp_ok(&args[0], Some(fresh))?;
@@ -17418,7 +17519,7 @@ self.is_place(base)
                 }
                 // `o.map(f)`: `Some(f(payload))` where there is a payload.
                 if let ("map", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
@@ -17468,7 +17569,7 @@ self.is_place(base)
                 // `o.and_then(f)`: `f(payload)` where there is a payload — the
                 // closure answers an `Option`, and that option is the result.
                 if let ("and_then", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
@@ -17544,7 +17645,7 @@ self.is_place(base)
                 // `FnOnce(&T) -> bool`, and a closure written in place is checked
                 // against exactly that.
                 if let ("filter", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let seen = match elem {
                         ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
                         other => Ty::PrimRef { elem: other, mutable: false },
@@ -17593,7 +17694,7 @@ self.is_place(base)
                 // through `expected`; anything left open falls back when the body is
                 // done, like every other element this build materialises.
                 if let ("into_iter", 0) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
                         let _ = self.unify(elem.ty(self.store), want.ty(self.store));
                     }
@@ -17607,7 +17708,7 @@ self.is_place(base)
                 // and a closure whose body cannot return is the other way to write it
                 // — `|| process::exit(1)` answers nothing at all.
                 if let ("unwrap_or_else", 1) = (name, args.len()) {
-                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     // A closure written in place is checked against the signature
                     // rustc's bound gives it, which is where its return type comes
@@ -17656,7 +17757,7 @@ self.is_place(base)
                 // answer with the binding's value the call consumed.
                 if let ("or_else", 1) = (name, args.len()) {
                     let opt_ty = Ty::Option { elem };
-                    self.consume_option_receiver(receiver_local, opt_ty, span)?;
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, opt_ty, span)?;
                     let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
                     let closure = match &args[0].kind {
                         ExprKind::Closure(payload) => {
@@ -20817,11 +20918,20 @@ self.is_place(base)
     /// buffer handed to two owners and freed twice. An `Option` whose payload is
     /// `Copy` is itself `Copy`, and such a binding is read again legally, so only
     /// a non-`Copy` option records the move.
-    fn consume_option_receiver(&mut self, local: Option<LocalId>, ty: Ty, span: Span) -> Result<(), ()> {
-        let Some(local) = local else { return Ok(()) };
+    fn consume_option_receiver(
+        &mut self,
+        receiver_expr: &mut TExpr,
+        syntax: &ExprTree,
+        local: Option<LocalId>,
+        ty: Ty,
+        span: Span,
+    ) -> Result<(), ()> {
         if self.copy_on_read(ty) {
             return Ok(());
         }
+        let Some(local) = local else {
+            return self.take_option_field(receiver_expr, syntax, span);
+        };
         let decl = &mut self.locals[local as usize];
         if decl.moved {
             let name = decl.name.clone();
@@ -20830,6 +20940,77 @@ self.is_place(base)
         }
         decl.moved = true;
         Ok(())
+    }
+
+    /// A consuming `Option` method whose receiver is a *field* place: the payload
+    /// is moved out of the slot, so the slot has to be cut — zeroed — or the glue
+    /// that walks the parent later frees the buffer the answer now owns.
+    ///
+    /// A field read as a value already does this bookkeeping (`s.f` is a partial
+    /// move: the read takes the value and `TExprKind::Move` empties the slot), but a
+    /// field read as a *receiver* was an ordinary `Read`, and `s.f.unwrap()` printed
+    /// the right answer and then aborted with `free(): double free detected in
+    /// tcache 2`. The checks are the ones that read makes: the place must not be
+    /// behind a reference or a captured environment, its parent must not implement
+    /// `Drop`, the value must be one whose zeroes release nothing, and no live
+    /// borrow may be watching it.
+    fn take_option_field(&mut self, receiver_expr: &mut TExpr, syntax: &ExprTree, span: Span) -> Result<(), ()> {
+        let TExprKind::Read { place } = &receiver_expr.kind else { return Ok(()) };
+        if place.projections.is_empty() || !self.owns_a_read_value(receiver_expr.ty) {
+            return Ok(());
+        }
+        let place = place.clone();
+        let written = self.receiver_text(syntax, &place);
+        if self.place_through_env(&place) {
+            refusal(
+                self.diags,
+                span,
+                &format!("moving a field out of a value a closure captured (`{written}`)"),
+            );
+            return Err(());
+        }
+        if self.place_behind_ref(&place).is_some() {
+            self.diags.error(
+                Code::MOVE_OUT_OF_REF,
+                span,
+                format!(
+                    "cannot move out of `{written}` which is behind a reference: the borrow promises the storage stays where it is, and a move would empty it"
+                ),
+            );
+            return Err(());
+        }
+        if let Some(parent) = self.parent_with_drop(&place) {
+            self.diags.error(
+                Code::MOVE_OUT_OF_DROP,
+                span,
+                format!("cannot move out of type `{}`, which implements the `Drop` trait", self.shown(Ty::Adt(parent))),
+            );
+            return Err(());
+        }
+        if !self.cut_from_place(receiver_expr.ty) {
+            refusal(self.diags, span, &format!("moving a field out of a struct (`{written}`)"));
+            return Err(());
+        }
+        if self.live_borrow_of(&place).is_some() {
+            self.diags.error(
+                Code::MOVE_WHILE_BORROWED,
+                span,
+                format!("cannot move out of `{written}` because it is borrowed"),
+            );
+            return Err(());
+        }
+        self.note_field_move(&place, &written, span)?;
+        receiver_expr.kind = TExprKind::Move { place };
+        Ok(())
+    }
+
+    /// How a refusal names the place a consuming method took: the field syntax the
+    /// program wrote when it wrote one, and the binding's own name otherwise.
+    fn receiver_text(&self, syntax: &ExprTree, place: &TPlace) -> String {
+        if let ExprKind::Field(payload) = &syntax.kind {
+            return field_text(&payload.base, &payload.field);
+        }
+        self.locals.get(place.local as usize).map(|decl| decl.name.clone()).unwrap_or_default()
     }
 
     fn as_ref_call(
@@ -25358,6 +25539,16 @@ self.is_place(base)
             // The two words are the view's own — an address beside a byte length —
             // so the star is the text place and nothing is loaded first.
             Ty::BoxStr => Ok((None, Ty::Str)),
+            // `*box` where the box holds a value with no size: the pair is the
+            // pointee's own two words, so the star names the block and the length
+            // stays beside it.
+            Ty::BoxUnsized(id) => match self.store.pointee_of(id) {
+                Some(pointee) => Ok((None, pointee)),
+                None => {
+                    refusal(self.diags, span, "a dereference of an address this build has no type for");
+                    Err(())
+                }
+            },
             // `*x` where `x: &str`: this build spells the `&str` *as* the two-word
             // text view, so the star removes a borrow it never had a separate type
             // for and the place stays the same text. Nothing can observe the
@@ -35384,7 +35575,12 @@ impl Finalize<'_> {
             }
         }
         match &mut expr.kind {
-            TExprKind::Str(_) | TExprKind::Unit | TExprKind::VecClear(_) | TExprKind::Char(_) => {}
+            TExprKind::Str(_)
+            | TExprKind::Unit
+            | TExprKind::VecClear(_)
+            | TExprKind::Char(_)
+            | TExprKind::CStrBox { .. }
+            | TExprKind::CStrBytes { .. } => {}
             TExprKind::IndexTemporary { base, index, .. } => {
                 self.expr(base, false);
                 self.expr(index, false);

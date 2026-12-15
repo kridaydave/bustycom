@@ -81,7 +81,8 @@ artifact (`gate.slack`) and in the sentence the README publishes.
 **The scoreboard, its block and the rungs have one writer, and a green master push
 starts it.** The `derive` workflow (`.github/workflows/derive.yml`) listens for the
 `completed` event of a `busty` run and runs only when that run was a push to master whose
-`build` job produced a build and its `selftest` did not fail — asked of the run by name,
+`build` job produced a build and whose `selftest` did not fail on anything but the record
+this writer rewrites — asked of the run by name,
 not inherited from its conclusion: `memory` judges a ratio this writer does not publish,
 and a run whose `hello` row reads 9.9x concludes `failure` with the writer's
 preconditions green. It checks out *that run's head sha* — never `master` as it stands
@@ -99,6 +100,26 @@ refuses to run without `--as-writer`, so the habitual `./scripts/conformance.py
 of the numbers. The hourly `derived-write.yml` this replaces is gone: a master nobody
 has pushed to has no new measurement to make, and a second writer was one more thing
 measuring a tree that had moved.
+
+**The race is retried once, and the door that cannot open is not retried.** A
+measurement is ten minutes and master took twenty landings in one eight-hour window, so
+the commit this run makes is behind the master it asks to enter nearly every time: git
+answers `non-fast-forward` before branch protection is ever consulted, and the same two
+words in a log read like the `GH006` that no token can clear. `derive_publish.py` tells
+them apart by the words, re-applies its own single commit on the master as it stands
+(`--onto`, one commit, no merge — the five files are generated artifacts describing the
+tree just measured), and asks once more. A retry refused as well is `GH006` or a second
+landing, and it lands as the pull request either way; a rebase that conflicts is a
+landing that carried these same five files, which is a pull request and not a hand
+merge.
+
+**A rehearsal needs no run.** `workflow_dispatch` names a tree, and the lookup under it
+prefers the sha's successful `busty` push run and takes the newest otherwise. It used to
+require a successful one, which on a landing night is a tree that has no such run at
+all: `settle` stands down, the next push supersedes, and the dispatched rehearsal
+refused the tree the operator had just named. An absent run is the path the cancelled
+door already has — build it here, inherit no verdict — which is what the dispatch is
+for.
 
 **Why a workflow of its own, and not the push job's last job.** The writer used to be a
 job of `busty`, behind `build` and `selftest`, and `busty`'s concurrency group is
@@ -118,6 +139,14 @@ newer trigger replaces the pending run and the newest tree is always the one mea
 a measurement already in flight is never discarded. Skipping a run whose sha master had
 already moved past was the other candidate, and it can starve exactly like the tail job this
 unit removed; queueing costs latency and converges.
+
+A **rehearsal is the exception**: `workflow_dispatch` is keyed to its own run id and shares
+nothing. A dispatch names the tree it measures and is run precisely when the automatic lane
+is jammed, and in the landing group it never started — the dispatch on master's tip at
+14:02Z was cancelled two minutes later by the next landing's trigger, before it reached a
+runner. The rehearsal is the one trigger whose tree is a person's decision rather than the
+newest landing's, so it does not compete for the pending slot; two rehearsals at once meet
+only at `capy/derive`'s leased push, which is what that lease is for.
 
 **The landing pull request's gate is started by the writer.** A `pull_request` run caused by
 a `GITHUB_TOKEN` push is created **approval-required**, and an approval-required run reports
@@ -201,6 +230,27 @@ floor, and four `chore(derived):` cycles in one night were run by hand to break 
 `--raise-floors` still only raises: a floor above its corpus is a finding in every context
 including this one, an absent rung is still a finding everywhere but here, and no branch's
 gate runs in this context, so a branch that moves a floor is still refused by name.
+
+**The same loop, one rule further in.** `--gate` refuses a record that is not the
+corpus, which is the rule that makes a writer which never runs visible instead of
+silent. Read together with "a tree whose `selftest` failed is never measured", it says:
+the record must cover the corpus, `selftest` is red while it does not, and the only job
+that can re-record is refused by the red. On 2026-12-15 that is not a supply of reds to
+work through, it is every tree there is — a corpus of 1,927 cases against a record of
+1,807 rows, and no `chore(derived):` run that could be started. The writer is now
+admitted when every problem in the refusing run's own conformance record is one
+`--write` clears: the count, in either direction, and a record written by a different
+reference rustc. `scripts/derive_admit.py` decides it, an absent or unreadable record
+refuses, and a row that stopped passing, a rung that fell, a shard that disagrees with
+its union are all still refused by name. The two rules are not being relaxed: a
+measurement of a tree that failed a case is what the first of them prevents, and it does
+not change what the corpus says.
+
+The reason the corpus and the record may diverge at all is the one `--writer-input`
+exists for on the other two files: between a landing that adds a case and the next
+writer run, the corpus is ahead of its record, and that is the writer's *input*. What
+`--gate` refuses there is a true statement about a master nobody has re-recorded yet —
+it is not a case that broke, and it is not a reason to refuse the job that re-records.
 
 **A branch writes none of them, and its gate does not read them either.** Three files
 are master-only — `conformance/scoreboard.json`, `conformance/floor.json`,

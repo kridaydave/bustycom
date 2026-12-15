@@ -92,6 +92,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::FsRemoveFile => &["unlink", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsWrite => &["open", "write", "close", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsReadDir => &["opendir", "llvm.memcpy", "llvm.umin"],
+        Intrinsic::ReadDirClose => &["closedir"],
         Intrinsic::FileOpen | Intrinsic::FileCreate => &["open", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FileRead => &["read"],
         Intrinsic::FileWrite => &["write"],
@@ -524,6 +525,13 @@ pub fn emit(
             let result = temps.next();
             ir.push_str(&format!("  %{result} = select i1 %{missing}, i64 -1, i64 %{as_int}\n"));
             store_raw(item, dest, dest_ty, &result, ir);
+            Ok(())
+        }
+        Intrinsic::ReadDirClose => {
+            let (handle, _) = value_of(item, &args[0].clone(), temps, ir)?;
+            let dir = temps.next();
+            ir.push_str(&format!("  %{dir} = inttoptr i64 {handle} to ptr\n"));
+            ir.push_str(&format!("  call i32 @closedir(ptr %{dir})\n"));
             Ok(())
         }
         Intrinsic::FileOpen | Intrinsic::FileCreate => {

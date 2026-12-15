@@ -370,6 +370,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxSliceFrom(operand)
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
+                    Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -2609,12 +2610,25 @@ impl LlvmBackend {
                     // released, and its glue belongs to the binding it moved into.
                     Statement::FreeBox(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
-                        let Ty::Box(_) = ty else {
-                            return Err(format!("a box's release on a `{}`, which holds no box", ty.name()));
-                        };
-                        let allocation = temps.next();
-                        irwrite::load_ty(ir, &allocation, "ptr", &pointer);
-                        ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
+                        // A box of a type with no size releases the same one word a
+                        // box does: the first of its pair is the allocation.
+                        match ty {
+                            Ty::Box(_) => {
+                                let allocation = temps.next();
+                                irwrite::load_ty(ir, &allocation, "ptr", &pointer);
+                                ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
+                            }
+                            Ty::BoxUnsized(_) => {
+                                let pair = temps.next();
+                                ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                                let allocation = temps.next();
+                                ir.push_str(&format!("  %{allocation} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+                                ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
+                            }
+                            other => {
+                                return Err(format!("a box's release on a `{}`, which holds no box", other.name()));
+                            }
+                        }
                         continue;
                     }
                     Statement::StoreIndex { base, index, value } => {
@@ -2814,6 +2828,16 @@ impl LlvmBackend {
                         let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
                         // A reference is a pointer: the local holding it is an
                         // `alloca ptr`, so the address goes straight in.
+                        if irwrite::fat_ref(item, dest_ty) {
+                            // A reference to a value with no size is the pair already
+                            // in the place — the walk above left `pointer` at its two
+                            // words rather than loading one out — so the borrow is a
+                            // load of both, and no length is invented here.
+                            let pair = temps.next();
+                            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                            ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                            continue;
+                        }
                         ir.push_str(&format!("  store ptr {pointer}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Aggregate { variant, fields } => {
@@ -3042,6 +3066,51 @@ impl LlvmBackend {
                         ir.push_str(&format!("  br label %{done}\n{absent}:\n"));
                         ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
                         ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+                    }
+                    // `CString::into_boxed_c_str`: the payload's own block beside
+                    // its length *plus the terminator*, which this build's
+                    // `CString` keeps in its vector's spare capacity. Nothing is
+                    // allocated and nothing is copied — the one block the vector
+                    // owns becomes the box's — so the vector's own words are emptied
+                    // in the same step and its release finds nothing.
+                    Rvalue::CStrBox(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if ty != Ty::String && !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a boxed `CStr` from a `{}`, which holds no buffer", ty.name()));
+                        }
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                        let length_at = temps.next();
+                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        let length = temps.next();
+                        irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+                        let total = temps.next();
+                        ir.push_str(&format!("  %{total} = add i64 %{length}, 1\n"));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                    }
+                    // `CStr::to_bytes`: the pair's address beside its length less
+                    // the terminator — rustc's `CStr` counts the NUL, a program's
+                    // bytes do not.
+                    Rvalue::CStrBytes(place) => {
+                        let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+                        let total = temps.next();
+                        ir.push_str(&format!("  %{total} = extractvalue {{ ptr, i64 }} %{pair}, 1\n"));
+                        let length = temps.next();
+                        ir.push_str(&format!("  %{length} = sub i64 %{total}, 1\n"));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        let view = temps.next();
+                        ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0));
                     }
                     // `slice.to_vec()`: a block sized for the slice's elements, a
                     // copy of their bytes into it, and the three words a `Vec<T>`
@@ -4123,6 +4192,7 @@ impl LlvmBackend {
                                 | Intrinsic::FsRemoveFile
                                 | Intrinsic::FsWrite
                                 | Intrinsic::FsReadDir
+                                | Intrinsic::ReadDirClose
                                 | Intrinsic::FileOpen
                                 | Intrinsic::FileCreate
                                 | Intrinsic::FileRead
@@ -6863,6 +6933,9 @@ fn zero_sized_align(item: &CodegenItem<'_>, ty: Ty) -> Option<u64> {
 fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
+        // A box of a type with no size is the same one block: its pair's first
+        // word is the allocation, and the release is a `free` of it.
+        Ty::BoxUnsized(_) => true,
         // A boxed slice owns its block whatever its elements are: the release is a
         // `free` of the data word, and an element that itself owns storage is a
         // release this build has not written (and one nothing constructs).
@@ -6948,7 +7021,7 @@ fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// elements' glue through a call, and this language refuses an array whose element
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. })
+    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_))
 }
 
 /// The vtable rows this module's body builds, in the order it builds them and
@@ -6999,7 +7072,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     for variant in &layout.variants {
         for field in &variant.fields {
             let frees = match *field {
-                Ty::Box(_) | Ty::BoxSlice { .. } => true,
+                Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
                 Ty::Vec { .. } => true,
                 // The text buffer a `String` owns is freed from this module's glue,
@@ -7026,7 +7099,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
 /// walk as [`adt_frees`], over the types the store names rather than a layout.
 fn container_frees(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
     match ty {
-        Ty::Box(_) | Ty::Vec { .. } | Ty::String => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::Vec { .. } | Ty::String => true,
         Ty::Adt(inner) => adt_frees(item, inner, seen),
         Ty::Array { elem, len } => len > 0 && container_frees(item, elem_ty(item, elem), seen),
         Ty::Option { elem } => container_frees(item, elem_ty(item, elem), seen),
@@ -7078,6 +7151,16 @@ pub(crate) fn emit_drop(
                     elem.name()
                 ));
             }
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            ir.push_str(&format!("  call void @free(ptr %{data})\n"));
+        }
+        // A box of a type with no size is the same one block, one word of the
+        // pair: the length beside the address is not an allocation. The pointee
+        // has no size, so there is never an element release to run.
+        Ty::BoxUnsized(_) => {
             let pair = temps.next();
             ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
             let data = temps.next();
@@ -10199,6 +10282,28 @@ fn place_address(
                 if ty == Ty::Str {
                     continue;
                 }
+                // A box of a type with no size is the same retype a boxed slice is:
+                // the allocation's address and the pointee's length sit where the
+                // box sits, so `*b` names the block and moves no byte.
+                if let Ty::BoxUnsized(id) = ty {
+                    let Some(pointee) = item.pointees.get(id as usize).copied() else {
+                        return Err(format!("a box of pointee {id}, which is not declared"));
+                    };
+                    ty = pointee;
+                    continue;
+                }
+                // A reference to a value with no size is that pair too: `&CStr` is
+                // its data word beside its length, so the star keeps both. Loading
+                // the address alone here is exactly how a dereference would hand out
+                // a one-word reference — and read the wrong length with it.
+                if irwrite::fat_ref(item, ty) {
+                    ty = match ty {
+                        Ty::Ref { def, .. } => Ty::Adt(def),
+                        Ty::RawPtr { elem, .. } => elem_ty(item, elem),
+                        other => return Err(format!("a dereference of a `{}`", other.name())),
+                    };
+                    continue;
+                }
                 // A box: the local holds the allocation's address, and the value
                 // lives there.
                 if let Ty::Box(id) = ty {
@@ -11858,6 +11963,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "rmdir" => "declare i32 @rmdir(ptr noundef)\n",
         "opendir" => "declare ptr @opendir(ptr noundef)\n",
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
+        "closedir" => "declare i32 @closedir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
         // The one libc call this build makes whose symbol has no declaration of
         // its own elsewhere: a call to an undeclared symbol is a module this build's

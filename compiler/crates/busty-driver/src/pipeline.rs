@@ -3466,23 +3466,58 @@ pub mod __busty_alloc_crate {
 /// prelude already provides.
 "#;
 
-/// `alloc::vec::IntoIter`, the owned walk of a vector, spliced only for a crate
-/// that names the type: `hello` names no iterator type and must not parse the
-/// alias. The empty module is what a crate that names only `Vec` reaches, and it
-/// is the module `use alloc::vec::Vec;` needs to exist.
+/// The empty `alloc::vec` module: what a crate that names only `Vec` reaches, and
+/// the module `use alloc::vec::Vec;` needs to exist. The type the walk is declared
+/// in is [`ALLOC_VEC_INTO_ITER`], spliced instead when a crate names it — `hello`
+/// names no iterator type and must not parse either.
 const ALLOC_VEC_MODULE: &str = r#"pub mod vec {}
 "#;
 
+/// `alloc::vec::IntoIter` is a type a program can bind, hold in a field and step,
+/// so it is a declaration rather than the alias to `Vec` it used to be: the
+/// checker builds this value where a position names it (`typeck`'s
+/// `vec_into_iter_value`), and a `Struct`'s definition cannot be a `type` item.
+/// One name in one module — an alias beside the struct would be a second spelling
+/// of the same type, and `locate` would resolve whichever it found first.
 const ALLOC_VEC_INTO_ITER: &str = r#"pub mod vec {
-/// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
-/// iterator *is* the sequence it materialised — a chain carries a `Vec`,
-/// not a cursor — so the name is an alias to that vector rather than a
-/// second representation of it: `Vec::into_iter()` already answers a
-/// `Vec`, and `next`/`next_back`/`len` on the value are the vector's own
-/// takes from the front and the back and its own length. `anyhow` writes
-/// the type in a field (`ChainState::Buffered`), which is why the name has
-/// to resolve rather than only the methods.
-pub type IntoIter<T> = Vec<T>;
+/// `alloc::vec::IntoIter`: rustc's owned walk over a vector, holding the vector
+/// it was made from. This build's iterator *is* the sequence it materialised — a
+/// chain carries a `Vec`, not a cursor — so the value is that vector: `next` takes
+/// the front element and the buffer is released where the last element leaves,
+/// which is `Vec`'s own rule. `anyhow` writes the type in a field
+/// (`ChainState::Buffered`) and proc-macro2 returns it from `Punctuated::into_iter`,
+/// so the name has to resolve as something a program can bind and step, not only
+/// mention.
+pub struct IntoIter<T> {
+inner: Vec<T>,
+}
+impl<T> IntoIter<T> {
+/// How many elements are left.
+pub fn len(&self) -> usize {
+self.inner.len()
+}
+/// The elements left, as the view a caller reads them through.
+pub fn as_slice(&self) -> &[T] {
+&self.inner[..]
+}
+}
+impl<T> core::iter::Iterator for IntoIter<T> {
+type Item = T;
+fn next(&mut self) -> Option<T> {
+if self.inner.len() == 0 {
+return None;
+}
+Some(self.inner.remove(0))
+}
+}
+/// The walk from the back: the same buffer, taken from its end. `.rev()` over this
+/// value and a `for` loop over one are the calls a program makes of a
+/// `DoubleEndedIterator`, and rustc's cursor answers both ends of the one sequence.
+impl<T> core::iter::DoubleEndedIterator for IntoIter<T> {
+fn next_back(&mut self) -> Option<T> {
+self.inner.pop()
+}
+}
 }
 "#;
 
@@ -4077,8 +4112,8 @@ impl Floor {
             debug_format: true,
             proc_macro: true,
             exact_size: true,
-            vec_into_iter: true,
             slice_iter: true,
+            vec_into_iter: true,
             char_predicates: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
             proc_macro_build: false,
@@ -4115,8 +4150,8 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("marker", CORE_MARKER, wants.marker),
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
         ("exact_size", CORE_EXACT_SIZE_ITER, wants.exact_size),
-        ("hashers", CORE_HASHERS, wants.hash),
         ("slice_iter", CORE_SLICE_ITER, wants.slice_iter),
+        ("hashers", CORE_HASHERS, wants.hash),
         ("char_predicates", CORE_CHAR_PREDICATES, wants.char_predicates),
         ("scalars", CORE_SCALAR_ROWS, wants.scalar_rows),
         ("atomic", CORE_ATOMIC, wants.atomic),
@@ -11051,6 +11086,32 @@ mod tests {
         );
     }
 
+    /// The two sequence walks a program can name are separate demand decisions: a
+    /// crate that writes `slice::Iter` parses that module and not the owned walk,
+    /// one that writes `IntoIter` parses the owned walk only, and one that writes
+    /// neither parses neither. A prelude change that is not demand-spliced is a
+    /// floor regression, so each half is proved absent from the elided floor.
+    #[test]
+    fn the_sequence_walk_types_are_spliced_only_when_a_crate_names_one() {
+        let without = core_prelude(alloc_surface());
+        assert!(!without.contains("pub struct Iter<'a, T>"), "the elided floor declares `slice::Iter`");
+        assert!(!without.contains("pub struct IntoIter<T>"), "the elided floor declares `vec::IntoIter`");
+
+        let slice = core_prelude(Floor { slice_iter: true, ..alloc_surface() });
+        assert!(slice.contains("pub struct Iter<'a, T>"), "the demanded floor lacks `slice::Iter`");
+        assert!(!slice.contains("pub struct IntoIter<T>"), "`slice::Iter`'s demand spliced `vec::IntoIter`");
+
+        let owned = core_prelude(Floor { vec_into_iter: true, ..alloc_surface() });
+        assert!(owned.contains("pub struct IntoIter<T>"), "the demanded floor lacks `vec::IntoIter`");
+        assert!(!owned.contains("pub struct Iter<'a, T>"), "`vec::IntoIter`'s demand spliced `slice::Iter`");
+
+        // `Iterator` is a different name and a different item: the trait's crate
+        // must not pay for the type, and the type's crate must be seen.
+        assert!(crate::prelude::names_slice_iter(std::iter::once("fn f(i: &mut slice::Iter<u8>) {}\n")));
+        assert!(!crate::prelude::names_slice_iter(std::iter::once("fn f<I: Iterator<Item = u8>>(i: I) {}\n")));
+        assert!(crate::prelude::names_vec_into_iter(std::iter::once("let it: vec::IntoIter<u8> = v.into_iter();\n")));
+    }
+
     /// What a three-line `fn main()` materialises, pinned as a set: the `core` floor,
     /// the `std` floor, and the one `std` module its `println!` reaches. Every other
     /// module this build declares is a name the program never writes, so it is text
@@ -11722,16 +11783,17 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `match`, structs, methods, plain closures, struct patterns and the
-            // bitwise operators are constructs this layer implements now, so the
-            // refused cases move one step up: a closure that captures a capture,
-            // and a nested pattern inside a tuple pattern, whose elements this
-            // build binds but does not destructure further.
+            // `match`, structs, methods, plain closures, struct patterns, the
+            // bitwise operators and a tuple element that is itself a pattern
+            // (`let ((a, b), c) = t`, #995) are constructs this layer implements
+            // now, so the refused cases move one step up: a closure that captures
+            // a capture, and a binding that names part of a pattern (`x @ (a, b)`)
+            // inside a tuple pattern, which is a shape rustc accepts.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            ("fn main() { let t = ((1, 2), 3); let ((a, b), c) = t; }", "a nested pattern"),
+            ("fn main() { let t = ((1, 2), 3); let (x @ (a, b), c) = t; }", "a binding of part of a pattern"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");
