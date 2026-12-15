@@ -120,6 +120,8 @@ class BudgetCheck(unittest.TestCase):
         self.assertEqual(
             [c for c in commands if c],
             ["./busty selftest --json",
+             "./scripts/check_diagnostics.py --mutate --json",
+             "python3 scripts/test_check_diagnostics.py -v",
              "python3 scripts/check_compat_claims.py --mutate --text",
              "python3 scripts/test_check_compat_claims.py -v",
              "./scripts/check_compiler_budget.py --mutate --json",
@@ -127,10 +129,18 @@ class BudgetCheck(unittest.TestCase):
              "./scripts/check_1m_baseline.py --mutate --json",
              "python3 scripts/test_check_1m_baseline.py -v",
              "python3 scripts/test_floor_math.py -v",
+             "python3 scripts/stub_body_audit.py --check",
+             "python3 scripts/test_stub_body_audit.py -v",
              "python3 scripts/test_head_to_head.py -v",
              "python3 scripts/test_check_bar.py -v",
+             # #979 put the host settlement in front of the bar sweep and did not add it
+             # here, so the contract described a lane that had already grown a command and
+             # this check read red on master for a reason no branch had caused. It is a
+             # gate the graded sweep depends on, so it stays in the lane and it is listed.
+             "python3 scripts/test_settle_host.py -v",
              "python3 scripts/test_pr_memory_comment.py -v",
-             "python3 scripts/test_refuse_freshness.py -v"],
+             "python3 scripts/test_refuse_freshness.py -v",
+             "python3 scripts/test_tree_distance.py -v"],
             "the harness lane must be exactly the checked commands, nothing appended")
 
 

@@ -179,6 +179,47 @@ comparison. Neither is a discovery.
 | `p_supertrait_prelude_traits_resolve` | a trait whose supertraits are prelude names the crate never imports (`From`, `PartialOrd`) resolves its rows, where before the declaration stopped at `E0405` |
 | `p_prelude_from_partialord_rows` | the prelude impl rows for the primitives an impl must discharge: `u32: From<u8>`, `u32: Into<u64>`, `u32: PartialOrd` |
 | `p43_user_into_iterator` | a `for` over a container whose walk is its own `impl IntoIterator`, with no `use` in the file: the loop desugars to the container's `into_iter` and steps the iterator that call answers |
+| `format_spec` | a placeholder's flags reach the runtime leaf: `{:x}`, `{:#06x}` and the three alignments of a width, which this program pinned as a refusal until the record was laid |
+| `p_struct_literal_turbofish` | a struct literal with a turbofish on its template (`Wrap::<i64> { v: 5 }`), which both front ends used to fold into the type name |
+| `char_spec` | a `char` at a placeholder's flags: a width with a fill and each alignment, and a precision that truncates the scalar — the program that took the question `refusals/char_width.rs` used to answer |
+| `p_struct_field_release` | a struct owning a `String` releases it when the struct drops, and the destructors run in rustc's order: a value's own `Drop::drop` first, then its fields in declaration order |
+| `p_ref_mut_string` | a `&mut String` borrowed with no expected type, passed to a `&mut String` parameter |
+| `p_ref_container_for_loop` | a `for` loop over `&Vec<T>`, walking the vector's slice |
+| `generic_ref_builtin` | `&U` at `String`, `Vec<u8>` and a struct by turbofish — a reference to a builtin argument |
+| `p_ref_mut_str` | a `&mut str` parameter reached from a `&mut String`, the bytes written through `str::as_bytes_mut` |
+| `p_vec_of_strings` | `Vec<String>` — the reader, the writer, `join`, vector equality, `pop`/`clear`/`extend`, an array of `String`s, and a vector in a struct, with every element buffer released |
+| `sync_atomic_widths` | the six atomic widths below eight bytes: their layout, a store/load at each, and fetch_add/fetch_sub/compare_exchange at both signs |
+| `p42_into_through_generic` | the caller's expectation settling a call's own generic parameter — `id("x".into())`, a bounded `T: From<u8>`, a struct field, a `Result` payload and an `Option` payload, each converted at the type the position names |
+| `p_vec_of_vec` | a `Vec<Vec<i64>>` and a `Vec<Vec<String>>`: a push of a literal and of a built inner vector, `extend` from another outer vector, a walk by reference reading each row's own length, an inner row's length read through the outer index, an element that owns a buffer of its own (`String`), and every inner block released where the outer gives it up |
+| `p_system_time_shape` | `SystemTime`'s shape with no clock reading: its width, `UNIX_EPOCH` at zero, five seconds added and read back, and both directions of a distance |
+| `p_vec_len_temporary` | a vector temporary answering `len`/`is_empty`, released where the statement ends |
+| `p_saturating_shape` | `Saturating<T>`: rustc's tuple-struct layout for `u8`/`u32`/`u64`, the field reached through a blanket impl over the parameter, and `std::num`/`core::num` proven to be one type |
+| `p_concat_over_stringify` | `stringify!` over a keyword (`self`, `Self`, `crate`), `concat!` folding a `stringify!` argument, and `format!` whose format string is that whole `concat!` |
+| `p_iter_fold_temporary` | `fold` over a receiver that is not a place: an array literal, a vector built in place, and a `filter` above a `fold` over a temporary array |
+| `p_str_split_wider_separator` | `str::split` with a separator wider than one byte and with a separator computed at run time: the walk compares the scalar's own UTF-8 bytes, so `"aéb".split('é')` and `"a😀b".split('😀')` are two parts each and every segment is text of the length printed beside it |
+| `deref_self_target_slice` | `impl Deref` with `type Target = [u8]` and `fn deref(&self) -> &Self::Target`: a reference to a slice is the slice, so the projection and the `&[u8]` the body answers are one type |
+| `deref_slice_target_len` | `impl Deref` with `type Target = [T]`: a method call on the wrapper reaches the slice's own `len`/`is_empty` through the `Deref` level rustc's probe walks, on a wrapper whose target is an array subrange and one that answers a literal slice |
+| `p_tuple_order` | a tuple's order, which is `PartialOrd` over the fields in declaration order: the first differing field decides, a tie defers to the next, `<=`/`>` are that order plus equality, and a nested tuple and a `&str` field order as their own types do |
+| `p_cmp_min_max` | `core::cmp::min` and `core::cmp::max` over `u8`, `i64`, `u128`, `char`, `&str` and `Ordering`, in both spellings (`core::cmp::max`, `std::cmp::min`), with the tie going to the first argument and both arguments still usable after the call |
+| `p_dyn_two_bounds` | an object whose bound list names an auto trait (`&(dyn Shape + Send)`): the object is one trait's table either way, and the markers are carried in the type so `Box<dyn Error + Send>` and `Box<dyn Error + Send + Sync>` stay two types |
+| `p_option_of_parameter` | `Option<T>` whose `T` is the function's own type parameter: the returned value read back at `u8` and `i64`, and the slot sized at the call (2 for `u8`, 32 for `u128`) — the program `refusals/option_type_parameter.rs` became |
+| `p_refcell_counter` | `RefCell`: the borrow count enforced at run time — two shared borrows, `borrow_mut` and `try_borrow_mut` refused while one is alive and taken after, the write through the guard, `replace` and `into_inner` |
+| `p_static_storage` | `static` storage: a folded constructor initialiser, one address, a `static mut` written under `unsafe`, and an atomic static |
+| `p_pattern_ranges` | `lo..=hi` and `lo..hi` patterns over an integer, a `char` and a `u8`, a negative lower bound, and a range beside a literal in one or-pattern — clap_lex's `is_number` answers among them |
+| `p_pattern_literal_signs` | a pattern's own literal forms: the negated integer `-1`, the `char` `'x'` and `'\n'`, and the `u8` byte literal `b'.'` |
+| `p_match_guard` | `match` arms with a guard: `pattern if condition => …` over a binding (`b if b.is_ascii()`), three guarded arms in a row on one `Option`, a variant payload the guard reads and a second arm that binds it again when the guard is false, and a guard on a nested pattern's own binding — the program `refusals/match_guard.rs` became |
+| `float_to_int_saturates` | `as` from a float: `1e300 as i64` and `NaN as i64` at the edges, `300.9 as u8` and `-300.9 as u8` at a narrow one, `-1.0 as u32`, and two fractional values that must still truncate toward zero |
+| `float_own_constants` | `f64`'s and `f32`'s own constants: the seven counts folded into an array length, and the four values, each with rustc's number |
+| `p_vec_of_zero_sized` | `Vec<Empty>` of a zero-sized element: the length is the count, no buffer exists, and `push`/`pop` move the count alone |
+| `supertrait_obligation_on_scalar` | `trait Label: Display` implemented for `u32`/`u64`/`char`: the supertrait obligation asks the same question every bound asks, beside the associated types the impls bind |
+| `p_bytes_iterator_and_len` | `str::Bytes` satisfies `I: Iterator<Item = u8>`, and `ExactSizeIterator::len` steps down as the walk consumes bytes |
+| `assoc_const_expression_folds` | an associated constant whose initialiser is an expression: a trait default and an impl's own, each folded by the layout pass and by the checker so the printed value and the length agree |
+| `p_chars_iterator_bound` | `str::Chars` satisfies a bound of `Iterator` with `Item` pinned to `char` |
+| `p_char_indices_byte_index` | `str::CharIndices` yields the **byte** index of each scalar, through a bound and through a loop |
+| `p_bytes_double_ended` | `str::Bytes` is a `DoubleEndedIterator`: `next_back` shares the front walk's window, and `.rev()` asks it for every step |
+| `p_chars_consumer_methods` | `count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator` |
+| `p_char_indices_backward_walk` | `str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives |
+| `p_text_iterator_chain` | `bytes()`/`chars()`/`char_indices()` as iterator chain heads — `count`, `collect`, `map`, and the byte offset in the pair |
 
 <!-- /corpus:programs -->
 
@@ -874,10 +915,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/nested_instance_too_long.rs`), because one over-long type is one
   thing to fix and the reader is owed one place to start. A repeat's count is *not*
   a written length and is not held to 65535: `[v; N]` is one value and one length,
-  and codegen fills the array with a loop, so `llc` is handed one store rather than
-  a node per element (`llvm`, the alternate backend, hands its module to clang and
-  keeps the 65535 bound, refusing an over-long array by name instead of crashing the
-  pass). A repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
+  and codegen fills the array with a loop, so the assembler is handed one store
+  rather than a node per element. That holds for `llvm`, the alternate backend, too:
+  it once kept the 65535 bound and refused an over-long array by name, and the
+  ceiling turned out to be its own text rather than `clang`'s — the copy of an array
+  value out of the temporary a repeat fills was a `load` of the whole aggregate, which
+  X86 instruction selection expands into one access per element. A wide aggregate is
+  copied as bytes now, so all three large-repeat cases pass on both encoders. A
+  repeat's count is held to `busty_store::MAX_REPEAT_LEN`,
   1048576 — `conformance/corpus/arrays/large_byte_repeat.rs` is a 524288-element
   byte repeat whose elements read back at both ends, in the middle and in a full
   sum, `conformance/corpus/arrays/large_i64_repeat.rs` is 100000 eight-byte
@@ -898,10 +943,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   and what catches that is the *frame* bound: `native::lower`'s `MAX_FRAME_BYTES`
   (5 MiB of a default 8 MiB stack, leaving three for the caller chain) refuses a
   function whose whole frame is past what a stack holds, where each array on its own
-  was inside the byte ceiling — `conformance/corpus/arrays/frame_over_budget.rs` is
-  two 1 MiB repeats, refused by name. That case is a refusal `rustc` does not make
-  (rustc frames the same two arrays at 2 MiB and runs them), so it is a deliberate
-  surface loss stated here rather than a claim about rustc. The aggregate measure above is the one this
+  was inside the byte ceiling — three 1 MiB repeats in one function are refused by
+  name at 6,293,280 bytes. Two of them now compile and run:
+  `conformance/corpus/arrays/frame_over_budget.rs` was a refusal `rustc` does not make
+  (rustc frames the same two arrays at 2 MiB and runs them), a deliberate surface loss
+  while this build framed an array value at 4.00x its bytes *and* a temporary for the
+  copy out of the repeat, and the copy is bytes now (`copies_as_bytes` in
+  `busty-codegen`), so the two-array shape frames under the bound and the case is a
+  `pass` row. The aggregate measure above is the one this
   written bound is still exercised against; a 1M-element shape of each refused kind
   was measured to assemble in 0.25 s on the native backend, so a wave that
   re-measures the written bound — and this paragraph with it — is planned rather
@@ -1258,8 +1307,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `Result`'s inside a `fmt` method. `use std::result::Result;` works and names
     the same enum; `use std::string::String;` does not — see the strings note.
   - **`Drop for File`.** A `File` is a descriptor and closing one is the
-    process's exit; nothing closes it early, and a `read_dir` handle is never
-    closed at all.
+    process's exit; nothing closes it early. A `ReadDir`'s descriptor does go
+    back: dropping the value runs one `closedir`, so a walk that ended, was
+    broken out of, was left half-read, or never started costs no descriptor that
+    outlives it. `fs::remove_dir_all` reads one directory at a time for the same
+    reason — a walk still open while its children are removed is one descriptor
+    per level of depth.
   - **The `Iterator` trait.** A `ReadDir` is walked by a `for` loop, which is
     lowered directly to one entry per turn; `.next()` on it does not exist, so
     the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets

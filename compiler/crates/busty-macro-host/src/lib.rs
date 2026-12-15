@@ -55,6 +55,19 @@ use std::path::{Path, PathBuf};
 /// under; the suffix is a stable crate id this host does not try to derive.
 pub const DECLS_SYMBOL_PREFIX: &str = "__rustc_proc_macro_decls_";
 
+/// The marker that opens a `bustc`-built proc-macro dylib's declaration table, and
+/// the line that closes it.
+///
+/// `bustc` has no `proc_macro` bridge: its dylibs declare their macros in a text
+/// table this host reads out of the artifact's bytes, because a `bustc`-built
+/// crate exports no `__rustc_proc_macro_decls_*` symbol and could not — the bridge
+/// is rustc's own client ABI. `docs/proc-macro-hosting.md` is the contract; the
+/// marker and these two constants are one definition in
+/// `busty_driver::prelude::{PROC_MACRO_DECLS_MARKER, PROC_MACRO_DECLS_END}`, and a
+/// test holds them equal.
+pub const BUSTC_DECLS_MARKER: &str = "__busty_proc_macro_decls_v1__";
+pub const BUSTC_DECLS_END: &str = ".end";
+
 /// The prefix of the metadata symbol rustc embeds, whose middle word is the crate
 /// name. The declarations symbol only carries a hash, so this is where the name
 /// a diagnostic quotes comes from.
@@ -129,8 +142,17 @@ pub enum ErrorCode {
     Panicked,
     /// A macro called a `proc_macro` API this host does not implement.
     ApiNotImplemented,
+    /// The dylib was built by *this* compiler (`bustc`), so it declares its macros
+    /// in `bustc`'s own table — which this loader reads — and not through the
+    /// `proc_macro` bridge. Naming it apart from [`ErrorCode::ApiNotImplemented`]
+    /// keeps "the macro asked for something" and "this artifact's protocol is the
+    /// other one" from reading as the same failure.
+    BustcAbi,
     /// The macro emitted an error diagnostic.
     MacroDiagnostic,
+    /// The host speaks a different release of the bridge protocol than this
+    /// compiler, so it is never handed a dylib to load.
+    ProtocolMismatch,
     /// A process-mode host exited without answering.
     HostExited,
     /// The macro printed so much to the host's stdout that the client could not
@@ -151,7 +173,9 @@ impl ErrorCode {
             ErrorCode::WrongKind => "host/wrong-kind",
             ErrorCode::Panicked => "host/macro-panicked",
             ErrorCode::ApiNotImplemented => "host/api-not-implemented",
+            ErrorCode::BustcAbi => "host/bustc-abi",
             ErrorCode::MacroDiagnostic => "host/macro-diagnostic",
+            ErrorCode::ProtocolMismatch => "host/protocol-mismatch",
             ErrorCode::HostExited => "host/host-exited",
             ErrorCode::Flooded => "host/flooded",
         }
@@ -168,7 +192,9 @@ impl ErrorCode {
             "host/wrong-kind" => ErrorCode::WrongKind,
             "host/macro-panicked" => ErrorCode::Panicked,
             "host/api-not-implemented" => ErrorCode::ApiNotImplemented,
+            "host/bustc-abi" => ErrorCode::BustcAbi,
             "host/macro-diagnostic" => ErrorCode::MacroDiagnostic,
+            "host/protocol-mismatch" => ErrorCode::ProtocolMismatch,
             "host/host-exited" => ErrorCode::HostExited,
             "host/flooded" => ErrorCode::Flooded,
             _ => return None,
@@ -233,6 +259,12 @@ pub struct ProcMacroCrate {
     /// Held for its lifetime: dropping it unloads the code `decls` points into.
     #[allow(dead_code)]
     lib: libloading::Library,
+    /// A `bustc`-built dylib's declarations, when the crate was built by this
+    /// compiler: it declares its macros in a text table rather than through the
+    /// `proc_macro` bridge, so there is no declaration slice to walk. Exactly one
+    /// of `decls` and `declared` is non-empty — [`ProcMacroCrate::load`] refuses a
+    /// file that is neither.
+    declared: Vec<MacroInfo>,
 }
 
 impl ProcMacroCrate {
@@ -240,8 +272,9 @@ impl ProcMacroCrate {
     ///
     /// # Safety
     ///
-    /// The caller must own both preconditions; neither is checked here, and a
-    /// violation can crash this process or corrupt it silently:
+    /// The caller must own the first precondition; the second is checked on the
+    /// compiler's path before this is reached, and is still the caller's to keep
+    /// when it is called directly:
     ///
     /// - **The code in `path` may run in this process.** A dylib runs arbitrary
     ///   code at load and again on every expansion, exactly as linking it would.
@@ -251,11 +284,17 @@ impl ProcMacroCrate {
     /// - **The dylib was built by the same rustc generation as this host.** The
     ///   declaration slice is read through the `proc_macro` crate's ABI, which is
     ///   version-locked: a dylib built by a different release can abort the host
-    ///   on expansion, or expand and misbehave with no diagnostic at all. Nothing on
-    ///   this path verifies the dylib's release — the symbol shape is checked and
-    ///   the release is recorded in the measurement, but the compiler cannot read
-    ///   a release out of the dylib's protocol, so the caller carries the pin.
-    ///   `docs/proc-macro-hosting.md` states this as a limit.
+    ///   on expansion, or expand and misbehave with no diagnostic at all. The
+    ///   dylib's own protocol names a crate, not a compiler, so there is no release
+    ///   to read out of the file. What establishes the generation instead is
+    ///   [`process::ONE_RELEASE`] on the pipe: the host and the compiler that
+    ///   spawned it compare [`process::identity`] — this crate's version, the
+    ///   protocol's version and the release each side was built by — before a
+    ///   request is served, and a host from another generation is refused rather
+    ///   than handed a dylib. The compiler builds the dylib with its own pinned
+    ///   toolchain, so a host that is this compiler's release is a host this
+    ///   dylib's bridge was linked against. A caller who loads a dylib directly,
+    ///   as the tests and the measurement do, owns the generation itself.
     ///
     /// What is checked here: the declarations symbol exists with rustc's
     /// documented shape (`*const &'static [ProcMacro]`), it is not null, and the
@@ -271,6 +310,23 @@ impl ProcMacroCrate {
             MacroError::new(ErrorCode::Io, format!("could not read {}: {e}", path.display()))
         };
         let name = crate_name_in_file(path).map_err(read_error)?;
+        // A `bustc`-built crate declares its macros in the table this compiler
+        // writes into the artifact, and exports no bridge symbol at all: the bridge
+        // is rustc's client ABI, and this compiler does not speak it. The table is
+        // read first and by itself, because a file that carries it is a proc-macro
+        // crate however it was built.
+        if let Some(declared) = bustc_declarations(path).map_err(read_error)? {
+            return Ok(ProcMacroCrate {
+                name: name.clone(),
+                path: path.to_owned(),
+                decls: &[],
+                lib: unsafe { libloading::Library::new(path) }.map_err(|e| {
+                    MacroError::new(ErrorCode::Load, format!("could not load {}: {e}", path.display()))
+                        .in_crate(name.clone())
+                })?,
+                declared,
+            });
+        }
         let symbol = find_prefixed_in_file(path, DECLS_SYMBOL_PREFIX).map_err(read_error)?.ok_or_else(|| {
             MacroError::new(
                 ErrorCode::NotAProcMacroCrate,
@@ -287,9 +343,14 @@ impl ProcMacroCrate {
         })?;
         // SAFETY: `symbol` was found in this dylib's own bytes and carries rustc's
         // declaration prefix, so the slot is a `&'static [ProcMacro]` written by
-        // the `proc-macro` crate for exactly this purpose. That the slot's
-        // `ProcMacro` layout matches this process's `proc_macro` is the caller's
-        // precondition (same rustc generation), not something checked here.
+        // the `proc-macro` crate for exactly this purpose; the null check below
+        // covers the one way that can be wrong on a well-formed crate. That the
+        // slot's `ProcMacro` layout matches this process's `proc_macro` is the
+        // caller's precondition (same rustc generation), not something checked here.
+        // The `'static` awarded to the slice is real only while the dylib stays
+        // loaded, which the field order in `ProcMacroCrate` and its `Drop` establish
+        // (see the struct's field comments), and the slice is read-only: expansion
+        // goes through the `client` fn pointers it holds, never by rewriting it.
         let decls: &'static [proc_macro::bridge::client::ProcMacro] = unsafe {
             let slot = lib.get::<*const &'static [proc_macro::bridge::client::ProcMacro]>(symbol.as_bytes()).map_err(|e| {
                 MacroError::new(ErrorCode::Load, format!("`{symbol}` in {} is not a declaration slot: {e}", path.display()))
@@ -305,7 +366,7 @@ impl ProcMacroCrate {
             }
             *slot
         };
-        Ok(ProcMacroCrate { name, path: path.to_owned(), decls, lib })
+        Ok(ProcMacroCrate { name, path: path.to_owned(), decls, lib, declared: Vec::new() })
     }
 
     pub fn name(&self) -> &str {
@@ -318,6 +379,9 @@ impl ProcMacroCrate {
 
     /// Every macro the crate declares, in declaration order.
     pub fn macros(&self) -> Vec<MacroInfo> {
+        if !self.declared.is_empty() {
+            return self.declared.clone();
+        }
         self.decls
             .iter()
             .map(|decl| MacroInfo {
@@ -340,6 +404,27 @@ impl ProcMacroCrate {
     /// It is not parsed here: the compiler that owns the syntax parses it, and a
     /// stream that does not parse is that compiler's coded refusal to make.
     pub fn expand_derive(&self, name: &str, input: &str) -> Result<String, MacroError> {
+        // A `bustc`-built crate was compiled by this compiler, so the expansion it
+        // answers has to be called through this compiler's own entry point rather
+        // than through the bridge — and that entry point does not exist yet: the
+        // generated `__busty_proc_macro_expand` is emitted `internal` under a def-id
+        // symbol, so a loader cannot name it. The refusal says exactly that instead
+        // of reporting a missing declaration, which would be false: the crate
+        // declares this derive, and `macros()` lists it.
+        if !self.declared.is_empty() {
+            let declared = self.declared.iter().any(|decl| decl.name == name);
+            let message = match declared {
+                true => format!(
+                    "declares `{name}`, but this crate was built by bustc, and expanding a bustc-built derive needs the compiler's own entry point, which this build does not export yet"
+                ),
+                false => format!("declares no macro named `{name}`"),
+            };
+            let code = match declared {
+                true => ErrorCode::BustcAbi,
+                false => ErrorCode::NoSuchMacro,
+            };
+            return Err(MacroError::new(code, message).in_crate(self.name.clone()).for_macro(name));
+        }
         let input = input.parse::<proc_macro2::TokenStream>().map_err(|e| {
             MacroError::new(ErrorCode::BadInput, format!("the item tokens do not lex: {e}"))
                 .in_crate(self.name.clone())
@@ -380,7 +465,7 @@ impl std::fmt::Debug for ProcMacroCrate {
         f.debug_struct("ProcMacroCrate")
             .field("name", &self.name)
             .field("path", &self.path)
-            .field("declarations", &self.decls.len())
+            .field("declarations", &self.decls.len().max(self.declared.len()))
             .finish()
     }
 }
@@ -479,6 +564,65 @@ fn terminated_string(tail: &[u8], prefix_len: usize) -> Option<String> {
 /// The crate's name, read from the metadata symbol rustc embeds
 /// (`rust_metadata_<crate>_<hex>`), or from the file name when that symbol is
 /// absent (a `strip`ped dylib). The name is only used in diagnostics.
+/// The macros a `bustc`-built dylib declares, read from the table this compiler
+/// writes into it; `None` when the file carries no table.
+///
+/// The table's shape is one marker line, then one line per macro
+/// (`name|kind|helper,helper`), then the end marker — `PROC_MACRO_DECLS_MARKER`,
+/// `PROC_MACRO_DECLS_END` and the writer are `busty_driver`'s, and a test holds the
+/// two spellings equal. It is read out of the file's bytes rather than through a
+/// symbol because the table is a string literal in a `pub fn` the crate does not
+/// call: no symbol name carries it, and no calling convention is involved in
+/// finding it.
+///
+/// A table that opens and never closes is not a table this host can trust — a
+/// literal truncated by nothing this side can see — so it is `None` and the caller
+/// reports the file as not a proc-macro crate rather than listing half of it.
+pub fn bustc_declarations(path: &Path) -> std::io::Result<Option<Vec<MacroInfo>>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    // The table is a few hundred bytes at most, and it sits in `.rodata` of an
+    // artifact this host is about to map anyway: reading the file once here costs
+    // no more than the symbol scan the rustc path already does.
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    let Some(marker) = find_bytes(&bytes, BUSTC_DECLS_MARKER.as_bytes()) else {
+        return Ok(None);
+    };
+    let table = &bytes[marker + BUSTC_DECLS_MARKER.len()..];
+    let end = match find_bytes(table, BUSTC_DECLS_END.as_bytes()) {
+        Some(end) => end,
+        None => return Ok(None),
+    };
+    let text = String::from_utf8_lossy(&table[..end]);
+    let mut macros: Vec<MacroInfo> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let mut fields = line.split('|');
+        let (Some(name), Some(kind)) = (fields.next(), fields.next()) else { continue };
+        let Some(kind) = MacroKind::parse(kind) else { continue };
+        let helper_attributes = fields
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
+        macros.push(MacroInfo { name: name.to_owned(), kind, helper_attributes });
+    }
+    Ok(match macros.is_empty() {
+        true => None,
+        false => Some(macros),
+    })
+}
+
+/// The first offset of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
 pub fn crate_name_in_file(path: &Path) -> std::io::Result<String> {
     if let Some(symbol) = find_prefixed_in_file(path, METADATA_SYMBOL_PREFIX)? {
         let rest = &symbol[METADATA_SYMBOL_PREFIX.len()..];
@@ -529,6 +673,47 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, bytes).expect("a scratch file");
         path
+    }
+
+    #[test]
+    fn a_bustc_table_lists_its_derives_with_their_helper_attributes() {
+        // The table a `bustc`-built dylib carries: the marker, one line per macro,
+        // and the end line. The bytes around it are the artifact's other contents,
+        // because the loader reads the whole file and finds the table inside it.
+        let mut bytes = b"\x7fELF some rodata \0\0".to_vec();
+        bytes.extend_from_slice(BUSTC_DECLS_MARKER.as_bytes());
+        bytes.extend_from_slice(b"\nGreeting|derive|\nCounter|derive|count,unit\n");
+        bytes.extend_from_slice(BUSTC_DECLS_END.as_bytes());
+        bytes.extend_from_slice(b"\ntrailing bytes\0");
+        let path = scratch("table.so", &bytes);
+        let macros = bustc_declarations(&path).expect("the file reads").expect("the table is found");
+        assert_eq!(
+            macros,
+            vec![
+                MacroInfo { name: "Greeting".to_owned(), kind: MacroKind::Derive, helper_attributes: Vec::new() },
+                MacroInfo {
+                    name: "Counter".to_owned(),
+                    kind: MacroKind::Derive,
+                    helper_attributes: vec!["count".to_owned(), "unit".to_owned()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_with_no_end_line_is_not_read() {
+        // Half a table is not a table: a literal the loader can only see the front
+        // of is a declaration list it would be guessing the rest of.
+        let mut bytes = BUSTC_DECLS_MARKER.as_bytes().to_vec();
+        bytes.extend_from_slice(b"\nGreeting|derive|\n");
+        let path = scratch("truncated.so", &bytes);
+        assert!(bustc_declarations(&path).expect("the file reads").is_none());
+    }
+
+    #[test]
+    fn a_file_with_no_table_is_not_a_proc_macro_crate() {
+        let path = scratch("plain.so", b"\x7fELF nothing here\0");
+        assert!(bustc_declarations(&path).expect("the file reads").is_none());
     }
 
     #[test]

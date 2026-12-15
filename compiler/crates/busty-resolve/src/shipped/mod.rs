@@ -155,12 +155,38 @@ pub struct Builtins {
     pub char_is_lower: Option<DefId>,
     pub char_is_upper: Option<DefId>,
     pub char_is_alphanumeric: Option<DefId>,
+    /// `alloc::vec::IntoIter`: the owned walk of a vector, declared in the prelude
+    /// source's `alloc::vec` and built by the checker where a sequence's own
+    /// `.into_iter()` sits in a position that names it (`typeck`'s
+    /// `vec_into_iter_value`). Like `slice_iter` below it is not a `BuiltinKind`
+    /// template: nothing in `templates()` lowers it by name, so the checker
+    /// instantiates it at the caller's element itself.
+    pub vec_into_iter: Option<DefId>,
+    /// `alloc::string::{from_utf8, from_utf8_unchecked}` and the failure
+    /// `from_utf8` reports: the two byte-buffer constructors a `String` answers
+    /// with. `String` is a builtin with no `impl` to look a method up in, so the
+    /// checker spells these calls the way it spells `char_indices`.
+    pub string_from_utf8: Option<DefId>,
+    pub string_from_utf8_unchecked: Option<DefId>,
+    pub from_utf8_error: Option<DefId>,
     /// `core::str::{is_char_boundary, char_len_utf8}`: the floor's byte-boundary
     /// functions, called by the checker for `text.is_char_boundary(i)` and
     /// `c.len_utf8()` — no inherent `impl str` can declare them here, the same
     /// reason `chars()` goes through `Chars::from_text`.
     pub str_is_char_boundary: Option<DefId>,
     pub char_len_utf8: Option<DefId>,
+    /// `core::slice::Iter`: the borrowed walk of a slice, declared in the prelude
+    /// source's `core::slice` and built by the checker where a sequence's own
+    /// `.iter()` sits in a position that names it (`typeck`'s `slice_iter_value`).
+    /// It is not a `BuiltinKind` template: nothing here lowers it by name, so the
+    /// checker instantiates it at the caller's element itself.
+    pub slice_iter: Option<DefId>,
+    /// `core::char_pred::{len_utf8, len_utf16, to_digit}`: `char`'s width and
+    /// digit answers, called by the checker where a program writes one. The
+    /// predicates rustc gives `char` are range tests and need no row.
+    pub char_width_utf8: Option<DefId>,
+    pub char_width_utf16: Option<DefId>,
+    pub char_digit: Option<DefId>,
 }
 
 impl Builtins {

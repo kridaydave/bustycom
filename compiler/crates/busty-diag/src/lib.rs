@@ -231,6 +231,12 @@ impl Code {
     /// `#[derive(Default)]` on an enum with no `#[default]` variant: rustc's own
     /// code for a derive that needs to be told which variant is the empty one.
     pub const NO_DEFAULT_VARIANT: Code = Code("E0665");
+    /// A `#[default]` written where rustc's derive cannot read it: on a variant
+    /// that is not a unit variant, or on two variants of one enum. rustc reports
+    /// both with no code at all, so this build carries one here for the same
+    /// reason [`LITERAL_OUT_OF_RANGE`] exists — a build system classifies on the
+    /// code, and the sentence is rustc's.
+    pub const DEFAULT_VARIANT_MISPLACED: Code = Code("BUSTY006");
     /// A call through a closure value with the wrong number of arguments. A named
     /// function's arity error is `E0061`; a closure's is this one.
     pub const CLOSURE_WRONG_ARG_COUNT: Code = Code("E0057");
@@ -276,6 +282,12 @@ impl Code {
     pub const NO_SUCH_FIELD: Code = Code("E0560");
     /// A struct literal that initialises one field twice.
     pub const DUPLICATE_FIELD: Code = Code("E0062");
+    /// Two variants of one enum with the same tag value, so a `match` on it
+    /// could not tell them apart.
+    pub const DUPLICATE_DISCRIMINANT: Code = Code("E0081");
+    /// A functional update (`S { a: 1, ..base }`) whose literal is not a struct:
+    /// a union or an enum variant has no rest of the value to take.
+    pub const FRU_NOT_A_STRUCT: Code = Code("E0436");
     /// A field access on a type that has no such field.
     pub const NO_FIELD: Code = Code("E0609");
     /// A method call naming a method the self type does not have.

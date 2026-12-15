@@ -5,11 +5,27 @@ on:
     branches: [master]
   pull_request:
     # `labeled` and `unlabeled` are the point: `heavy` is the one label that buys a
-    # runner's worth of measurement, and without these types a label added to an
-    # already-pushed head started no run at all. It means one thing, in both places
-    # that read it: the whole memory ladder (`TIERS`, below) and a deeper bar sweep
-    # (`HEAD_TIERS`, `PORTABLE_RUNGS`, `REPS`, `WARMUP`). A label that reached only
-    # one of them would buy a full ladder the sweep did not measure, or the reverse.
+    # runner's worth of graded measurement, and without these types a label added to an
+    # already-pushed head started no run at all. It means one thing: **this change can
+    # move the graded row**, so the whole memory ladder (`TIERS`, below) and the deeper
+    # rung sweep (`HEAD_TIERS`, `PORTABLE_RUNGS`, `WARMUP`) are asked for. The two are
+    # read together because a label that reached only one would buy a full ladder the
+    # sweep did not measure, or the reverse. `REPS` used to be in that list and is not
+    # any more: a pull request now measures three reps like every other sweep, because
+    # three is the smallest count that carries the A/A control (see the head-to-head
+    # step), and a label that changed a sample size could not be compared with the row
+    # it lands on. `distance` reads it too, as advisory work on a change that might move
+    # a real tree.
+    #
+    # `in-process` deliberately does NOT read it any more. The label is now narrowed to
+    # what can move the graded row — prelude, floor, pipeline, codegen — so a pull
+    # request that adds a corpus case or fixes a diagnostic does not carry it; and the
+    # LLVM arm is the only lane that reads a *new case* on the second encoder. Leaving
+    # the arm behind the label would have made every unlabelled case land compiled by
+    # one encoder and unread by the other, which is the class of defect that arm exists
+    # to find (#879's zero-byte layer was invisible to the native arm). So the arm runs
+    # on every pull request and the label buys the ladder: the arm is correctness, the
+    # ladder is a number.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
     # The merge queue's event: a queued entry is checked on a synthesized
@@ -91,19 +107,59 @@ permissions:
   actions: read
 
 env:
-  # Where a pull-request lane runs. ONE place by design: tonight showed that a worker lane
-  # is a lane the whole repository depends on — when `poopmachine`'s runner went offline,
-  # nothing could merge, because `build`, `in-process` and the required `memory` were all
-  # there and the repair could not get its last lane. So the box has to be a bonus and not a
-  # dependency, and turning it back on is one edit here rather than a re-derivation in four
-  # jobs. The worker form, restored verbatim when the box is trustworthy:
+  # Where a pull-request lane runs. ONE place by design, so the host is decided in two
+  # places in this file and a lane joins a host by taking one of them.
   #
-  #   PR_LANE_RUNNER: &pr-lane-runner >-
-  #     ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+  # It is the hosted image, on every event, and that is a measurement rather than a
+  # preference. #965 put `build`, `selftest` and `refuse-freshness` on `poopmachine` because
+  # three runners sat idle while the queue paid hosted minutes. Measured on 15 Dec, 13:20Z to
+  # 16:08Z, over 62 pull-request runs and 336 of their jobs, that premise had inverted:
   #
-  # `memory` is not a candidate for the box at all: it grades the 10x block, and a ratio
-  # measured on a laptop is a different claim from one measured on the graded class.
+  #   hosted pull-request lanes   224 jobs, queue wait median 0.0 min, p95 0.07, worst 4.2
+  #   box pull-request lanes      112 jobs, 20 of them ever held a runner
+  #
+  # The box served ten jobs an hour against fifty-five an hour of demand while sitting 93%
+  # idle (0.22 of three runners busy, never more than two at once, 27.2 runner-minutes in 123
+  # minutes), so its lanes queued without bound: 75 still waiting, median 65 min, oldest 170.
+  # `selftest` is the number that settles it — ten of its jobs asked the box, nine never
+  # started, the tenth was cancelled, and the required check produced no verdict in three
+  # hours. A queue that long is not a slow host, it is a lane that does not run.
+  #
+  # Nothing these three lanes need is a property of that host, which is why they can leave:
+  # the toolchain is the pin `rust-env` installs on either image, valgrind is present on the
+  # box and installed from apt by `scripts/gate_lanes.sh::ensure_valgrind` on hosted, the
+  # corpus is CPU and the page gates are python. `selftest` already runs on this image for a
+  # landing, a merge-queue entry and the nightly, and its proc-macro measurement says in so
+  # many words that two hosts do not have one floor — so a pull-request arm on the same image
+  # as the landing arm is the same instrument, not a cheaper one.
+  #
+  # Putting a lane back on the box is this one line. It is not free: `preflight` derives the
+  # lanes it watches from the labels a run actually asked for, so a lane that takes
+  # `poopmachine` is watched automatically, and past `SLOW_S` a box that answers everybody
+  # else is named as starvation instead of being excused as saturation.
+  # A single label string rather than `fromJSON('["self-hosted","poopmachine"]')`: GitHub's
+  # workflow reader rejects a bracketed sequence in an anchored value, and every job copying
+  # it dies at *Set up job* while still reporting a runner name. A string selector needs no
+  # JSON, and `poopmachine` is carried by all three of our runners and by no hosted image.
   PR_LANE_RUNNER: &pr-lane-runner ubuntu-24.04
+
+  # The two lanes that need a property of the host rather than a host. They are on their own
+  # anchor rather than an inline `ubuntu-24.04` so that this file has exactly two places a
+  # host is decided, and this one is the host a measurement is taken on. `PR_LANE_RUNNER`
+  # happens to name the same image today; it is a different decision, and a lane belongs here
+  # when its subject is the machine rather than the tree.
+  #
+  #   `in-process`  links LLVM 23's **development headers**. The box has the 23 runtime and
+  #                 not the headers, and a `--features llvm` build on it is not viable
+  #                 (several reports, none green); the hosted image installs LLVM 23 from
+  #                 LLVM's apt repository and the version check still refuses anything else.
+  #   `memory`      grades the 10x block. The graded row is judged on `cox.local`, and a
+  #                 laptop row is a different host class: the same binary read 9.82x on a
+  #                 busy box and 10.46x on a quiet one. A row from the box is never compared
+  #                 to the graded class, so moving this lane here does not make the gate
+  #                 cheaper, it makes it wrong. Its own comment carries the second reason:
+  #                 the box's cargo registry is not the tree `real_source.py` globs.
+  GRADED_RUNNER: &graded-runner ubuntu-24.04
 
 jobs:
   settle:
@@ -127,11 +183,24 @@ jobs:
     # no longer the tip is a late verdict, and a run that never verifies anything is a
     # missing one. What it must never be is ambiguous — the summary names the tip it
     # checked, when the burst settled and how long it waited.
+    #
+    # Standing down is a claim about a run that does not exist yet: that the landing now
+    # holding the tip has a run of its own which will verify it. This job used to assume
+    # that, and it is true of an ordinary burst — but a stand-down on that assumption was
+    # also a run that read `success` while measuring nothing, and on 15 Dec twenty landings
+    # (`48edc6f`..`43ba9df`) read `success` that way with `build` and `selftest` skipped
+    # throughout, so a corpus regression survives in that window still. Two things changed:
+    # `verdict` fails a run that stood down (so a stand-down is never green, and
+    # `superseded_by` lets that failure name the sha and the run that owns the tip), and the
+    # claim itself is now checked before it is made — this run stands down only once a run
+    # for the superseding tip is **queued or running**, and otherwise keeps its own
+    # verification open and verifies its own tree at the cap.
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
       verify: ${{ steps.wait.outputs.verify }}
+      superseded_by: ${{ steps.wait.outputs.superseded_by }}
     steps:
       - name: Wait for master's tip to settle, or stand down for a newer one
         id: wait
@@ -147,6 +216,7 @@ jobs:
           stable=0
           previous=""
           verify=yes
+          superseded_by=""
           while :; do
             now=$(date +%s)
             elapsed=$((now - started))
@@ -157,20 +227,33 @@ jobs:
               continue
             fi
             if [ "$tip" != "$mine" ]; then
-              verify=no
-              echo "superseded at ${elapsed}s: master is now ${tip:0:8} and this run was ${mine:0:8}"
-              break
-            fi
-            if [ "$tip" = "$previous" ]; then
-              stable=$((stable + 10))
+              # Ask for the run this stand-down is a claim about. A `queued` or `in_progress`
+              # run for the newer tip is proof it will be verified by somebody; a `completed`
+              # one is not, because it may itself be a run that stood down for a third
+              # landing. Until one is queued or running, the honest state is "the tip is
+              # covered by this run, late" rather than "the tip is covered by a run that does
+              # not exist", so the loop keeps going and the cap decides.
+              next=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=${tip}&per_page=20" \
+                --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | first | if . == null then "" else "\(.id)=\(.status)" end' 2>/dev/null || true)
+              if [ -n "$next" ]; then
+                verify=no
+                superseded_by="$tip"
+                echo "superseded at ${elapsed}s: master is now ${tip:0:8}, and run ${next%%=*} is ${next#*=} for it, so this run stands down and that one verifies the tip"
+                break
+              fi
+              echo "poll at ${elapsed}s: master moved to ${tip:0:8} but no run for it is queued or running yet, so this landing keeps its own verification open instead of standing down into nothing"
             else
-              stable=0
-            fi
-            previous="$tip"
-            echo "poll at ${elapsed}s: tip is ${tip:0:8} (this run), stable for ${stable}s of ${SETTLE_S}s"
-            if [ "$stable" -ge "$SETTLE_S" ]; then
-              echo "settled at ${elapsed}s"
-              break
+              if [ "$tip" = "$previous" ]; then
+                stable=$((stable + 10))
+              else
+                stable=0
+              fi
+              previous="$tip"
+              echo "poll at ${elapsed}s: tip is ${tip:0:8} (this run), stable for ${stable}s of ${SETTLE_S}s"
+              if [ "$stable" -ge "$SETTLE_S" ]; then
+                echo "settled at ${elapsed}s"
+                break
+              fi
             fi
             if [ "$elapsed" -ge "$CAP_S" ]; then
               echo "the cap of ${CAP_S}s was reached with the tip still moving: verifying ${mine:0:8} anyway, and this run is a late verdict rather than a missing one"
@@ -179,46 +262,151 @@ jobs:
             sleep 10
           done
           echo "verify=$verify" >> "$GITHUB_OUTPUT"
+          echo "superseded_by=$superseded_by" >> "$GITHUB_OUTPUT"
           {
             echo "### landing verification"
             echo ""
             if [ "$verify" = "yes" ]; then
               echo "- verified tip: \`${mine:0:12}\` (this run)"
               echo "- burst settled after $(( $(date +%s) - started ))s of polling, window ${SETTLE_S}s, cap ${CAP_S}s"
+              echo "- lanes this run then gates: \`build\`, \`selftest\`"
             else
-              echo "- stood down: master's tip moved to a newer landing while this run waited, so this run verifies nothing and that landing's run verifies the tip"
+              echo "- **stood down: nothing was measured.** master's tip moved to \`${superseded_by:0:12}\` while this run waited, and that landing's run verifies it."
+              echo "- \`build\` and \`selftest\` do not run here, so this run holds no verdict on \`${mine:0:12}\`. \`verdict\` fails it rather than reporting a green run: this is a run that measured nothing, not a passing trunk run."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   preflight:
     # The worker going offline must read as a named failure, not as a queue that never
-    # moves. It cannot be asked of the runners API — `/actions/runners` is 403 for this
-    # App — so it is asked of this run's own lanes.
+    # moves — and a box saturated behind two or three 8-11 minute jobs must NOT read as a
+    # dead box. Those are the whole job, and waiting alone cannot tell them apart: at
+    # `WATCH_S` with no watched lane started, a four-core box serving somebody else's
+    # corpus run looks exactly like a box that is gone. It failed that way three times on
+    # 15 Dec, naming an offline box while `poopmachine-1` was 300 s into a sibling's
+    # `selftest`.
     #
-    # What it can see: whether any lane the box owns has started. What it cannot see: the
-    # box's health directly. The box has one runner, so a lane waits behind the lane ahead
-    # of it for minutes at a time, and "still queued" on its own is not evidence of an
-    # offline worker. The first version asked the queue question instead of the start
-    # question and failed at 18:40Z while `memory` was 600 s into a step on the box — an
-    # alarm about a worker that was working. A watched lane that is running or finished
-    # is proof the label answered; only a run in which no watched lane has started is
-    # evidence of an absent box.
+    # The direct question — `/actions/runners` — is closed to this App: it holds no
+    # `Administration: read`, and the answer is `{"message":"Resource not accessible by
+    # integration","status":"403"}`. So the question is asked of the queue, which needs
+    # only `actions: read`: a job that is **in progress** holding `BOX_LABEL` is a runner
+    # that exists and is working, whoever it is working for. That answer has three shapes,
+    # and each one is printed as itself rather than collapsed into "no runner":
     #
-    # It is a diagnostic and not a gate: it runs on hosted so it can speak while the
-    # worker is mute, it names the label and the lanes in its failure, and it is not a
-    # required check — the lanes it is about are.
+    #   - a box job in progress anywhere in this repository -> the label is answering. That
+    #     is *existence*, not *service*: three runners answer at most three lanes at once, so
+    #     a lane waiting behind one is not an absent worker. It was read as a pass, though,
+    #     and that is how this job stayed green through 15 Dec while 75 pull-request jobs
+    #     waited 65 minutes at the median with the oldest at 170 — the required `selftest`
+    #     among them, nine of its ten jobs never started. A box that answers everybody else
+    #     and never you is the failure this job most needed to name, and `busy` excused it.
+    #     So `busy` now holds the run open instead of dismissing it: past `SLOW_S` a watched
+    #     lane that still has not started is a named failure saying the label answers other
+    #     runs and not this one. 1800 s is far above a healthy box's worst legitimate wait
+    #     (~21 minutes for a fourth lane behind three 6.8-minute `selftest`s) and a sixth of
+    #     the wait that actually happened.
+    #   - a self-hosted job in progress under a label set that is *not* ours -> the fleet
+    #     is alive and our label is not in it: the box's registration is wrong. A named
+    #     failure, and a different repair from an offline box.
+    #   - nothing self-hosted in progress anywhere -> the box is offline (its session, its
+    #     runner service, or its labels). Hard failure, unchanged.
+    #
+    # A watched lane that is running or finished stays the first and cheapest witness; the
+    # queue probe only runs when nothing watched has started, and a probe that cannot be
+    # read is never evidence that the box is fine.
+    #
+    # Which lanes it watches is read from the run, not kept in a string: every job carries
+    # the labels it was dispatched with, so the watched set is the lanes of this run that
+    # asked for something other than a hosted image. Today that set is empty and this job
+    # says so and passes in seconds; the derivation is what keeps the next lane that takes
+    # the box watched without anybody remembering to add it.
+    #
+    # It is a diagnostic and not a gate, and it is **hosted on purpose**: it runs on hosted
+    # so it can speak while the worker is mute. A preflight on `poopmachine` would not be
+    # slow when the box is gone, it would be silent — a queued job never times out, so the
+    # one job whose whole subject is an absent runner would be the job stuck behind it. It
+    # names the label and the lanes in its failure, and it is not a required check — the
+    # lanes it is about are.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Covers `SLOW_S` plus the probe's own reads: the job has to outlive its own deadline to
+    # report it, and a job killed by its own timeout names nothing.
+    timeout-minutes: 35
     steps:
       - name: Watch the worker lanes and name the label if nobody answers
         env:
           GH_TOKEN: ${{ github.token }}
+          # The point at which this job must explain itself, not the point at which it
+          # declares the box dead: what the box is doing is asked of the queue from
+          # `PROBE_AFTER` on, and a box that is working passes there. This stays at 240 s
+          # so the hosted runner is not held for a verdict the queue already gave, and so
+          # a box that is really gone is named in four minutes rather than in twenty.
           WATCH_S: '240'
-          WATCHED: ''
+          # How long a lane is given to start before the queue is asked whether the box is
+          # absent or saturated. Long enough that a free runner answers first (a lane
+          # starts in seconds when one is idle), short enough that a saturated run does
+          # not sit on a hosted minute it does not need.
+          PROBE_AFTER: '45'
+          # The label `PR_LANE_RUNNER` asks for. A job in progress carrying it is proof
+          # the box exists, whoever owns that job.
+          BOX_LABEL: 'poopmachine'
+          # The probe lists in-progress runs and their jobs, newest first, and stops at the
+          # first box job it finds — one or two reads when the box is busy. `mute` is the
+          # expensive answer because every listed run has to be looked at, so the listing is
+          # capped here; past the cap the probe says `unknown` rather than `mute`, because a
+          # scan that did not finish is not evidence that nothing is running.
+          MAX_RUNS: '40'
+          # How long a lane may sit behind a box that is answering other runs before that
+          # stops being saturation. See the sentence in the step below for the arithmetic.
+          SLOW_S: '1800'
+          # A resolved label starting with this is a GitHub-hosted image, which is how the
+          # watched lanes are read out of this run instead of named here.
+          HOSTED_PREFIX: 'ubuntu-'
         shell: bash
         run: |
           set -uo pipefail
+          # Named here as well as in `env`: a caller that leaves one of these out (the test
+          # that runs this step does) must get the same box question, not a step that
+          # silently never asks it and cannot tell a dead box from a busy one.
+          WATCH_S=${WATCH_S:-240}
+          # How long a lane may wait behind a box that is *answering* before that stops
+          # being saturation and becomes starvation. 1800 s is deliberately far above the
+          # worst legitimate case on a healthy three-runner box: a `selftest` holds a runner
+          # 6.8 minutes (measured, 15 Dec), so a burst that queues a fourth lane behind three
+          # of them starts it inside ~21 minutes and pays overhead on top — call it 25. Twice
+          # that is the point at which the wait is no longer explained by the box being
+          # busy, and it is a sixth of the 170 minutes the box actually made a lane wait
+          # while `preflight` passed every one of them.
+          SLOW_S=${SLOW_S:-1800}
+          PROBE_AFTER=${PROBE_AFTER:-45}
+          BOX_LABEL=${BOX_LABEL:-poopmachine}
+          # A label that starts with this is a GitHub-hosted image. Used to read a job's
+          # resolved labels rather than a name list: see `watched` below.
+          HOSTED_PREFIX=${HOSTED_PREFIX:-ubuntu-}
+          MAX_RUNS=${MAX_RUNS:-40}
+          # Which lanes this job is about, asked of the run rather than kept in a string.
+          #
+          # A hand-written list is a second copy of the routing decision, and it drifts in
+          # the direction that hurts: a lane that joins the box and is not added here has one
+          # fewer witness, and `#965` had to write that rule down because it had already been
+          # missed. The jobs API already knows the answer — every job carries the `labels`
+          # it was dispatched with, `poopmachine` for the box and `ubuntu-24.04` for an
+          # image — so the watched set is exactly the lanes of *this* run that asked for
+          # something other than a hosted image. It is populated while a job is still
+          # queued, so this costs one read and needs no second source of truth.
+          #
+          # A run that routes nothing to a self-hosted runner derives an empty set and this
+          # job says so and passes. That is the current state of this workflow: no
+          # pull-request lane asks for the box, and this step exists so that a lane which
+          # does again is watched without anyone remembering to add it.
+          watched() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" 2>/dev/null \
+              | jq -r --arg hosted "$HOSTED_PREFIX" '
+                  [.jobs[]
+                   | select(.name != "preflight")
+                   | select(((.labels // []) | map(select(startswith($hosted) | not)) | length) > 0)
+                   | .name] | join(" ")' 2>/dev/null || true
+          }
+          WATCHED=$(watched)
           # One query, split into what the box has answered and what waits behind it.
           # `skipped` is not an answer, and neither is a lane that is still queued; a
           # hosted lane is not this job's business at all.
@@ -233,16 +421,68 @@ jobs:
                                       or (.status=="completed" and (.conclusion//"")!="skipped"))|.name]|join(","))' \
                 2>/dev/null || echo "unreadable|"
           }
+          # What the box is doing right now, asked of the queue rather than of
+          # `/actions/runners` (403 for this App; see the job's comment). Prints a state
+          # and one line of evidence, separated by `|`:
+          #   busy|<job> on <runner> in run <id> (<branch>): a job holding BOX_LABEL is in
+          #        progress, so the label is answered and this run is behind it
+          #   lone|<job> on <labels> in run <id> (<branch>): a self-hosted job is in
+          #        progress under a label set that does not include BOX_LABEL
+          #   mute|nothing self-hosted is in progress in any of the in-progress runs
+          #   unknown|more in-progress runs than `MAX_RUNS`, so the listing did not finish
+          #   unreadable|the API could not be read, so this job has no opinion
+          #
+          # `busy` wins over `lone` and returns as soon as it is seen; only `lone` and
+          # `mute` need the whole listing, and those are the answers worth paying for.
+          box_state() {
+            local runs id branch jobs status labels runner name seen=0 total lone=""
+            if ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=in_progress&per_page=100" \
+                          --jq '.workflow_runs[] | select(.path==".github/workflows/busty.yml")
+                                | "\(.id) \(.head_branch)"' 2>/dev/null); then
+              echo "unreadable|"
+              return
+            fi
+            while read -r id branch; do
+              [ -n "$id" ] || continue
+              seen=$((seen + 1))
+              [ "$seen" -le "$MAX_RUNS" ] || continue
+              jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" 2>/dev/null) || continue
+              while IFS=$'\t' read -r status labels runner name; do
+                [ "$status" = "in_progress" ] || continue
+                case ",$labels," in
+                  *",$BOX_LABEL,"*)
+                    echo "busy|$name on ${runner:-a box runner} in run $id ($branch)"
+                    return ;;
+                esac
+                case "$labels" in
+                  ubuntu-*|'') ;;
+                  *) [ -n "$lone" ] || lone="lone|$name on labels '$labels' in run $id ($branch)" ;;
+                esac
+              done < <(jq -r '.jobs[] | [.status, ((.labels // []) | join(",")), (.runner_name // ""), .name]
+                             | @tsv' <<<"$jobs" 2>/dev/null)
+            done <<< "$runs"
+            if [ -n "$lone" ]; then
+              echo "$lone"
+            elif [ "$seen" -gt "$MAX_RUNS" ]; then
+              echo "unknown|the queue held $seen in-progress runs and only the newest $MAX_RUNS were read"
+            else
+              echo "mute|"
+            fi
+          }
           if [ -z "$WATCHED" ]; then
-            echo "no pull-request lane runs on the worker: every lane is on \`ubuntu-24.04\`, so an offline box blocks nothing and there is nothing to watch"
+            echo "no lane in this run asked for a self-hosted runner, so there is no label that can go unanswered: every job this run dispatched named a hosted image. Nothing to watch, and nothing to wait for."
             {
-              echo "### no worker lanes to watch"
+              echo "### no lane on a self-hosted runner"
               echo ""
-              echo "Every pull-request lane runs on \`ubuntu-24.04\`. An offline worker cannot block a merge until a lane moves back onto it, and \`PR_LANE_RUNNER\` is that one place."
+              echo "Every job this run dispatched names a GitHub-hosted image, so no lane of it can be missing a runner. This check watches the lanes of a run that asks for \`$BOX_LABEL\`, and this run asks for none."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           started=$(date +%s)
+          # What the last queue probe said. `unknown` until one has run, and the failure at
+          # `WATCH_S` names it: a probe that never answered must not read as an absent box.
+          state=unknown
+          next_probe=0
           while :; do
             report=$(classify)
             queued=${report%%|*}
@@ -260,19 +500,80 @@ jobs:
             elif [ -n "$answered" ]; then
               echo "${waited}s: the worker answered ($answered); still queued behind it: $queued"
               if [ "$waited" -ge "$WATCH_S" ]; then
-                echo "the box is busy, not absent: $queued waits behind $answered on a one-runner machine. Not a failure of this job."
+                echo "the box is busy, not absent: $queued waits behind $answered on a three-runner box. Not a failure of this job."
                 exit 0
               fi
-            elif [ "$waited" -ge "$WATCH_S" ]; then
-              echo "::error::runner label 'poopmachine' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. Merges are blocked until it returns; nothing about this tree is at fault."
-              {
-                echo "### runner label 'poopmachine' is not answering"
-                echo ""
-                echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
-                echo "That is the worker, not the change: check the box's runner service and that its labels are still self-hosted and poopmachine."
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 1
             else
+              # Nothing watched has started. Before this reads as a dead box, ask the queue
+              # what the box is doing, at most once a minute so a probe cannot spend the
+              # rate limit of every sibling preflight at once.
+              if [ "$waited" -ge "$PROBE_AFTER" ] && [ "$waited" -ge "$next_probe" ]; then
+                next_probe=$(( waited + 60 ))
+                evidence=$(box_state)
+                state=${evidence%%|*}
+                detail=${evidence#*|}
+                echo "${waited}s: no watched lane has started; the queue says: $state${detail:+ ($detail)}"
+                if [ "$state" = "busy" ] && [ "$waited" -lt "$SLOW_S" ]; then
+                  # Answering, but not for this run yet. Say so and keep the run open: the
+                  # earlier version exited 0 here, which is how a box that never served this
+                  # lane stayed green for three hours.
+                  echo "::notice::queued behind the box: label '$BOX_LABEL' is answering — $detail — so $queued is waiting on a busy box rather than a missing runner. This job keeps watching and names it at ${SLOW_S}s if it still has not started."
+                  {
+                    echo "### queued behind the box"
+                    echo ""
+                    echo "Label \`$BOX_LABEL\` is working: $detail."
+                    echo "Waiting behind it: **$queued**. That is a busy box, not an absent worker — and this job keeps watching, because a box that is busy for everybody else and never for this run is a different failure and it is named at ${SLOW_S}s."
+                  } >> "$GITHUB_STEP_SUMMARY"
+                fi
+              fi
+              if [ "$waited" -ge "$WATCH_S" ]; then
+                case "$state" in
+                  busy)
+                    if [ "$waited" -lt "$SLOW_S" ]; then
+                      echo "${waited}s: the box is answering for other runs ($detail) and these lanes have not started yet: $queued. Still inside ${SLOW_S}s, so this is not a failure yet."
+                      sleep 20
+                      continue
+                    fi
+                    echo "::error::runner label '$BOX_LABEL' is answering, but not for this run: these lanes have waited ${waited}s without starting ($queued) while the label kept working for other runs ($detail). A box that serves everybody but this run is starving it, not saturating it — ${SLOW_S}s is well past the ~21 minutes a fourth lane waits behind three 6.8-minute selftests on a healthy three-runner box. Nothing about this tree is at fault; the lane needs a host that will take it, which is what \`PR_LANE_RUNNER\` decides."
+                    {
+                      echo "### runner label '$BOX_LABEL' answers other runs and not this one"
+                      echo ""
+                      echo "After ${waited}s (deadline ${SLOW_S}s) no watched lane had started and these were still queued: **$queued**."
+                      echo "The label is not absent: $detail."
+                      echo "That is starvation rather than saturation, and waiting longer buys nothing. Move the lane to a host that will take it, or give the box capacity."
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 1 ;;
+                  lone)
+                    echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. A self-hosted runner is alive under a different label set ($detail), so the box is up and its registration is what is wrong: it no longer carries '$BOX_LABEL'. Fix the runner's labels; nothing about this tree is at fault."
+                    {
+                      echo "### runner label '$BOX_LABEL' is not on any runner"
+                      echo ""
+                      echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
+                      echo "A self-hosted job is in progress under another label set — $detail — so a runner is up and '$BOX_LABEL' is not its label any more."
+                      echo "Check the box's runner registration for \`self-hosted,Linux,X64,$BOX_LABEL,fast\`."
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 1 ;;
+                  mute)
+                    echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. Nothing holding '$BOX_LABEL' is in progress anywhere in this repository — not for another pull request either — and no self-hosted job at all is running, so the box is offline (its session, the runner service, or its labels) and not merely busy. Merges are blocked until it returns; nothing about this tree is at fault."
+                    {
+                      echo "### runner label '$BOX_LABEL' is not answering"
+                      echo ""
+                      echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
+                      echo "No job holding '$BOX_LABEL' was in progress in any in-progress run of this workflow, and no self-hosted job was running at all: the box is offline, not saturated."
+                      echo "Check the box's runner service and that its labels are still \`self-hosted,Linux,X64,$BOX_LABEL,fast\`."
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 1 ;;
+                  *)
+                    echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s and the queue could not settle whether any runner is working (probe: $state${detail:+ — $detail}), so these lanes have no runner this job can name: $queued. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. That is a token or API problem as much as a worker one; nothing about this tree is at fault."
+                    {
+                      echo "### runner label '$BOX_LABEL' is not answering, and the queue could not be read"
+                      echo ""
+                      echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
+                      echo "The queue probe answered \`$state\`${detail:+ — $detail}, so this job cannot tell an offline box from a busy one. Check the box's runner service and the token's \`actions: read\`."
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 1 ;;
+                esac
+              fi
               echo "${waited}s: no watched lane has started yet; queued: $queued"
             fi
             sleep 20
@@ -283,10 +584,13 @@ jobs:
     # builds the test binaries as well as `bustc`, so the gate below runs them
     # instead of building them.
     #
-    # A pull request runs on `poopmachine`, master and the nightly on hosted
-    # `ubuntu-24.04`. The worker is a warm disk and no queue, and a hosted minute is
-    # the scarce thing tonight: jobs were accepted and never assigned from 17:39Z while
-    # 56 sat queued and the status page stayed clean.
+    # A pull request runs on the same hosted image as master and the nightly. It ran on
+    # `poopmachine` for a day (#965) on the argument that a worker is a warm disk and no
+    # queue, and the second half of that turned out to be false: over 62 pull-request runs
+    # the box started ten jobs an hour against fifty-five of demand, and this lane's own jobs
+    # waited a median of 65 minutes and up to 170 for a 2-minute compile. Nothing here needs
+    # the host. The rented minute is free on a public repository, so the trade was never
+    # minutes for minutes — it was minutes for a queue.
     #
     # What kept this reverted was `rustup: command not found` on the box: the composite
     # assumed a toolchain and exited at step one. It now installs rustup when it is
@@ -647,7 +951,11 @@ jobs:
             echo "== $root"
             df -h "$root"
             du -sh "$root" || true
-            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            # `|| true`, because GitHub runs a `shell: bash` step with `-eo pipefail`: when
+            # `head` closes the pipe `find` dies of SIGPIPE and takes the step with it. That
+            # is a red lane on any scratch root holding more than twenty entries, which is
+            # every corpus lane's — measured on the box, run 49491198266.
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
             case "$root" in
               */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
               *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
@@ -666,8 +974,24 @@ jobs:
     # and `memory` had `steps: []`. Making the lanes un-skippable is the first half of the
     # answer; this is the second, and it is the half that does not depend on any single
     # `if` being right. It runs on every event, reads what each required lane actually
-    # reported, and turns a silent skip into a red run — except on a landing that `settle`
-    # deliberately stood down, which is not a skip but a decision, and says so.
+    # reported, and turns a silent skip into a red run.
+    #
+    # It used to exempt the one skip `settle` makes on purpose — a landing superseded by a
+    # newer one — as "a decision, not a silent skip", and exit 0 on it. That exemption is
+    # what made twenty unverified trunk runs read `success` (`48edc6f`..`43ba9df`, 15 Dec):
+    # it is true that the tip is verified by the run that outlives the burst, and it is true
+    # that this run verified nothing, and the run record only said the first. A reader, a
+    # merge, or `derive` looking at this run sees `success`; the crew rule is the opposite —
+    # a required check that skips must fail the run — so the exemption is gone. A stand-down
+    # is red, the summary names the sha that superseded it and the lanes that did not run,
+    # and the run list says "this landing was not verified" instead of a green tick.
+    #
+    # The evidence is read from two places on purpose. `needs` reports what the workflow's
+    # graph implies; the run's own job list, from the API, reports what this run actually
+    # contains. A lane renamed, removed, or resolved away by a matrix is `skipped` in the
+    # first and absent in the second, and a check that reads only the graph believes
+    # whatever the graph says. An unreadable job list is a transient API failure, not
+    # evidence: it falls back to `needs` with a warning rather than manufacturing a red.
     if: always()
     needs: [settle, build, selftest, memory, in-process]
     runs-on: ubuntu-24.04
@@ -675,8 +999,10 @@ jobs:
     steps:
       - name: Fail when a required lane never started
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           SETTLE_VERIFY: ${{ needs.settle.outputs.verify }}
+          SUPERSEDED_BY: ${{ needs.settle.outputs.superseded_by }}
           LANE_BUILD: ${{ needs.build.result }}
           LANE_SELFTEST: ${{ needs.selftest.result }}
           LANE_MEMORY: ${{ needs.memory.result }}
@@ -686,15 +1012,10 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          if [ "$EVENT_NAME" = "push" ] && [ "$SETTLE_VERIFY" = "no" ]; then
-            echo "this landing stood down: master's tip moved to a newer landing, so nothing here was verified and nothing here is claimed"
-            {
-              echo "### this landing stood down"
-              echo ""
-              echo "Nothing was measured: master's tip moved to a newer landing while this run waited for it to settle, and that landing's run verifies the tip. This is a decision, not a silent skip."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          # The lanes a run's verdict is made of on this event. `memory` is not in this list
+          # because it may skip by declaration, which the block below reads together with the
+          # declaration itself; these two are the trunk's own gate on every event.
+          must='build selftest'
           if [ "$LANE_BUILD" = "failure" ] || [ "$LANE_BUILD" = "cancelled" ]; then
             echo "the build did not pass ($LANE_BUILD): the run is already red for a real reason, and the lanes behind a red build are skipped by design rather than by accident"
             exit 0
@@ -728,7 +1049,58 @@ jobs:
               *) bad="$bad memory=$LANE_MEMORY" ;;
             esac
           fi
+          # The run's own job list, as a second witness to the `needs` results above.
+          #
+          # The two variables this reads are the runner's, and this script is also executed
+          # outside one: `harness/tests/test_derived.py` runs it with the results GitHub would
+          # pass, so the skip guard is a guard and not a string match. Absent is therefore the
+          # fallback below and never an abort under `set -u` — a step that dies on an unset
+          # variable fails for a reason that is not the lanes it reports on, which is the one
+          # thing this job must never do. `GITHUB_REPOSITORY` defaults to nothing rather than
+          # to this repository's name so that a fork cannot be answered with another
+          # repository's jobs, and `set +u` is not an option: it hides the next unset one.
+          #
+          # `gh` exiting non-zero answered nothing. Its error body can land on stdout (a 404
+          # from an API that answers unauthenticated), and a verdict that reads that as a job
+          # list reports every lane `absent` — a red run for a reason that is not the tree.
+          if ! jobs="$(gh api "repos/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}/jobs?per_page=100" --jq '.jobs[] | "\(.name)=\(.conclusion)"' 2>/dev/null)"; then
+            jobs=''
+          fi
+          if [ -z "$jobs" ]; then
+            echo "::warning::run ${GITHUB_RUN_ID:-unknown}'s own job list could not be read, so this verdict rests on the \`needs\` results alone; a lane that is absent from the run rather than skipped in it would go unseen on this run"
+          else
+            for lane in $must; do
+              case " $bad " in *" $lane="*) continue ;; esac
+              got="$(printf '%s\n' "$jobs" | awk -F= -v n="$lane" '$1 == n { c = $2 } END { print c }')"
+              case "${got:-}" in
+                success|failure|cancelled) ;;
+                '') bad="$bad $lane=absent" ;;
+                *) bad="$bad $lane=$got" ;;
+              esac
+            done
+          fi
           if [ -n "$bad" ]; then
+            # Two different failures share this one verdict. A lane that vanished is a
+            # defect in the workflow and says so; a looked-for stand-down is the tip being
+            # verified somewhere else, and the conclusion is the same either way — a run
+            # that measured nothing is not a passing run.
+            if [ "$EVENT_NAME" = "push" ] && [ "$SETTLE_VERIFY" = "no" ]; then
+              # `settle`'s output is a runner-supplied read like the two above, so it is
+              # defaulted for the same reason: the branch that names the superseding sha
+              # must not be the one that aborts the step.
+              tip="${SUPERSEDED_BY:-none}"
+              echo "::error::this landing verified nothing:$bad. It stood down because master's tip moved to ${tip:0:8} while it waited, and that landing's run is the one that verifies the tip. A run that measured nothing is not a passing run, so this one fails."
+              {
+                echo "### this landing verified nothing"
+                echo ""
+                echo "Master's tip moved to \`${tip:0:12}\` while this run waited for it to settle, so this run stood down and \`build\` and \`selftest\` never started. The tip is verified by the landing that superseded this one, not by this run — read that run's conclusion for the trunk's verdict."
+                echo ""
+                echo "Lanes that did **not** run here:$bad"
+                echo ""
+                echo "\`verdict\` fails this run for that. A conclusion of \`success\` on a run whose required lanes never started is read as a trunk verdict and is not one: twenty landings between \`48edc6f\` and \`43ba9df\` read \`success\` that way, and the corpus regression in that window was caught only by the one run that outlived the burst."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
             echo "::error::a required lane never started:$bad. A skipped required check reads as a pass, so this job turns the skip into a failure rather than letting a merge take a tree whose gate did not run."
             {
               echo "### a required lane never started"
@@ -740,20 +1112,25 @@ jobs:
             exit 1
           fi
           echo "every required lane for a $EVENT_NAME run reported a verdict: build=$LANE_BUILD selftest=$LANE_SELFTEST memory=$LANE_MEMORY"
+          if [ -n "$jobs" ]; then
+            echo "this run's own job list agrees: $(printf '%s\n' "$jobs" | grep -E '^(build|selftest)=' | tr '\n' ' ')"
+          fi
           # The LLVM arm is not one of the required lanes and nothing here may fail on it:
-          # it measures, on the second backend, what `selftest` measures on the default one,
-          # and it moved off the default pull request on 14 Dec because it was 522 s of a
-          # pull request's 1,580 runner-seconds. What this job still owes a reader is its
-          # disposition: "the LLVM arm did not run" is a fact a merge decision should see,
-          # and only the lane's own conclusion may turn it red.
+          # it measures, on the second backend, what `selftest` measures on the default one.
+          # It runs on **every** pull request, because it is the only lane that compiles a
+          # new corpus case with the second encoder and `heavy` no longer travels with a
+          # case. What this job still owes a reader is its disposition: "the LLVM arm did
+          # not run" is a fact a merge decision should see — on a pull request it now means
+          # the arm was skipped by a gate rather than by its own `if` — and only the lane's
+          # own conclusion may turn it red.
           case "$LANE_INPROCESS" in
             success) echo "the LLVM arm measured this tree: in-process=success" ;;
             skipped)
-              echo "::notice::the LLVM arm did not run on this $EVENT_NAME run (in-process=skipped); the nightly measures it on master, and a \`heavy\` label asks for it before a merge"
+              echo "::notice::the LLVM arm did not run on this $EVENT_NAME run (in-process=skipped); it runs on every pull request, and the nightly measures it on master"
               {
                 echo "### the LLVM arm was not measured on this tree"
                 echo ""
-                echo "\`in-process\` reports \`skipped\`: it runs on the nightly and on a dispatch against master, and on a pull request that carries the \`heavy\` label. Add that label if this change can move the LLVM backend."
+                echo "\`in-process\` reports \`skipped\`: it runs on every pull request, and on the nightly and a dispatch against master. On a pull request a skip is not the shape of the gate — every pull request asks for this lane — so read its \`if\` and what it needed."
               } >> "$GITHUB_STEP_SUMMARY" ;;
             *) echo "::notice::the LLVM arm's own lane reported in-process=$LANE_INPROCESS" ;;
           esac
@@ -765,8 +1142,21 @@ jobs:
     # on the default branch is readable by every branch, so master is the one place this
     # runs. On a push it hits (nothing to do) or warms a pin that moved; on the nightly it
     # also refreshes an entry the store has evicted.
+    #
+    # It is not a predecessor of `in-process` on a pull request, and it must not be made
+    # one now that the arm runs on every pull request: an entry saved on a pull request is
+    # scoped to that pull request and invisible to the next, so a warmer on the same run
+    # could only populate a cache it alone would read, one run too late to help. The order
+    # is across runs instead — every landing to master warms the entry, and the pull
+    # request that asks for the arm reads what master saved. A miss costs the ~48 s install,
+    # not a verdict: the arm's own `Ask the compiler which backend it selected` step is what
+    # proves the headers it linked are LLVM 23.
     if: github.event_name == 'push' || github.event_name == 'schedule'
-    runs-on: *pr-lane-runner
+    # Hosted, not the anchor: this job *is* the LLVM 23 install, and LLVM 23 is the one
+    # thing the box is not for. It also only runs on a push or the nightly, where the
+    # anchor resolves to this image anyway — named so a later reader does not have to
+    # evaluate the anchor to see it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -774,12 +1164,13 @@ jobs:
 
   in-process:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
-    # needs LLVM 23's development headers. The two self-hosted workers have them
-    # (LLVM 23.1.3); the hosted `ubuntu-24.04` runner ships LLVM 18, which
-    # `llvm-sys 231` does not build against. This job therefore installs LLVM 23
-    # from LLVM's own apt repository on the hosted runner, and the version check
-    # below still refuses a build against any other LLVM: the install is what makes
-    # the check pass, not a relaxation of it.
+    # needs LLVM 23's development headers. The box carries the 23 *runtime* and not
+    # the headers (no `--features llvm` build there has been green); the hosted
+    # `ubuntu-24.04` runner ships LLVM 18, which `llvm-sys 231` does not build
+    # against. This job therefore installs LLVM 23 from LLVM's own apt repository on
+    # the hosted runner, and the version check below still refuses a build against
+    # any other LLVM: the install is what makes the check pass, not a relaxation of
+    # it.
     #
     # What it answers is the second backend's: the whole conformance corpus,
     # assembled by LLVM, held to rustc case by case — once with the assembler inside
@@ -794,34 +1185,43 @@ jobs:
     # write one record each, because the verdict step refuses to read one arm's
     # numbers as the other's.
     #
-    # OFF the default pull-request path, and the measurement is why. On 14 Dec, over the 22
-    # pull-request runs that measured this lane, it cost 522 s a run at the median (85-793 s) —
-    # a third of a pull request's 1,580 runner-seconds and, more to the point, the *tail*: it
-    # outlived `build`+`selftest` in most runs, and it held a third slot at the same time
-    # as the required pair, so a run asked a five-job pool for three of them at once. Nothing
-    # needed it for a merge: branch protection wants `selftest` and `memory` by name, and
-    # #615 merged with this lane green and #589 merged through `memory` and `selftest`.
+    # ON every pull request, unlabelled ones included, and the correctness is why. It was
+    # off the default path from 14 Dec for a measurement: over the 22 pull-request runs
+    # that measured it, it cost 522 s a run at the median (85-793 s) — a third of a pull
+    # request's 1,580 runner-seconds, and the *tail*, holding a third slot beside the
+    # required pair. The reasoning that removed it was right about the wall and wrong about
+    # what it buys, which is not a number: it is the only lane where a *new corpus case* is
+    # compiled by the second encoder. `heavy` now means "this change can move the graded
+    # row" (see `on.pull_request`), so a case-carrying or diagnostic-carrying pull request
+    # no longer wears it — and with the arm behind that label, every unlabelled case would
+    # have landed read by one encoder and never by the other. #879's zero-byte layer was
+    # exactly that: invisible to the native arm, found only here. A case is worth adding
+    # only if both encoders have compiled it, so the arm runs on every pull request and
+    # `heavy` buys the ladder instead. The cost is stated rather than hidden: 8-12 minutes
+    # of a hosted runner per pull request, on a runner of its own rather than one the
+    # required pair waits behind.
     #
-    # So it moved rather than shrank — same two arms, same `llvm_arm_verdicts.py` bars,
-    # same artifacts, one lane. Where it runs now, and what each place catches:
+    # Where it runs, and what each place answers:
     #
+    #   every pull request  every case the branch carries, old and new, on the second
+    #                       encoder — the arm's own job, and the reason this lane exists;
     #   nightly + dispatch  master's LLVM backend, measured daily on a quiet fleet and on
-    #                       demand (`gh workflow run busty.yml`), beside `compat`, `codegen`,
-    #                       `benchmark` and `coverage`, which are already landing-shaped work
-    #                       that moved off the pull request for the same reason;
-    #   `heavy` label       a pull request that wants the LLVM arm before merging, which is
-    #                       where a reviewer asks for it (the same label that buys `memory`'s
-    #                       deep ladder and `distance`).
+    #                       demand (`gh workflow run busty.yml`), so a master no pull
+    #                       request measured is still read.
     #
     # NOT on push, and that is a measurement rather than a preference: a landing that
     # verifies costs `settle` 97 s + `build` 40 s + `selftest` 582 s today (~722 s), and the
-    # pool runs about five jobs at once and a landing already holds two of them. Adding
-    # 522 s to every verifying landing is the same starvation this change removes from pull
-    # requests, moved onto the trunk. A landing is caught by the nightly instead, and a
-    # landing that touches codegen is
-    # exactly the pull request that asks for `heavy`.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
-    runs-on: *pr-lane-runner
+    # pool runs about five jobs at once and a landing already holds two of them. The nightly
+    # covers a landing whose pull request was red or never ran. NOT on a merge-queue entry:
+    # that entry re-checks a head whose pull request already read the arm, on a synthesized
+    # merge commit, and this lane is not a required check, so nothing in the queue waits on
+    # it — adding 8-12 minutes per batch would buy a second reading of the same corpus at
+    # the price of every queued pull request's gate.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    # `GRADED_RUNNER`, not the anchor: the `llvm` feature links LLVM 23's development
+    # headers, which the box does not have, and no `--features llvm` build on it has been
+    # green. Every pull request asks for this lane, so it is hosted for every pull request.
+    runs-on: *graded-runner
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
@@ -843,6 +1243,27 @@ jobs:
           ir-assembler: false
           cache-targets: false
       - uses: ./.github/actions/llvm-23
+      - name: Name the LLVM prefix the next step links
+        # A runner whose LLVM install did not land fails in the *build* below: `llvm-sys`
+        # exits 101 looking for a prefix and every gate behind it is skipped, which reads
+        # exactly like a codegen bug in the pull request. So the prefix is asked for and
+        # printed here, and its development headers are required. A failure at this line
+        # is provisioning; a failure after it is this tree's, because the build step's
+        # message says which of the two it was.
+        shell: bash
+        run: |
+          set -uo pipefail
+          prefix="$(llvm-config --prefix)"
+          echo "llvm-config: $(command -v llvm-config) $(llvm-config --version), prefix $prefix"
+          missing=''
+          for h in llvm/IR/LLVMContext.h llvm-c/Core.h; do
+            [ -f "$prefix/include/$h" ] || missing="$missing $prefix/include/$h"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::this runner carries LLVM but not the development headers the feature build links, so the LLVM arm cannot run here and nothing about this pull request was measured: missing$missing. That is the runner's provisioning, not this tree."
+            exit 1
+          fi
+
       - name: Build the compiler and the assembler helper with the `llvm` feature
         shell: bash
         env:
@@ -850,8 +1271,15 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           cd compiler
-          cargo build -p busty-driver --bin bustc --features llvm
-          cargo build -p busty-codegen --bin busty-asm --features llvm
+          # A build failure is annotated with what the prefix step found, so the two cases
+          # never read alike: `llvm-sys` refusing the installation it was handed is
+          # provisioning, and anything else is the tree.
+          for bin in busty-driver:bustc busty-codegen:busty-asm; do
+            if ! cargo build -p "${bin%%:*}" --bin "${bin##*:}" --features llvm; then
+              echo "::error::cargo failed building ${bin##*:} --features llvm with LLVM $(llvm-config --version) at $(llvm-config --prefix), whose headers the step above required. The installation was readable, so read this as the tree's build."
+              exit 1
+            fi
+          done
 
       - name: Ask the compiler which backend it selected
         # The arm's own claim, read back from the compiler rather than inferred from
@@ -1082,8 +1510,13 @@ jobs:
     # at once on this runner — the wall is what a fold pays, and three runners
     # were three queues. The name is the required check; branch protection wants
     # exactly `selftest` and `memory`.
-    # A pull request runs on `poopmachine`; master, a merge-queue entry and the
-    # nightly stay on hosted `ubuntu-24.04`.
+    # A pull request runs on the same hosted image as master, a merge-queue entry and the
+    # nightly, which is what makes a pull-request verdict and a landing verdict the same
+    # instrument. It ran on `poopmachine` for a day (#965) because the box had valgrind, and
+    # valgrind was never the reason to choose a host: `scripts/gate_lanes.sh` probes for it
+    # and installs it from apt where sudo is available, on either image. What the box did to
+    # this lane is in the anchor's comment — ten jobs, nine never started, no verdict in
+    # three hours on a required check.
     # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
     # bar: the verdict job turns a skipped required lane into a red run, so with this guard
     # in place *any* label toggle on a pull request started a run in which this lane skipped
@@ -1102,10 +1535,27 @@ jobs:
     #
     # `needs.build.result == 'success'` is what the condition was always meant to say: run
     # when the build built, never on a red or skipped one.
+    #
+    # The cap is 60 and not 30, and the sentence this proves is the point: **a threshold
+    # tuned for an idle box kills a lane that is working on a saturated one.** This is a
+    # 20-minute instrument (the corpus alone is 1,809 cases) whose three lanes share the box
+    # with two other jobs, so the wall it pays is not the wall an idle laptop pays. Measured
+    # step by step on 15 Dec: with the box to itself the gate's three lanes take 6.5-8.7 min,
+    # and under three-way contention the same step took **26.2 min** — past 30 minus the ~4
+    # min of checkout, `rust-env` and the build handoff that the cap also covers, so that run
+    # was killed by its own timeout with no lane failing and nothing named (run 49527716689,
+    # step `The gate, three lanes at once`, 12:44:57Z to 13:11:07Z). The next one finished in
+    # 24.8 min, 13 s inside the deadline, so this wall was landing on working lanes twice in
+    # one hour. 60 leaves 2.3x the worst observed gate.
+    #
+    # `build` stays at 20 and `refuse-freshness` at 40 because neither is anywhere near its
+    # cap: measured over the same window on the same box, `build` is 0.7 min (worst of five,
+    # 1.8) and `refuse-freshness` 0.2 min, so a raise there would buy a longer hang on a
+    # wedged lane, not a lane back.
     if: always() && needs.build.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: *pr-lane-runner
     needs: build
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       # `harness/tests/test_denominator.py` holds two tests that measure a live
       # process tree against absolute thresholds: they allocate 120-200 MiB and
@@ -1498,7 +1948,11 @@ jobs:
             echo "== $root"
             df -h "$root"
             du -sh "$root" || true
-            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            # `|| true`, because GitHub runs a `shell: bash` step with `-eo pipefail`: when
+            # `head` closes the pipe `find` dies of SIGPIPE and takes the step with it. That
+            # is a red lane on any scratch root holding more than twenty entries, which is
+            # every corpus lane's — measured on the box, run 49491198266.
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
             case "$root" in
               */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
               *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
@@ -1600,10 +2054,10 @@ jobs:
 
   memory:
     # The rungs this job measures, per instrument, so nothing here is measured twice
-    # in one run: `head_to_head` takes `tier:10k` and `portable:2k` (one rep on a pull
-    # request, so its ratio refuses to be claimed); the scaling ladder takes
+    # in one run: `head_to_head` takes `tier:10k` and `portable:2k` at three reps on a
+    # pull request, with the A/A control measured beside them; the scaling ladder takes
     # `portable:2k,10k,20k,50k` at two reps with one attribution run per rung; the
-    # 2k rung therefore appears in both, at one rep in the artifact `check_bar.py`
+    # 2k rung therefore appears in both, at three reps in the artifact `check_bar.py`
     # prices and at two in the fit — a couple of seconds of a 7-10 minute job, kept
     # rather than removed because the bar reads its own artifact and a rung missing
     # there is a rung the bar cannot price. Everything else is measured once: the
@@ -1657,7 +2111,10 @@ jobs:
     # measurement, and the box is where it must not be debugged. The full four-rung
     # ladder on master needs a memory ceiling the box does not have either.
     needs: build
-    runs-on: *pr-lane-runner
+    # `GRADED_RUNNER`, never the anchor: this lane grades the 10x block, and the graded
+    # row is judged on `cox.local`. A laptop row is a different host class and must never
+    # be compared to it.
+    runs-on: *graded-runner
     permissions:
       contents: read
       # The link-path row is posted on the pull request from this job now.
@@ -1759,14 +2216,28 @@ jobs:
         # The number the 10x bar is about, taken on both compilers with one argv,
         # interleaved on this host so a busy runner moves both arms together.
         #
-        # A pull request takes one tier and **one rep**: it proves the instrument
-        # ran, measured both arms and read the host's noise, and one rep makes the
-        # ratio refuse itself by name ("fewer than two paired reps, so no ratio is
-        # claimable") instead of publishing a number off a single sample — so the
-        # narrow run can never claim a ratio it did not measure. The full sweep is
-        # 1 m 44 s to 3 m 6 s of a 3-5 minute job, every pull request, whether or
-        # not it touches the compiler; master, a schedule, a dispatch and a pull
-        # request labelled `heavy` keep all of it, on the same rule the tier sweep
+        # A pull request takes one tier and **three reps**, and three is the number
+        # the A/A control sets. `ratio_of` refuses a ratio over fewer than two paired
+        # reps, so the one rep this lane used to take published peaks and no delta at
+        # all -- every pull request read `own ratio refused: fewer than two paired
+        # reps, so no ratio is claimable` (run 49532405797) and an argued-about margin
+        # like `portable:20k` had nothing under it but a single sample. Two reps fix
+        # that and make the median the midpoint of one gap; three is the smallest count
+        # whose median is drawn from an odd number of pairs, so one tail cannot become
+        # the estimate. Three is also what the landing sweep takes, so a pull request's
+        # row and the row it lands on are one measurement at one sample size.
+        #
+        # `--aa` is the other half: one binary spawned twice per round, alternating
+        # which copy goes first and paired copy to copy, on every rung that measured.
+        # That prints what this session reads between two runs of the *same* compiler
+        # and the smallest delta it can attribute to a change at that rung, which is
+        # the control the graded row's 40-rep session states and this lane did not.
+        # It costs bustc's own reps only -- two per round of a binary that compiles a
+        # 10k rung in a fraction of rustc's wall -- about ten seconds of the job.
+        #
+        # The full sweep is 1 m 44 s to 3 m 6 s of a 3-5 minute job, every pull request,
+        # whether or not it touches the compiler; master, a schedule, a dispatch and a
+        # pull request labelled `heavy` keep all of it, on the same rule the tier sweep
         # above already follows.
         #
         # Not gated on the ratio. A compiler that refuses an input has no peak,
@@ -1790,7 +2261,7 @@ jobs:
           cat memory/head-to-head/sweep.md >> "$GITHUB_STEP_SUMMARY"
           ./scripts/head_to_head.py --bustc "$PWD/compiler/target/release/bustc" \
             --tiers "$HEAD_TIERS" --portable "$PORTABLE_RUNGS" \
-            --reps "$REPS" --warmup "$WARMUP" --out memory/head-to-head --text \
+            --reps "$REPS" --warmup "$WARMUP" --aa --out memory/head-to-head --text \
             --budget-s 5400 --input-timeout 1800 \
             | tee memory/head-to-head/stdout.txt
           cat memory/head-to-head/summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -1799,6 +2270,14 @@ jobs:
           # whole rule, written out four times because a step's `env:` cannot hold
           # a variable another one reads: a pull request that has not asked for
           # `heavy` is the only narrow case.
+          #
+          # `REPS` does not narrow any more. A pull request measures three reps like
+          # every other sweep, because three is the smallest count that carries the
+          # A/A control: one rep refuses its own ratio ("fewer than two paired reps"),
+          # two make the median the midpoint of a single gap, and three is both the
+          # smallest odd count and the count the landing row uses. What narrows is the
+          # rungs (`HEAD_TIERS`, `PORTABLE_RUNGS`) and the warmup, which is what the
+          # label buys besides them.
           #
           # A dispatch that narrows the tier sweep narrows this with it; the
           # portable rungs are generated here and stay.
@@ -1812,7 +2291,7 @@ jobs:
           # long enough to measure the tier is a separate decision from the lane.
           HEAD_TIERS: ${{ inputs.tiers || (contains(github.event.pull_request.labels.*.name, 'heavy') && '10k,100k' || '10k') }}
           PORTABLE_RUNGS: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && '2k' || '2k,20k' }}
-          REPS: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && '1' || '3' }}
+          REPS: '3'
           WARMUP: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && '0' || '1' }}
 
       - name: Scale the ratio, and say which side grows with the input
@@ -1897,7 +2376,13 @@ jobs:
         # base pair did not run) are a *measurement that did not happen* -- a refusal, a
         # rung this check cannot enumerate, a missing build -- and they are reported as
         # skipped-not-passed with a warning, because a flake in this lane must not read
-        # as a 10x violation. Any other code is this job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
+        # as a 10x violation. 6 (the host was too busy for a ratio to be claimed) is a
+        # measurement that did not happen too, and it is red on purpose: a green check
+        # over a busy-host row is a merge block clearing on a number the crew rules
+        # forbid quoting, so the lane asks for a re-run instead. 7 (the binary is older
+        # than the tree) is red for the same reason: the row is about a compiler this
+        # checkout did not produce, so a re-run is the answer. Any other code is this
+        # job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
         # peaks'), so a red bar can be read without re-running anything.
         #
         # What a violation prints is the whole enforcement: the rung, the own ratio
@@ -1934,6 +2419,29 @@ jobs:
           fi
           against=""
           [ -x "$base/bustc" ] && against="--against $base/bustc"
+          # Settle the host before the sweep this gate judges, and here rather than in a
+          # step above: `check_bar.py` without `--artifact` takes the reading itself, at
+          # the start of its own `head_to_head.py`, which is *after* the base build two
+          # lines above -- so a wait placed before this step would sleep off the sweeps
+          # above it and then hand the gate a load this step had just created.
+          #
+          # The wait is not a relaxation and changes nothing this gate judges: its
+          # threshold is `harness.core.host.noise()`'s, the same call `head_to_head.py`
+          # records as `noise.before` and the dict `check_bar.py` reads for `quiet`. A
+          # lane that used to exit 6 at 2.13 on 4 threads because its own predecessor
+          # work loaded the box now waits for the 1-minute load to fall under the number
+          # the gate already uses, and fails at 8 -- the gate's own "host was too busy"
+          # -- with the load in the message if it never does. Neither the bar's rungs,
+          # its arithmetic, nor its exit codes move.
+          echo "::group::Settle the host before the bar sweep"
+          python3 scripts/settle_host.py --cap-seconds 300 --interval 10 \
+            --summary "${GITHUB_STEP_SUMMARY:-/dev/null}" --text
+          settled=$?
+          echo "::endgroup::"
+          if [ "$settled" -ne 0 ]; then
+            echo "::error::the host was busy and did not settle within 300 s, so nothing was measured and no ratio was judged -- this is a busy host, not a memory reading and not a shortfall against the bar. The settle step's own readings are in the 'Host settle, immediately before the bar sweep' block of this job's summary. Re-run the lane."
+            exit 8
+          fi
           ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" $against \
             --out memory/bar --text 2>&1 | tee memory/bar/report.txt
           code=${PIPESTATUS[0]}
@@ -1942,6 +2450,19 @@ jobs:
             0) echo "::notice::the 10x bar holds on every priced rung; see memory/bar/report.txt" ;;
             2) echo "::error::the 10x bar is violated; see memory/bar/report.txt" ; exit 2 ;;
             3|4|5) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
+            # The host was too busy for a ratio to be claimed (`noise.level` not quiet, or
+            # `can_claim_differences` false). That is neither a pass nor a violation of
+            # the bar, so it is its own red: re-running this lane on a quiet runner is the
+            # fix, and a green check over a busy-host row is the reading this code exists
+            # to stop. The settle above exists to keep this unreachable: reaching it means
+            # the load arrived between that wait and this sweep, which is the one thing a
+            # wait in this job cannot see, and the log says which numbers both read.
+            6) echo "::error::the host was too busy for a bar reading, so nothing was judged -- re-run this lane; see memory/bar/report.txt" ; exit 6 ;;
+            # The binary is older than a source under `compiler/`, so this run describes a
+            # compiler this checkout did not produce. The step above already built it: a
+            # red here means that build handed back a stale binary, or that the build
+            # step was skipped, and either is a defect in the job rather than in the tree.
+            7) echo "::error::the compiler is older than this tree, so the row describes a different compiler -- rebuild and re-run; see memory/bar/report.txt" ; exit 7 ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 

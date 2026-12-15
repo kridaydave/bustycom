@@ -880,9 +880,16 @@ pub struct VariantTree {
     pub name_span: Span,
     pub style: FieldsStyle,
     pub fields: Vec<FieldTree>,
-    /// An explicit discriminant (`Red = 3`) changes the tag's value and the
-    /// ordering; a `match` over it would be wrong if it were dropped.
-    pub discriminant: bool,
+    /// An explicit discriminant (`Red = 3`) is the variant's tag value, which a
+    /// cast reads and a `match` compares; resolution folds it, and a variant
+    /// written without one takes the previous variant's value plus one.
+    pub discriminant: Option<ExprTree>,
+    /// `#[default]` was written on this variant. It is a `#[derive(Default)]`
+    /// helper attribute, so it decides nothing about the variant itself and is
+    /// read only by the derive that answers with it — which is why it is carried
+    /// here as a flag rather than in the item's attribute list, where the
+    /// resolver would judge it as an attribute nobody classified.
+    pub default: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1261,28 +1268,33 @@ impl TySrc {
             TySrc::ConstParam(name) => format!("the const parameter `{name}`"),
             TySrc::ConstExpr(expr) => format!("the constant expression `{}`", expr.spelling()),
             TySrc::App { name, args } => {
-                let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
+                let args: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
                 format!("the type `{name}<{}>`", args.join(", "))
             }
-            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
+            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.spelling()),
             TySrc::Fn { unsafety, params, ret } => {
-                let params: Vec<String> = params.iter().map(|param| param.describe()).collect();
-                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
+                let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
+                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.spelling())
             }
-            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
+            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.spelling()),
             TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
-                format!("the type `<{} as {}{}>::{name}`", self_ty.describe(), trait_path.join("::"), args_of(trait_args))
+                format!("the type `<{} as {}{}>::{name}`", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
-            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
-            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
-            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
-            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
-            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
+            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.spelling(), len.describe()),
+            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
+            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
+            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
+            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
             TySrc::Dyn { path, bounds } => format!("the type `{}`", dyn_spelling(path, bounds)),
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
-                let listed: Vec<String> = elements.iter().map(|element| element.describe()).collect();
-                format!("the type `({})`", listed.join(", "))
+                let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
+                // rustc writes a one-element tuple with the trailing comma that
+                // makes it one: `(u8,)`, never `(u8)`.
+                match listed.len() {
+                    1 => format!("the type `({},)`", listed[0]),
+                    _ => format!("the type `({})`", listed.join(", ")),
+                }
             }
             TySrc::Unsupported(text) => text.clone(),
         }
@@ -1772,6 +1784,11 @@ pub struct LetStmt {
 #[derive(Clone, Debug)]
 pub struct LetPatStmt {
     pub pattern: PatTree,
+    /// A written type, which is the pattern's type as much as the initialiser's:
+    /// `let None: Option<u8> = a;` is a pattern over `Option<u8>` whatever `a`
+    /// happens to be, and rustc reads it that way (`E0005` here, `E0308` when the
+    /// type is not the constructor's).
+    pub ty: Option<TySrc>,
     pub init: ExprTree,
     pub otherwise: Option<ExprTree>,
 }
@@ -2024,6 +2041,10 @@ pub struct StructLitExpr {
     /// fields and the expected type have to settle between them.
     pub type_args: Vec<TySrc>,
     pub fields: Vec<(FieldName, ExprTree, Span)>,
+    /// The base of a functional update: `S { a: 1, ..base }`. It is evaluated
+    /// after every field the literal writes, and every field the literal leaves
+    /// out is taken from it, which is what `..` means.
+    pub rest: Option<Box<ExprTree>>,
 }
 
 /// [`ExprKind::Cast`]: `value as T`.
@@ -2391,6 +2412,15 @@ pub struct PlaceTree {
     pub span: Span,
 }
 
+/// The name a `rest @ ..` binds: the subslice the elided elements are, with the
+/// written `mut` and where it is written.
+#[derive(Clone, Debug)]
+pub struct SliceRest {
+    pub name: String,
+    pub mutable: bool,
+    pub span: Span,
+}
+
 /// One `match` arm.
 #[derive(Clone, Debug)]
 pub struct ArmTree {
@@ -2420,17 +2450,26 @@ pub enum PatTree {
     /// checker reads the two ends as one scalar each and the test is a pair of
     /// comparisons.
     Range { lo: Box<PatTree>, hi: Box<PatTree>, inclusive: bool, span: Span },
-    Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool },
+    /// `E::A(p, q)` / `P(p, q)`: a variant's or tuple struct's fields, in order.
+    /// `rest` is where a `..` stands, counted in fields bound before it — the
+    /// pattern may leave out a run of fields anywhere, so `P(a, ..)` and
+    /// `P(a, .., b)` are the same `rest` shape a slice pattern is.
+    Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool, rest: Option<usize> },
     /// `[a, b]`, `[a, .., b]`, `[]`: a slice or array pattern. `elems` are the
     /// element patterns in source order and `rest` is the index the `..` stands
     /// at, which is the number of elements bound before it.
-    Slice { elems: Vec<PatTree>, rest: Option<usize>, span: Span },
+    Slice { elems: Vec<PatTree>, rest: Option<usize>, bound: Option<SliceRest>, span: Span },
     /// `P { x, y: only, .. }`: a named-field struct or struct-variant pattern.
     /// `as_written` keeps the path's spelling for the diagnostic; `rest` says the
     /// pattern ended with `..`, so the fields it does not name are left alone.
     Struct { path: Vec<String>, path_span: Span, fields: Vec<(String, PatTree)>, rest: bool },
     /// `(a, b)`: a tuple pattern, elements in source order.
     Tuple { elems: Vec<PatTree>, span: Span },
+    /// `&P` / `&mut P`: a reference pattern. The value is a reference and `P`
+    /// matches what it names, so `Some(&byte)` over an `Option<&u8>` binds the
+    /// byte rather than the pointer. `mutable` is the written `mut`, which rustc
+    /// requires to agree with the reference it matches.
+    Reference { pattern: Box<PatTree>, mutable: bool, span: Span },
     /// `A | B`: the value matches when any alternative does. Every alternative
     /// binds the same names, so an arm's body has one set of bindings. `span`
     /// covers the alternatives, which is where a pattern they disagree about is
@@ -4215,6 +4254,9 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                     shift(fspan, base);
                     expr(value, base);
                 }
+                if let Some(value) = s.rest.as_mut() {
+                    expr(value, base);
+                }
             }
             ExprKind::Unary(_, inner) => expr(inner, base),
             ExprKind::Binary(_, l, r) => {
@@ -4362,6 +4404,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 for a in elems.iter_mut() {
                     pat(a, base);
                 }
+            }
+            PatTree::Reference { pattern, span, .. } => {
+                shift(span, base);
+                pat(pattern, base);
             }
             PatTree::Struct { path_span, fields, .. } => {
                 shift(path_span, base);
@@ -5048,6 +5094,7 @@ fn fn_tree_of_sig<S: SpanSource>(
     // is the front end's word for that); a macro's output arrives whole, because
     // its text has no file to re-read. The eager tree is built only in the
     // second case, so the common case costs no `TokenBuffer` for the body at all.
+    let cfg = lines.cfg_set();
     let stripped_body = lines.stripped_body_span(block, file);
     use syn::spanned::Spanned;
     let mut receiver = None;
@@ -5067,7 +5114,7 @@ fn fn_tree_of_sig<S: SpanSource>(
     // nest the same way. The span is the outer `impl`'s: bounds carry no
     // spans of their own here, and the parameter is only ever named by a
     // diagnostic about the bound as a whole.
-    fn rewrite_bound(bound: BoundTree, anonymous: &mut Vec<GenericParamTree>, span: Span) -> BoundTree {
+    fn rewrite_bound(bound: BoundTree, anonymous: &mut Vec<GenericParamTree>, span: Span, cfg: Option<&CfgSet>) -> BoundTree {
         match bound {
             BoundTree::Assoc { name, bindings } => {
                 let bindings = bindings
@@ -5076,7 +5123,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                         TySrc::ImplTrait { bounds: inner } => {
                             let pname = anonymous_param_name(anonymous.len());
                             let inner_bounds: Vec<BoundTree> =
-                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span, cfg)).collect();
                             anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
                             (n, TySrc::Named(pname))
                         }
@@ -5090,7 +5137,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                     TySrc::ImplTrait { bounds: inner } => {
                         let pname = anonymous_param_name(anonymous.len());
                         let inner_bounds: Vec<BoundTree> =
-                            inner.into_iter().map(|b| rewrite_bound(b, anonymous, span)).collect();
+                            inner.into_iter().map(|b| rewrite_bound(b, anonymous, span, cfg)).collect();
                         anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
                         TySrc::Named(pname)
                     }
@@ -5119,7 +5166,7 @@ fn fn_tree_of_sig<S: SpanSource>(
                 let mut tree = param_tree(typed, lines, file);
                 if let syn::Type::ImplTrait(written) = typed.ty.as_ref() {
                     let span = lines.span_of(written.span(), file);
-                    let bounds: Vec<BoundTree> = written.bounds.iter().map(bound_tree).map(|b| rewrite_bound(b, &mut anonymous, span)).collect();
+                    let bounds: Vec<BoundTree> = written.bounds.iter().map(|b| bound_tree(b, cfg)).map(|b| rewrite_bound(b, &mut anonymous, span, cfg)).collect();
                     // Named after the nested parameters the bounds rewrite
                     // minted: naming it first gave the outer parameter and
                     // its first nested one the same name, and every later
@@ -5149,7 +5196,7 @@ fn fn_tree_of_sig<S: SpanSource>(
         params,
         ret: match &sig.output {
             syn::ReturnType::Default => TySrc::Unit,
-            syn::ReturnType::Type(_, ty) => ty_src(ty),
+            syn::ReturnType::Type(_, ty) => ty_src(ty, cfg),
         },
         generics,
         where_clause: sig.generics.where_clause.is_some(),
@@ -5178,6 +5225,7 @@ fn anonymous_param_name(index: usize) -> String {
 #[cfg(feature = "syn-frontend")]
 fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> ParamTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     // `fn f(mut x: i32)` binds an assignable parameter; `fn f(x: i32)` binds one
     // rustc refuses to assign (E0384), so the flag is carried.
     let (name, mutable, mutability_span) = match pat.pat.as_ref() {
@@ -5186,7 +5234,7 @@ fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> Par
         }
         other => ("pattern".to_owned(), false, other.span()),
     };
-    ParamTree { name, mutable, ty: ty_src(&pat.ty), span: lines.span_of(mutability_span, file) }
+    ParamTree { name, mutable, ty: ty_src(&pat.ty, cfg), span: lines.span_of(mutability_span, file) }
 }
 
 /// One struct's or variant's fields, with `#[cfg]` decided per field: a field
@@ -5207,7 +5255,7 @@ fn fields_tree<S: SpanSource>(
         Some(FieldTree {
             name,
             index: index as u32,
-            ty: ty_src(&field.ty),
+            ty: ty_src(&field.ty, Some(cfg)),
             span: lines.span_of(field.span(), file),
             visibility: vis_of(&field.vis),
         })
@@ -5797,6 +5845,9 @@ pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
                 for (_, value, _) in &s.fields {
                     from_expr(value, out);
                 }
+                if let Some(value) = &s.rest {
+                    from_expr(value, out);
+                }
             }
             ExprKind::Unary(_, inner) => from_expr(inner, out),
             ExprKind::Binary(_, l, r) => {
@@ -5972,7 +6023,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
 /// have. A lifetime bound is carried for the refusal everywhere but `'static`,
 /// which every type a binding here can name satisfies.
 #[cfg(feature = "syn-frontend")]
-fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
+fn bound_tree(bound: &syn::TypeParamBound, cfg: Option<&CfgSet>) -> BoundTree {
     match bound {
         syn::TypeParamBound::Trait(trait_bound) => {
             let name = trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::");
@@ -5987,10 +6038,10 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
             let binder = trait_bound.lifetimes.is_some();
             match trait_bound.path.segments.last().map(|segment| &segment.arguments) {
                 Some(syn::PathArguments::Parenthesized(arguments)) => {
-                    let params = arguments.inputs.iter().map(ty_src).collect();
+                    let params = arguments.inputs.iter().map(|ty| ty_src(ty, cfg)).collect();
                     let ret = match &arguments.output {
                         syn::ReturnType::Default => TySrc::Unit,
-                        syn::ReturnType::Type(_, ty) => ty_src(ty),
+                        syn::ReturnType::Type(_, ty) => ty_src(ty, cfg),
                     };
                     match name.as_str() {
                         "Fn" | "FnMut" | "FnOnce" => BoundTree::Call { name, params, ret },
@@ -6016,9 +6067,9 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
                         .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
                     {
                         match argument {
-                            syn::GenericArgument::Type(ty) => types.push(ty_src(ty)),
+                            syn::GenericArgument::Type(ty) => types.push(ty_src(ty, cfg)),
                             syn::GenericArgument::AssocType(binding) => {
-                                bindings.push((binding.ident.to_string(), ty_src(&binding.ty)))
+                                bindings.push((binding.ident.to_string(), ty_src(&binding.ty, cfg)))
                             }
                             _ => read = false,
                         }
@@ -6064,10 +6115,10 @@ fn bound_tree(bound: &syn::TypeParamBound) -> BoundTree {
 /// const parameter by name (`Cell<T, N>`), or `None` for the two spellings this
 /// build drops — a lifetime, which it erases.
 #[cfg(feature = "syn-frontend")]
-fn generic_arg_src(argument: &syn::GenericArgument) -> Option<TySrc> {
+fn generic_arg_src(argument: &syn::GenericArgument, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match argument {
-        syn::GenericArgument::Type(ty) => Some(ty_src(ty)),
-        syn::GenericArgument::Const(expr) => const_arg_src(expr),
+        syn::GenericArgument::Type(ty) => Some(ty_src(ty, cfg)),
+        syn::GenericArgument::Const(expr) => const_arg_src(expr, cfg),
         _ => None,
     }
 }
@@ -6078,7 +6129,7 @@ fn generic_arg_src(argument: &syn::GenericArgument) -> Option<TySrc> {
 /// the same shapes an array length carries. A bare name stays a parameter
 /// spelling because which of the two it is is a fact about the scope.
 #[cfg(feature = "syn-frontend")]
-fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
+fn const_arg_src(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<TySrc> {
     match expr {
         syn::Expr::Lit(lit) => match &lit.lit {
             syn::Lit::Int(int) => int.base10_parse::<u64>().ok().map(TySrc::Const),
@@ -6088,18 +6139,18 @@ fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
             let segments: Vec<String> = path.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
             match segments.as_slice() {
                 [name] => Some(TySrc::ConstParam(name.clone())),
-                _ => const_arg_expr(expr).map(|folded| TySrc::ConstExpr(Box::new(folded))),
+                _ => const_arg_expr(expr, cfg).map(|folded| TySrc::ConstExpr(Box::new(folded))),
             }
         }
         // `{ expr }`: a block whose only statement is the tail expression.
         syn::Expr::Block(block) => {
             let [syn::Stmt::Expr(tail, None)] = block.block.stmts.as_slice() else { return None };
-            const_arg_expr(tail).map(|folded| TySrc::ConstExpr(Box::new(folded)))
+            const_arg_expr(tail, cfg).map(|folded| TySrc::ConstExpr(Box::new(folded)))
         }
         // Any other expression a const argument spells without braces
         // (`2 + 1` needs the braces in syn's grammar, but a cast may not):
         // carried for the same folder.
-        _ => const_arg_expr(expr).map(|folded| TySrc::ConstExpr(Box::new(folded))),
+        _ => const_arg_expr(expr, cfg).map(|folded| TySrc::ConstExpr(Box::new(folded))),
     }
 }
 
@@ -6107,14 +6158,14 @@ fn const_arg_src(expr: &syn::Expr) -> Option<TySrc> {
 /// path, arithmetic and casts over those. A call or anything wider is not
 /// carried, and the argument is refused by name where it is read.
 #[cfg(feature = "syn-frontend")]
-fn const_arg_expr(expr: &syn::Expr) -> Option<ConstArgExpr> {
+fn const_arg_expr(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<ConstArgExpr> {
     match expr {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
             let (value, _) = int_suffix_and_value(int)?;
             Some(ConstArgExpr::Int(value))
         }
-        syn::Expr::Paren(paren) => const_arg_expr(&paren.expr),
-        syn::Expr::Group(group) => const_arg_expr(&group.expr),
+        syn::Expr::Paren(paren) => const_arg_expr(&paren.expr, cfg),
+        syn::Expr::Group(group) => const_arg_expr(&group.expr, cfg),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return None;
@@ -6127,16 +6178,16 @@ fn const_arg_expr(expr: &syn::Expr) -> Option<ConstArgExpr> {
                 syn::UnOp::Not(_) => UnOp::Not,
                 _ => return None,
             };
-            Some(ConstArgExpr::Unary(op, Box::new(const_arg_expr(&unary.expr)?)))
+            Some(ConstArgExpr::Unary(op, Box::new(const_arg_expr(&unary.expr, cfg)?)))
         }
         syn::Expr::Binary(binary) => Some(ConstArgExpr::Binary(
             binop(binary.op.clone())?,
-            Box::new(const_arg_expr(&binary.left)?),
-            Box::new(const_arg_expr(&binary.right)?),
+            Box::new(const_arg_expr(&binary.left, cfg)?),
+            Box::new(const_arg_expr(&binary.right, cfg)?),
         )),
         syn::Expr::Cast(cast) => Some(ConstArgExpr::Cast(
-            Box::new(const_arg_expr(&cast.expr)?),
-            Box::new(ty_src(&cast.ty)),
+            Box::new(const_arg_expr(&cast.expr, cfg)?),
+            Box::new(ty_src(&cast.ty, cfg)),
         )),
         _ => None,
     }
@@ -6172,19 +6223,20 @@ fn const_param_type(constant: &syn::ConstParam) -> Option<()> {
 
 #[cfg(feature = "syn-frontend")]
 fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileId) -> GenericsTree {
+    let cfg = lines.cfg_set();
     let mut params = Vec::new();
     let mut unsupported = None;
     for param in &generics.params {
         match param {
             syn::GenericParam::Type(ty) => {
-                let bounds = ty.bounds.iter().map(bound_tree).collect();
+                let bounds = ty.bounds.iter().map(|b| bound_tree(b, cfg)).collect();
                 params.push(GenericParamTree {
                     name: ty.ident.to_string(),
                     span: lines.span_of(ty.ident.span(), file),
                     bounds,
                     is_const: false,
                     const_ty: None,
-                    default: ty.default.as_ref().map(ty_src),
+                    default: ty.default.as_ref().map(|ty| ty_src(ty, cfg)),
                 });
             }
             // A lifetime parameter is a generic parameter this build accepts and
@@ -6204,7 +6256,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
                     span: lines.span_of(constant.ident.span(), file),
                     bounds: Vec::new(),
                     is_const: true,
-                    const_ty: Some(ty_src(&constant.ty)),
+                    const_ty: Some(ty_src(&constant.ty, cfg)),
                     default: None,
                 }),
                 None => {
@@ -6221,11 +6273,12 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
 #[cfg(feature = "syn-frontend")]
 fn type_alias_tree<S: SpanSource>(item: &syn::ItemType, lines: &S, file: FileId) -> TypeAliasTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     TypeAliasTree {
         name: item.ident.to_string(),
         name_span: lines.span_of(item.ident.span(), file),
         generics: generics_tree(&item.generics, lines, file),
-        rhs: ty_src(&item.ty),
+        rhs: ty_src(&item.ty, cfg),
         visibility: vis_of(&item.vis),
     }
 }
@@ -6241,6 +6294,7 @@ fn where_preds_tree<S: SpanSource>(
 ) -> Vec<WherePredTree> {
     use quote::ToTokens;
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     clause
         .predicates
         .iter()
@@ -6250,7 +6304,7 @@ fn where_preds_tree<S: SpanSource>(
         .filter(|predicate| !matches!(predicate, syn::WherePredicate::Lifetime(_)))
         .map(|predicate| match predicate {
             syn::WherePredicate::Type(predicate) => {
-                let bounds = predicate.bounds.iter().map(bound_tree).collect();
+                let bounds = predicate.bounds.iter().map(|b| bound_tree(b, cfg)).collect();
                 let target = match &predicate.bounded_ty {
                     // A bare name: a parameter of the item, `Self`, or a type the
                     // clause names outright. Whether it is one of the item's
@@ -6283,7 +6337,7 @@ fn where_preds_tree<S: SpanSource>(
                     // read as the `&'static T` elision would guess.
                     subject: match &predicate.bounded_ty {
                         syn::Type::Reference(reference) if reference.lifetime.is_none() => None,
-                        other => Some(ty_src(other)),
+                        other => Some(ty_src(other, cfg)),
                     },
                 }
             }
@@ -6375,11 +6429,22 @@ fn enum_tree<S: SpanSource>(
     file: FileId,
     cfg: &CfgSet,
 ) -> EnumTree {
+    let derives = derives_of(&e.attrs, lines, file, cfg);
+    let derives_default = derives.iter().any(|derive| derive.name == "Default");
     let mut variants = Vec::new();
     for variant in &e.variants {
         // A `#[cfg]` on a variant decides whether the variant exists, the same
         // decision an item's own predicate makes.
-        let Some(variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        let Some(mut variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        // `#[default]` belongs to the variant, not to the item, so it is carried
+        // as the flag a `#[derive(Default)]` on this enum reads rather than
+        // judged as an item attribute. Beside no such derive nothing reads it,
+        // and rustc calls it an attribute it cannot find; the resolver says that
+        // with a sentence about this spelling instead of "not classified".
+        let default = variant_attrs.list.iter().any(|attr| attr.path == "default");
+        if default && derives_default {
+            variant_attrs.list.retain(|attr| attr.path != "default");
+        }
         attrs.list.extend(variant_attrs.list);
         let (style, fields) = fields_tree(&variant.fields, lines, file, cfg, &mut attrs);
         variants.push(VariantTree {
@@ -6387,10 +6452,10 @@ fn enum_tree<S: SpanSource>(
             name_span: lines.span_of(variant.ident.span(), file),
             style,
             fields,
-            discriminant: variant.discriminant.is_some(),
+            discriminant: variant.discriminant.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
+            default,
         });
     }
-    let derives = derives_of(&e.attrs, lines, file, cfg);
     EnumTree {
         name: e.ident.to_string(),
         name_span: lines.span_of(e.ident.span(), file),
@@ -6406,16 +6471,20 @@ fn enum_tree<S: SpanSource>(
 #[cfg(feature = "syn-frontend")]
 fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     ConstTree {
         name: constant.ident.to_string(),
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
-        ty: ty_src(&constant.ty),
+        ty: ty_src(&constant.ty, cfg),
         value: Some(expr_tree(&constant.expr, lines, file)),
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
-        visibility: Vis::Private,
+        // `pub const` inside an `impl` is a value a dependent may name, so the
+        // modifier is read here like any other item's rather than assumed away:
+        // the metadata writer publishes exactly the ones that say it.
+        visibility: vis_of(&constant.vis),
     }
 }
 
@@ -6423,11 +6492,12 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
 #[cfg(feature = "syn-frontend")]
 fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     ConstTree {
         name: constant.ident.to_string(),
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
-        ty: ty_src(&constant.ty),
+        ty: ty_src(&constant.ty, cfg),
         value: Some(expr_tree(&constant.expr, lines, file)),
         span: lines.span_of(constant.span(), file),
         is_static: false,
@@ -6440,11 +6510,12 @@ fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S,
 #[cfg(feature = "syn-frontend")]
 fn item_static<S: SpanSource>(constant: &syn::ItemStatic, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     ConstTree {
         name: constant.ident.to_string(),
         attrs,
         name_span: lines.span_of(constant.ident.span(), file),
-        ty: ty_src(&constant.ty),
+        ty: ty_src(&constant.ty, cfg),
         value: Some(expr_tree(&constant.expr, lines, file)),
         span: lines.span_of(constant.span(), file),
         is_static: true,
@@ -6488,7 +6559,7 @@ fn trait_tree<S: SpanSource>(
                     name: constant.ident.to_string(),
                     attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
                     name_span: lines.span_of(constant.ident.span(), file),
-                    ty: ty_src(&constant.ty),
+                    ty: ty_src(&constant.ty, Some(cfg)),
                     value: constant.default.as_ref().map(|(_, expr)| expr_tree(expr, lines, file)),
                     span: lines.span_of(constant.span(), file),
                     is_static: false,
@@ -6517,7 +6588,7 @@ fn trait_tree<S: SpanSource>(
                 assoc_types.push(AssocTyDeclTree {
                     name: item.ident.to_string(),
                     name_span: lines.span_of(item.ident.span(), file),
-                    bounds: item.bounds.iter().map(bound_tree).collect(),
+                    bounds: item.bounds.iter().map(|b| bound_tree(b, Some(cfg))).collect(),
                     unsupported,
                     span: lines.span_of(item.span(), file),
                 });
@@ -6531,7 +6602,7 @@ fn trait_tree<S: SpanSource>(
         name: item.ident.to_string(),
         name_span: lines.span_of(item.ident.span(), file),
         generics: generics_tree(&item.generics, lines, file),
-        supertraits: item.supertraits.iter().map(bound_tree).collect(),
+        supertraits: item.supertraits.iter().map(|b| bound_tree(b, Some(cfg))).collect(),
         methods,
         consts,
         assoc_types,
@@ -6589,7 +6660,7 @@ fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, c
                 }
                 read.assoc_types.push(AssocTypeTree {
                     name: item.ident.to_string(),
-                    ty: ty_src(&item.ty),
+                    ty: ty_src(&item.ty, Some(cfg)),
                     span: lines.span_of(item.span(), file),
                 })
             }
@@ -6639,7 +6710,7 @@ fn impl_tree<S: SpanSource>(
                     .iter()
                     .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
                 {
-                    match generic_arg_src(argument) {
+                    match generic_arg_src(argument, Some(cfg)) {
                         Some(src) => args.push(src),
                         None => read = false,
                     }
@@ -6668,7 +6739,7 @@ fn impl_tree<S: SpanSource>(
         })
     });
     ImplTree {
-        self_ty: ty_src(&block.self_ty),
+        self_ty: ty_src(&block.self_ty, Some(cfg)),
         self_ty_span: lines.span_of(block.self_ty.span(), file),
         other_items,
         trait_path: block.trait_.as_ref().map(|(_, path, _)| {
@@ -6713,7 +6784,7 @@ fn named_ty(name: &str) -> TySrc {
 /// qualified `<T as Trait>::N`. A shape this build does not read is `None`, and
 /// the type is carried whole and refused by name.
 #[cfg(feature = "syn-frontend")]
-fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
+fn array_len_path(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<ArrayLen> {
     let segments = &path.path.segments;
     // A bare name is either a const parameter of the item or a module-level
     // constant, and which one it is is a fact about the scope rather than about the
@@ -6734,7 +6805,7 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
             // primitive's `MAX`, an inherent impl's constant) — carried with no
             // trait path for resolution to read.
             return Some(ArrayLen::Assoc {
-                self_ty: Box::new(ty_src(&qself.ty)),
+                self_ty: Box::new(ty_src(&qself.ty, cfg)),
                 trait_path: None,
                 name: name.clone(),
             });
@@ -6747,7 +6818,7 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
         }
         let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
         return Some(ArrayLen::Assoc {
-            self_ty: Box::new(ty_src(&qself.ty)),
+            self_ty: Box::new(ty_src(&qself.ty, cfg)),
             trait_path: Some(trait_path),
             name: name.clone(),
         });
@@ -6782,7 +6853,7 @@ fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
 /// range, a method call — is `None`, and the length is refused by naming the type
 /// rather than folded on a guess.
 #[cfg(feature = "syn-frontend")]
-fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
+fn len_expr(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<ExprTree> {
     let span = Span::DUMMY;
     let kind = match expr {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
@@ -6792,8 +6863,21 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
         // `true`/`false`: the condition of a length's `if` is written this way far more
         // often than as a constant, and the folder reads a `bool` as a `bool`.
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(value), .. }) => ExprKind::Bool(value.value),
-        syn::Expr::Paren(paren) => return len_expr(&paren.expr),
-        syn::Expr::Group(group) => return len_expr(&group.expr),
+        // `cfg!(predicate)` is a `bool` literal wherever rustc expands it, and a
+        // type's array length is one of those places: `[u8; if cfg!(any()) { 0 }
+        // else { 4 }]`. [`cfg_bang_answer`] is the same fold a body and a
+        // constant's initialiser make, decided against the same [`CfgSet`], so a
+        // length written in a type cannot disagree with one written in a body about
+        // one build. Any other invocation is a macro this shape has no tree for.
+        syn::Expr::Macro(mac) => {
+            let path: Vec<String> = mac.mac.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+            let leading_colon = mac.mac.path.leading_colon.is_some();
+            ExprKind::Bool(cfg.and_then(|cfg| {
+                cfg_bang_answer(&path, leading_colon, &mac.mac.tokens.to_string(), cfg)
+            })?)
+        }
+        syn::Expr::Paren(paren) => return len_expr(&paren.expr, cfg),
+        syn::Expr::Group(group) => return len_expr(&group.expr, cfg),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.leading_colon.is_none() => {
             let segments: Vec<String> = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
@@ -6807,15 +6891,15 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 syn::UnOp::Not(_) => UnOp::Not,
                 _ => return None,
             };
-            ExprKind::Unary(op, Box::new(len_expr(&unary.expr)?))
+            ExprKind::Unary(op, Box::new(len_expr(&unary.expr, cfg)?))
         }
         syn::Expr::Binary(binary) => {
             let op = binop(binary.op.clone())?;
-            ExprKind::Binary(op, Box::new(len_expr(&binary.left)?), Box::new(len_expr(&binary.right)?))
+            ExprKind::Binary(op, Box::new(len_expr(&binary.left, cfg)?), Box::new(len_expr(&binary.right, cfg)?))
         }
         syn::Expr::Cast(cast) => ExprKind::Cast(Box::new(CastExpr {
-            value: Box::new(len_expr(&cast.expr)?),
-            ty: ty_src(&cast.ty),
+            value: Box::new(len_expr(&cast.expr, cfg)?),
+            ty: ty_src(&cast.ty, cfg),
         })),
         syn::Expr::Call(call) => {
             let syn::Expr::Path(callee) = call.func.as_ref() else { return None };
@@ -6828,7 +6912,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
                 syn::PathArguments::AngleBracketed(arguments) => {
                     let mut args = Vec::with_capacity(arguments.args.len());
                     for argument in &arguments.args {
-                        match generic_arg_src(argument) {
+                        match generic_arg_src(argument, cfg) {
                             Some(src) => args.push(src),
                             None => return None,
                         }
@@ -6868,7 +6952,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             }
             let mut args = Vec::with_capacity(call.args.len());
             for arg in &call.args {
-                args.push(len_expr(arg)?);
+                args.push(len_expr(arg, cfg)?);
             }
             ExprKind::Call(Box::new(CallExpr {
                 callee: segments,
@@ -6886,16 +6970,16 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
             if condition_has_let(&if_expr.cond) {
                 return None;
             }
-            let then = len_block(&if_expr.then_branch)?;
+            let then = len_block(&if_expr.then_branch, cfg)?;
             let otherwise = match &if_expr.else_branch {
-                Some((_, branch)) => Some(Box::new(len_expr(branch)?)),
+                Some((_, branch)) => Some(Box::new(len_expr(branch, cfg)?)),
                 None => None,
             };
-            ExprKind::If(Box::new(IfExpr { cond: Box::new(len_expr(&if_expr.cond)?), then, otherwise }))
+            ExprKind::If(Box::new(IfExpr { cond: Box::new(len_expr(&if_expr.cond, cfg)?), then, otherwise }))
         }
         // A block is where an `else` branch lives (`else { 4 }`), and the folder
         // reads one as a body: its statements then its tail.
-        syn::Expr::Block(block) => ExprKind::Block(Box::new(len_block(&block.block)?)),
+        syn::Expr::Block(block) => ExprKind::Block(Box::new(len_block(&block.block, cfg)?)),
         _ => return None,
     };
     Some(ExprTree { span, kind })
@@ -6905,7 +6989,7 @@ fn len_expr(expr: &syn::Expr) -> Option<ExprTree> {
 /// every other statement carries as the refusal the folder reports by name — a
 /// length is never folded on a statement this shape cannot fold.
 #[cfg(feature = "syn-frontend")]
-fn len_block(block: &syn::Block) -> Option<BodyTree> {
+fn len_block(block: &syn::Block, cfg: Option<&CfgSet>) -> Option<BodyTree> {
     let span = Span::DUMMY;
     let count = block.stmts.len();
     let mut stmts = Vec::with_capacity(count);
@@ -6913,8 +6997,8 @@ fn len_block(block: &syn::Block) -> Option<BodyTree> {
     for (index, stmt) in block.stmts.iter().enumerate() {
         let named = |what: &str| StmtTree { span, form: StmtForm::Unsupported(what.to_owned()) };
         match stmt {
-            syn::Stmt::Expr(expr, None) if index + 1 == count => tail = Some(Box::new(len_expr(expr)?)),
-            syn::Stmt::Expr(expr, _) => stmts.push(StmtTree { span, form: StmtForm::Expr(len_expr(expr)?) }),
+            syn::Stmt::Expr(expr, None) if index + 1 == count => tail = Some(Box::new(len_expr(expr, cfg)?)),
+            syn::Stmt::Expr(expr, _) => stmts.push(StmtTree { span, form: StmtForm::Expr(len_expr(expr, cfg)?) }),
             syn::Stmt::Local(_) => stmts.push(named("a `let` inside an array length's `if`")),
             syn::Stmt::Item(_) => stmts.push(named("an item inside an array length's `if`")),
             syn::Stmt::Macro(_) => stmts.push(named("a macro inside an array length's `if`")),
@@ -6924,12 +7008,12 @@ fn len_block(block: &syn::Block) -> Option<BodyTree> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn ty_src(ty: &syn::Type) -> TySrc {
+fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
     match ty {
         // `(T)` is `T`: the parentheses group a bound list (`&(dyn StdError +
         // 'static)` is how an error payload writes one) and name no type of their
         // own in rustc either.
-        syn::Type::Paren(inner) => ty_src(&inner.elem),
+        syn::Type::Paren(inner) => ty_src(&inner.elem, cfg),
         syn::Type::Never(_) => TySrc::Never,
         // `<T as Trait>::Item`: a qualified path naming an associated type.
         syn::Type::Path(path) if path.qself.is_some() => {
@@ -6972,7 +7056,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                         for argument in &arguments.args {
                             match argument {
                                 syn::GenericArgument::Lifetime(_) => {}
-                                _ => match generic_arg_src(argument) {
+                                _ => match generic_arg_src(argument, cfg) {
                                     Some(src) => trait_args.push(src),
                                     None => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                                 },
@@ -6987,7 +7071,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
                 [name] if position > 0 => TySrc::Qualified {
-                    self_ty: Box::new(ty_src(&qself.ty)),
+                    self_ty: Box::new(ty_src(&qself.ty, cfg)),
                     trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
                     trait_args,
                     name: name.clone(),
@@ -7019,7 +7103,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                             // build erases lifetimes, so it is dropped here rather
                             // than counted as an argument of the type.
                             syn::GenericArgument::Lifetime(_) => {}
-                            _ => match generic_arg_src(argument) {
+                            _ => match generic_arg_src(argument, cfg) {
                                 Some(src) => args.push(src),
                                 None => {
                                     // An associated-type binding: a type this build
@@ -7070,7 +7154,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // `(A, B)`: a tuple type. One element without a trailing comma is
         // parenthesised and is the element's own type, which `syn` already
         // reads that way.
-        syn::Type::Tuple(tuple) => TySrc::Tuple(tuple.elems.iter().map(ty_src).collect()),
+        syn::Type::Tuple(tuple) => TySrc::Tuple(tuple.elems.iter().map(|ty| ty_src(ty, cfg)).collect()),
         // `&T` / `&mut T`. What the pointee may be is registration's question: a
         // parameter and an applied type are both refutable there, an unsupported
         // type is refused by the type itself.
@@ -7080,12 +7164,12 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             if let syn::Type::Slice(slice) = &*reference.elem {
                 return TySrc::Slice {
                     mutable: reference.mutability.is_some(),
-                    of: Box::new(ty_src(&slice.elem)),
+                    of: Box::new(ty_src(&slice.elem, cfg)),
                 };
             }
             TySrc::Ref {
                 mutable: reference.mutability.is_some(),
-                of: Box::new(ty_src(&reference.elem)),
+                of: Box::new(ty_src(&reference.elem, cfg)),
             }
         }
         // A bare `[T]`: only nameable behind a pointer or reference, and under
@@ -7093,11 +7177,11 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // so the slice spelling is its type here (`*const [T]` is that pair,
         // `&[T]` the same words). A binding of it is still refused where a
         // value of the type would have to live.
-        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, of: Box::new(ty_src(&slice.elem)) },
+        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, of: Box::new(ty_src(&slice.elem, cfg)) },
         // `*const T` / `*mut T`.
         syn::Type::Ptr(pointer) => TySrc::Ptr {
             mutable: pointer.mutability.is_some(),
-            of: Box::new(ty_src(&pointer.elem)),
+            of: Box::new(ty_src(&pointer.elem, cfg)),
         },
         // `[T; N]`. The length is an integer literal, the path of an associated
         // constant (`Self::N`, `Prim::N`, `P::N`, `<T as Trait>::N`), or a
@@ -7114,9 +7198,9 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                         Err(_) => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                     }
                 }
-                syn::Expr::Path(path) => match array_len_path(path) {
+                syn::Expr::Path(path) => match array_len_path(path, cfg) {
                     Some(len) => len,
-                    None => match len_expr(&array.len) {
+                    None => match len_expr(&array.len, cfg) {
                         Some(expr) => ArrayLen::Expr(Box::new(expr)),
                         None => {
                             return TySrc::Unsupported(format!(
@@ -7126,7 +7210,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                         }
                     },
                 },
-                other => match len_expr(other) {
+                other => match len_expr(other, cfg) {
                     Some(expr) => ArrayLen::Expr(Box::new(expr)),
                     None => {
                         return TySrc::Unsupported(format!(
@@ -7136,17 +7220,17 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                     }
                 },
             };
-            TySrc::Array { elem: Box::new(ty_src(&array.elem)), len }
+            TySrc::Array { elem: Box::new(ty_src(&array.elem, cfg)), len }
         }
         // `fn(A, B) -> C` and `unsafe fn(A, B) -> C`. The safety is part of the
         // type: an `unsafe fn(..)` pointer's call needs a block, and an `unsafe fn`
         // item may not back a safe one. An `extern "…"` or variadic function
         // pointer is a different ABI, so it is refused by name.
         syn::Type::BareFn(function) if function.abi.is_none() && function.variadic.is_none() => {
-            let params = function.inputs.iter().map(|input| ty_src(&input.ty)).collect();
+            let params = function.inputs.iter().map(|input| ty_src(&input.ty, cfg)).collect();
             let ret = match &function.output {
                 syn::ReturnType::Default => Box::new(TySrc::Unit),
-                syn::ReturnType::Type(_, ty) => Box::new(ty_src(ty)),
+                syn::ReturnType::Type(_, ty) => Box::new(ty_src(ty, cfg)),
             };
             TySrc::Fn { unsafety: function.unsafety.is_some(), params, ret }
         }
@@ -7156,7 +7240,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // so the object is carried with its bounds rather than refused: real error
         // payloads spell theirs `dyn StdError + Send + Sync + 'a`.
         syn::Type::ImplTrait(written) => {
-            TySrc::ImplTrait { bounds: written.bounds.iter().map(bound_tree).collect() }
+            TySrc::ImplTrait { bounds: written.bounds.iter().map(|b| bound_tree(b, cfg)).collect() }
         }
         syn::Type::TraitObject(object) => match object.bounds.first() {
             Some(syn::TypeParamBound::Trait(bound))
@@ -7405,6 +7489,7 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
 #[cfg(feature = "syn-frontend")]
 fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     let attributed = match s {
         syn::Stmt::Macro(m) => !m.attrs.is_empty(),
         syn::Stmt::Local(l) => !l.attrs.is_empty(),
@@ -7421,7 +7506,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
             // single name may carry an annotation: a pattern with a type is a
             // construct this build does not have, and it is refused by name.
             let (pat, annotated) = match &local.pat {
-                syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty))),
+                syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty, cfg))),
                 other => (other, None),
             };
             let single = match pat {
@@ -7467,6 +7552,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                     span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: pat_tree(pat, lines, file),
+                        ty: None,
                         init: expr_tree(&init.expr, lines, file),
                         otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
                     })),
@@ -7490,7 +7576,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 name: c.ident.to_string(),
                 name_span: lines.span_of(c.ident.span(), file),
                 mutable: false,
-                ty: Some(ty_src(&c.ty)),
+                ty: Some(ty_src(&c.ty, cfg)),
                 init: Some(expr_tree(&c.expr, lines, file)),
             })),
         },
@@ -7733,6 +7819,7 @@ fn path_segments(path: &syn::Path) -> Vec<String> {
 fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
     use quote::ToTokens;
     use syn::spanned::Spanned;
+    let cfg = lines.cfg_set();
     let span = lines.span_of(expr.span(), file);
     let kind = match expr {
         syn::Expr::Paren(paren) => return expr_tree(&paren.expr, lines, file),
@@ -7777,7 +7864,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 false => ExprKind::Path(Box::new(PathExpr { segments, span })),
             }
         }
-        syn::Expr::Path(path) => match array_len_path(path) {
+        syn::Expr::Path(path) => match array_len_path(path, cfg) {
             // `<T as Trait>::N`: an associated constant read through a trait, the
             // same shape an array length may write.
             Some(ArrayLen::Assoc { self_ty, trait_path: Some(trait_path), name }) => {
@@ -7821,7 +7908,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 for argument in &arguments.args {
                     match argument {
                         syn::GenericArgument::Lifetime(_) => {}
-                        _ => match generic_arg_src(argument) {
+                        _ => match generic_arg_src(argument, cfg) {
                             Some(src) => type_args.push(src),
                             None => {
                                 return ExprTree {
@@ -7837,12 +7924,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 }
             }
             let segments = path_segments(&literal.path);
-            if literal.rest.is_some() {
-                return ExprTree {
-                    span,
-                    kind: ExprKind::Unsupported("a struct literal with `..`".to_owned()),
-                };
-            }
+            let rest = literal.rest.as_ref().map(|base| Box::new(expr_tree(base, lines, file)));
             let mut fields = Vec::with_capacity(literal.fields.len());
             for field in &literal.fields {
                 // `#[cfg]` on a field initializer decides whether it is written at
@@ -7864,7 +7946,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     lines.span_of(field.span(), file),
                 ));
             }
-            ExprKind::StructLit(Box::new(StructLitExpr { path: segments, path_span: span, type_args, fields }))
+            ExprKind::StructLit(Box::new(StructLitExpr { path: segments, path_span: span, type_args, fields, rest }))
         }
         syn::Expr::Try(try_expr) => ExprKind::Try(Box::new(expr_tree(&try_expr.expr, lines, file))),
         // `()` is the unit value, which this build has and a tuple of one or more
@@ -7883,7 +7965,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 for arg in &written.args {
                     match arg {
                         syn::GenericArgument::Lifetime(_) => {}
-                        _ => match generic_arg_src(arg) {
+                        _ => match generic_arg_src(arg, cfg) {
                             Some(src) => type_args.push(src),
                             None => {
                                 return ExprTree {
@@ -7928,7 +8010,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             let mut params = Vec::with_capacity(closure.inputs.len());
             for input in &closure.inputs {
                 let (pat, ty) = match input {
-                    syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty))),
+                    syn::Pat::Type(annotated) => (annotated.pat.as_ref(), Some(ty_src(&annotated.ty, cfg))),
                     other => (other, None),
                 };
                 // `|&x|` / `|&mut x|`: a reference pattern over one binding
@@ -7964,7 +8046,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
             let ret = match &closure.output {
                 syn::ReturnType::Default => None,
-                syn::ReturnType::Type(_, ty) => Some(ty_src(ty)),
+                syn::ReturnType::Type(_, ty) => Some(ty_src(ty, cfg)),
             };
             ExprKind::Closure(Box::new(ClosureExpr {
                 params,
@@ -7976,7 +8058,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         syn::Expr::Match(found) => {
             let scrutinee = expr_tree(&found.expr, lines, file);
             let mut arms = Vec::with_capacity(found.arms.len());
-            for arm in &found.arms {
+            // A `#[cfg]` on an arm decides whether that arm is compiled at all, the
+            // same rule a statement, a struct-literal field and an associated item
+            // already get. `proc-macro2`'s `parse.rs:187` writes both arms of one
+            // `match` gated on `span_locations`, and the arm this host drops names a
+            // tuple pattern the kept one does not.
+            for arm in found.arms.iter().filter(|arm| cfg_keeps(lines, &arm.attrs)) {
                 arms.push(ArmTree {
                     pattern: pat_tree(&arm.pat, lines, file),
                     guard: arm.guard.as_ref().map(|(_, guard)| expr_tree(guard, lines, file)),
@@ -8011,7 +8098,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         ))),
         syn::Expr::Cast(cast) => ExprKind::Cast(Box::new(CastExpr {
             value: Box::new(expr_tree(&cast.expr, lines, file)),
-            ty: ty_src(&cast.ty),
+            ty: ty_src(&cast.ty, cfg),
         })),
         syn::Expr::Binary(binary) if assign_op(&binary.op).is_some() => {
             // `a op= b` is `a = a op b`, and that desugaring reads the place twice
@@ -8129,7 +8216,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     }
                     if let Some(arguments) = leading_args.first() {
                         for argument in &arguments.args {
-                            match generic_arg_src(argument) {
+                            match generic_arg_src(argument, cfg) {
                                 Some(src) => type_args.push(src),
                                 None => {
                                     return ExprTree {
@@ -8157,7 +8244,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                                     // type: `generic_arg_src` reads it, and a
                                     // spelling it does not carry is refused by
                                     // name rather than dropped.
-                                    _ => match generic_arg_src(argument) {
+                                    _ => match generic_arg_src(argument, cfg) {
                                         Some(src) => type_args.push(src),
                                         None => {
                                             return ExprTree {
@@ -8662,13 +8749,33 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             path_span: lines.span_of(path.span(), file),
             args: Vec::new(),
             parens: false,
+            rest: None,
         },
-        syn::Pat::TupleStruct(tuple) if tuple.qself.is_none() => PatTree::Variant {
-            path: path_segments(&tuple.path),
-            path_span: lines.span_of(tuple.path.span(), file),
-            args: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
-            parens: true,
-        },
+        // `E::A(p, ..)` / `P(p, .., q)`: the fields in order and where the `..`
+        // stands, which is what the slot arithmetic binds against.
+        syn::Pat::TupleStruct(tuple) if tuple.qself.is_none() => {
+            let mut args = Vec::with_capacity(tuple.elems.len());
+            let mut rest = None;
+            for elem in &tuple.elems {
+                match elem {
+                    syn::Pat::Rest(_) if rest.is_some() => {
+                        return PatTree::Unsupported {
+                            what: "a tuple pattern with more than one `..`".to_owned(),
+                            span: lines.span_of(elem.span(), file),
+                        }
+                    }
+                    syn::Pat::Rest(_) => rest = Some(args.len()),
+                    other => args.push(pat_tree(other, lines, file)),
+                }
+            }
+            PatTree::Variant {
+                path: path_segments(&tuple.path),
+                path_span: lines.span_of(tuple.path.span(), file),
+                args,
+                parens: true,
+                rest,
+            }
+        }
         // `(a, b)`: a tuple pattern. `()` is the empty tuple, which binds
         // nothing and matches the one value of its type.
         syn::Pat::Tuple(tuple) => PatTree::Tuple {
@@ -8688,27 +8795,59 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             alternatives: or.cases.iter().map(|case| pat_tree(case, lines, file)).collect(),
             span: lines.span_of(or.span(), file),
         },
-        // `&(a, b)`: a reference pattern over a tuple. The checker binds
-        // through it only where the payload local it matches against is an
-        // owned copy (an `Option` payload), so the bindings read by value
-        // exactly as rustc's through-reference bindings name the fields;
-        // any other reference pattern keeps its refusal below.
-        syn::Pat::Reference(reference) if matches!(&*reference.pat, syn::Pat::Tuple(_)) => {
-            pat_tree(&reference.pat, lines, file)
-        }
-        // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
-        // binding (`rest @ ..`) is a subslice this build has no value for, so it is
-        // refused by name rather than read as a plain `..`.
+        // `&P` / `&mut P`: a reference pattern. The inner pattern is matched
+        // against what the reference names, at every depth — `Some(&b)`, a
+        // tuple element (`for (i, &b) in …`) and a bare `&x` on a `match` over a
+        // reference all reach this arm.
+        syn::Pat::Reference(reference) => PatTree::Reference {
+            pattern: Box::new(pat_tree(&reference.pat, lines, file)),
+            mutable: reference.mutability.is_some(),
+            span: lines.span_of(reference.span(), file),
+        },
+        // `[a, .., b]` / `[a, rest @ ..]`: the elements in order, where the `..`
+        // stands, and the name the elided run is bound to when one is written.
         syn::Pat::Slice(slice) => {
             let mut elems = Vec::with_capacity(slice.elems.len());
             let mut rest = None;
+            let mut bound = None;
             for elem in &slice.elems {
                 match elem {
+                    // `..` twice is not a shape rustc parses: the first stands for
+                    // "however many are left", and a second leaves nothing to say
+                    // where each run starts.
+                    syn::Pat::Rest(_) if rest.is_some() => {
+                        return PatTree::Unsupported {
+                            what: "a slice pattern with more than one `..`".to_owned(),
+                            span: lines.span_of(elem.span(), file),
+                        }
+                    }
                     syn::Pat::Rest(_) => rest = Some(elems.len()),
+                    // `rest @ ..`: the same `..`, bound to a name. A subpattern that
+                    // is not a rest (`x @ Some(y)`) is still a binding of part of a
+                    // pattern, which this build has no value to bind.
+                    syn::Pat::Ident(ident)
+                        if ident.subpat.as_ref().is_some_and(|(_, sub)| matches!(**sub, syn::Pat::Rest(_)))
+                            && rest.is_some() =>
+                    {
+                        return PatTree::Unsupported {
+                            what: "a slice pattern with more than one `..`".to_owned(),
+                            span: lines.span_of(elem.span(), file),
+                        }
+                    }
+                    syn::Pat::Ident(ident)
+                        if ident.subpat.as_ref().is_some_and(|(_, sub)| matches!(**sub, syn::Pat::Rest(_))) =>
+                    {
+                        rest = Some(elems.len());
+                        bound = Some(SliceRest {
+                            name: ident.ident.to_string(),
+                            mutable: ident.mutability.is_some(),
+                            span: lines.span_of(ident.ident.span(), file),
+                        });
+                    }
                     other => elems.push(pat_tree(other, lines, file)),
                 }
             }
-            PatTree::Slice { elems, rest, span: lines.span_of(slice.span(), file) }
+            PatTree::Slice { elems, rest, bound, span: lines.span_of(slice.span(), file) }
         }
         // `P { x, y: only, .. }`: a named-field struct or struct variant.
         syn::Pat::Struct(structure) => PatTree::Struct {
@@ -8738,7 +8877,6 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                 syn::Pat::Or(_) => "a `|` pattern".to_owned(),
                 syn::Pat::Range(_) => "a range pattern".to_owned(),
                 syn::Pat::Tuple(_) => "a tuple pattern".to_owned(),
-                syn::Pat::Reference(_) => "a reference pattern (`&…`)".to_owned(),
                 other => format!("the pattern `{}`", quote::quote!(#other)),
             };
             PatTree::Unsupported { what, span: lines.span_of(other.span(), file) }
@@ -8933,6 +9071,13 @@ pub struct BuiltinExpansion {
     macro_use: Option<(Vec<String>, MacroScope)>,
     /// The module path of the items being expanded.
     module: Vec<String>,
+    /// The walk position of the `mod` item that opened each module on that path:
+    /// `module_entry[i]` is the declaration that entered the module at depth
+    /// `i + 1`. Textual scope reaches a module only from a `mod` declared after
+    /// the definition — `mod x;` written above a `macro_rules!` puts `x`
+    /// outside it — so the definition's place is compared with the entry's, not
+    /// with the place of the call inside the module.
+    module_entry: Vec<u32>,
     /// The directory of each file the item walk has descended into, by `FileId`.
     /// A relative `include_str!`/`include_bytes!` inside a file resolves beside
     /// *that* file, as rustc reads it; a body/expression expanded later finds its
@@ -9009,10 +9154,17 @@ pub struct BuiltinExpansion {
     /// root's macro namespace, which is not textual scope.
     root_exports: Vec<macro_rules::Definition>,
     /// The macro aliases this crate's `use` declarations wrote: the name each one
-    /// binds, the macro it names, and the scope the import stands in. The target's
-    /// arms are looked up when the name is *invoked*, because a `#[macro_export]`
-    /// target may be written in a file the walk has not reached yet.
-    macro_aliases: Vec<(String, String, MacroScope)>,
+    /// binds, the path it names as written, and the scope the import stands in.
+    /// The target's arms are looked up when the name is *invoked*, because a
+    /// `#[macro_export]` target may be written in a file the walk has not reached
+    /// yet.
+    macro_aliases: Vec<(String, Vec<String>, bool, MacroScope)>,
+    /// Every `macro_rules!` this crate writes, by the module path it is written in
+    /// and its name. [`BuiltinExpansion::definitions`] is textual scope, ordered by
+    /// `seq`; this is module scope, which is where `use crate::m::mac;` looks — a
+    /// name is reachable through the module that writes it whatever order the file
+    /// puts the two in.
+    module_macros: Vec<(Vec<String>, String, macro_rules::Definition)>,
     /// Set while the walk is inside the output of a macro that came from another
     /// crate: that crate's name. A macro invocation the output writes by bare name
     /// is resolved in the defining crate's macro namespace, which is what rustc's
@@ -9052,32 +9204,62 @@ const EXPANDED_TOKENS_LIMIT: usize = 250_000;
 const INCLUDE_LIMIT: usize = 256;
 
 /// The macro aliases one `use` declaration's leaves write in this crate: each as
-/// the name the leaf binds and the macro name it points at.
+/// the name the leaf binds and the path it names, as written.
 ///
-/// Only a path that can name a macro this crate wrote counts. A `macro_rules!`
-/// macro lives in the macro namespace of its own module, and a `#[macro_export]`
-/// one in the crate root's, so the shapes are a bare name and a `self::`/`super::`
-/// or `crate::` name with nothing after it — `use crate::a::b;` can only name a
-/// module's item, which resolution owns. A dependency's macro is
+/// A `macro_rules!` macro lives in the macro namespace of its own module, and a
+/// `#[macro_export]` one in the crate root's, so the path is kept whole: a bare
+/// name is the macro beside the import, `use crate::a::b;` is the name `b` in
+/// module `a`, and `use crate::b;` is the crate root's. Which of those is a macro
+/// is a question only the definition can answer, and the arms are looked up when
+/// the name is *invoked*. A dependency's macro is
 /// [`BuiltinExpansion::imported_leaves`]' business, and a glob binds no single
 /// name.
-fn local_alias_leaves(leaves: &[UseLeaf], aliases: &mut Vec<(String, String)>) {
+fn local_alias_leaves(leaves: &[UseLeaf], shared: bool, aliases: &mut Vec<(String, Vec<String>, bool)>) {
     for leaf in leaves {
-        if leaf.glob || leaf.leading_colon {
+        if leaf.leading_colon {
             continue;
         }
-        let segments: Vec<&str> = leaf.segments.iter().map(String::as_str).collect();
-        let target = match segments.as_slice() {
-            [name] => *name,
-            ["self" | "super" | "crate", name] => *name,
-            _ => continue,
-        };
-        if matches!(target, "self" | "super" | "crate" | "") {
+        // A glob binds every name the module it names re-exports; which of those
+        // is a macro is a question the definition answers, so the path is kept and
+        // asked once per invoked name.
+        if leaf.glob {
+            if leaf.segments.last().is_some_and(|last| !matches!(last.as_str(), "self" | "super" | "crate")) {
+                aliases.push((String::new(), leaf.segments.clone(), shared));
+            }
             continue;
         }
-        let bound_as = leaf.alias.clone().unwrap_or_else(|| target.to_owned());
-        aliases.push((bound_as, target.to_owned()));
+        let Some(last) = leaf.segments.last() else { continue };
+        if matches!(last.as_str(), "self" | "super" | "crate" | "") {
+            continue;
+        }
+        let bound_as = leaf.alias.clone().unwrap_or_else(|| last.clone());
+        aliases.push((bound_as, leaf.segments.clone(), shared));
     }
+}
+
+/// The module path a `use` leaf's leading segments name, in absolute form: `crate`
+/// starts at the crate root, `self` at the module the import was written in, each
+/// `super` one left of it, and any other segment a module below the one reached so
+/// far.
+fn module_base(path: &[String], from: &[String]) -> Option<Vec<String>> {
+    let mut base = match path.first().map(String::as_str) {
+        None => return Some(from.to_vec()),
+        Some("crate") => Vec::new(),
+        Some(_) => from.to_vec(),
+    };
+    let mut segments = path;
+    if matches!(path.first().map(String::as_str), Some("crate" | "self")) {
+        segments = &segments[1..];
+    }
+    for segment in segments {
+        match segment.as_str() {
+            "super" => {
+                base.pop()?;
+            }
+            name => base.push(name.to_owned()),
+        }
+    }
+    Some(base)
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -9110,10 +9292,16 @@ impl BuiltinExpansion {
             .rev()
             .find(|((def, scope), imported)| {
                 def.name == name
-                    && (def.span.file == at.file || **imported)
                     && match &self.context {
-                        Some(caller) => scope.visible_in(caller),
-                        None => true,
+                        // Textual scope is a rule about modules, not files: a
+                        // definition reaches its own module and the `mod`s
+                        // declared after it, and a module's items may be written
+                        // in another file (`fmt/mod.rs` writing `fmt_impl!` for
+                        // `fmt/hex.rs`).
+                        Some(caller) => **imported || self.scope_sees(scope, caller),
+                        // No caller scope — an engine stood up for a unit test
+                        // sees the file's definitions only.
+                        None => def.span.file == at.file || **imported,
                     }
             })
             .map(|((def, _), _)| def);
@@ -9134,6 +9322,33 @@ impl BuiltinExpansion {
             .or_else(|| self.alias_definition(name, at, depth))
     }
 
+    /// Whether a definition written in `scope` reaches a call in `caller`: in the
+    /// definition's own module or one below it, and entered from a `mod`
+    /// declaration that comes after the definition.
+    ///
+    /// Textual scope crosses a `mod` boundary — `mod fmt` writing `fmt_impl!` and
+    /// then `mod hex;` puts the macro in `hex`'s scope too — which is why the
+    /// files are not compared. What decides is where the walk met the two: a
+    /// definition after the `mod` that opened the caller's module is not text the
+    /// caller follows, and neither is anything the definition's own module wrote
+    /// after that.
+    fn scope_sees(&self, scope: &MacroScope, caller: &MacroScope) -> bool {
+        if !caller.modules.starts_with(&scope.modules) {
+            return false;
+        }
+        for depth in scope.modules.len()..caller.modules.len() {
+            match self.module_entry.get(depth) {
+                Some(entry) if *entry > scope.seq => {}
+                Some(_) => return false,
+                // The walk is not standing in that module: a body expanded from
+                // the item's stamp rather than from the item walk, which carries
+                // no `mod` places. The definition's module still encloses it.
+                None => break,
+            }
+        }
+        scope.seq <= caller.seq
+    }
+
     /// The macro a `use` alias in scope at this point names, as its own arms.
     ///
     /// The scope is the module the import was written in, exactly: an import is
@@ -9145,21 +9360,124 @@ impl BuiltinExpansion {
         if depth >= 8 {
             return None;
         }
-        let (_, target, _) = self
+        let caller = self.context.as_ref().map(|caller| caller.modules.clone());
+        let mut globs: Vec<&[String]> = Vec::new();
+        for (bound, target, _, scope) in self.macro_aliases.iter().rev() {
+            if !match &caller {
+                Some(caller) => scope.modules == *caller,
+                None => true,
+            } {
+                continue;
+            }
+            // `use crate::m::*;` binds every name `m` re-exports, so the import's
+            // own path is asked about once, below, and not once per name it could
+            // bring in.
+            if bound.is_empty() {
+                globs.push(target.as_slice());
+                continue;
+            }
+            if bound != name {
+                continue;
+            }
+            return match target.split_last() {
+                // `use local as other;`: a bare name is the macro beside the import,
+                // which textual scope answers — the definition may be written above
+                // the import in the same module or in a module around it.
+                Some((last, [])) if last != name => self.definition_within(last, at, depth + 1),
+                // `use crate::m::mac;`: the path names a module, and the macro is a
+                // name that module *binds* — its own `pub(crate) use mac;`, not a
+                // `macro_rules!` it merely writes.
+                Some((last, path)) => {
+                    let base = module_base(path, &scope.modules)?;
+                    self.binding_in_module(&base, last, false, depth + 1)
+                }
+                None => None,
+            };
+        }
+        for path in globs {
+            let empty: Vec<String> = Vec::new();
+            let Some(base) = module_base(path, caller.as_deref().unwrap_or(&empty)) else { continue };
+            if let Some(def) = self.binding_in_module(&base, name, true, depth + 1) {
+                return Some(def);
+            }
+        }
+        None
+    }
+
+    /// The macro a `use` path reaching the module at `base` binds under `name`: the
+    /// module's own re-export of it, or — at the crate root — an exported macro.
+    ///
+    /// A `macro_rules!` written in a module is not path-addressable through that
+    /// module (rustc's `E0432`), so nothing here answers from
+    /// [`BuiltinExpansion::module_macros`] directly: a path needs a binding.
+    fn binding_in_module(
+        &self,
+        base: &[String],
+        name: &str,
+        shared_only: bool,
+        depth: usize,
+    ) -> Option<&macro_rules::Definition> {
+        if depth >= 8 {
+            return None;
+        }
+        if base.is_empty() {
+            if let Some(def) = self.root_exports.iter().find(|def| def.name == name) {
+                return Some(def);
+            }
+        }
+        let (_, target, _, _) = self
             .macro_aliases
             .iter()
             .rev()
-            .find(|(bound, _, scope)| {
-                bound == name
-                    && match &self.context {
-                        Some(caller) => scope.modules == caller.modules,
-                        None => true,
-                    }
+            .find(|(bound, _, shared, scope)| {
+                bound == name && scope.modules.as_slice() == base && (!shared_only || *shared)
             })?;
-        if target == name {
+        let (last, path) = target.split_last()?;
+        // A bare name may be the macro written beside the import; a path must name
+        // a re-export of that module, exactly as resolution reads it.
+        if path.is_empty() {
+            return self.macro_in_module(base, last, depth + 1);
+        }
+        let base = module_base(path, base)?;
+        self.binding_in_module(&base, last, false, depth + 1)
+    }
+
+    /// The macro named `name` that the module at `base` writes or imports.
+    ///
+    /// This is the *inner* question, asked once a binding has named the module the
+    /// arms live in: `pub(crate) use mac;` names the `macro_rules!` beside it, and a
+    /// binding may itself name another module's binding. Module scope, not textual
+    /// scope: the definition may be written below the import that names it.
+    fn macro_in_module(&self, base: &[String], name: &str, depth: usize) -> Option<&macro_rules::Definition> {
+        if depth >= 8 {
             return None;
         }
-        self.definition_within(target, at, depth + 1)
+        if let Some(def) = self
+            .module_macros
+            .iter()
+            .rev()
+            .find(|(modules, macro_name, _)| modules.as_slice() == base && macro_name == name)
+            .map(|(_, _, def)| def)
+        {
+            return Some(def);
+        }
+        // `#[macro_export]` is the crate root's macro namespace whoever writes it,
+        // in whatever module.
+        if base.is_empty() {
+            if let Some(def) = self.root_exports.iter().find(|def| def.name == name) {
+                return Some(def);
+            }
+        }
+        // `pub(crate) use mac as other;` written *in* that module: `other` is the
+        // module's name for a macro that alias points at.
+        let (_, target, _, _) = self
+            .macro_aliases
+            .iter()
+            .rev()
+            .find(|(bound, _, _, scope)| bound == name && scope.modules.as_slice() == base)?;
+        let (last, path) = target.split_last()?;
+        let base = module_base(path, base)?;
+        self.macro_in_module(&base, last, depth + 1)
     }
 
 
@@ -9218,6 +9536,48 @@ impl BuiltinExpansion {
         }
     }
 
+    /// Record every `macro_rules!` the crate writes in an inline module, by the
+    /// module path it is written in, before the walk.
+    ///
+    /// A `use` reaches a macro through the module that writes it
+    /// (`use crate::m::mac;`), and module scope does not depend on which of the two
+    /// the file writes first — the walk registers definitions in source order, so a
+    /// module written below its importer would otherwise be invisible. A `mod` whose
+    /// body is another file is not in this tree; its definitions are recorded as the
+    /// walk reads them.
+    fn register_module_macros(&mut self, items: &[ItemTree], path: &[String]) {
+        for item in items {
+            match item.kind {
+                ItemKind::MacroDef => {
+                    let ItemData::Macro(name) = &item.data else { continue };
+                    if self
+                        .module_macros
+                        .iter()
+                        .any(|(modules, macro_name, _)| modules == path && macro_name == name)
+                    {
+                        continue;
+                    }
+                    let Ok(parsed) = syn::parse2::<syn::ItemMacro>(item.tokens.clone()) else { continue };
+                    self.module_macros.push((
+                        path.to_vec(),
+                        name.clone(),
+                        macro_rules::Definition::read(name, item.span, parsed.mac.tokens),
+                    ));
+                }
+                ItemKind::Mod => {
+                    if let ItemData::Mod(tree) = &item.data {
+                        if let Some(nested) = &tree.items {
+                            let mut below = path.to_vec();
+                            below.push(tree.name.clone());
+                            self.register_module_macros(nested, &below);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Bind the macros a module's `use` declarations ask a dependency for.
     ///
     /// A `use dep::name;` is how a dependent reaches a macro another crate
@@ -9232,7 +9592,11 @@ impl BuiltinExpansion {
         for item in items {
             let ItemData::Use(tree) = &item.data else { continue };
             self.imported_leaves(&tree.leaves, &mut bound);
-            local_alias_leaves(&tree.leaves, &mut aliases);
+            // A glob binds every name the module it names re-exports, and only the
+            // ones a `use` outside the module can see: a plain `use mac as other;`
+            // is that module's own business.
+            let shared = matches!(tree.visibility, Vis::Public | Vis::Crate | Vis::Super | Vis::In(_));
+            local_alias_leaves(&tree.leaves, shared, &mut aliases);
         }
         self.bind_at_module_scope(bound);
         self.bind_aliases(aliases);
@@ -9284,14 +9648,19 @@ impl BuiltinExpansion {
     /// own macro — and the arms are looked up when the name is *invoked* rather
     /// than here: the target may be a `#[macro_export]` definition in a file the
     /// walk has not reached yet, and an import is not textual scope.
-    fn bind_aliases(&mut self, aliases: Vec<(String, String)>) {
+    fn bind_aliases(&mut self, aliases: Vec<(String, Vec<String>, bool)>) {
         if aliases.is_empty() {
             return;
         }
         let modules = self.module_path();
         let seq = self.position;
-        for (bound_as, target) in aliases {
-            self.macro_aliases.push((bound_as, target, MacroScope { modules: std::sync::Arc::clone(&modules), seq }));
+        for (bound_as, target, shared) in aliases {
+            self.macro_aliases.push((
+                bound_as,
+                target,
+                shared,
+                MacroScope { modules: std::sync::Arc::clone(&modules), seq },
+            ));
         }
     }
 
@@ -9413,6 +9782,18 @@ impl BuiltinExpansion {
                     Some(krate) => macro_rules::Definition::imported(name, item.span, parsed.mac.tokens.clone(), krate),
                     None => macro_rules::Definition::read(name, item.span, parsed.mac.tokens.clone()),
                 });
+                // The same definition, by the module it is written in, for a `use`
+                // that reaches it through that module rather than textually. A
+                // `mod` whose body is another file is walked here and nowhere
+                // earlier, so this is where its macros become nameable that way.
+                if let Some(def) = self.definitions.last() {
+                    // The pre-walk pass already recorded an inline module's macros;
+                    // this is the definition the walk read, so it replaces that
+                    // entry rather than adding a second copy of the same name.
+                    let path = self.module.clone();
+                    self.module_macros.retain(|(modules, macro_name, _)| !(modules == &path && macro_name == name));
+                    self.module_macros.push((path, name.clone(), def.clone()));
+                }
                 // The arms as written, for a dependent's metadata image: the same
                 // tokens the reader here will be handed back, so a macro re-read
                 // from an image matches and transcribes exactly as this one does.
@@ -9590,7 +9971,10 @@ impl BuiltinExpansion {
                                 None => (item_dir.clone(), item_mod_dir.clone()),
                             };
                             self.module.push(tree.name.clone());
+                            let entry = self.position;
+                            self.module_entry.push(entry);
                             self.expand_items(nested, diags, depth + 1, child_include.as_deref(), child_mod.as_deref());
+                            self.module_entry.pop();
                             self.module.pop();
                         }
                     }
@@ -9884,13 +10268,13 @@ impl BuiltinExpansion {
             (false, false, false) => format!(
                 "`{name}!` is defined in another module of this file, and a macro_rules macro is in scope only inside the module that writes it"
             ),
-            // The definition exists, in another file, and nothing imported it:
-            // rustc reaches it through a `use` of a plain `macro_rules!`
-            // definition, which this build does not read. An `#[macro_export]`
-            // definition is not this case — it is crate-root scope and is found
-            // wherever it is written.
+            // The definition exists, in another file, and no `mod` between its
+            // module and the call's is declared after it: textual scope ends
+            // where the module's text does, and this call is outside it. An
+            // `#[macro_export]` definition is not this case — it is crate-root
+            // scope and is found wherever it is written.
             (true, _, _) => format!(
-                "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it and in a `#[macro_use]` module: a `use` of a plain definition is not read"
+                "`{name}!` is defined in another file of this crate, in a module whose text does not reach this call: a `macro_rules!` is in scope from its definition to the end of the module that writes it and of every `mod` that file declares after it"
             ),
             // No definition the walk has reached is in scope: either none is
             // written where the call can see it, or one is written below it —
@@ -9911,7 +10295,7 @@ impl BuiltinExpansion {
                     import.path
                 ),
                 None => format!(
-                    "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
+                    "the {at}-level macro `{name}!` is not in scope where it is used: no `macro_rules!` of that name is written before it in its module or in a module this call's `mod` declarations follow"
                 ),
             },
         };
@@ -10231,7 +10615,7 @@ impl BuiltinExpansion {
             })))
             }
             ExprKind::StructLit(payload) => {
-                let StructLitExpr { path, path_span, type_args, fields } = &**payload;
+                let StructLitExpr { path, path_span, type_args, fields, rest } = &**payload;
                 keep(ExprKind::StructLit(Box::new(StructLitExpr {
                 path: path.clone(),
                 path_span: *path_span,
@@ -10240,6 +10624,7 @@ impl BuiltinExpansion {
                     .iter()
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
                     .collect(),
+                rest: rest.as_ref().map(|base| Box::new(self.expr(base, diags, failed, depth))),
             })))
             }
             ExprKind::Str(_) | ExprKind::ByteStr(_) | ExprKind::Unit => keep(expr.kind.clone()),
@@ -10706,6 +11091,7 @@ impl BuiltinExpansion {
                     span: stmt.span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: self.pattern(&payload.pattern, diags, failed, depth),
+                        ty: payload.ty.clone(),
                         init: self.expr(&payload.init, diags, failed, depth),
                         otherwise: payload
                             .otherwise
@@ -10747,15 +11133,17 @@ impl BuiltinExpansion {
     fn pattern(&mut self, pat: &PatTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> PatTree {
         match pat {
             PatTree::Literal(expr) => PatTree::Literal(self.expr(expr, diags, failed, depth)),
-            PatTree::Variant { path, path_span, args, parens } => PatTree::Variant {
+            PatTree::Variant { path, path_span, args, parens, rest } => PatTree::Variant {
                 path: path.clone(),
                 path_span: *path_span,
                 args: args.iter().map(|arg| self.pattern(arg, diags, failed, depth)).collect(),
                 parens: *parens,
+                rest: *rest,
             },
-            PatTree::Slice { elems, rest, span } => PatTree::Slice {
+            PatTree::Slice { elems, rest, bound, span } => PatTree::Slice {
                 elems: elems.iter().map(|elem| self.pattern(elem, diags, failed, depth)).collect(),
                 rest: *rest,
+                bound: bound.clone(),
                 span: *span,
             },
             PatTree::Tuple { elems, span } => PatTree::Tuple {
@@ -10976,7 +11364,10 @@ impl BuiltinExpansion {
                                 .or_else(|| tree.file.as_ref().and_then(|file| module_dir_of(std::path::Path::new(file))))
                                 .or_else(|| mod_dir.map(std::path::Path::to_path_buf));
                             self.module.push(tree.name.clone());
+                            let entry = self.position;
+                            self.module_entry.push(entry);
                             self.expand_items(nested, diags, depth, child_include.as_deref(), child_mod.as_deref());
+                            self.module_entry.pop();
                             self.module.pop();
                             self.macro_use = saved;
                         }
@@ -11002,10 +11393,12 @@ impl BuiltinExpansion {
     }
 
     /// Read the file a `mod name;` names, for a module the parse phase never saw —
-    /// one a macro wrote, or one declared inside a module this walk loaded. `mod
-    /// x;` beside `dir` is `dir/x.rs` or `dir/x/mod.rs`, the by-name search rustc
-    /// uses; `#[path]` names its own file and is refused by name rather than read
-    /// from the wrong place. Returns the parsed items and the file they came from.
+    /// one a macro wrote, or one declared inside a module this walk loaded (an
+    /// `include!`ed fragment included). `mod x;` beside `dir` is `dir/x.rs` or
+    /// `dir/x/mod.rs`, the by-name search rustc uses; this walk reads no `#[path]`
+    /// attribute, so a declaration carrying one is refused by name rather than
+    /// read from the wrong place. Returns the parsed items and the file they came
+    /// from.
     ///
     /// The count is `INCLUDE_LIMIT`, shared with `include!`, so a module that
     /// (through a macro) declares itself again reads a bounded number of files and
@@ -11022,7 +11415,7 @@ impl BuiltinExpansion {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
                 span,
-                format!("a `#[path]` on `mod {name};` is not implemented in this build: it names its own file, and a module is otherwise resolved by name"),
+                format!("a `mod {name};` carrying `#[path]` that this walk loads (one a macro wrote, or one inside a module file it read — an `include!`ed fragment included) is not implemented in this build: this walk reads no `#[path]` attribute, and finds the file by name beside the declaring file"),
             );
             return None;
         }
@@ -11110,6 +11503,7 @@ impl Expand for BuiltinExpansion {
         // the root's directory is read once per crate, not per item.
         let root = self.root.take();
         self.register_root_exports(items);
+        self.register_module_macros(items, &[]);
         // The crate root is not a module: `include!` and `mod name;` both resolve in
         // its own directory, so the two are the same here.
         self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
@@ -14173,22 +14567,46 @@ mod tests {
     }
 
     #[test]
-    fn a_definition_in_another_file_is_named_as_such() {
-        // Two files of one crate: the definition is in file 1, the call in file 0.
-        let mut engine = BuiltinExpansion::default();
+    fn a_definition_below_the_mod_that_reaches_the_call_is_named_as_such() {
+        // `mod child;` before the definition: textual scope is the rest of the
+        // file, so `child` — a module of its own file — is outside it. rustc
+        // refuses the same program with "cannot find macro `across` in this
+        // scope".
+        let dir = scratch_dir("macro-mod-before-def");
+        let root = dir.join("lib.rs");
+        std::fs::write(dir.join("child.rs"), "across!();\n").expect("the child module");
+        std::fs::write(&root, "mod child;\nmacro_rules! across { () => { 1 }; }\n").expect("the crate root");
         let mut diags = Diags::new();
-        let mut files = parsed("macro_rules! across { () => { 1 }; }\nfn other() { }\n");
-        engine.expand_file(&mut files.items, &mut diags);
-        // A second file of the same crate: a different `FileId`, which is what
-        // makes the definition out of the caller's reach.
-        let mut caller = SynFrontend::default()
-            .parse_file(FileId(1), "fn main() { let x = across!(); }\n", &mut diags)
-            .expect("the caller parses");
-        engine.expand_file(&mut caller.items, &mut diags);
-        let caller_body = reread_body(&caller.items, "main", "fn main() { let x = across!(); }\n");
-        let _ = engine.expand_body(&caller_body, &mut diags);
+        let mut file = SynFrontend::default()
+            .parse_file(FileId(0), "mod child;\nmacro_rules! across { () => { 1 }; }\n", &mut diags)
+            .expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
         let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
-        assert!(message.contains("defined in another file"), "{message}");
+        assert!(message.contains("is not in scope where it is used"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_definition_above_the_mod_reaches_its_file_module() {
+        // The same two files with the two lines the other way round: a
+        // `macro_rules!` written before `mod child;` is in textual scope inside
+        // `child`, whatever file the module's items are written in.
+        let dir = scratch_dir("macro-mod-after-def");
+        let root = dir.join("lib.rs");
+        std::fs::write(dir.join("child.rs"), "across!();\n").expect("the child module");
+        std::fs::write(&root, "macro_rules! across { () => { fn f() {} }; }\nmod child;\n").expect("the crate root");
+        let mut diags = Diags::new();
+        let mut file = SynFrontend::default()
+            .parse_file(FileId(0), "macro_rules! across { () => { fn f() {} }; }\nmod child;\n", &mut diags)
+            .expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.is_empty(), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

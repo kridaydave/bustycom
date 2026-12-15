@@ -218,7 +218,22 @@ class CorpusTest(unittest.TestCase):
             artifact = json.load(f)
         with open(PAGE) as f:
             page = f.read()
-        refused = next(row for row in artifact["cases"] if row["kind"] == "refuse")
+        # The example is derived, not taken from wherever the artifact happens to list a
+        # refusal first: a branch that promotes a case — `arrays/frame_over_budget.rs`, whose
+        # header says `pass` while master's record still says `refuse` — makes that row the
+        # one whose two copies already disagree, and flipping it then changes nothing to
+        # detect. So the row is the first refusal whose own case file still declares one.
+        def declared_kind(path):
+            with open(os.path.join(ROOT, path)) as handle:
+                for line in handle:
+                    if line.startswith("// kind ="):
+                        return line.split("=", 1)[1].strip().strip('"')
+                    if line.startswith("// ---"):
+                        break
+            return None
+
+        refused = next(row for row in artifact["cases"]
+                       if row["kind"] == "refuse" and declared_kind(row["case"]) == "refuse")
         refused["kind"] = "pass"
         rendered = conformance.page_with(page, conformance.render(artifact))
         problems = conformance.check(rendered, artifact,
@@ -256,6 +271,39 @@ class CorpusTest(unittest.TestCase):
                 with self.assertRaises(conformance.CaseError) as raised:
                     conformance.load_corpus(corpus)
                 self.assertIn(why, str(raised.exception))
+
+    def test_a_header_comment_that_quotes_an_assignment_is_prose(self):
+        """`// let mut v = Vec::new();` above `// ---` is a sentence, not the key `let mut v`.
+
+        It used to refuse the whole run before anything was measured, and three case-writing
+        cycles in one evening went into a header that looked right and a gate that refused.
+        """
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            with open(os.path.join(corpus, "slice", "case.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = "3\\n"\n// exit = 0\n//\n'
+                        '// The shape under test: let mut v = Vec::new(); is a binding, and\n'
+                        '// type A2 = Foo<u8> is an alias. Neither line is a key.\n'
+                        '// ---\nfn main() { println!("3"); }\n')
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["kind"], "pass")
+        self.assertEqual(cases[0]["expect_stdout"], "3\n")
+        self.assertEqual(cases[0]["expect_exit"], 0)
+
+    def test_the_prose_predicate_keeps_a_declaration_a_declaration(self):
+        """The premise is the key table's shape, so it is asserted against the table itself.
+
+        A key with whitespace in it would be a key no header could declare, because the
+        reader would read that line as prose; and a `key = value` line whose key is one of
+        the table's must never be read as prose, or a case would silently lose its contract.
+        """
+        self.assertEqual([key for key in conformance.CASE_KEYS if any(c.isspace() for c in key)], [])
+        for key in conformance.CASE_KEYS:
+            self.assertFalse(conformance.header_prose('%s = "x"' % key), key)
+        self.assertTrue(conformance.header_prose("let\tmut v = 0"), "a tab is whitespace")
+        self.assertTrue(conformance.header_prose("the surface is absent"))
+        self.assertTrue(conformance.header_prose(""))
 
     def test_a_header_key_its_kind_cannot_use_is_an_error(self):
         for body in [
@@ -570,6 +618,69 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(
             sorted(staged), ["a.rs", "a/main.rs", "a/main/leaf.rs"]
         )
+
+    def test_a_path_attribute_reaches_the_file_it_names(self):
+        """`#[path = "renamed.rs"] mod shapes;` reaches `renamed.rs` and not the
+        `shapes.rs` a by-name search would look for: staging a file neither compiler
+        reads is an error, and calling one they both read unreachable is the same
+        defect from the other side."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "renamed.rs"]\nmod shapes;\nfn main() {}\n')
+            with open(os.path.join(case, "renamed.rs"), "w") as f:
+                f.write("pub fn area() -> i32 { 1 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), ["renamed.rs"])
+
+    def test_a_path_attribute_is_read_against_the_declaring_files_directory(self):
+        """A `#[path]` inside `a.rs` is relative to the directory `a.rs` is in, not to
+        the `a/` its own `mod leaf;` would search: reading it the other way calls
+        `b.rs` unreachable, which is what this scan did before the loader was fixed."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nmod a;\nfn main() {}\n')
+            with open(os.path.join(case, "a.rs"), "w") as f:
+                f.write('#[path = "b.rs"]\npub mod inner;\n')
+            with open(os.path.join(case, "b.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 2 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), ["a.rs", "b.rs"])
+
+    def test_a_path_modules_children_are_searched_beside_that_file(self):
+        """`#[path = "x/impl.rs"] mod x;` puts the module in `x/`, so its `mod y;` is
+        `x/y.rs`; the stem directory `x/impl/` is not searched, and a case shipping
+        only that file is one rustc never reads."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "x"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "x/impl.rs"]\nmod x;\nfn main() {}\n')
+            with open(os.path.join(case, "x", "impl.rs"), "w") as f:
+                f.write("pub mod y;\n")
+            with open(os.path.join(case, "x", "y.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 3 }\n")
+            staged = dict(conformance.case_files(case)[2])
+        self.assertEqual(sorted(staged), [os.path.join("x", "impl.rs"), os.path.join("x", "y.rs")])
+
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "x", "impl"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        '#[path = "x/impl.rs"]\nmod x;\nfn main() {}\n')
+            with open(os.path.join(case, "x", "impl.rs"), "w") as f:
+                f.write("pub mod y;\n")
+            with open(os.path.join(case, "x", "impl", "y.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 4 }\n")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.case_files(case)
+        self.assertIn("not reachable", str(caught.exception))
 
     def test_a_case_directory_holding_a_non_source_is_an_error(self):
         with tempfile.TemporaryDirectory() as corpus:
@@ -896,8 +1007,8 @@ class GateTest(unittest.TestCase):
         """A key added to the artifact later must not fall silently out of `changed`."""
         with open(ARTIFACT, encoding="utf-8") as f:
             artifact = json.load(f)
-        run_only = {"host", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed", "reference",
-                    "stale", "mutations_caught"}
+        run_only = {"host", "binary", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed",
+                    "reference", "stale", "mutations_caught"}
         unclassified = set(artifact) - set(conformance.MEASUREMENT) - run_only
         self.assertEqual(unclassified, set(),
                          "these artifact keys are neither compared by `same_measurement` nor named as a property "
@@ -1055,6 +1166,12 @@ class GateTest(unittest.TestCase):
         """
         with open(ARTIFACT) as f:
             recorded = json.load(f)
+        # The record this test replays is whatever master's artifact is, and a record
+        # written before the artifact carried a `binary` block has none: the gate now
+        # refuses that, so the fixture states the block the script writes.
+        recorded["binary"] = {"path": "compiler/target/debug/bustc", "md5": "0" * 32,
+                              "written": "2026-12-15T00:00:00Z",
+                              "newest_source": "2026-12-14T00:00:00Z", "stale": False}
         real_measure, real_master = conformance.measure, conformance.master_text
         conformance.measure = lambda *a, **k: json.loads(json.dumps(recorded))
 
@@ -1154,12 +1271,46 @@ class GateTest(unittest.TestCase):
         committed["compilers"]["bustc"] = "rustc 9.9.9 (some other compiler)"
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "bustc")
 
-    def test_a_different_reference_rustc_is_recorded_and_not_fatal(self):
-        """The scoreboard is written on one machine and gated on another; each case is re-derived."""
+    def test_a_different_reference_rustc_fails_the_gate(self):
+        """The record names 1.100.1 and this host ran 1.96.1: the gate refuses it.
+
+        This was `…_is_recorded_and_not_fatal`: the version was printed beside the
+        verdict and read by nothing, so every row the gate re-derived was a comparison
+        against a compiler the record did not describe. It is now the failure it always
+        described, and the message names both versions and the rows it reaches without
+        naming a fix — re-recording and pinning are a decision, not a repair.
+        """
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
         committed["compilers"]["rustc"] = "rustc 1.100.1 (a newer reference)"
-        self.assertEqual(conformance.gate(live, committed, self.floor(live)), [])
+        problems = conformance.gate(live, committed, self.floor(live))
+        joined = "\n".join(problems)
+        self.assertIn("the reference compiler here is 'rustc 1.96.1 (test)'", joined, problems)
+        self.assertIn("records 'rustc 1.100.1 (a newer reference)'", joined, problems)
+        self.assertIn("re-derives the reference side of 1 recorded row", joined, problems)
+        self.assertNotIn("re-run `--write`", joined, problems)
+
+    def test_a_corpus_that_outgrew_its_record_fails_the_gate(self):
+        """The cases no row names: they may all fail while the floor's minima still hold."""
+        live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
+        committed = self.artifact([self.row("a")])
+        problems = conformance.gate(live, committed, self.floor(live), fresh=False)
+        joined = "\n".join(problems)
+        self.assertIn("holds 3 cases and conformance/scoreboard.json on origin/master records 1 row", joined,
+                      problems)
+        self.assertIn("the 2 cases the record does not name are measured and no rule holds them", joined, problems)
+
+    def test_a_record_that_names_a_case_the_corpus_lost_fails_the_gate(self):
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a"), self.row("b")])
+        problems = conformance.gate(live, committed, self.floor(live), fresh=False)
+        self.assert_fails_with(problems, "holds 1 case and", "records 2 rows",
+                               "the record names 1 case the corpus does not hold")
+
+    def test_a_record_that_is_the_corpus_passes(self):
+        """The count rule in the other direction: equal sets do not fail by being equal."""
+        live = self.artifact([self.row("a"), self.row("b")])
+        self.assertEqual(conformance.gate(live, live, self.floor(live), fresh=False), [])
 
     def test_a_rung_the_committed_scoreboard_does_not_hold_fails_the_gate(self):
         live = self.artifact([self.row("a")])
@@ -1610,6 +1761,73 @@ class LimitTest(unittest.TestCase):
             self.assertEqual(conformance._seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180), 600)
         finally:
             del os.environ["CONFORMANCE_BUILD_TIMEOUT_S"]
+
+
+class BinaryTest(unittest.TestCase):
+    """Which compiler the verdict is about: a claim the artifact has to carry.
+
+    `binary_identity` was printed by `--text` alone, and CI's conformance lane runs
+    `--gate --shard … --json` — so the record a reviewer opens could describe a binary
+    older than the newest source in the tree with nothing in it saying which one it was.
+    Every artifact carries the block now, and a stale one fails the run rather than being
+    a note a reader has to notice.
+    """
+
+    def binary(self, **overrides):
+        block = {"path": "compiler/target/debug/bustc", "md5": "d41d8cd9",
+                 "written": "2026-12-15T03:00:00Z", "newest_source": "2026-12-15T02:00:00Z",
+                 "stale": False}
+        block.update(overrides)
+        return block
+
+    def test_a_fresh_binary_is_not_a_problem(self):
+        self.assertEqual(conformance.binary_problems({"binary": self.binary()}), [])
+
+    def test_a_stale_binary_fails_and_names_both_ends(self):
+        problems = conformance.binary_problems(
+            {"binary": self.binary(stale=True, written="2026-12-15T01:00:00Z",
+                                   newest_source="2026-12-15T02:00:00Z")})
+        self.assertTrue(problems, "a binary older than the tree it measured passed the gate")
+        joined = "\n".join(problems)
+        self.assertIn("compiler/target/debug/bustc", joined)
+        self.assertIn("2026-12-15T01:00:00Z", joined, problems)
+        self.assertIn("2026-12-15T02:00:00Z", joined, problems)
+
+    def test_a_run_that_records_no_binary_is_a_problem(self):
+        for artifact in ({}, {"binary": None}, {"binary": {"path": "compiler/target/debug/bustc"}}):
+            with self.subTest(artifact=artifact):
+                problems = conformance.binary_problems(artifact)
+                self.assertTrue(any("records no `binary`" in problem for problem in problems), problems)
+
+    def live(self, binary):
+        stdout = "x\n"
+        record = {"status": "ran", "code": None, "stdout": stdout,
+                  "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(), "exit": 0}
+        rows = [{"case": "a", "category": "slice", "kind": "pass", "verdict": "passed",
+                 "rustc": dict(record), "busty": dict(record)}]
+        return {"tool": "scripts/conformance.py", "interface": "test",
+                "subject": {"corpus": "conformance/corpus", "cases": 1, "sha256": "abc"},
+                "compilers": {"rustc": "rustc 1.96.1", "bustc": "bustc 0.1"},
+                "totals": conformance.derive_totals(rows), "categories": conformance.derive_categories(rows),
+                "cases": rows, "notes": conformance.NOTES, "binary": binary}
+
+    def test_the_gate_prints_a_stale_binary_as_a_problem(self):
+        """The mode CI runs: JSON, where the note used to not exist at all."""
+        artifact = self.live(self.binary(stale=True))
+        original = conformance.measure, conformance.gate
+        conformance.measure = lambda *a, **k: dict(artifact)
+        # The floor and the record's own rules are other tests' subject; this one is
+        # about what the gate path does with the binary it was handed.
+        conformance.gate = lambda *a, **k: []
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = conformance.main(["--gate", "--as-writer", "--json"])
+        finally:
+            conformance.measure, conformance.gate = original
+        self.assertEqual(code, 2, "a stale binary exited 0 in the mode CI runs")
+        problems = json.loads(out.getvalue())["problems"]
+        self.assertTrue(any("older than the sources" in problem for problem in problems), problems)
 
 
 class WriteRefusalTest(unittest.TestCase):
@@ -2290,7 +2508,11 @@ class ShardTest(unittest.TestCase):
         cases, digest = conformance.load_corpus(corpus)
         return corpus, cases, digest
 
-    def record(self, path, cases, index, count, bustc="aaaa", categories=None):
+    def binary(self, md5="aaaa", stale=False):
+        return {"path": "compiler/target/debug/bustc", "md5": md5, "written": "2026-12-13T00:00:00Z",
+                "newest_source": "2026-12-13T00:00:00Z", "stale": stale}
+
+    def record(self, path, cases, index, count, bustc="aaaa", categories=None, binary=None):
         rows = [{"case": case["path"], "category": case["category"], "kind": case["kind"],
                  "verdict": "passed"} for case in cases]
         record = {
@@ -2299,6 +2521,7 @@ class ShardTest(unittest.TestCase):
             "subject": {"corpus": self.corpus, "cases": len(rows), "sha256": self.digest},
             "compilers": {"rustc": "rustc 1.99.0", "cargo": "cargo 1.99.0", "bustc": "bustc 0.1",
                           "bustc_sha256": bustc},
+            "binary": binary if binary is not None else self.binary(md5=bustc),
             "host": "test", "measured_at": "2026-12-13T00:00:00Z", "run_s": 1.0,
             "totals": conformance.derive_totals(rows), "categories": conformance.derive_categories(rows),
             "cases": rows, "notes": conformance.NOTES,

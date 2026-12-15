@@ -81,6 +81,16 @@ fall below master's rungs. A branch therefore never needs those files current �
 is what makes a branch independent of the master it was forked from, and why a landing
 no longer invalidates every open branch.
 
+Two of those rules are about the record rather than about a row, and they are what
+make the rest mean anything. The record must *be* the corpus: a corpus holding a case
+master's scoreboard has no row for fails the gate with both counts named, because a
+row-based comparison cannot see a case no row names and a minimum cannot see a corpus
+that grew. And the compiler that ran must be the compiler the record names: the
+reference rustc is compared rather than printed, so a host whose rustc differs from
+the record's fails with both versions and the rows it reaches. Neither rule names a
+repair: the writer records the corpus and raises the rungs, and re-recording under a
+new reference or pinning the recorded one is a decision somebody makes.
+
 Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreement or
 an unmet floor, 4 when the committed scoreboard is missing or empty — so a caller can
 tell "regenerate the artifact" from "the gate failed".
@@ -107,6 +117,9 @@ import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from harness.core import identity as shared_identity  # noqa: E402
 PAGE = os.path.join(ROOT, "README.md")
 CORPUS = os.path.join(ROOT, "conformance", "corpus")
 ARTIFACT = os.path.join(ROOT, "conformance", "scoreboard.json")
@@ -119,8 +132,8 @@ END = "<!-- /conformance:scoreboard -->"
 KINDS = ("pass", "refuse", "error")
 # A case is one file, or a directory of files for a crate with modules. The
 # directory's root source — the one the header lives in — is this name, and every
-# other `.rs` file in it has to be reachable from the root through `mod name;` or
-# an item-level `include!`.
+# other `.rs` file in it has to be reachable from the root through `mod name;`, a
+# `#[path]` on one, or an item-level `include!`.
 CASE_ROOT = "main.rs"
 # A case that ships its own `Cargo.toml` at its root declares its own layout: cargo
 # reads that file instead of the one this rig generates, and every file the case
@@ -131,6 +144,15 @@ CASE_ROOT = "main.rs"
 CASE_MANIFEST = "Cargo.toml"
 # A `mod` declaration as the reachability scan reads it, with an optional visibility.
 MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
+# A `mod name;` whose file the `#[path = "..."]` beside it names, with any other
+# attributes between the two and any visibility in front of the module. The value is
+# matched with escapes so a `\'` or `\\` does not end it early.
+PATH_MOD = re.compile(
+    r'#\[path\s*=\s*"((?:[^"\\]|\\.)*)"\]'
+    r'(?:\s*#\[[^\[\]]*\])*'
+    r'\s*(?:pub(?:\s*\([^()]*\))?\s+)?'
+    r'mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;'
+)
 # The same name after `mod`, for the scanner below.
 MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
 # An `include!`, `include_str!` or `include_bytes!` with the two arguments a case
@@ -269,7 +291,9 @@ def strip_comments(text):
 
 def module_files(text):
     """Every `mod name;` in a source that loads a file, with the inline modules it
-    sits inside: `mod inner { pub mod leaf; }` is `(("inner",), "leaf")`.
+    sits inside and any `#[path]` that moves it: `mod inner { pub mod leaf; }` is
+    `(("inner",), "leaf", None)`, and `#[path = "b.rs"] mod a;` is
+    `((), "a", "b.rs")`.
 
     A single pass over the text: a string or char literal's braces are skipped, an
     inline `mod name {` pushes a directory level and its closing brace pops it.
@@ -279,6 +303,12 @@ def module_files(text):
     stack = []  # one entry per open brace: the inline module's name, or None
     i = 0
     while i < len(text):
+        match = PATH_MOD.match(text, i)
+        if match:
+            inherited = tuple(level for level in stack if level)
+            found.append((inherited, match.group(2), match.group(1)))
+            i = match.end(0)
+            continue
         char = text[i]
         if char == "\"":
             # A string literal: skip to its end, escapes included.
@@ -321,7 +351,7 @@ def module_files(text):
         if match and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             name, terminator = match.group(1), match.group(2)
             if terminator == ";":
-                found.append((tuple(level for level in stack if level), name))
+                found.append((tuple(level for level in stack if level), name, None))
                 i = match.end(0)
             else:
                 # Stop just before the brace: the `{` branch opens the level, so the
@@ -537,13 +567,22 @@ def case_files(directory):
     # rather than a crate staged on the strength of its name.
     declared = {""} | declared_crates(directory, text)
     # What the crate loads: the root, then every `mod name;` in a file already
-    # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
-    # where the declaring place of an inline module is a directory named after it,
-    # because rustc follows the module's own path — and every path an item-level
-    # `include!`/`include_str!`/`include_bytes!` in a reached file names, resolved
-    # from that file's own directory and not from a module's. One pass reaches a
-    # fixpoint because a file can only declare or include something once it is read.
-    reached = {root}
+    # reached, resolved as `name.rs` or `name/mod.rs` in the declaring module's
+    # directory — where the declaring place of an inline module is a directory named
+    # after it, because rustc follows the module's own path — and every path an
+    # item-level `include!`/`include_str!`/`include_bytes!` in a reached file names,
+    # resolved from that file's own directory and not from a module's. One pass
+    # reaches a fixpoint because a file can only declare or include something once it
+    # is read.
+    #
+    # `reached` carries each file's module directory, because rustc derives it from
+    # the declaration and not from the file's name: a `mod name;` puts the module in
+    # `<declaring dir>/<name>/`, while a `#[path = "..."]` module sits in the
+    # directory that file is in, whatever its stem is (`#[path = "x/impl.rs"] mod x;`
+    # has its `mod y;` at `x/y.rs`, not `x/impl/y.rs`). A `#[path]` is itself read
+    # against the directory of the file that carries it — the rule the compiler
+    # implements, and the one `a.rs`'s `#[path = "b.rs"] mod inner;` turns on.
+    reached = {root: os.path.dirname(root)}
     frontier = [root]
     while frontier:
         current = frontier.pop()
@@ -553,27 +592,27 @@ def case_files(directory):
             continue
         text_here = text[current]
         source = strip_comments(text_here)
-        # The module's own directory: the crate root uses its own, `mod.rs` its own,
-        # and any other module file a directory named after its stem — the rule the
-        # compiler and rustc share, so `shapes.rs`'s `mod point;` is
-        # `shapes/point.rs` while the root's is beside `main.rs`.
-        name = os.path.basename(current)
-        base = os.path.dirname(current)
-        # The case's own root file is the crate root wherever its name says it is;
-        # a module file called `main.rs` deep in the tree is a module like any
-        # other, so the exclusion is the path, not the name.
-        if current != root and name != "mod.rs":
-            base = os.path.join(base, os.path.splitext(name)[0])
-        for prefix, name in module_files(source):
-            where = os.path.join(base, *prefix) if prefix else base
+        module_dir = reached[current]
+        for prefix, name, attribute in module_files(source):
+            where = os.path.join(module_dir, *prefix) if prefix else module_dir
+            if attribute is not None:
+                # Outside an inline block a `#[path]` roots at the declaring file's
+                # own directory; inside one, at the module directory, which is where
+                # a by-name `mod` would search.
+                declaring = os.path.dirname(current) if not prefix else where
+                candidate = os.path.normpath(os.path.join(declaring, attribute))
+                if candidate in text and candidate not in reached:
+                    reached[candidate] = os.path.dirname(candidate)
+                    frontier.append(candidate)
+                continue
             for candidate in (os.path.join(where, name + ".rs"), os.path.join(where, name, "mod.rs")):
                 if candidate in text and candidate not in reached:
-                    reached.add(candidate)
+                    reached[candidate] = os.path.join(where, name)
                     frontier.append(candidate)
         for rel in included_files(text_here):
             candidate = os.path.normpath(os.path.join(os.path.dirname(current), rel))
             if (candidate in text or candidate in blobs) and candidate not in reached:
-                reached.add(candidate)
+                reached[candidate] = os.path.dirname(candidate)
                 frontier.append(candidate)
     # Every file is the root, a module a reached file declares, a fixture a reached
     # file names, or a declared crate's manifest. Anything else is refused: a case
@@ -590,7 +629,7 @@ def case_files(directory):
                         "fixture only when a reached file names it in `include!`, `include_str!` or "
                         "`include_bytes!`"
                         % (os.path.relpath(os.path.join(directory, relative), ROOT), CASE_ROOT, CASE_MANIFEST))
-    invisible = sorted(set(text) - reached - {CASE_MANIFEST})
+    invisible = sorted(set(text) - set(reached) - {CASE_MANIFEST})
     if invisible and CASE_MANIFEST not in text:
         raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration or an `include!`, so "
                         "neither compiler would compile it"
@@ -598,6 +637,31 @@ def case_files(directory):
     return (root, text.get(CASE_MANIFEST),
             [(name, text[name]) for name in sorted(text) if name not in (root, CASE_MANIFEST)],
             [(name, blobs[name]) for name in sorted(blobs)])
+
+
+def header_prose(content):
+    """Whether a header comment line is prose rather than a `key = value` declaration.
+
+    A header comment may quote the shape a case is about — `// let mut v = Vec::new();`,
+    `// type A2 = Foo<u8>` — and the reader used to take the text before any `=` for a
+    key, so a quoted assignment refused the whole run with `` `let mut v` is not a case
+    key``. Three cases in one evening died on that.
+
+    The predicate is the key table's own shape, and it fails closed in the direction that
+    matters:
+
+    - **a candidate with whitespace inside it is prose.** Every key in `CASE_KEYS` is an
+      identifier-shaped token, so a key with a space in it is a sentence. The tests hold
+      that premise instead of assuming it: a key added to `CASE_KEYS` with whitespace in
+      it fails them, because a header could then never declare it.
+    - **everything else is a declaration**, and goes to the `CASE_KEYS` allow-list, which
+      still refuses `stdot` and `exits` as unknown keys rather than reading them as
+      comments. Ignoring prose loses no typo to silence.
+    """
+    key, separator, _ = content.partition("=")
+    if not separator:
+        return True
+    return any(character.isspace() for character in key.strip())
 
 
 def parse_case(path):
@@ -653,7 +717,7 @@ def parse_case(path):
                 blank_ended_header = i + 1
             break
         content = stripped[2:].strip()
-        if "=" not in content:
+        if header_prose(content):
             continue
         key, _, value = content.partition("=")
         key = key.strip()
@@ -1248,60 +1312,55 @@ def digest_of(path):
         return None
 
 
-# Where a compiler's sources live, for the staleness half of `binary_identity`.
-# `cargo` decides what to rebuild from mtimes and fingerprints, so an artifact
-# survives a tree it no longer matches: a branch that changes one crate's source
-# rebuilds that crate, and the verdict can still be about a binary whose other
-# crates are the ones it inherited — or, when the tree does not compile at all,
-# about a binary nothing in this tree could have produced.
-SOURCE_ROOTS = ("compiler/crates", "compiler/Cargo.toml", "compiler/Cargo.lock")
+# Where a compiler's sources live, and the record that says which binary produced a
+# verdict. One definition, in `harness/core/identity.py`, shared with
+# `scripts/head_to_head.py` and `scripts/check_bar.py`: `cargo` decides what to rebuild
+# from mtimes and fingerprints, so an artifact survives a tree it no longer matches, and
+# every instrument that answers "which compiler was this?" has to give the same answer.
+# The keys and the path spelling are unchanged by the move (`path` is relative to the
+# repository when the binary is inside it), so this file's record is byte-identical.
+SOURCE_ROOTS = shared_identity.SOURCE_ROOTS
 
 
 def source_mtimes():
     """Every `.rs` file and manifest under the compiler, with its mtime."""
-    stamps = []
-    for root in SOURCE_ROOTS:
-        full = os.path.join(ROOT, root)
-        if os.path.isfile(full):
-            stamps.append(os.path.getmtime(full))
-            continue
-        for base, dirs, files in os.walk(full):
-            dirs[:] = [d for d in dirs if d != "target"]
-            for name in files:
-                if name.endswith(".rs") or name == "Cargo.toml":
-                    stamps.append(os.path.getmtime(os.path.join(base, name)))
-    return stamps
+    return shared_identity.source_mtimes(ROOT)
 
 
 def binary_identity(bustc):
     """What a verdict was computed by: the binary's path, its md5, when it was
     written, and whether the tree holds a source newer than it.
 
-    A build that printed `Finished` can hand back a binary built before the last
-    edit, and a gate whose numbers did not move cannot tell an author which tree
-    they are about. Naming the binary beside the verdict answers that in one line;
-    `stale` is the other half, because a source newer than the binary means the
-    build covered a tree this verdict is not about. It is a note, never a failure:
-    a shard that reuses a published artifact is honest about reading work somebody
-    else built, and the field is outside `MEASUREMENT` so a re-run on the same tree
-    does not restamp the committed record.
+    The record lives in `harness/core/identity.py`; this is the name this file's callers
+    use. Every artifact carries this block and `binary_problems` fails a run whose binary
+    is older than its tree — a field only `--text` printed meant the mode CI runs
+    (`--gate --shard … --json`) published a verdict about a binary nothing in the record
+    named. It is outside `MEASUREMENT`, so a re-run on the same tree does not restamp the
+    committed record.
     """
-    try:
-        with open(bustc, "rb") as f:
-            digest = hashlib.md5(f.read()).hexdigest()
-        written = os.path.getmtime(bustc)
-    except OSError:
-        return None
-    stamps = source_mtimes()
-    newest = max(stamps) if stamps else None
-    return {
-        "path": repo_path(bustc),
-        "md5": digest,
-        "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)),
-        "newest_source": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest))
-                          if newest is not None else None),
-        "stale": newest is not None and newest > written,
-    }
+    return shared_identity.binary_identity(bustc, ROOT)
+
+
+def binary_problems(artifact):
+    """The compiler this run was measured by, and whether the tree is newer than it.
+
+    A run that cannot say which binary it used is not a run about a tree, and one whose
+    binary is older than a source describes a tree nobody built — the shape a build that
+    printed `Finished` leaves behind when cargo restored an artifact instead of producing
+    one. `build_manifest.py` refuses that at the producer in CI; this refuses it here, so
+    a gate run by hand against a stale target is red rather than green.
+    """
+    binary = artifact.get("binary")
+    if not isinstance(binary, dict) or not binary.get("md5") or not binary.get("written"):
+        return ["this run records no `binary` with a path, an md5 and a write time: a verdict is a claim "
+                "about a tree, and nothing in the artifact says which compiler measured it"]
+    if not binary.get("stale"):
+        return []
+    return ["%s (md5 %s) was written %s, and %s in this tree is newer: a build that printed `Finished` can "
+            "leave a binary older than the sources, and a verdict from it describes a tree nobody built. "
+            "Rebuild it (`cd compiler && cargo build -p busty-driver --bin bustc`) and re-run"
+            % (binary.get("path"), binary.get("md5"), binary.get("written"),
+               binary.get("newest_source"))]
 
 
 def gate_of(floor, totals, rows=(), floor_path=FLOOR, tight=False):
@@ -1604,6 +1663,7 @@ def measure(corpus=CORPUS, bustc=BUSTC, shard=None):
             "bustc_sha256": (digest_of(bustc) or "absent")[:16],
         },
         "host": platform.node(),
+        "binary": binary_identity(bustc),
         "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "run_s": round(elapsed, 1),
         "totals": totals,
@@ -2233,6 +2293,84 @@ def committed_pair_problems(committed, page_text, page_path=PAGE):
     return problems
 
 
+def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master", record=ARTIFACT):
+    """The committed record must describe the corpus this run measured.
+
+    Every other rule here is stated over a *row*, and a row exists only for a case
+    somebody recorded: `regressions()` iterates the record's rows, and `gate_of`
+    reads two minima with whatever slack the corpus has grown into. So a corpus that
+    has outgrown its record is measured, counted and then judged by nothing — at the
+    audit of 2026-12-15, 1767 cases against 833 rows, where 900 new cases could all
+    fail and the gate read `ok`. The holes are one hole: the record and the corpus
+    are not the same set. This refuses that mismatch by count, in both directions,
+    and it says which number is which, because "834" alone does not tell an operator
+    whether to add a case or re-record.
+
+    A count is enough for both shapes the audit measured: rows fewer than cases is a
+    corpus that outgrew its record (including cases that were never recorded at
+    all), and rows more than cases is a case removed while the record still counts
+    it. It is deliberately not `min_cases`: a minimum is what the writer raises after
+    it records, and this is the comparison that makes a writer which never runs
+    visible instead of silent. Raising a rung by hand does not clear it, and the
+    message does not suggest one — the rungs are the writer's, in the same commit as
+    the record.
+    """
+    cases = len(artifact.get("cases") or [])
+    rows = len(committed.get("cases") or [])
+    if cases == rows:
+        return []
+    name = _label(record, "conformance/scoreboard.json")
+    rows_said = "%d %s" % (rows, "row" if rows == 1 else "rows")
+    cases_said = "%d %s" % (cases, "case" if cases == 1 else "cases")
+    if rows < cases:
+        missing, one = cases - rows, cases - rows == 1
+        return ["the corpus at %s holds %s and %s on %s records %s: the gate judges this head against the record, "
+                "so the %d %s the record does not name %s measured and no rule holds %s — %s may fail while the "
+                "gate reads ok. The writer records %s (`./scripts/conformance.py --write --as-writer` on master) "
+                "in the commit that raises the floor; a branch neither adds a row nor raises a rung"
+                % (repo_path(corpus), cases_said, name, ref, rows_said, missing,
+                   "case" if one else "cases", "is" if one else "are", "it" if one else "them",
+                   "it" if one else "they", "it" if one else "them")]
+    extra, one = rows - cases, rows - cases == 1
+    return ["the corpus at %s holds %s and %s on %s records %s: the record names %d %s the corpus does not hold, "
+            "so a case was deleted while the record that counts it stayed — a case is deleted by a decision "
+            "recorded on master, and the writer re-records the corpus after it"
+            % (repo_path(corpus), cases_said, name, ref, rows_said, extra, "case" if one else "cases")]
+
+
+def reference_problems(artifact, committed, ref="origin/master", record=ARTIFACT):
+    """The compiler that ran must be the compiler the record names.
+
+    Every row of the record carries a reference side — what rustc printed, and the
+    code it refused with — and this gate re-derives both against the rustc on this
+    host. When the two compilers differ, those re-derivations are comparisons against
+    a compiler the record does not describe: the audit found ten headers that match
+    the host and disagree with the recorded compiler, and one case
+    (`items/core_arch_glob_intrinsic_absent`) whose observable output is not stable
+    across versions at all, so no header can be right on both hosts. `rustc`'s
+    version used to be printed beside the verdict and read by nothing; a gate that
+    compares against a different compiler than it names is not a gate, so the
+    mismatch is a failure that names both versions and how many recorded rows it
+    reaches, and it does not name a fix — re-recording the corpus on this host and
+    pinning the reference the record names are both legitimate and they are a
+    decision, not a repair.
+    """
+    live = (artifact.get("compilers") or {}).get("rustc")
+    recorded = (committed.get("compilers") or {}).get("rustc")
+    if live == recorded:
+        return []
+    rows = sum(1 for row in committed.get("cases") or [] if (row.get("rustc") or {}).get("status"))
+    name = _label(record, "conformance/scoreboard.json")
+    return ["the reference compiler here is %s and %s on %s records %s: this gate re-derives the reference side "
+            "of %d recorded %s against a compiler other than the one the record names, so agreement here is "
+            "agreement with a compiler the record does not describe. Re-record the corpus on this host's rustc, "
+            "or pin the toolchain the record names: until one of the two has happened, a row this gate passes "
+            "is not a claim about the compiler the corpus was written against"
+            % ("absent" if live is None else repr(live), name, ref,
+               "no reference rustc" if recorded is None else repr(recorded), rows,
+               "rows" if rows != 1 else "row")]
+
+
 def regressions(artifact, reference, floor, floor_path=FLOOR, ref="origin/master", totals=True, missing=True):
     """What master's record claims and this head does not.
 
@@ -2316,6 +2454,14 @@ def union_of(paths, corpus=CORPUS):
     compilers = {json.dumps(record.get("compilers"), sort_keys=True) for _, record in records}
     if len(compilers) != 1:
         problems.append("these records measured different compilers: a union of two builds is not one run")
+    binaries = {json.dumps(record.get("binary"), sort_keys=True) for _, record in records}
+    if len(binaries) != 1:
+        problems.append("these records were measured by different binaries (%s): a union of two builds is not "
+                        "one run" % ", ".join(str(b.get("md5")) if isinstance(b, dict) else "none"
+                                              for b in (record.get("binary") for _, record in records)))
+    for path, record in records:
+        for problem in binary_problems(record):
+            problems.append("%s: %s" % (_label(path, "a shard record"), problem))
     rows, seen = [], {}
     for path, record in records:
         declared = set(record["shard"].get("categories") or [])
@@ -2350,6 +2496,7 @@ def union_of(paths, corpus=CORPUS):
         "interface": heads["interface"] + " (run as %d shards and unioned)" % count,
         "subject": {"corpus": repo_path(corpus), "cases": len(rows), "sha256": corpus_digest},
         "compilers": heads["compilers"],
+        "binary": heads.get("binary"),
         "host": heads.get("host"),
         "measured_at": max(record.get("measured_at") or "" for _, record in records),
         "run_s": round(sum(record.get("run_s") or 0 for _, record in records), 1),
@@ -2359,14 +2506,15 @@ def union_of(paths, corpus=CORPUS):
         "notes": heads["notes"],
         "shards": [{"index": record["shard"]["index"], "cases": record["shard"].get("cases"),
                     "categories": record["shard"].get("categories"), "host": record.get("host"),
-                    "run_s": record.get("run_s")}
+                    "binary": record.get("binary"), "run_s": record.get("run_s")}
                    for _, record in sorted(records, key=lambda pair: pair[1]["shard"]["index"])],
     }
     return merged
 
 
 
-def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None):
+def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None, corpus=CORPUS,
+         ref="origin/master", record=ARTIFACT):
     """The live run against the floor, and — for the writer — against the record.
 
     Two modes, because they ask two questions and only one of them can be asked on a
@@ -2383,8 +2531,18 @@ def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, 
     is a floor somebody lowered by hand. Freshness is the writer's invariant; the
     staleness a branch leaves behind comes back as `stale` rather than as a failure,
     and the job that owns these files rewrites master within the hour.
+
+    Two rules are not about a row at all, and they are what make the rest mean
+    something. `record_covers_corpus` refuses a record that is not this corpus, which
+    is the only thing that can fail for the cases no row names; `reference_problems`
+    refuses a record written by a different rustc than the one that ran. Both modes
+    ask the second, because a record's provenance is not a property of who is
+    asking.
     """
     problems = list(stale_records(artifact, committed)) if fresh else []
+    problems.extend(reference_problems(artifact, committed, ref, record))
+    if not fresh:
+        problems.extend(record_covers_corpus(artifact, committed, corpus, ref, record))
     if not fresh and page_text is not None:
         # Not the run against the record — that is the writer's — but the record
         # against what it publishes, which no branch may make untrue.
@@ -2508,7 +2666,9 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
             reference = extra["reference"]
             print("reference: recorded %s, live %s — %s"
                   % (reference["recorded"], reference["live"],
-                     "the same" if reference["same"] else "a different rustc, which the row comparison accounts for"))
+                     "the same" if reference["same"] else
+                     "a different rustc, which the gate refuses: the record's reference side was written by a "
+                     "compiler this host does not have"))
         if (extra or {}).get("binary"):
             binary = extra["binary"]
             print("binary: %s md5 %s, written %s — %s"
@@ -2757,6 +2917,12 @@ def main(argv=None):
                 # regression wherever it is measured.
                 problems = regressions(artifact, committed, floor, args.floor, args.master_ref,
                                        totals=False, missing=False)
+                # A shard's slice against master's rows is only a comparison if the
+                # rustc that ran is the rustc those rows were written by, so the
+                # provenance rule is asked here too; the count rule is the union's,
+                # because a slice is not the corpus.
+                problems.extend(reference_problems(artifact, committed, args.master_ref, args.artifact))
+                problems.extend(binary_problems(artifact))
                 problems.extend(host_failures(artifact))
                 problems.extend("%s: the reference compiler no longer does what this case records (%s) — this is a "
                                 "corpus decision, not a `--write`" % (row["case"], row.get("detail", ""))
@@ -2770,7 +2936,7 @@ def main(argv=None):
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
                                   extra={"reference": artifact["reference"],
-                                         "binary": binary_identity(subject_path(args.bustc))})
+                                         "binary": artifact.get("binary")})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             changed = not same_measurement(artifact, before)
@@ -2788,7 +2954,8 @@ def main(argv=None):
                 artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor,
                                            tight=args.write and args.as_writer)
             if args.write:
-                problems = host_failures(artifact) or persist(artifact, args.page, args.artifact, args.corpus, floor)
+                problems = (binary_problems(artifact) + host_failures(artifact)
+                            or persist(artifact, args.page, args.artifact, args.corpus, floor))
                 if problems:
                     return report(False, problems, artifact, text=args.text)
                 # The artifact records reality whether or not the floor is met; the
@@ -2812,8 +2979,10 @@ def main(argv=None):
                     except OSError as e:
                         problems = ["%s: %s" % (_label(args.page, "README.md"), e)]
                         return report(False, problems, artifact, text=args.text)
-                problems = gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
-                                tight=args.as_writer, page_text=page_text)
+                problems = binary_problems(artifact)
+                problems += gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
+                                 tight=args.as_writer, page_text=page_text, corpus=args.corpus,
+                                 ref=args.master_ref, record=args.artifact)
                 if not args.as_writer:
                     # A branch is judged on master's guarantees rather than on its
                     # own copies of the artifacts: the record in its tree is its
@@ -2830,7 +2999,7 @@ def main(argv=None):
                 if args.text:
                     return report(not problems, problems, artifact, text=True,
                                   extra={"reference": artifact["reference"],
-                                         "binary": binary_identity(subject_path(args.bustc))})
+                                         "binary": artifact.get("binary")})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             if args.text:

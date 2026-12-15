@@ -91,6 +91,17 @@ is refused and the row says so instead of quoting it.
 `noise.level` and `can_claim_differences` are read from the host before and after
 the sweep and recorded as `busty` records them.
 
+With `--aa`, each rung that measured (and whose own rep is cheap enough to double)
+also gets the A/A: the **same** binary spawned twice per round, alternating which
+copy goes first and paired copy against copy rep to rep. It reports the difference
+this instrument reads between two runs of one binary, the floor under it, and
+`resolves_kb` -- the smallest delta a change would have to move the rung by before
+this session can attribute it. One rep cannot carry this control at all (`ratio_of`
+refuses under two paired reps), which is why the pull-request lane asks for three:
+two reps make the median the midpoint of a single gap, and three is the count the
+landing sweep uses, so a pull request's row and the row it lands on are one
+measurement at one sample size.
+
 A refusal is data, not a zero. When `bustc` exits non-zero the row's status is
 `refused` and carries the first `error[...]` line it printed, its error count and
 its `BUSTY` codes -- never a peak, never a ratio. An input `rustc` cannot compile
@@ -162,7 +173,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from harness.core import exec as ex  # noqa: E402
-from harness.core import fixture, host, util  # noqa: E402
+from harness.core import fixture, host, identity, util  # noqa: E402
 
 # The debug build, named rather than defaulted to. `head_to_head` has no default for
 # `--bustc`; the two instruments that import this (`shape_peak`, `phase_peak`) measure
@@ -758,6 +769,18 @@ def time_refusal():
     }
 
 
+def _floor_kb(series):
+    """The run-to-run floor over one arm's peaks: its MAD and its full observed range.
+
+    Both, because three reps can agree closely enough that the MAD is zero, and a zero
+    floor would let a ratio with no spread evidence claim anything; the range is the
+    coarser estimate that does not collapse to zero.
+    """
+    vals = [v for v in series if v]
+    spread = (max(vals) - min(vals)) if len(vals) > 1 else 0.0
+    return max(_mad_scaled(vals), spread)
+
+
 def ratio_of(rustc_peaks, bustc_peaks, unit="kB"):
     """The paired ratio, refused when it sits inside the instrument's own noise.
 
@@ -775,15 +798,8 @@ def ratio_of(rustc_peaks, bustc_peaks, unit="kB"):
                 "refused": "fewer than two paired reps, so no ratio is claimable"}
     ratios = sorted(r / b for r, b in pairs)
     diffs = [r - b for r, b in pairs]
-    # The floor is the larger of the two arms' MAD estimates and their full
-    # observed ranges. Three reps can agree closely enough that the MAD is zero,
-    # and a zero floor would let a ratio with no spread evidence claim anything;
-    # the range is the coarser estimate that does not collapse to zero.
-    def _spread(vals):
-        vals = [v for v in vals if v]
-        return (max(vals) - min(vals)) if len(vals) > 1 else 0.0
     arms = ([r for r, _ in pairs], [b for _, b in pairs])
-    floor_kb = max([_mad_scaled(a) for a in arms] + [_spread(a) for a in arms])
+    floor_kb = max(_floor_kb(a) for a in arms)
     b_median = statistics.median([b for _, b in pairs])
     ratio_floor = 1.0 + floor_kb / b_median if b_median else None
     med = statistics.median(ratios)
@@ -825,6 +841,72 @@ def ratio_of(rustc_peaks, bustc_peaks, unit="kB"):
                           % (round(med, 3), round(ratio_floor, 3), round(floor_kb, 1), unit,
                              round(b_median, 1), unit))
     return out
+
+
+def self_control(entry, bustc, reps, warmup, out_dir, timeout, budget, deadline):
+    """The A/A: one binary as both arms, so this session has a floor of its own.
+
+    A row's ratio is paired over `reps` rounds of two *different* binaries and its
+    floor is each arm's spread -- which at one rep is no spread at all, so a tail reads
+    as a delta. That is how the `portable:20k` margin was argued about for a day. This
+    measures the **same** binary twice per round, alternating which copy goes first, and
+    pairs copy against copy rep to rep: the difference it leaves is the instrument's own
+    on this host, and nothing smaller than `resolves_kb` is attributable to a change.
+
+    `warmup` and `reps` are the row's, not a control's own: a control that discarded a
+    cold round the row kept would not describe the row.
+    """
+    sub = os.path.join(out_dir, entry["name"].replace(":", "-"))
+    os.makedirs(sub, exist_ok=True)
+    first, second = [], []
+    run = 0
+    for index in range(warmup + reps):
+        if budget and time.time() > deadline:
+            return {"input": entry["name"], "reps": 0,
+                    "refused": "the sweep's wall budget ran out before the control"}
+        order = (0, 1) if index % 2 == 0 else (1, 0)
+        got = {}
+        for side in order:
+            rec = _run_arm(bustc, entry, run, sub, timeout)
+            run += 1
+            if rec.get("timed_out") or rec.get("exit") != 0:
+                return {"input": entry["name"], "reps": 0,
+                        "refused": ("the same binary stopped at its wall or exited %s on "
+                                    "round %d" % (rec.get("exit"), index + 1))}
+            got[side] = rec.get("process_rss_kb")
+        if index >= warmup:
+            first.append(got[0])
+            second.append(got[1])
+    return _aa_result(entry["name"], first, second)
+
+
+def _aa_result(name, first, second):
+    """What two series of one binary say about each other, and what they resolve.
+
+    Pure, so the arithmetic can be tested without a compiler: the difference is the
+    median of the copy-to-copy gaps, the floor is the wider series' spread, and
+    `resolves_kb` is the larger of the two -- the smallest delta a change would have to
+    move this rung by before this session could attribute it.
+    """
+    pairs = [(a, b) for a, b in zip(first, second) if a and b]
+    if len(pairs) < 2:
+        return {"input": name, "reps": len(pairs), "series": {"a": first, "b": second},
+                "holds": None, "refused":
+                "fewer than two paired reps, so the control has no floor"}
+    diffs = [a - b for a, b in pairs]
+    floor_kb = max(_floor_kb([a for a, _ in pairs]), _floor_kb([b for _, b in pairs]))
+    median = statistics.median(diffs)
+    return {"input": name, "reps": len(pairs), "basis": "page",
+            "series": {"a": first, "b": second},
+            "diff_median_kb": round(median, 1),
+            "noise_floor_kb": round(floor_kb, 1),
+            "resolves_kb": round(max(abs(median), floor_kb), 1),
+            # `holds` is the control passing: two runs of one binary read the same
+            # within the spread the sweep already calls noise. False means this host
+            # moved one copy against the other by more than its own floor, and no delta
+            # smaller than that reading is attributable at this rung.
+            "holds": abs(median) <= floor_kb,
+            "refused": None}
 
 
 def attribution(entry, bustc, out_dir, timeout):
@@ -889,8 +971,25 @@ def attribution(entry, bustc, out_dir, timeout):
     return payload
 
 
+AA_MAX_WALL_S = 20.0
+
+
+def _aa_affordable(row):
+    """Whether an A/A on this rung buys a control, not a second copy of the sweep.
+
+    The control runs two bustc reps per round, so a rung whose own rep already spends
+    minutes -- the 100k tier on a release build -- would double the sweep to answer a
+    question a cheaper rung answers. A rung that refused or hit its wall is not
+    measured at all and gets no control.
+    """
+    arm = row["arms"]["bustc"]
+    wall = arm.get("wall_median_ms")
+    return (not arm.get("partial") and isinstance(wall, (int, float))
+            and 0 < wall <= AA_MAX_WALL_S * 1000.0)
+
+
 def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
-            attribute=False, rustc="rustc"):
+            attribute=False, rustc="rustc", aa=False):
     rows = []
     for entry in entries:
         sub = os.path.join(out_dir, "runs", entry["name"].replace(":", "-"))
@@ -961,6 +1060,9 @@ def measure(entries, bustc, reps, warmup, out_dir, timeout, budget, deadline,
             row["ratio"] = None
             row["ten_x"] = "unmeasurable"
         rows.append(row)
+        if aa and row["status"] == "measured" and _aa_affordable(row):
+            row["aa"] = self_control(entry, bustc, reps, warmup,
+                                     os.path.join(out_dir, "aa"), timeout, budget, deadline)
         if outcome == "budget":
             break
     return rows
@@ -1535,6 +1637,7 @@ def render(payload):
                         tree_cells,
                         status))
     lines.extend(_scaling_lines(payload))
+    lines.extend(_aa_lines(payload))
     lines.append("")
     if s.get("ten_x"):
         lines.append("**%s**: %s. No time ratio is published: %s."
@@ -1563,6 +1666,50 @@ def _blocks_cell(arm):
                                      "-" if faults is None else int(faults))
 
 
+def _aa_line(aa):
+    """One control, in the terms a delta is argued in: what it read and what it resolves."""
+    if aa.get("refused"):
+        return "A/A control: not measured -- %s" % aa["refused"]
+    line = ("A/A control (same binary twice): %+.1f kB over %d paired reps, floor %.1f kB "
+            "-> this session resolves %.1f kB on this rung"
+            % (aa["diff_median_kb"], aa["reps"], aa["noise_floor_kb"], aa["resolves_kb"]))
+    if not aa.get("holds"):
+        line += ("; the host moved one copy against the other by more than its floor, so "
+                 "nothing smaller than that reading is attributable")
+    return line
+
+
+def _aa_lines(payload):
+    """The A/A block, or [] when the sweep was not asked for a control.
+
+    Printed as its own table rather than folded into the ratio columns: the control is
+    not a second measurement of the change, it is the floor under any claim about the
+    change, and a reader comparing this row to another host's needs to see it.
+    """
+    rows = [r for r in (payload.get("rows") or []) if r.get("aa")]
+    if not rows:
+        return []
+    lines = ["", "#### A/A control: the same binary as both arms", "",
+             "| input | paired reps | what it read | floor | this session resolves |",
+             "|---|---:|---:|---:|---:|"]
+    for row in rows:
+        aa = row["aa"]
+        if aa.get("refused"):
+            lines.append("| %s | %s | - | - | %s |"
+                         % (row["input"], aa.get("reps") or 0, aa["refused"]))
+            continue
+        lines.append("| %s | %d | %+.1f kB | %s kB | %s kB%s |"
+                     % (row["input"], aa["reps"], aa["diff_median_kb"],
+                        aa["noise_floor_kb"], aa["resolves_kb"],
+                        "" if aa.get("holds") else " (outside its floor)"))
+    lines.append("")
+    lines.append("One binary spawned twice per round, alternating which copy goes first, "
+                 "paired copy to copy rep to rep. `what it read` is the difference two runs "
+                 "of one compiler left; a change smaller than `this session resolves` is the "
+                 "instrument on this host, not the change.")
+    return lines
+
+
 def _text(payload):
     out = []
     if payload.get("error") and not payload.get("rows"):
@@ -1586,6 +1733,9 @@ def _text(payload):
             out.append("               %s: %s" % (row["status"], _stop_line(row)))
         elif (row.get("own_ratio") or {}).get("refused"):
             out.append("               own ratio refused: %s" % row["own_ratio"]["refused"])
+        aa = row.get("aa")
+        if aa:
+            out.append("               %s" % _aa_line(aa))
         if (row.get("ratio") or {}).get("refused") and (row.get("ratio") or {}).get("resolved"):
             out.append("               tree ratio refused: %s" % row["ratio"]["refused"])
     s = payload.get("summary") or {}
@@ -1644,6 +1794,9 @@ def main(argv=None):
     ap.add_argument("--out", default="memory/head-to-head")
     ap.add_argument("--attribution", action="store_true",
                     help="one extra bustc run per rung for BUSTY_PHASE_STAMPS and --print=busty-memory")
+    ap.add_argument("--aa", action="store_true",
+                    help="the A/A control: the same binary as both arms, paired rep to rep, on "
+                         "every rung that measured, so this session says what it can resolve")
     ap.add_argument("--budget-s", type=float, default=1800,
                     help="wall for the whole sweep, seconds (default 1800)")
     # One compile's wall, separate from the sweep's budget. They were one number,
@@ -1698,9 +1851,19 @@ def main(argv=None):
     input_timeout = max(60.0, args.input_timeout if args.input_timeout else args.budget_s)
     rows = measure(entries, os.path.abspath(args.bustc), args.reps, args.warmup, out_dir,
                    timeout=input_timeout, budget=args.budget_s, deadline=deadline,
-                   attribute=args.attribution)
+                   attribute=args.attribution, aa=args.aa)
     noise_after = host.noise()
+    binary = identity.binary_identity(args.bustc, ROOT)
     problems = gate(rows)
+    if binary and binary.get("stale"):
+        # Kept beside the rows rather than raised: the artifact is still written, so a
+        # reader sees the peaks this binary produced and the sentence saying which tree
+        # they are not about.
+        problems.append(
+            "the compiler is older than the tree it is being read as: %s was written %s "
+            "and the newest source is %s, so this sweep measured a binary this tree did "
+            "not produce. Rebuild, then measure again"
+            % (binary.get("path"), binary.get("written"), binary.get("newest_source")))
     if any(row["status"] == "budget" for row in rows):
         finish({"ok": False, "error": "the wall budget ran out", "rows": rows,
                 "summary": summary_of(rows), "measured": len(rows)}, 3)
@@ -1710,10 +1873,17 @@ def main(argv=None):
         "ok": not problems,
         "error": problems[0] if len(problems) == 1 else (problems or None),
         "measured": summary["claimable"],
-        "bustc": {"path": os.path.abspath(args.bustc),
-                  "sha256": _sha256_file(os.path.abspath(args.bustc)),
-                  "md5": _md5_file(os.path.abspath(args.bustc)),
-                  "profile": profile_of(args.bustc)},
+        # The binary this row is about, and whether the tree holds a source newer than
+        # it: `written`, `newest_source` and `stale` come from `harness.core.identity`,
+        # the same record the corpus gate names a verdict by. A stale binary is a
+        # different compiler, so it is a problem here and a refusal in `check_bar.py`
+        # rather than a footnote -- the peak of a binary nobody built from this tree is
+        # not a number about this tree.
+        "bustc": dict({"path": os.path.abspath(args.bustc),
+                       "sha256": _sha256_file(os.path.abspath(args.bustc)),
+                       "md5": _md5_file(os.path.abspath(args.bustc)),
+                       "profile": profile_of(args.bustc)},
+                      **(binary or {})),
         "rustc": _rustc_version(),
         "host": {"hostname": info.get("hostname"),
                  "cpu": info.get("cpu", {}).get("Model name"),
@@ -1731,7 +1901,9 @@ def main(argv=None):
                        "ratio_basis": "tree peak, falling back to ru_maxrss when the tree "
                                       "exited inside one poll interval",
                        "floor": "1.4826 x MAD of the wider arm, carried into ratio space",
-                       "pairing": "rep i to rep i, interleaved, order alternates"},
+                       "pairing": "rep i to rep i, interleaved, order alternates",
+                       "aa": ("the same binary as both arms, paired rep to rep, on every rung "
+                              "that measured" if args.aa else None)},
         "inputs": entries, "reps": args.reps, "warmup": args.warmup,
         "budget_s": args.budget_s, "input_timeout_s": input_timeout,
         "rows": rows, "summary": summary,

@@ -2,11 +2,12 @@
 // stdout = "3\n3\n1\n2\n"
 // exit = 0
 //
-// `alloc::vec::IntoIter<T>` by name: this build's iterator is the vector a chain
-// materialised, so the type is that vector's own (an alias, not a second
-// representation) and `next`/`next_back`/`len` are the vector's takes from the
-// front and the back and its length — the same answers rustc's cursor gives for
-// the same source.
+// `alloc::vec::IntoIter<T>` by name: the shipped type holds the vector it was
+// made from, so `next` takes from the front and `next_back` from the back of the
+// one buffer, and `len` is what is left between them — the same answers rustc's
+// cursor gives for the same source. The value is built in an expected-type
+// position — a struct field whose type names the iterator — and stepped through
+// that field from both ends.
 // ---
 extern crate alloc;
 

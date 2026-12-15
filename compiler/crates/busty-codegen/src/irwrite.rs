@@ -33,32 +33,6 @@ pub(crate) fn dec(out: &mut String, v: u64) {
     out.push_str(std::str::from_utf8(&buf[at..]).unwrap_or("0"));
 }
 
-/// `v` in decimal with its sign, appended.
-pub(crate) fn sdec(out: &mut String, v: i128) {
-    if v < 0 {
-        out.push('-');
-        // `i128::MIN` negates out of range, so the magnitude is taken unsigned.
-        dec_u128(out, v.unsigned_abs());
-    } else {
-        dec_u128(out, v as u128);
-    }
-}
-
-pub(crate) fn dec_u128(out: &mut String, v: u128) {
-    let mut buf = [0u8; 40];
-    let mut at = buf.len();
-    let mut n = v;
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.push_str(std::str::from_utf8(&buf[at..]).unwrap_or("0"));
-}
-
 /// The LLVM type text of `ty`, appended: `LlvmBackend::llvm` with no `String`
 /// per call and no allocation at all below an array or a tuple element.
 pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
@@ -72,15 +46,25 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         Ty::Float(busty_store::FloatTy::F32) => out.push_str("float"),
         Ty::Float(busty_store::FloatTy::F64) => out.push_str("double"),
         Ty::Unit | Ty::Never => out.push_str("void"),
-        Ty::Ref { .. } => out.push_str("ptr"),
+        // A reference to a type with no size is rustc's two-word pointer: the
+        // data word beside the pointee's length, exactly the pair
+        // [`busty_store::size_of`] measures at 16. Every other reference is one
+        // word — which is what a `&T` of a sized `T` has always been.
+        Ty::Ref { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
         Ty::Array { elem, len } => {
             out.push('[');
             dec(out, len);
             out.push_str(" x ");
-            self::ty(out, item, elem_ty(item, elem));
+            // The element is a *value* position: `[3 x void]` is not a type, so a
+            // zero-sized element is `[3 x {}]`. This is the array's own spelling, not
+            // a load or a store, which is why the element-site fix above did not
+            // reach it.
+            value_ty(out, item, elem_ty(item, elem));
             out.push(']');
         }
-        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr => out.push_str("{ ptr, i64 }"),
+        Ty::Slice { .. } | Ty::Str | Ty::StrMut | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => {
+            out.push_str("{ ptr, i64 }")
+        }
         // `str` and `dyn Trait` are unsized: they are never values, so no LLVM
         // type describes either, and a body that reaches here is a refusal the
         // checker should have made.
@@ -94,7 +78,9 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         }
         Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => out.push_str("ptr"),
         Ty::RefTo { .. } => out.push_str("ptr"),
-        Ty::RawPtr { .. } | Ty::PrimRef { .. } => out.push_str("ptr"),
+        // The raw pointer beside it: `*const CStr` is the same pair.
+        Ty::RawPtr { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
+        Ty::PrimRef { .. } => out.push_str("ptr"),
         Ty::OptRef { .. } => out.push_str("{ i1, ptr }"),
         Ty::Closure(_) => out.push_str("{ ptr, ptr }"),
         Ty::Dyn { .. } => out.push_str("{ ptr, ptr }"),
@@ -143,6 +129,19 @@ pub(crate) fn value_ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         out.push_str("{}");
     } else {
         self::ty(out, item, ty);
+    }
+}
+
+/// Whether a reference-like type is the two-word pair: a reference, or a raw
+/// pointer, to a value with no size. rustc's `&CStr` is `{ ptr, i64 }` — the
+/// data word beside the length — where every reference to a sized value is one
+/// `ptr`. `Ty::OptRef` is not asked: its `{ i1, ptr }` spelling is the same
+/// 16 bytes `Option<&CStr>` measures, and nothing builds one from a fat pair.
+pub(crate) fn fat_ref(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    match ty {
+        Ty::Ref { def, .. } => busty_store::no_size(Ty::Adt(def), item.layouts),
+        Ty::RawPtr { elem, .. } => elem.inline().is_some_and(|pointee| busty_store::no_size(pointee, item.layouts)),
+        _ => false,
     }
 }
 
