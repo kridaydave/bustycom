@@ -10243,18 +10243,20 @@ self.is_place(base)
         Err(())
     }
 
-    /// One call, as written: a bare name (`f(…)`, `Point(…)`) or a qualified one
-    /// (`Point::new(…)`, `Shape::Circle(…)`).
     /// `S::g(&mut s, 5)`: a method named through its type's path, whose first
-    /// argument is the receiver. The qualifier has to name the type the first
-    /// argument actually has — `S::g(&mut t)` on a `T` is not `S`'s method — and the
-    /// dispatch is the ordinary method call's, run on that first argument, so the
-    /// autoref, the bound check and the `&mut` receiver rule are the ones a method
-    /// call already has.
+    /// argument is the receiver. The qualifier has to name the type that argument
+    /// actually has — `S::g(&mut t)` on a `T` with its own `g` is not `S`'s method —
+    /// and the dispatch is the ordinary method call's, run on that first argument, so
+    /// the autoref, the bound check and the `&mut` receiver rule are the ones a
+    /// method call already has.
     ///
-    /// A path that is a module (`foo::bar(..)`) or a receiver this build cannot name
-    /// is `Ok(None)`: the value lookup below reports it, with the message that fits
-    /// what the path really is.
+    /// What the argument is, is read without checking it: a bare local names its
+    /// type, and a struct literal names it in the source, which is the one non-local
+    /// shape that can be dispatched without a speculative read (a literal has no
+    /// local to move). A method whose row has no receiver is an associated function
+    /// through its path — `S::consume(s)` — and the value lookup below answers those;
+    /// a generic instantiation's method through its template's name is not read here
+    /// and behaves as it does without this function (`E0599` both ways).
     fn assoc_fn_call(
         &mut self,
         callee: &[String],
@@ -10286,9 +10288,20 @@ self.is_place(base)
         // `Counter::bump(&c, 4)` is `E0596` ("cannot borrow `c` as mutable"), which
         // is what the method call reports and what a reader needs — not a rewound
         // "no such item", which would claim the method does not exist.
+        // What the receiver is, read without checking it: a bare local names its
+        // type, and a **struct literal** names it in the source — `S::get(&S { n: 4 })`
+        // is a temporary rustc accepts, and a literal has no local to move, so it is
+        // the one non-local shape this can dispatch without a speculative read.
         let local_type = match &target.kind {
             ExprKind::Path(path) if path.segments.len() == 1 => {
                 self.lookup_local(&path.segments[0]).map(|local| self.locals[local as usize].ty)
+            }
+            ExprKind::StructLit(lit) => {
+                let named = lit.path.last().map(String::as_str) == qualifier.last().map(String::as_str);
+                match named {
+                    true => self.type_path_of(&lit.path, lit.path_span).map(Ty::Adt),
+                    false => None,
+                }
             }
             _ => None,
         };
@@ -10296,12 +10309,14 @@ self.is_place(base)
             if !self.qualifier_names(qualifier, ty) {
                 return Ok(None);
             }
-            // A type with no method of that name is an **associated function**
-            // through its path — `Rc::downgrade(&rc)`, `env::var_os` — and the value
-            // lookup below is what answers those. Only a name the type really has as
-            // a method earns the method's own diagnostics.
+            // A name the type has as an **associated function** is not a method
+            // through its path: `S::consume(s)` with `fn consume(s: S) -> i64` takes
+            // its argument by value and has no receiver, so the value lookup below
+            // is what answers it, exactly as `Rc::downgrade(&rc)` is answered. The
+            // row itself says which it is — `res.method` answers both, so the test
+            // is the receiver, not the name.
             let has_method = match self.representative(ty) {
-                Ty::Adt(def) => self.res.method(def, name).is_some(),
+                Ty::Adt(def) => self.res.method(def, name).is_some_and(|method| method.receiver.is_some()),
                 _ => false,
             };
             if !has_method {
@@ -10328,7 +10343,12 @@ self.is_place(base)
         // `&mut S`. What the qualifier has to match is what that reference points at.
         let ty = self.reference_pointee(ty).unwrap_or(ty);
         match ty {
-            Ty::Adt(def) => self.res.adt_name(def).is_some_and(|name| name == last),
+            // An instantiation's own name carries its arguments; the name the path
+            // writes is the **template's**, so a `Wrap<i64>` receiver answers `Wrap`.
+            Ty::Adt(def) => {
+                let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
+                self.res.adt_name(template).or_else(|| self.res.adt_name(def)).is_some_and(|name| name == last)
+            }
             Ty::Vec { .. } => last == "Vec",
             Ty::String => last == "String",
             Ty::Option { .. } | Ty::OptRef { .. } => last == "Option",
@@ -10340,6 +10360,8 @@ self.is_place(base)
         }
     }
 
+    /// One call, as written: a bare name (`f(…)`, `Point(…)`) or a qualified one
+    /// (`Point::new(…)`, `Shape::Circle(…)`).
     fn check_call(
         &mut self,
         callee: &[String],
