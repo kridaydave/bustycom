@@ -33840,6 +33840,12 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         // A `&mut` promises a place to write, and read-only data is not one.
         TExprKind::TempRef { mutable: true, .. } => Some("a mutable reference"),
         TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(inner),
+        // `f64::MANTISSA_DIGITS as i32`: a conversion of a constant is a constant,
+        // and rustc accepts it wherever a constant is allowed. Without this arm an
+        // associated constant whose initialiser casts a primitive's own count — the
+        // shape a table writes to state its width — was "an expression that is not
+        // a constant" while the same cast in a `const` item was fine.
+        TExprKind::Cast { value, .. } => not_constant(value),
         TExprKind::Binary(_, left, right) => not_constant(left).or_else(|| not_constant(right)),
         TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter().find_map(not_constant),
         TExprKind::Repeat { value, .. } => not_constant(value),
