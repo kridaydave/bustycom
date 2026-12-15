@@ -13,6 +13,7 @@
 // a bound is what `Option<String>: Clone` checks. Each arm prints a cloned value
 // that a shared buffer would show: the payload of every clone here is a fresh
 // `String`, and the `None`s keep their tags.
+// ---
 fn main() {
     let w: Option<String> = Some(String::from("a"));
     match w.clone() { Some(v) => println!("{}", v), None => println!("none") }
