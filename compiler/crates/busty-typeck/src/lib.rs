@@ -7531,6 +7531,21 @@ self.is_place(base)
                     );
                     return None;
                 }
+                // `Box<str>`: rustc's boxed string, the block's address beside its
+                // byte length — the same pair `Box<[T]>` is, and a type of its own,
+                // because `&*b` of it is a `&str` and not a `&[u8]`. `str` is unsized
+                // and never a value of its own, so it is read here rather than through
+                // `ty_of`, which refuses a bare `str` wherever a value would sit — a
+                // `Box` is the one place it may. This is the arm signature positions
+                // already had: without it a body's annotation resolved to
+                // `Ty::Box(Ty::Str)` — one word, named `Box<str>` — while
+                // `Box::from("…")` built the two-word `Ty::BoxStr`, so a correct
+                // `let b: Box<str> = Box::from("hello")` was
+                // `expected Box<str>, found Box<str>` and `size_of::<Box<str>>()`
+                // answered 8 where rustc answers 16.
+                if matches!(args[0], TySrc::Str) {
+                    return Some(Ty::BoxStr);
+                }
                 let pointee = self.ty_of(&args[0], span)?;
                 match pointee {
                     Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
