@@ -1282,7 +1282,12 @@ impl TySrc {
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
                 let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
-                format!("the type `({})`", listed.join(", "))
+                // rustc writes a one-element tuple with the trailing comma that
+                // makes it one: `(u8,)`, never `(u8)`.
+                match listed.len() {
+                    1 => format!("the type `({},)`", listed[0]),
+                    _ => format!("the type `({})`", listed.join(", ")),
+                }
             }
             TySrc::Unsupported(text) => text.clone(),
         }
@@ -11002,10 +11007,12 @@ impl BuiltinExpansion {
     }
 
     /// Read the file a `mod name;` names, for a module the parse phase never saw —
-    /// one a macro wrote, or one declared inside a module this walk loaded. `mod
-    /// x;` beside `dir` is `dir/x.rs` or `dir/x/mod.rs`, the by-name search rustc
-    /// uses; `#[path]` names its own file and is refused by name rather than read
-    /// from the wrong place. Returns the parsed items and the file they came from.
+    /// one a macro wrote, or one declared inside a module this walk loaded (an
+    /// `include!`ed fragment included). `mod x;` beside `dir` is `dir/x.rs` or
+    /// `dir/x/mod.rs`, the by-name search rustc uses; this walk reads no `#[path]`
+    /// attribute, so a declaration carrying one is refused by name rather than
+    /// read from the wrong place. Returns the parsed items and the file they came
+    /// from.
     ///
     /// The count is `INCLUDE_LIMIT`, shared with `include!`, so a module that
     /// (through a macro) declares itself again reads a bounded number of files and
@@ -11022,7 +11029,7 @@ impl BuiltinExpansion {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
                 span,
-                format!("a `#[path]` on a `mod {name};` that a macro wrote is not implemented in this build: the attribute is read for a module a file declares, and a module a macro declares is found by the name beside the invocation"),
+                format!("a `mod {name};` carrying `#[path]` that this walk loads (one a macro wrote, or one inside a module file it read — an `include!`ed fragment included) is not implemented in this build: this walk reads no `#[path]` attribute, and finds the file by name beside the declaring file"),
             );
             return None;
         }

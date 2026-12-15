@@ -13856,7 +13856,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("a vector of `{}` (a vector element is a number, a bool, a char, a `&str`, a `String`, a struct or an enum; a container element is carried without indirection, so a vector of vectors is its own change)", res.ty_name(inner)),
+                            &format!("a vector of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)),
                         );
                         None
                     }
@@ -14632,13 +14632,14 @@ pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi
 /// `Vec` are elements, and `Option<String>` is a payload, so a list naming four
 /// kinds told a reader their working program was impossible.
 pub const ELEMENT_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a tuple, a reference to a struct, a struct, an enum, a `Vec` or an `Option`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a struct, an enum, a `Vec` or an `Option`";
 
 /// What an `Option`'s payload may be: the element rows above, plus the one-word
-/// shapes an option carries beside its tag — a reference to anything, a raw
-/// pointer, and a `Box<dyn Trait>`.
+/// shapes an option carries beside its tag — a reference to a *sized* value (so
+/// not to a slice or a `str`, which the payload holds whole), a raw pointer, and
+/// a `Box<dyn Trait>`.
 pub const PAYLOAD_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a tuple, a reference, a raw pointer, a struct, an enum, a `Vec`, an `Option` or a `Box<dyn Trait>`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a struct, an enum, a `Vec`, an `Option` or a `Box<dyn Trait>`";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
