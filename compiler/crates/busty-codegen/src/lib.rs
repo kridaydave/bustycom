@@ -4192,6 +4192,7 @@ impl LlvmBackend {
                                 | Intrinsic::FsRemoveFile
                                 | Intrinsic::FsWrite
                                 | Intrinsic::FsReadDir
+                                | Intrinsic::ReadDirClose
                                 | Intrinsic::FileOpen
                                 | Intrinsic::FileCreate
                                 | Intrinsic::FileRead
@@ -11962,6 +11963,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "rmdir" => "declare i32 @rmdir(ptr noundef)\n",
         "opendir" => "declare ptr @opendir(ptr noundef)\n",
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
+        "closedir" => "declare i32 @closedir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
         // The one libc call this build makes whose symbol has no declaration of
         // its own elsewhere: a call to an undeclared symbol is a module this build's

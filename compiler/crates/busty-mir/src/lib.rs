@@ -5450,6 +5450,24 @@ impl Builder<'_> {
         let Some(prelude) = self.store.prelude else { return Err(()) };
         let walked = self.lower_expr(iter)?;
         let dir = self.materialise(walked, iter.ty);
+        // A directory the loop's own head built is the loop's to release: nothing
+        // else owns that slot, and a `ReadDir` no one drops is one `DIR *` per
+        // walk. Registering it as a temporary of the statement the loop is in is
+        // the drop, exactly once and on every way out — the exhausted walk, a
+        // `break` to this block's exit, a `?` or `return` in the body, and a walk
+        // the body leaves half-read.
+        //
+        // `for e in entries` moves the binding (reading a local clears its flag),
+        // so the loop owns it too. A directory the head only *copies* out of
+        // storage — a field, a dereference — is still its owner's to release, and
+        // registering that copy here would close one descriptor twice.
+        let copied_from_storage = matches!(
+            iter.kind,
+            TExprKind::Read { .. } | TExprKind::ReadField { .. } | TExprKind::DerefRead { .. }
+        );
+        if !copied_from_storage {
+            self.defer_temp_drop(dir);
+        }
         // The entry a `readdir` writes into: a fixed 256-byte buffer with no heap
         // behind it, which the kernel call fills with a NUL-terminated name.
         let entry = self.temp(Ty::Adt(prelude.dir_entry));
