@@ -25646,16 +25646,15 @@ self.is_place(base)
                     return Err(());
                 }
                 // A reference scrutinee is walked before the patterns see it —
-                // `match r` hands its arms the value behind `r` — so a scrutinee
-                // whose own local holds a reference has the pointee here already,
-                // and only a spelling that still names the reference is walked
-                // again.
-                let borrowed = matches!(
-                    self.representative(self.locals.get(scrutinee_local as usize).map(|decl| decl.ty).unwrap_or(Ty::Unit)),
-                    Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
-                );
+                // `match r` hands its arms the value behind `r`, which is what the
+                // caller's `deref` flag says — so a spelling that still names the
+                // reference is walked here and a type that is already the pointee
+                // is taken as it stands.
                 let pointee = match self.representative(scrutinee_ty) {
                     Ty::Ref { def, .. } => Ty::Adt(def),
+                    // `&Option<T>`: the borrow's pointee is the option itself, so
+                    // `&Some(_)` matches an `Option<u8>` behind a reference.
+                    Ty::OptRef { elem, .. } => Ty::Option { elem },
                     Ty::PrimRef { elem, .. } => elem.ty(self.store),
                     Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
                         Some(ty) => ty,
@@ -25668,7 +25667,7 @@ self.is_place(base)
                             return Err(());
                         }
                     },
-                    other if borrowed => other,
+                    other if deref => other,
                     other => {
                         self.diags.error(
                             Code::TYPE_MISMATCH,
@@ -26942,6 +26941,15 @@ self.is_place(base)
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+        // The covers are read against the type the *patterns* name: an arm written
+        // `&false` covers the `bool` behind the borrow, not the reference to it, so
+        // `match &t { &false, &true }` is exhaustive. This is the type question
+        // only — what an arm binds is still decided where the arm is checked.
+        let scrutinee_ty = match self.representative(scrutinee_ty) {
+            Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(scrutinee_ty),
+            other => other,
+        };
         // The variants a value cannot have, read off the shape *with* its
         // arguments — `Result<T, Infallible>`'s `Err` is dead and the declaration's
         // own `E` is a parameter that could be anything. Reading them needs the

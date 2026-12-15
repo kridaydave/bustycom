@@ -6377,6 +6377,21 @@ impl Builder<'_> {
     /// chain one level down, over the local the payload was read into.
     fn lower_pattern(&mut self, pattern: &TPat, place: &Place, on_match: Bb, on_fail: Bb) -> Result<(), ()> {
         match pattern {
+            // `&p`: the pointee is read out through the borrow into a local and
+            // the pattern behind it is lowered against that local — which is what
+            // gives an or-pattern or a nested `Some(..)` behind the `&` its own
+            // chain of blocks rather than reaching `bind_pattern`, which branches
+            // over neither.
+            TPat::Through { local, inner } => {
+                let pointee = self.pointee_place(place);
+                let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
+                self.assign(Local(*local), Rvalue::Read(pointee));
+                if releases_on_drop(self.store, ty) {
+                    self.set_flag(Local(*local), true);
+                }
+                let held = Place { local: Local(*local), projections: Vec::new() };
+                self.lower_pattern(inner, &held, on_match, on_fail)
+            }
             TPat::Or(alternatives) => {
                 let mut entry = self.current;
                 for (index, alternative) in alternatives.iter().enumerate() {
@@ -6509,25 +6524,39 @@ impl Builder<'_> {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
             }
             TPat::Int { value, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Int(*value, ty)));
+                let ty = self.place_type(place);
+                let read = self.place_value(place, ty);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, read, Operand::Int(*value, ty)));
             }
             TPat::Bool(value) => {
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
+                let ty = self.place_type(place);
+                let read = self.place_value(place, ty);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, read, Operand::Bool(*value)));
             }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
             TPat::IntRange { lo, hi, inclusive, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let ty = self.place_type(place);
+                let value_operand = self.place_value(place, ty);
+                // The two ends compare against one read of the place: a projected
+                // place is read once into a temp, and both comparisons use it.
+                let read_temp = match value_operand {
+                    Operand::Copy(local) => local,
+                    other => {
+                        let held = self.temp(ty);
+                        self.assign(held, Rvalue::Use(other));
+                        held
+                    }
+                };
                 let above = self.temp(Ty::Bool);
-                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(read_temp), Operand::Int(*lo, ty)));
                 let below = self.temp(Ty::Bool);
                 let op = match inclusive {
                     true => BinOp::Le,
                     false => BinOp::Lt,
                 };
-                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(below, Rvalue::Binary(op, Operand::Copy(read_temp), Operand::Int(*hi, ty)));
                 self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
             }
             // The length is the whole test: `[a, b]` matches a slice of two and
@@ -6602,6 +6631,7 @@ impl Builder<'_> {
                     self.store.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
                 }
                 (Projection::Deref, Ty::Box(id)) => self.store.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                (Projection::Deref, Ty::OptRef { elem, .. }) => Ty::Option { elem },
                 (Projection::Field(index), Ty::Tuple(row)) => {
                     self.store.tuples.get(row as usize).and_then(|elems| elems.get(*index as usize)).copied().unwrap_or(Ty::Unit)
                 }
@@ -6618,6 +6648,20 @@ impl Builder<'_> {
         ty
     }
 
+    /// The value a place names, read out of it when the place is projected. A
+    /// `&p` pattern's test compares the pointee, and `place.local` still holds the
+    /// reference, so a scalar test that read the local compared the *address*
+    /// against the literal — `match &2u8 { &1 => .., &2 => .. }` answered the `_`
+    /// arm.
+    fn place_value(&mut self, place: &Place, ty: Ty) -> Operand {
+        if place.projections.is_empty() {
+            return Operand::Copy(place.local);
+        }
+        let held = self.temp(ty);
+        self.assign(held, Rvalue::Read(place.clone()));
+        Operand::Copy(held)
+    }
+
     /// The place a `&p` pattern reads its pointee from: a place that still names
     /// the reference is walked through it, and one that already names the pointee
     /// — `match r` hands its arms the value behind `r`, not the pointer — stands
@@ -6625,7 +6669,7 @@ impl Builder<'_> {
     fn pointee_place(&self, place: &Place) -> Place {
         let reference = matches!(
             self.place_type(place),
-            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } | Ty::Ptr(_) | Ty::RawPtr { .. }
+            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } | Ty::Ptr(_) | Ty::RawPtr { .. } | Ty::OptRef { .. }
         );
         if !reference {
             return place.clone();
@@ -6653,15 +6697,6 @@ impl Builder<'_> {
                 bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
                 let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                 self.empty_moved_place(place, ty);
-            }
-            // `&p`: the pointee is read out through the borrow into a local of
-            // its own — the pointee is `Copy`, so the read leaves the borrowed
-            // place its owner's and nothing is emptied — and `p` is bound against
-            // that local.
-            TPat::Through { local, inner } => {
-                bind(self, Local(*local), Rvalue::Read(self.pointee_place(place)));
-                let held = Place { local: Local(*local), projections: Vec::new() };
-                self.bind_pattern(inner, &held)?;
             }
             TPat::Variant { bindings, .. } => {
                 for (index, local, by_ref) in bindings {
@@ -6734,8 +6769,10 @@ impl Builder<'_> {
             }
             TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
             // `lower_pattern` sends each alternative here on its own path, so no
-            // or-pattern and no `Some(or)` payload reaches this walk.
-            TPat::Or(_) | TPat::OptionNested { .. } => {
+            // or-pattern, no `Some(or)` payload and no `&p` reaches this walk: the
+            // pointee of a reference pattern is read into its own local and the
+            // pattern behind it is lowered from there.
+            TPat::Or(_) | TPat::OptionNested { .. } | TPat::Through { .. } => {
                 unreachable!("lower_pattern branches over an or-pattern's alternatives")
             }
         }
