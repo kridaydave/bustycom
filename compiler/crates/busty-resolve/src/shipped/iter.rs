@@ -33,11 +33,15 @@ pub(super) const AREA: Area = Area {
     signature: Some(signature),
 };
 
-/// `core::slice::Iter`, the one shipped walk this area locates. It is declared in
-/// the prelude source (`pipeline`'s `CORE_SLICE_ITER`) and the checker builds one
-/// where a slice's own `.iter()` sits in a position that names it.
+/// The two sequence walks a program can name: `core::slice::Iter` and
+/// `alloc::vec::IntoIter`. Both are declared in the prelude source (`pipeline`'s
+/// `CORE_SLICE_ITER` and `ALLOC_VEC_INTO_ITER`) and spliced only for a crate that
+/// names one, so an absent def is a crate that never wrote the name rather than a
+/// missing declaration.
 fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.slice_iter = item(store, res, &["core", "slice", "Iter"]);
+    out.vec_into_iter = item(store, res, &["alloc", "vec", "IntoIter"])
+        .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]));
 }
 
 fn signature(store: &mut Store, _res: &mut Resolution, trait_name: &str, method: &str) -> Option<(Option<ReceiverKind>, Vec<Ty>, Ty)> {

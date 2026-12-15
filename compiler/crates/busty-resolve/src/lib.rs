@@ -1508,6 +1508,12 @@ pub struct Resolution {
     /// signature that named it, so a refusal about it can point there once the
     /// impls are in and the answer is known.
     pub pending_sites: HashMap<DefId, Span>,
+    /// The last template whose instantiation failed because one of its *fields*
+    /// names a type this build cannot form. The field walk of the declaration that
+    /// wrote the field names the field and its variant; this marker is how
+    /// [`report_instantiation_failure`] knows to leave that sentence to it instead
+    /// of answering with the wrapper's own member.
+    pub unlaid_field: Option<(DefId, String)>,
     /// The enclosing item's own type while a length is folded: `Self::N` in a
     /// body is the impl's type, which only the checker knows.
     pub len_self_ty: Option<Ty>,
@@ -2683,6 +2689,7 @@ impl Resolution {
             Ty::String
             | Ty::Vec { .. }
             | Ty::Box(_)
+            | Ty::BoxUnsized(_)
             | Ty::BoxSlice { .. }
             | Ty::BoxStr
             | Ty::Dyn { owned: true, .. } => false,
@@ -3363,16 +3370,19 @@ impl Resolution {
             // `Config` once it is checked at that instantiation. A `Box`'s pointee is
             // substituted for the same reason: `Box<T::Buffer>` under an
             // instantiation holds the binding's type, not the projection.
-            Ty::Ptr(pointee) | Ty::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
-                Some(target) => {
-                    let mapped = self.subst_shape(store, target, args);
-                    match ty {
-                        Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
-                        _ => Ty::Box(store.intern_pointee(mapped)),
+            Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::BoxUnsized(pointee) => {
+                match store.pointees.get(pointee as usize).copied() {
+                    Some(target) => {
+                        let mapped = self.subst_shape(store, target, args);
+                        match ty {
+                            Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
+                            Ty::Box(_) => Ty::Box(store.intern_pointee(mapped)),
+                            _ => Ty::BoxUnsized(store.intern_pointee(mapped)),
+                        }
                     }
+                    None => ty,
                 }
-                None => ty,
-            },
+            }
             // A container whose payload is an `ElemTy`: `Vec<T>`, `[T; N]`, `&[T]`
             // and `*const T` all carried the callee's own `T` into the shape, so an
             // argument met the parameter itself and was refused — `fn vec_len<T>(v:
@@ -6154,7 +6164,12 @@ impl Resolution {
                 for variant in &adt.variants {
                     let mut fields = Vec::with_capacity(variant.fields.len());
                     for field in &variant.fields {
-                        fields.push(FieldDef { ty: self.subst_ty(store, field.ty, args)?, ..field.clone() });
+                        let Some(ty) = self.subst_ty(store, field.ty, args) else {
+                            let which = field.name.clone().unwrap_or_else(|| "0".to_owned());
+                            self.unlaid_field = Some((template, which));
+                            return None;
+                        };
+                        fields.push(FieldDef { ty, ..field.clone() });
                     }
                     variants.push(VariantDef { fields, ..variant.clone() });
                 }
@@ -10240,6 +10255,7 @@ pub fn register(
         pending_layouts: Vec::new(),
         impls_read: false,
         instantiation_settled: false,
+        unlaid_field: None,
         pending_sites: HashMap::new(),
         len_self_ty: None,
         builtin: Builtins::default(),
@@ -10944,9 +10960,15 @@ pub fn register(
                     for field in fields {
                         let mut scratch = Diags::new();
                         let what = format!("a field of `{adt_name}`");
-                        if ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch).is_none()
-                            && !scratch.has_errors()
-                        {
+                        // An instantiation inside this field may fail on a type
+                        // the wrapper cannot form (`Wrap<T>` at `Wrap<&dyn E>`),
+                        // which records its own sentence in the scratch. This walk
+                        // is the one that can name the field the program wrote, so
+                        // it speaks whether or not that inner sentence was made.
+                        res.unlaid_field = None;
+                        let field_ty = ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch);
+                        let inner_unlaid = res.unlaid_field.is_some();
+                        if field_ty.is_none() && (!scratch.has_errors() || inner_unlaid) {
                             let where_ = match variant {
                                 Some(variant) => format!("field `{}` of variant `{variant}` of `{adt_name}`", field.describe()),
                                 None => format!("field `{}` of `{adt_name}`", field.describe()),
@@ -11577,7 +11599,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
         // An owning block is never `Copy`, and `Box<str>` owns one exactly as
         // `Box<[T]>` does.
-        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => FieldCopy::NotCopy,
         // A parameter is `Copy` where the instantiation gave it a type, and
         // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
         // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
@@ -11618,7 +11640,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // another name, and a borrow of one is a borrow.
         Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
         // A tuple is `Copy` when each of its members is, which is rustc's builtin
         // impl for every tuple whose elements are `Copy`.
         Ty::Tuple(index) => match store.tuple_of(index) {
@@ -14570,14 +14592,13 @@ fn ty_of(
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
-            // A `Box` of a type with no size is a two-word pointer in rustc — data
-            // beside a length — and this build's `Box<T>` is one word. Refused by
-            // name rather than laid out at 8 where rustc says 16; the message says
-            // which half is missing.
+            // A `Box` of a type with no size is rustc's box of an unsized type:
+            // the block's address beside the pointee's length, which is its own
+            // variant rather than a `Ty::Box` — every path that loads, stores or
+            // releases one takes two words where the thin box takes one.
             if let Ty::Adt(def) = pointee {
                 if is_box_of_unsized(store, res, def) {
-                    refusal(diags, span, BOX_OF_UNSIZED);
-                    return None;
+                    return Some(store.intern_box_unsized(Ty::Adt(def)));
                 }
             }
             // A `Box` of a slice is its own type rather than a `Box` of the two-word
@@ -15134,32 +15155,46 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
             .map(str::to_owned)
             .unwrap_or_else(|| "a generic item".to_owned()),
     };
+    // A declaration whose *field* names a type this build cannot form — `struct
+    // Wrap<T> { inner: Vec<T> }` at `Wrap<&dyn E>`, or the shipped
+    // `vec::IntoIter<&dyn E>` — is a construct missing from the language, not an
+    // invariant this build broke, so it is answered under the code for a surface
+    // this build does not have. A caller that wrote the field (an aggregate's own
+    // field walk) says so at that field and drops this sentence; every other
+    // position — a parameter, an annotation — has no field of the program's to
+    // name, and this is the closest true sentence it can read.
+    if res.unlaid_field.take().map(|(unlaid, _)| unlaid) == Some(template) {
+        return;
+    }
     // Say what is missing, not only what was asked for, and say it under the code
     // for a surface this build does not have: a type declared without a layout is a
     // construct missing from the language, not an invariant this compiler broke.
     // The rest of this function's fallbacks are the compiler's own disagreement and
     // stay `BUSTY001`.
-    let declared_without_layout = match store.defs.get(template as usize).map(|row| row.kind) {
+    // The kind is read through the *origin* of the def: `instantiate` mints a clone
+    // per argument list and the clone's own row is an instance rather than a
+    // `struct`, which is what made the internal code below reachable for every
+    // generic wrapper around a container of an element this build cannot lay out
+    // (`struct Wrap<T> { inner: Vec<T> }` at `Wrap<&dyn E>`) — a shape any crate can
+    // write, not only one this build ships.
+    let origin = res.instance(template).map(|row| row.template).unwrap_or(template);
+    let declared_without_layout = match store.defs.get(origin as usize).map(|row| row.kind) {
         Some(busty_store::def_kind::STRUCT)
         | Some(busty_store::def_kind::UNION)
         | Some(busty_store::def_kind::ENUM) => res.adt(template).is_none(),
         _ => false,
     };
+    if std::env::var("BUSTY_DEBUG_INST").is_ok() {
+        eprintln!("[dbg] template={template} origin={origin} kind={:?} adt={} isinst={} settled={}", store.defs.get(origin as usize).map(|r| r.kind), res.adt(template).is_some(), res.instance(template).is_some(), res.instantiation_settled);
+    }
     if declared_without_layout {
-        if !res.instantiation_settled {
-            return;
-        }
-        // The declaration whose layout never settled named the field that stopped
-        // it, and this says the same thing: `an instantiation of `ChainState`` alone
-        // left the reader to guess which of its fields this build cannot build.
-        match res.layout_refusals.iter().find(|(unlaid, _)| *unlaid == template) {
-            Some((_, which)) => refusal(
-                diags,
-                span,
-                &format!("an instantiation of `{named}`, whose layout never settled: the type of {which} has no layout in this build"),
-            ),
-            None => refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build")),
-        }
+        // A declaration whose layout never settled is a construct this build does
+        // not have, and the sentence belongs to the declaration that wrote the
+        // field: the field walk one layer out names the field and its variant
+        // (`field `rest` of variant `Buffered``), which is a sentence about the
+        // program. Saying it here would name this declaration's own member instead
+        // (`inner`), a field the program never wrote — so this returns quietly and
+        // leaves that walk to speak.
         return;
     }
     diags.error(
@@ -15651,7 +15686,7 @@ pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
 /// different def and a `Box` of it is the one word it really is. Both shipped roots
 /// are searched because `core::ffi::CStr` and `std::ffi::CStr` are one type reached
 /// by two paths.
-fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
+pub fn shipped_cstr(store: &Store, res: &Resolution) -> Option<DefId> {
     ["core", "std"].iter().find_map(|root| {
         let (_, root) = res.floor_roots.iter().find(|(name, _)| name == root)?;
         let ffi = res.child_module(store, *root, "ffi")?;

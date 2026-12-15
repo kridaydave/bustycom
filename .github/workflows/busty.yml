@@ -263,18 +263,35 @@ jobs:
 
   preflight:
     # The worker going offline must read as a named failure, not as a queue that never
-    # moves. It cannot be asked of the runners API — `/actions/runners` is 403 for this
-    # App — so it is asked of this run's own lanes.
+    # moves — and a box saturated behind two or three 8-11 minute jobs must NOT read as a
+    # dead box. Those are the whole job, and waiting alone cannot tell them apart: at
+    # `WATCH_S` with no watched lane started, a four-core box serving somebody else's
+    # corpus run looks exactly like a box that is gone. It failed that way three times on
+    # 15 Dec, naming an offline box while `poopmachine-1` was 300 s into a sibling's
+    # `selftest`.
     #
-    # What it can see: whether any lane the box owns has started. What it cannot see: the
-    # box's health directly. Three runners answer at most three lanes at once (one is
-    # usually busy with the required pair), so a lane waits behind the lane ahead of it for
-    # minutes at a time, and "still queued" on its own is not evidence of an offline
-    # worker. The first version asked the queue question instead of the start question and
-    # failed at 18:40Z while a lane was 600 s into a step on the box — an alarm about a
-    # worker that was working. A watched lane that is running or finished is proof the
-    # label answered; only a run in which no watched lane has started after `WATCH_S` is
-    # evidence of an absent box.
+    # The direct question — `/actions/runners` — is closed to this App: it holds no
+    # `Administration: read`, and the answer is `{"message":"Resource not accessible by
+    # integration","status":"403"}`. So the question is asked of the queue, which needs
+    # only `actions: read`: a job that is **in progress** holding `BOX_LABEL` is a runner
+    # that exists and is working, whoever it is working for. That answer has three shapes,
+    # and each one is printed as itself rather than collapsed into "no runner":
+    #
+    #   - a box job in progress anywhere in this repository -> `queued behind the box`.
+    #     Saturation, normal, and this job passes: three runners answer at most three
+    #     lanes at once, so a lane waiting behind one is not an absent worker. (The first
+    #     version asked the queue question instead of the start question and failed at
+    #     18:40Z while a lane was 600 s into a step on the box — an alarm about a worker
+    #     that was working. The lesson held only while the queue was short.)
+    #   - a self-hosted job in progress under a label set that is *not* ours -> the fleet
+    #     is alive and our label is not in it: the box's registration is wrong. A named
+    #     failure, and a different repair from an offline box.
+    #   - nothing self-hosted in progress anywhere -> the box is offline (its session, its
+    #     runner service, or its labels). Hard failure, unchanged.
+    #
+    # A watched lane that is running or finished stays the first and cheapest witness; the
+    # queue probe only runs when nothing watched has started, and a probe that cannot be
+    # read is never evidence that the box is fine.
     #
     # It is a diagnostic and not a gate, and it is **hosted on purpose**: it runs on hosted
     # so it can speak while the worker is mute. A preflight on `poopmachine` would not be
@@ -289,7 +306,26 @@ jobs:
       - name: Watch the worker lanes and name the label if nobody answers
         env:
           GH_TOKEN: ${{ github.token }}
+          # The point at which this job must explain itself, not the point at which it
+          # declares the box dead: what the box is doing is asked of the queue from
+          # `PROBE_AFTER` on, and a box that is working passes there. This stays at 240 s
+          # so the hosted runner is not held for a verdict the queue already gave, and so
+          # a box that is really gone is named in four minutes rather than in twenty.
           WATCH_S: '240'
+          # How long a lane is given to start before the queue is asked whether the box is
+          # absent or saturated. Long enough that a free runner answers first (a lane
+          # starts in seconds when one is idle), short enough that a saturated run does
+          # not sit on a hosted minute it does not need.
+          PROBE_AFTER: '45'
+          # The label `PR_LANE_RUNNER` asks for. A job in progress carrying it is proof
+          # the box exists, whoever owns that job.
+          BOX_LABEL: 'poopmachine'
+          # The probe lists in-progress runs and their jobs, newest first, and stops at the
+          # first box job it finds — one or two reads when the box is busy. `mute` is the
+          # expensive answer because every listed run has to be looked at, so the listing is
+          # capped here; past the cap the probe says `unknown` rather than `mute`, because a
+          # scan that did not finish is not evidence that nothing is running.
+          MAX_RUNS: '40'
           # The lanes `PR_LANE_RUNNER` puts on the box for a pull request. A lane that
           # moves onto the anchor must be added here, or an offline box has one fewer
           # witness; a lane that leaves it must be removed, or this job fails a run for
@@ -298,6 +334,13 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
+          # Named here as well as in `env`: a caller that leaves one of these out (the test
+          # that runs this step does) must get the same box question, not a step that
+          # silently never asks it and cannot tell a dead box from a busy one.
+          WATCH_S=${WATCH_S:-240}
+          PROBE_AFTER=${PROBE_AFTER:-45}
+          BOX_LABEL=${BOX_LABEL:-poopmachine}
+          MAX_RUNS=${MAX_RUNS:-40}
           # One query, split into what the box has answered and what waits behind it.
           # `skipped` is not an answer, and neither is a lane that is still queued; a
           # hosted lane is not this job's business at all.
@@ -312,6 +355,54 @@ jobs:
                                       or (.status=="completed" and (.conclusion//"")!="skipped"))|.name]|join(","))' \
                 2>/dev/null || echo "unreadable|"
           }
+          # What the box is doing right now, asked of the queue rather than of
+          # `/actions/runners` (403 for this App; see the job's comment). Prints a state
+          # and one line of evidence, separated by `|`:
+          #   busy|<job> on <runner> in run <id> (<branch>): a job holding BOX_LABEL is in
+          #        progress, so the label is answered and this run is behind it
+          #   lone|<job> on <labels> in run <id> (<branch>): a self-hosted job is in
+          #        progress under a label set that does not include BOX_LABEL
+          #   mute|nothing self-hosted is in progress in any of the in-progress runs
+          #   unknown|more in-progress runs than `MAX_RUNS`, so the listing did not finish
+          #   unreadable|the API could not be read, so this job has no opinion
+          #
+          # `busy` wins over `lone` and returns as soon as it is seen; only `lone` and
+          # `mute` need the whole listing, and those are the answers worth paying for.
+          box_state() {
+            local runs id branch jobs status labels runner name seen=0 total lone=""
+            if ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=in_progress&per_page=100" \
+                          --jq '.workflow_runs[] | select(.path==".github/workflows/busty.yml")
+                                | "\(.id) \(.head_branch)"' 2>/dev/null); then
+              echo "unreadable|"
+              return
+            fi
+            while read -r id branch; do
+              [ -n "$id" ] || continue
+              seen=$((seen + 1))
+              [ "$seen" -le "$MAX_RUNS" ] || continue
+              jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" 2>/dev/null) || continue
+              while IFS=$'\t' read -r status labels runner name; do
+                [ "$status" = "in_progress" ] || continue
+                case ",$labels," in
+                  *",$BOX_LABEL,"*)
+                    echo "busy|$name on ${runner:-a box runner} in run $id ($branch)"
+                    return ;;
+                esac
+                case "$labels" in
+                  ubuntu-*|'') ;;
+                  *) [ -n "$lone" ] || lone="lone|$name on labels '$labels' in run $id ($branch)" ;;
+                esac
+              done < <(jq -r '.jobs[] | [.status, ((.labels // []) | join(",")), (.runner_name // ""), .name]
+                             | @tsv' <<<"$jobs" 2>/dev/null)
+            done <<< "$runs"
+            if [ -n "$lone" ]; then
+              echo "$lone"
+            elif [ "$seen" -gt "$MAX_RUNS" ]; then
+              echo "unknown|the queue held $seen in-progress runs and only the newest $MAX_RUNS were read"
+            else
+              echo "mute|"
+            fi
+          }
           if [ -z "$WATCHED" ]; then
             echo "no lane is watched here: \`WATCHED\` is empty, so this job cannot say whether the box answered and does not claim to"
             {
@@ -322,6 +413,10 @@ jobs:
             exit 0
           fi
           started=$(date +%s)
+          # What the last queue probe said. `unknown` until one has run, and the failure at
+          # `WATCH_S` names it: a probe that never answered must not read as an absent box.
+          state=unknown
+          next_probe=0
           while :; do
             report=$(classify)
             queued=${report%%|*}
@@ -339,19 +434,63 @@ jobs:
             elif [ -n "$answered" ]; then
               echo "${waited}s: the worker answered ($answered); still queued behind it: $queued"
               if [ "$waited" -ge "$WATCH_S" ]; then
-                echo "the box is busy, not absent: $queued waits behind $answered on a one-runner machine. Not a failure of this job."
+                echo "the box is busy, not absent: $queued waits behind $answered on a three-runner box. Not a failure of this job."
                 exit 0
               fi
-            elif [ "$waited" -ge "$WATCH_S" ]; then
-              echo "::error::runner label 'poopmachine' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. Merges are blocked until it returns; nothing about this tree is at fault."
-              {
-                echo "### runner label 'poopmachine' is not answering"
-                echo ""
-                echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
-                echo "That is the worker, not the change: check the box's runner service and that its labels are still self-hosted and poopmachine."
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 1
             else
+              # Nothing watched has started. Before this reads as a dead box, ask the queue
+              # what the box is doing, at most once a minute so a probe cannot spend the
+              # rate limit of every sibling preflight at once.
+              if [ "$waited" -ge "$PROBE_AFTER" ] && [ "$waited" -ge "$next_probe" ]; then
+                next_probe=$(( waited + 60 ))
+                evidence=$(box_state)
+                state=${evidence%%|*}
+                detail=${evidence#*|}
+                echo "${waited}s: no watched lane has started; the queue says: $state${detail:+ ($detail)}"
+                if [ "$state" = "busy" ]; then
+                  echo "::notice::queued behind the box: label '$BOX_LABEL' is answering — $detail — so $queued is waiting behind a saturated box, not missing a runner. Not a failure of this job."
+                  {
+                    echo "### queued behind the box"
+                    echo ""
+                    echo "Label \`$BOX_LABEL\` is working: $detail."
+                    echo "Waiting behind it: **$queued**. That is saturation on a three-runner box, not an absent worker."
+                  } >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                fi
+              fi
+              if [ "$waited" -ge "$WATCH_S" ]; then
+                case "$state" in
+                  lone)
+                    echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. A self-hosted runner is alive under a different label set ($detail), so the box is up and its registration is what is wrong: it no longer carries '$BOX_LABEL'. Fix the runner's labels; nothing about this tree is at fault."
+                    {
+                      echo "### runner label '$BOX_LABEL' is not on any runner"
+                      echo ""
+                      echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
+                      echo "A self-hosted job is in progress under another label set — $detail — so a runner is up and '$BOX_LABEL' is not its label any more."
+                      echo "Check the box's runner registration for \`self-hosted,Linux,X64,$BOX_LABEL,fast\`."
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 1 ;;
+                  mute)
+                    echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s, so these lanes have no runner: $queued. Nothing holding '$BOX_LABEL' is in progress anywhere in this repository — not for another pull request either — and no self-hosted job at all is running, so the box is offline (its session, the runner service, or its labels) and not merely busy. Merges are blocked until it returns; nothing about this tree is at fault."
+                    {
+                      echo "### runner label '$BOX_LABEL' is not answering"
+                      echo ""
+                      echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
+                      echo "No job holding '$BOX_LABEL' was in progress in any in-progress run of this workflow, and no self-hosted job was running at all: the box is offline, not saturated."
+                      echo "Check the box's runner service and that its labels are still \`self-hosted,Linux,X64,$BOX_LABEL,fast\`."
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 1 ;;
+                  *)
+                    echo "::error::runner label '$BOX_LABEL' answered nothing in ${WATCH_S}s and the queue could not settle whether any runner is working (probe: $state${detail:+ — $detail}), so these lanes have no runner this job can name: $queued. Either the box is offline (its session, the runner service, or its labels) or the queue is deeper than the box can serve. That is a token or API problem as much as a worker one; nothing about this tree is at fault."
+                    {
+                      echo "### runner label '$BOX_LABEL' is not answering, and the queue could not be read"
+                      echo ""
+                      echo "After ${WATCH_S}s no watched lane had started and these were still queued: **$queued**."
+                      echo "The queue probe answered \`$state\`${detail:+ — $detail}, so this job cannot tell an offline box from a busy one. Check the box's runner service and the token's \`actions: read\`."
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    exit 1 ;;
+                esac
+              fi
               echo "${waited}s: no watched lane has started yet; queued: $queued"
             fi
             sleep 20
@@ -1289,10 +1428,27 @@ jobs:
     #
     # `needs.build.result == 'success'` is what the condition was always meant to say: run
     # when the build built, never on a red or skipped one.
+    #
+    # The cap is 60 and not 30, and the sentence this proves is the point: **a threshold
+    # tuned for an idle box kills a lane that is working on a saturated one.** This is a
+    # 20-minute instrument (the corpus alone is 1,809 cases) whose three lanes share the box
+    # with two other jobs, so the wall it pays is not the wall an idle laptop pays. Measured
+    # step by step on 15 Dec: with the box to itself the gate's three lanes take 6.5-8.7 min,
+    # and under three-way contention the same step took **26.2 min** — past 30 minus the ~4
+    # min of checkout, `rust-env` and the build handoff that the cap also covers, so that run
+    # was killed by its own timeout with no lane failing and nothing named (run 49527716689,
+    # step `The gate, three lanes at once`, 12:44:57Z to 13:11:07Z). The next one finished in
+    # 24.8 min, 13 s inside the deadline, so this wall was landing on working lanes twice in
+    # one hour. 60 leaves 2.3x the worst observed gate.
+    #
+    # `build` stays at 20 and `refuse-freshness` at 40 because neither is anywhere near its
+    # cap: measured over the same window on the same box, `build` is 0.7 min (worst of five,
+    # 1.8) and `refuse-freshness` 0.2 min, so a raise there would buy a longer hang on a
+    # wedged lane, not a lane back.
     if: always() && needs.build.result == 'success'
     runs-on: *pr-lane-runner
     needs: build
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       # `harness/tests/test_denominator.py` holds two tests that measure a live
       # process tree against absolute thresholds: they allocate 120-200 MiB and

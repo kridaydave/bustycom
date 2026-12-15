@@ -8058,7 +8058,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         syn::Expr::Match(found) => {
             let scrutinee = expr_tree(&found.expr, lines, file);
             let mut arms = Vec::with_capacity(found.arms.len());
-            for arm in &found.arms {
+            // A `#[cfg]` on an arm decides whether that arm is compiled at all, the
+            // same rule a statement, a struct-literal field and an associated item
+            // already get. `proc-macro2`'s `parse.rs:187` writes both arms of one
+            // `match` gated on `span_locations`, and the arm this host drops names a
+            // tuple pattern the kept one does not.
+            for arm in found.arms.iter().filter(|arm| cfg_keeps(lines, &arm.attrs)) {
                 arms.push(ArmTree {
                     pattern: pat_tree(&arm.pat, lines, file),
                     guard: arm.guard.as_ref().map(|(_, guard)| expr_tree(guard, lines, file)),
