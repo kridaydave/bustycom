@@ -9363,12 +9363,14 @@ fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> bool {
 /// builtins this compiler models without a declaration), so the walk would report
 /// the name missing in a module that really carries it.
 pub fn builtin_type_path(res: &Resolution, store: &Store, from: ModuleId, segments: &[String]) -> Option<&'static str> {
-    let (last, prefix) = segments.split_last()?;
-    if prefix.is_empty() {
+    if segments.len() < 2 {
         return None;
     }
+    // `start` may consume more than one segment — a leading `::` names a crate in
+    // two — so the item and its module prefix are read from what it left.
     let (start, consumed) = res.start(store, from, segments, false, Span::DUMMY).ok()?;
-    let module = res.walk_modules(store, start, &prefix[consumed..], from).ok()?;
+    let (last, prefix) = segments[consumed.min(segments.len())..].split_last()?;
+    let module = res.walk_modules(store, start, prefix, from).ok()?;
     builtin_carried_by(res, module, last).then(|| match last.as_str() {
         "Vec" => "Vec",
         "Box" => "Box",

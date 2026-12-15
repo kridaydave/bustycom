@@ -209,3 +209,24 @@ fn main() {
         "the path into `alloc::vec` resolves; only the layout is missing:\n{stderr}"
     );
 }
+
+/// A leading `::` names a crate in two segments, and the item its module carries is
+/// what is left after them: `::alloc::vec::Vec::new()` is the vector's own
+/// constructor. This path was a panic before it was an answer — the crate prefix
+/// and the item were split at different points, and the slice ran past the end.
+#[test]
+fn a_global_path_into_the_alloc_module() {
+    let out = same_as_rustc(
+        r#"
+extern crate alloc;
+
+fn main() {
+    let mut v: Vec<u8> = ::alloc::vec::Vec::new();
+    v.push(4);
+    println!("{}", v[0]);
+}
+"#,
+        "global_path",
+    );
+    assert_eq!(out, "4\n");
+}
