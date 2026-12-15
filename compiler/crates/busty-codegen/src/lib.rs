@@ -3021,7 +3021,8 @@ impl LlvmBackend {
                         let Ty::Option { elem } = dest_ty else {
                             return Err("a first element read into a value that is not an option".to_owned());
                         };
-                        let elem_ty = item.value_llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let len = temps.next();
                         irwrite::load_ty(ir, &len, "i64", &len_slot);
                         let empty = temps.next();
@@ -3219,7 +3220,8 @@ impl LlvmBackend {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("an array literal into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.value_llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let base = temps.next();
                         ir.push_str(&format!(
                             "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
@@ -3246,14 +3248,20 @@ impl LlvmBackend {
                             ir.push_str(&format!(
                                 "  %{slot} = getelementptr {elem_ty}, ptr %{base}, i64 {index}\n"
                             ));
-                            ir.push_str(&format!("  store {elem_ty} {value}, ptr %{slot}\n"));
+                            // The *value* is spelled for its own type: a zero-sized
+                            // element answers `0` from `value_of`, and `store {} 0` is
+                            // a constant of the wrong type. `operand_llvm` is the one
+                            // place that knows a no-bytes value is `{} zeroinitializer`.
+                            let held = item.operand_llvm(element_ty, &value);
+                            ir.push_str(&format!("  store {held}, ptr %{slot}\n"));
                         }
                     }
                     Rvalue::ArrayRepeat { value, len } => {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("a repeat into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.value_llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let (value, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let base = temps.next();
                         ir.push_str(&format!(
@@ -3287,7 +3295,10 @@ impl LlvmBackend {
                         ir.push_str(&format!(
                             "  %{address} = getelementptr {elem_ty}, ptr %{base}, i64 %{slot}\n"
                         ));
-                        ir.push_str(&format!("  store {elem_ty} {value}, ptr %{address}\n"));
+                        // Same as the literal above: the operand, not just the type,
+                        // has to be spelled for a value of no bytes.
+                        let held = item.operand_llvm(element_ty, &value);
+                        ir.push_str(&format!("  store {held}, ptr %{address}\n"));
                         ir.push_str(&format!("  %{next} = add i64 %{slot}, 1\n"));
                         ir.push_str(&format!("  store i64 %{next}, ptr %{counter}\n"));
                         ir.push_str(&format!("  br label %{head}\n"));
