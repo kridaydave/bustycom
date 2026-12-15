@@ -32770,6 +32770,32 @@ self.function_item_of(segments)
                                 let ty = self.expect(span, Ty::Str, expected)?;
                                 return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Str } });
                             }
+                            // `&*p` through a **thin** raw pointer: `p` is a value
+                            // rather than a place, and the reference is that value
+                            // read as a reference to its pointee. Naming it a borrow
+                            // of a temporary refused zmij's `digits2`, which is
+                            // `&*DIGITS2.0.as_ptr().cast::<u16>().add(value)` — a
+                            // `'static` reference to a `static` table's element, and
+                            // one rustc compiles.
+                            Ty::RawPtr { elem, mutable: pointer_mutable } => {
+                                // A write is only behind a pointer that may write one:
+                                // `&mut *p` for `p: *const T` is rustc's `E0596`.
+                                if *mutable && !pointer_mutable {
+                                    refusal(self.diags, span, "a `&mut` of the pointee of a `*const` pointer (rustc's E0596: it is behind a shared pointer)");
+                                    return Err(());
+                                }
+                                let pointee = self.representative(elem.ty(self.store));
+                                let Some(borrowed) = busty_resolve::referenced(self.store, pointee, *mutable) else {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("a reference to `{}` through a raw pointer", self.shown(pointee)),
+                                    );
+                                    return Err(());
+                                };
+                                let ty = self.expect(span, borrowed, expected)?;
+                                return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: borrowed } });
+                            }
                             _ => {}
                         }
                     }
