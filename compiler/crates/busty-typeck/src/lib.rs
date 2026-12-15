@@ -3102,31 +3102,6 @@ fn builtin_trait_shape(ty: Ty) -> bool {
     )
 }
 
-/// The traits rustc's prelude puts in every module, in the order a path call tries
-/// them. Only `Clone` and `ToString` collide with anything a container declares
-/// here, and a container's own method is read first.
-const PRELUDE_TRAITS: &[&str] = &[
-    "Clone",
-    "Copy",
-    "Default",
-    "PartialEq",
-    "Eq",
-    "PartialOrd",
-    "Ord",
-    "From",
-    "Into",
-    "TryFrom",
-    "TryInto",
-    "AsRef",
-    "AsMut",
-    "ToOwned",
-    "ToString",
-    "Iterator",
-    "IntoIterator",
-    "FromIterator",
-    "Extend",
-];
-
 /// What a container's own methods declare as their receiver. `Type::method(args)`
 /// does no autoref and no autoderef, so this is the only thing the first argument
 /// is checked against.
@@ -3151,22 +3126,20 @@ fn container_method(name: &str, item: &str) -> Option<ContainerReceiver> {
     use ContainerReceiver::{ByValue, Exclusive, Shared};
     match name {
         "Vec" => match item {
-            "len" | "is_empty" | "capacity" | "as_slice" | "as_ptr" | "as_mut_ptr" => Some(Shared),
-            "push" | "pop" | "clear" | "reserve" | "truncate" | "remove" | "retain" | "swap" | "insert"
-            | "extend" | "extend_from_slice" | "dedup" | "append" => Some(Exclusive),
+            "len" | "is_empty" | "capacity" | "as_slice" => Some(Shared),
+            "push" | "pop" | "clear" | "reserve" | "truncate" | "insert" | "remove" | "retain"
+            | "dedup" => Some(Exclusive),
             _ => None,
         },
         "String" => match item {
-            "len" | "is_empty" | "capacity" | "as_str" | "as_bytes" | "as_ptr" => Some(Shared),
-            "push" | "push_str" | "clear" | "reserve" | "truncate" | "insert" | "insert_str" | "pop"
-            | "remove" | "extend" => Some(Exclusive),
+            "len" | "is_empty" | "capacity" | "as_str" | "as_bytes" => Some(Shared),
+            "push" | "push_str" | "clear" | "reserve" => Some(Exclusive),
             _ => None,
         },
         "Option" => match item {
             "is_some" | "is_none" | "as_ref" | "as_mut" => Some(Shared),
             "take" | "replace" => Some(Exclusive),
-            "unwrap" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" | "expect" | "map" | "map_or"
-            | "and_then" | "or" | "or_else" | "ok_or" | "ok_or_else" => Some(ByValue),
+            "unwrap" | "unwrap_or" | "expect" => Some(ByValue),
             _ => None,
         },
         _ => None,
@@ -12841,19 +12814,15 @@ self.is_place(base)
             return Ok(None);
         }
         let Some(declared) = container_method(name, item) else {
-            // A name the container does not declare of its own may still be a
-            // prelude trait's: `String::clone(s)` is `Clone::clone(s)` and takes a
-            // `&String`, so it is `E0308` and not "no such item". Only when no
-            // prelude trait carries the name — `sort`, `first`, `trim`, `iter` are
-            // `[T]`'s and `str`'s, reached through the containers' deref and not
-            // theirs — is it rustc's `E0599`.
-            if let Some(trait_def) = self.prelude_trait_declaring(item).or_else(|| self.trait_in_scope_declaring(item)) {
-                return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span).map(Some);
-            }
-            // `String`'s associated items are answered below, by the reading that
-            // already knows `String::from`, `String::try_from` and the miss
-            // `String::bogus(…)` is: an item this table does not carry is not
-            // refused here, it is handed back.
+            // Nothing else is read here: a name the table does not carry is not an
+            // item the container declares, and the form does not fall back to a
+            // trait the type may not implement (`Vec::next` reached `Iterator` and
+            // printed `Some(1)` — a `Vec` is not an iterator) or to a `[T]`/`str`
+            // method reached through the container's deref (`Vec::swap`,
+            // `Vec::sort`, `String::trim`). `String`'s associated items are the one
+            // exception: they are answered below by the reading that already knows
+            // `String::from` and `String::try_from`, so an item this table does not
+            // carry is handed back rather than refused here.
             if name == "String" {
                 return Ok(None);
             }
@@ -12920,45 +12889,6 @@ self.is_place(base)
             _ => receiver,
         };
         self.check_method_call(dispatch, item, callee_span, &[], rest, span, hint).map(Some)
-    }
-
-    /// The prelude trait that declares `item`, made on demand. This is what makes a
-    /// container path call to a trait's method resolve: `String::clone(s)` names
-    /// `Clone`'s `clone` with `Self = String`, and `Vec::to_string(…)` names none at
-    /// all, so it stays `E0599`.
-    fn prelude_trait_declaring(&mut self, item: &str) -> Option<DefId> {
-        for name in PRELUDE_TRAITS {
-            let Some(trait_def) = self.res.prelude_trait_def(self.store, name) else { continue };
-            if matches!(self.res.trait_member_receiver(self.store, trait_def, item), Some(Some(_))) {
-                return Some(trait_def);
-            }
-        }
-        None
-    }
-
-    /// The same question over every trait the body can name — the prelude's and the
-    /// one a `use` brought in (`String::from_str` with `FromStr` in scope). Only a
-    /// member that takes a receiver counts: an associated function keeps the
-    /// reading it had, because a trait's associated function needs a `Self` this
-    /// path does not settle.
-    fn trait_in_scope_declaring(&mut self, item: &str) -> Option<DefId> {
-        let candidates: Vec<DefId> = self
-            .res
-            .traits
-            .iter()
-            .filter(|decl| {
-                decl.methods.iter().any(|method| method.name == item && method.receiver.is_some())
-                    || (busty_resolve::trait_provided_members(&decl.name).contains(&item)
-                        && self.res.trait_of(decl.def).is_some())
-            })
-            .map(|decl| decl.def)
-            .collect();
-        for def in candidates {
-            if self.res.trait_in_scope_owned(self.store, def, self.module, Some(self.scope_owner)) {
-                return Some(def);
-            }
-        }
-        None
     }
 
     /// Whether `ty` is a reference, and whether it is a mutable one. `None` for a
