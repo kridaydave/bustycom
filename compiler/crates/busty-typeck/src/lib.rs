@@ -2765,6 +2765,7 @@ fn primitive_from(src: busty_store::IntTy, dst: busty_store::IntTy) -> bool {
         }
 }
 
+
 fn castable(from: Ty, to: Ty) -> bool {
     match (from, to) {
         (a, b) if a.is_numeric() && b.is_numeric() => true,
@@ -11143,6 +11144,154 @@ self.is_place(base)
         Err(())
     }
 
+    /// `S::g(&mut s, 5)`: a method named through its type's path, whose first
+    /// argument is the receiver. The qualifier has to name the type that argument
+    /// actually has — `S::g(&mut t)` on a `T` with its own `g` is not `S`'s method —
+    /// and the dispatch is the ordinary method call's, run on that first argument, so
+    /// the autoref, the bound check and the `&mut` receiver rule are the ones a
+    /// method call already has.
+    ///
+    /// What the argument is, is read without checking it: a bare local names its
+    /// type, and a struct literal names it in the source, which is the one non-local
+    /// shape that can be dispatched without a speculative read (a literal has no
+    /// local to move). A method whose row has no receiver is an associated function
+    /// through its path — `S::consume(s)` — and the value lookup below answers those;
+    /// a generic instantiation's method through its template's name is not read here
+    /// and behaves as it does without this function (`E0599` both ways).
+    fn assoc_fn_call(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        type_args: &[TySrc],
+        span: Span,
+        callee_span: Span,
+        hint: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some((name, qualifier)) = callee.split_last() else { return Ok(None) };
+        if qualifier.is_empty() || args.is_empty() {
+            return Ok(None);
+        }
+        // The first argument is the receiver *as a reference* — `S::g(&mut s, …)` —
+        // and the method's own autoref is what builds that reference from a place.
+        // So the dispatch runs on what the borrow names, which is what keeps a
+        // `&mut self` method's place rules: `&v` names an immutable place and the
+        // method refuses it exactly as `v.push(..)` would.
+        let target = match &args[0].kind {
+            ExprKind::Ref { inner, .. } => inner,
+            _ => &args[0],
+        };
+        // The dispatch is the ordinary method call's, read once: a receiver this
+        // build cannot check, a method that does not exist, or one whose receiver
+        // rules refuse the argument all leave the diagnostics to the value lookup
+        // below, which reports what the path really is.
+        // A bare local names its type outright, so the qualifier is checked before
+        // the dispatch and the method's **own** diagnostics stand when it matches:
+        // `Counter::bump(&c, 4)` is `E0596` ("cannot borrow `c` as mutable"), which
+        // is what the method call reports and what a reader needs — not a rewound
+        // "no such item", which would claim the method does not exist.
+        // What the receiver is, read without checking it: a bare local names its
+        // type, and a **struct literal** names it in the source — `S::get(&S { n: 4 })`
+        // is a temporary rustc accepts, and a literal has no local to move, so it is
+        // the one non-local shape this can dispatch without a speculative read.
+        let local_type = match &target.kind {
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                self.lookup_local(&path.segments[0]).map(|local| self.locals[local as usize].ty)
+            }
+            ExprKind::StructLit(lit) => {
+                let named = lit.path.last().map(String::as_str) == qualifier.last().map(String::as_str);
+                match named {
+                    true => self.type_path_of(&lit.path, lit.path_span).map(Ty::Adt),
+                    false => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(ty) = local_type {
+            if !self.qualifier_names(qualifier, ty) {
+                return Ok(None);
+            }
+            // A name the type has as an **associated function** is not a method
+            // through its path: `S::consume(s)` with `fn consume(s: S) -> i64` takes
+            // its argument by value and has no receiver, so the value lookup below
+            // is what answers it, exactly as `Rc::downgrade(&rc)` is answered. The
+            // row itself says which it is — `res.method` answers both, so the test
+            // is the receiver, not the name.
+            let declared = match self.representative(ty) {
+                Ty::Adt(def) => self.res.method(def, name).map(|method| method.receiver),
+                _ => None,
+            };
+            let Some(Some(receiver)) = declared else {
+                return Ok(None);
+            };
+            // **The written argument must have the shape the receiver declares.**
+            // rustc does no autoref on a path-form argument: `S::get(s)` for
+            // `fn get(&self)` is `E0308` (a `S` where a `&S` is wanted),
+            // `S::bump(s, 4)` for `fn bump(&mut self, ..)` must not write through a
+            // copy, and `S::take(&mut s)` for `fn take(self)` may not move out of a
+            // borrow. Peeling the `&` and letting the autoref rebuild it compiled all
+            // three — a refusal turned into a silent accept, which is the direction no
+            // corpus row can see and the one that ships wrong programs.
+            let written = match &args[0].kind {
+                ExprKind::Ref { mutable: false, .. } => Some(busty_syntax::ReceiverKind::Ref),
+                ExprKind::Ref { mutable: true, .. } => Some(busty_syntax::ReceiverKind::MutRef),
+                _ => None,
+            };
+            if written != Some(receiver) && !(written.is_none() && receiver == busty_syntax::ReceiverKind::Value) {
+                let wanted = match receiver {
+                    busty_syntax::ReceiverKind::Ref => "a `&` reference",
+                    busty_syntax::ReceiverKind::MutRef => "a `&mut` reference",
+                    busty_syntax::ReceiverKind::Value => "a value",
+                };
+                let found = match written {
+                    Some(busty_syntax::ReceiverKind::Ref) => "a `&` reference",
+                    Some(busty_syntax::ReceiverKind::MutRef) => "a `&mut` reference",
+                    _ => "a value",
+                };
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    args[0].span,
+                    format!("mismatched types: `{name}` takes its receiver as {wanted}, and the argument is {found}"),
+                );
+                return Err(());
+            }
+            return match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
+                Ok(call) => Ok(Some(call)),
+                Err(()) => Err(()),
+            };
+        }
+        // Anything but a bare local is left to the value lookup below: checking a
+        // receiver twice is not free even when the diagnostics are rewound — a read
+        // that moved a local stays moved — and the prelude's own bodies pay for it.
+        Ok(None)
+    }
+
+
+    /// Whether a path's qualifier names the type a value has: the last segment is
+    /// the type's own name, and for a builtin the name this build spells it by.
+    fn qualifier_names(&self, qualifier: &[String], ty: Ty) -> bool {
+        let last = qualifier.last().map(String::as_str).unwrap_or_default();
+        // The first argument is the receiver, so it arrives as the reference the
+        // method's `self` is: `S::g(&mut s, …)` names `S` and the value is a
+        // `&mut S`. What the qualifier has to match is what that reference points at.
+        let ty = self.reference_pointee(ty).unwrap_or(ty);
+        match ty {
+            // An instantiation's own name carries its arguments; the name the path
+            // writes is the **template's**, so a `Wrap<i64>` receiver answers `Wrap`.
+            Ty::Adt(def) => {
+                let template = self.res.instance(def).map(|row| row.template).unwrap_or(def);
+                self.res.adt_name(template).or_else(|| self.res.adt_name(def)).is_some_and(|name| name == last)
+            }
+            Ty::Vec { .. } => last == "Vec",
+            Ty::String => last == "String",
+            Ty::Option { .. } | Ty::OptRef { .. } => last == "Option",
+            Ty::Box(_) | Ty::BoxStr | Ty::BoxSlice { .. } => last == "Box",
+            Ty::App(id) => self.res.apps.get(id as usize).is_some_and(|(def, _)| {
+                self.res.adt_name(*def).is_some_and(|name| name == last)
+            }),
+            _ => false,
+        }
+    }
+
     /// One call, as written: a bare name (`f(…)`, `Point(…)`) or a qualified one
     /// (`Point::new(…)`, `Shape::Circle(…)`).
     fn check_call(
@@ -11191,6 +11340,15 @@ self.is_place(base)
                 }
                 return self.check_value_call(&callee_expr, args, span);
             }
+        }
+        // `S::g(&mut s, 5)`, `Vec::push(&mut v, 7)`, `BinaryHeap::push(&mut h, 7)`:
+        // a method named through its **type's path**. rustc resolves the qualifier in
+        // the type namespace and binds the method's `self` to the *first argument*, so
+        // the call writes one more argument than the method's own list. The receiver
+        // rules are the method call's own, which is what makes `Vec::push(&v, 7)` the
+        // same `E0596` an immutable `v.push(7)` is.
+        if let Some(call) = self.assoc_fn_call(callee, args, type_args, span, callee_span, hint)? {
+            return Ok(call);
         }
         // A path the *type* namespace answers with something that is not a
         // constructor: a trait, a type alias, an enum. It is not the callee and it
@@ -13578,6 +13736,11 @@ self.is_place(base)
         // widening table, and no floor impl spells them one by one. A pair in
         // the table is a value-preserving cast, so the call is that cast; a
         // pair outside it keeps the trait lookup's refusal below.
+        //
+        // `u64::from(flag)` is the table's neighbour: core also has
+        // `impl From<bool> for` every integer width, the flag as `1` or `0`,
+        // which is the same cast. `zmij` writes it at `src/lib.rs:190`,
+        // `u64::from(lo < p as u64)`.
         if item == "from" && args.len() == 1 {
             if let Ty::Int(dst) = self.representative(self_ty) {
                 let value = self.check_expr(&args[0], None)?;
@@ -13591,6 +13754,14 @@ self.is_place(base)
                             kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
                         });
                     }
+                } else if self.representative(value.ty) == Ty::Bool {
+                    let value = self.coerce(span, Ty::Bool, value)?;
+                    let ty = self.expect(span, Ty::Int(dst), hint)?;
+                    return Ok(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
+                    });
                 }
             }
         }
@@ -15268,10 +15439,19 @@ self.is_place(base)
         // `Cow` now carries the `Deref<Target = str>` impl those are read beside.
         // Walking that step for them would hand the lookup the text instead of the
         // `Cow` and report `as_ref` missing on `&str`, which rustc has.
+        //
+        // The same step is wrong for any name the type itself answers: rustc looks
+        // an impl's methods up on the receiver before it derefs, so `c.clone()` is
+        // `Clone for Cow`'s — the impl #875 registers — and walking the deref first
+        // handed the lookup `str` and reported `Borrowed` missing on the clone's
+        // type. The question is asked of the impl table, not of a name list, so a
+        // method-landing beside a `Deref<Target = str>` cannot reopen it.
         if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
             let derefs_to_text = name != "deref"
                 && name != "deref_mut"
-                && !(matches!(name, "as_ref" | "into_owned") && self.cow_text(Ty::Adt(def)))
+                && !(self.cow_text(Ty::Adt(def))
+                    && (matches!(name, "as_ref" | "into_owned" | "to_mut")
+                        || !self.res.candidates(Ty::Adt(def), name).is_empty()))
                 && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| row.target == Ty::Str);
             if derefs_to_text {
                 if let Some((call, target)) = self.deref_call(receiver_expr.clone(), Ty::Adt(def), span, false) {
@@ -19412,6 +19592,26 @@ self.is_place(base)
         let sequence = self.representative(ty);
         match sequence {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
+            // `boxed[i]` where the box holds an array: the box's one word is the
+            // allocation's address, so this is `(*boxed)[i]` — the star's own
+            // dereference and no field in front of it.
+            Ty::Box(pointee) => {
+                let target = self.store.pointee_of(pointee).map(|target| self.representative(target));
+                match target {
+                    Some(inner @ (Ty::Array { elem, .. } | Ty::Slice { elem, .. })) => {
+                        place.projections.push(TProjection::Deref);
+                        Ok((place, elem, inner))
+                    }
+                    _ => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("indexing `{}`: only an array, a slice and a vector have an index", self.shown(sequence)),
+                        );
+                        Err(())
+                    }
+                }
+            }
             other => {
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
@@ -25265,6 +25465,17 @@ self.is_place(base)
             }
             return Ok(TExpr { ty: Ty::BoxStr, span, kind: TExprKind::BoxStrFrom(Box::new(source)) });
         }
+        // `Box::from([T; N])`: rustc's `Box<[T; N]>`, one block holding the array
+        // itself. Not the `Box<[T]>` a borrowed slice makes — that spelling carries
+        // a length word beside the address, and here the length is the array's own,
+        // so the value is what `Box::new([T; N])` already builds.
+        let array_source = self.probe_rolled_back(|checked| checked.check_expr(&args[0], None).map(|value| value.ty));
+        if matches!(array_source.map(|ty| self.representative(ty)), Ok(Ty::Array { .. })) {
+            let source = self.check_expr(&args[0], None)?;
+            let pointee = self.representative(source.ty);
+            let ty = self.store.intern_box(pointee);
+            return Ok(TExpr { ty, span, kind: TExprKind::BoxNew(Box::new(source)) });
+        }
         // The written `[T]`: a `Box::<[u8]>::from(…)` names the slice the box is
         // over, and nothing else in the spelling does.
         let written = match type_args {
@@ -29219,6 +29430,20 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
+        // `Cow<str>::to_mut`: a `&mut String` built out of the borrowed half is a
+        // promotion this build has no lowering for, so the name is answered with
+        // that sentence rather than by whatever the text answers. Reached by type
+        // — the pre-deref leaves a `Cow`'s own names on the `Cow` — so the refusal
+        // names the surface and not `&str`.
+        if name == "to_mut" && args.is_empty() {
+            let cow = self.res.builtins.cow?;
+            let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
+            if template != cow || cargs.len() != 1 || !self.representative(cargs[0]).is_text() {
+                return None;
+            }
+            refusal(self.diags, span, "`Cow::to_mut` (a `&mut String` built from the half a `Cow` borrows)");
+            return Some(Err(()));
+        }
         // `Cow<str>::into_owned`: the owned half, or a copy of the borrowed
         // text. By value, like rustc's; the `CowView`+`StrToString` lowering
         // is the of-copy half, done in MIR over the tag.
