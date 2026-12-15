@@ -445,8 +445,18 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
         return Ok(match container {
             // The chain's item is a value, so an element this build copies is
             // pushed as it is and one it does not is cloned through its own impl.
+            // A text element is cloned into a new buffer element by element: the
+            // chain's item would be a `String` read out of a borrowed sequence,
+            // which this build refuses, so the copy is the index walk a `push`
+            // of each element's view.
+            Container::Vec(_) if is_string(inner) => format!(
+                "{{ let mut __c: Vec<String> = Vec::new(); let mut __i: usize = 0; while __i < {place}.len() {{ let __e = &{place}[__i]; __c.push(String::from(__e.as_str())); __i = __i + 1; }} __c }}"
+            ),
             Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(inner, "v")?),
-            Container::Option(_) => format!("match {place} {{ Some(v) => Some({}), None => None }}", clone_element(inner, "v")?),
+            Container::Option(_) => format!(
+                "{{ let __r = &{place}; match __r {{ Some(v) => Some({}), None => None }} }}",
+                clone_element(inner, "v")?
+            ),
             // `Box<str>`: the box owns a block of text, so its clone is a new block
             // holding a copy — rustc's `impl<T: ?Sized + Clone> Clone for Box<T>`
             // reaches `str`'s own clone the same way. `Box::new` would name a
@@ -455,11 +465,24 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             Container::Boxed(_) if matches!(inner, TySrc::Str) => format!("Box::from(*{place})"),
             Container::Boxed(_) => format!("Box::new({})", clone_value(holder, inner, &format!("(*{place})"))?),
             Container::Array(_, len) => {
+                // A text element is borrowed into a local before its view is
+                // taken: `as_str` on an element read out of an index is refused by
+                // name, and the borrow is the place the view is of.
+                let mut lets = String::new();
                 let mut values = Vec::new();
                 for index in 0..len {
-                    values.push(clone_element(inner, &format!("{place}[{index}]"))?);
+                    let element = format!("{place}[{index}]");
+                    if is_string(inner) {
+                        lets.push_str(&format!("let __e{index} = &{element}; "));
+                        values.push(format!("String::from(__e{index}.as_str())"));
+                    } else {
+                        values.push(clone_element(inner, &element)?);
+                    }
                 }
-                format!("[{}]", values.join(", "))
+                match lets.is_empty() {
+                    true => format!("[{}]", values.join(", ")),
+                    false => format!("{{ {lets}[{}] }}", values.join(", ")),
+                }
             }
         });
     }
@@ -609,6 +632,51 @@ fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
     ))
 }
 
+/// Whether a value of this type is text — a `&str` or a `String`, which every
+/// text operator answers for as two byte runs.
+fn is_text(ty: &TySrc) -> bool {
+    matches!(ty, TySrc::Str) || is_string(ty)
+}
+
+/// The two operand expressions for one text element of a container.
+///
+/// A text element is borrowed into a local and read as its `&str` view: a
+/// `String` read out of an index by value is a move out of the container
+/// (`E0507`), and `as_str` on a read that is not a place is refused by name, so
+/// the borrow is what makes the element a place the view can be taken of. The
+/// view is also what a pair of texts compares and orders by — a `&String` pair is
+/// not a text pair to the operator table.
+///
+/// Only text takes this route: every other element is handed on as it sits. A
+/// named element that owns something is compared through its place by
+/// `eq_value`'s leaf, and ordered as the element's own `<`.
+fn element_operands(
+    pad: &str,
+    ty: &TySrc,
+    left: &str,
+    right: &str,
+    lines: &mut Vec<String>,
+    names: &mut Names,
+) -> (String, String) {
+    if !is_text(ty) {
+        return (left.to_owned(), right.to_owned());
+    }
+    let a = names.next("t");
+    let b = names.next("t");
+    lines.push(format!("{pad}let {a} = &{left};"));
+    lines.push(format!("{pad}let {b} = &{right};"));
+    (format!("{a}.as_str()"), format!("{b}.as_str()"))
+}
+
+/// The operand expression for a payload matched through a reference: it is
+/// already a place, so a text payload reads as its `&str` view directly.
+fn payload_operand(ty: &TySrc, expr: &str) -> String {
+    match is_text(ty) {
+        true => format!("{expr}.as_str()"),
+        false => expr.to_owned(),
+    }
+}
+
 /// One field's comparison, as statements that answer `false` at the first
 /// difference and fall through when the two values agree — rustc's `&&` over the
 /// fields, with the same short circuit.
@@ -641,25 +709,52 @@ fn eq_value(
                 lines.push(format!("{pad}if {left}.len() != {right}.len() {{ return false; }}"));
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() {{"));
-                eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names, params)?;
+                let inner_pad = format!("{pad}    ");
+                let (element_left, element_right) = element_operands(
+                    &inner_pad,
+                    inner,
+                    &format!("{left}[{index}]"),
+                    &format!("{right}[{index}]"),
+                    lines,
+                    names,
+                );
+                eq_value(holder, inner, &element_left, &element_right, lines, depth + 1, names, params)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
             }
             Container::Array(_, len) => {
                 comparable(holder, inner, "PartialEq")?;
                 for index in 0..len {
-                    eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names, params)?;
+                    let (element_left, element_right) = element_operands(
+                        &pad,
+                        inner,
+                        &format!("{left}[{index}]"),
+                        &format!("{right}[{index}]"),
+                        lines,
+                        names,
+                    );
+                    eq_value(holder, inner, &element_left, &element_right, lines, depth, names, params)?;
                 }
             }
             Container::Option(_) => {
                 comparable(holder, inner, "PartialEq")?;
                 let a = names.next("a");
                 let b = names.next("b");
-                lines.push(format!("{pad}if {left}.is_none() != {right}.is_none() {{ return false; }}"));
-                lines.push(format!("{pad}match {left} {{"));
-                lines.push(format!("{pad}    Some({a}) => match {right} {{"));
+                // The scrutinee is a reference bound to a local, so a payload is
+                // borrowed from the field rather than moved out of it. A `match`
+                // on the field's own place reads it by value, which emptied the
+                // field — `S { v: Some(7) }` answered `None` after its own
+                // `clone` — and a payload this build will not copy out of a
+                // reference (`String`, a struct) is rustc's `E0507` there.
+                let left_ref = names.next("r");
+                let right_ref = names.next("r");
+                lines.push(format!("{pad}let {left_ref} = &{left};"));
+                lines.push(format!("{pad}let {right_ref} = &{right};"));
+                lines.push(format!("{pad}if {left_ref}.is_none() != {right_ref}.is_none() {{ return false; }}"));
+                lines.push(format!("{pad}match {left_ref} {{"));
+                lines.push(format!("{pad}    Some({a}) => match {right_ref} {{"));
                 lines.push(format!("{pad}        Some({b}) => {{"));
-                eq_value(holder, inner, &a, &b, lines, depth + 2, names, params)?;
+                eq_value(holder, inner, &payload_operand(inner, &a), &payload_operand(inner, &b), lines, depth + 2, names, params)?;
                 lines.push(format!("{pad}        }}"));
                 lines.push(format!("{pad}        None => {{}}"));
                 lines.push(format!("{pad}    }},"));
@@ -693,14 +788,17 @@ fn eq_value(
         // above writes. A scalar, a reference and a type parameter keep the direct
         // spelling: a parameter's `==` is its bound's, and a borrow of it is not the
         // same comparison.
-        TySrc::Named(name) if !params.contains(name) => {
+        TySrc::Named(name) if !params.contains(name) && !is_text(ty) => {
             lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
             Ok(())
         }
-        TySrc::Path(_) => {
+        TySrc::Path(_) if !is_text(ty) => {
             lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
             Ok(())
         }
+        // A text comparison is a comparison of two views: `&a != &b` on a pair of
+        // `&str` views borrows a temporary, and a `&String` pair is not a text
+        // pair to the operator table — while the views themselves are.
         _ => {
             lines.push(format!("{pad}if {left} != {right} {{ return false; }}"));
             Ok(())
@@ -711,12 +809,13 @@ fn eq_value(
 /// Whether `==` on this field's type is an answer this build computes. A
 /// comparison it does not compute would be a compile error inside the impl, so the
 /// derive refuses the field first, naming it.
+///
+/// A `String` is compared by its text: `a == b` on two of them is the byte walk
+/// rustc's `PartialEq for String` is, so an owning field of one is a comparison
+/// this build has — the one it refused by name until a derive over a `String`
+/// field could write it.
 fn comparable(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
     match ty {
-        _ if is_string(ty) || is_vec(ty) => Err(Refusal::not_built(format!(
-            "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build compares integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
-            describe(ty)
-        ))),
         TySrc::Unsupported(text) => Err(Refusal::not_built(format!(
             "a `#[derive({trait_name})]` on `{holder}` with a field of type {text}"
         ))),
@@ -864,7 +963,16 @@ fn ord_value(
                 let index = names.next("i");
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() && {index} < {right}.len() {{"));
-                ord_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names)?;
+                let inner_pad = format!("{pad}    ");
+                let (element_left, element_right) = element_operands(
+                    &inner_pad,
+                    inner,
+                    &format!("{left}[{index}]"),
+                    &format!("{right}[{index}]"),
+                    lines,
+                    names,
+                );
+                ord_value(holder, inner, &element_left, &element_right, lines, depth + 1, names)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}if {left}.len() < {right}.len() {{ return core::cmp::Ordering::Less; }}"));
@@ -873,22 +981,34 @@ fn ord_value(
             Container::Array(_, len) => {
                 ordered(holder, inner, "Ord")?;
                 for index in 0..len {
-                    ord_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names)?;
+                    let (element_left, element_right) = element_operands(
+                        &pad,
+                        inner,
+                        &format!("{left}[{index}]"),
+                        &format!("{right}[{index}]"),
+                        lines,
+                        names,
+                    );
+                    ord_value(holder, inner, &element_left, &element_right, lines, depth, names)?;
                 }
             }
             Container::Option(_) => {
                 ordered(holder, inner, "Ord")?;
                 let a = names.next("a");
                 let b = names.next("b");
-                lines.push(format!("{pad}if {left}.is_none() != {right}.is_none() {{"));
+                let left_ref = names.next("r");
+                let right_ref = names.next("r");
+                lines.push(format!("{pad}let {left_ref} = &{left};"));
+                lines.push(format!("{pad}let {right_ref} = &{right};"));
+                lines.push(format!("{pad}if {left_ref}.is_none() != {right_ref}.is_none() {{"));
                 lines.push(format!(
-                    "{pad}    if {left}.is_none() {{ return core::cmp::Ordering::Less; }} else {{ return core::cmp::Ordering::Greater; }}"
+                    "{pad}    if {left_ref}.is_none() {{ return core::cmp::Ordering::Less; }} else {{ return core::cmp::Ordering::Greater; }}"
                 ));
                 lines.push(format!("{pad}}}"));
-                lines.push(format!("{pad}match {left} {{"));
-                lines.push(format!("{pad}    Some({a}) => match {right} {{"));
+                lines.push(format!("{pad}match {left_ref} {{"));
+                lines.push(format!("{pad}    Some({a}) => match {right_ref} {{"));
                 lines.push(format!("{pad}        Some({b}) => {{"));
-                ord_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                ord_value(holder, inner, &payload_operand(inner, &a), &payload_operand(inner, &b), lines, depth + 2, names)?;
                 lines.push(format!("{pad}        }}"));
                 lines.push(format!("{pad}        None => {{}}"));
                 lines.push(format!("{pad}    }},"));
@@ -944,10 +1064,6 @@ fn ordered(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
         // lifetime that would have been written is erased before this table
         // sees the field — `&OsStr` in clap_lex's `ParsedArg` is the case.)
         TySrc::Ref { .. } => Ok(()),
-        _ if is_string(ty) || is_vec(ty) => Err(Refusal::not_built(format!(
-            "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build orders integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
-            describe(ty)
-        ))),
         TySrc::Ptr { .. } | TySrc::Ref { .. } | TySrc::Fn { .. } | TySrc::Array { .. } => Err(Refusal::not_built(format!(
             "a `#[derive({trait_name})]` on `{holder}` with a field of type {}",
             describe(ty)
@@ -1083,7 +1199,16 @@ fn lt_value(
                 let index = names.next("i");
                 lines.push(format!("{pad}let mut {index}: usize = 0;"));
                 lines.push(format!("{pad}while {index} < {left}.len() && {index} < {right}.len() {{"));
-                lt_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names)?;
+                let inner_pad = format!("{pad}    ");
+                let (element_left, element_right) = element_operands(
+                    &inner_pad,
+                    inner,
+                    &format!("{left}[{index}]"),
+                    &format!("{right}[{index}]"),
+                    lines,
+                    names,
+                );
+                lt_value(holder, inner, &element_left, &element_right, lines, depth + 1, names)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
                 lines.push(format!("{pad}if {left}.len() < {right}.len() {{ return true; }}"));
@@ -1092,20 +1217,32 @@ fn lt_value(
             Container::Array(_, len) => {
                 ordered(holder, inner, "PartialOrd")?;
                 for index in 0..len {
-                    lt_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names)?;
+                    let (element_left, element_right) = element_operands(
+                        &pad,
+                        inner,
+                        &format!("{left}[{index}]"),
+                        &format!("{right}[{index}]"),
+                        lines,
+                        names,
+                    );
+                    lt_value(holder, inner, &element_left, &element_right, lines, depth, names)?;
                 }
             }
             Container::Option(_) => {
                 ordered(holder, inner, "PartialOrd")?;
                 let a = names.next("a");
                 let b = names.next("b");
-                lines.push(format!("{pad}if {left}.is_none() != {right}.is_none() {{"));
-                lines.push(format!("{pad}    if {left}.is_none() {{ return true; }} else {{ return false; }}"));
+                let left_ref = names.next("r");
+                let right_ref = names.next("r");
+                lines.push(format!("{pad}let {left_ref} = &{left};"));
+                lines.push(format!("{pad}let {right_ref} = &{right};"));
+                lines.push(format!("{pad}if {left_ref}.is_none() != {right_ref}.is_none() {{"));
+                lines.push(format!("{pad}    if {left_ref}.is_none() {{ return true; }} else {{ return false; }}"));
                 lines.push(format!("{pad}}}"));
-                lines.push(format!("{pad}match {left} {{"));
-                lines.push(format!("{pad}    Some({a}) => match {right} {{"));
+                lines.push(format!("{pad}match {left_ref} {{"));
+                lines.push(format!("{pad}    Some({a}) => match {right_ref} {{"));
                 lines.push(format!("{pad}        Some({b}) => {{"));
-                lt_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                lt_value(holder, inner, &payload_operand(inner, &a), &payload_operand(inner, &b), lines, depth + 2, names)?;
                 lines.push(format!("{pad}        }}"));
                 lines.push(format!("{pad}        None => {{}}"));
                 lines.push(format!("{pad}    }},"));
@@ -1676,13 +1813,29 @@ fn hash_value(
             Container::Vec(_) | Container::Array(..) => {
                 lines.push(format!("{pad}state.write_u64({value}.len() as u64);"));
                 let item = names.next("item");
-                lines.push(format!("{pad}for {item} in {value}.iter() {{"));
-                hash_value(holder, inner, &item, lines, depth + 1, names)?;
-                lines.push(format!("{pad}}}"));
+                if is_text(inner) {
+                    // A text element is hashed through the element's own place:
+                    // the chain's item would be a `String` read out of a borrowed
+                    // sequence, which this build refuses, and `as_str` on a read
+                    // that is not a place is refused by name.
+                    let index = names.next("i");
+                    lines.push(format!("{pad}let mut {index}: usize = 0;"));
+                    lines.push(format!("{pad}while {index} < {value}.len() {{"));
+                    lines.push(format!("{pad}    let {item} = &{value}[{index}];"));
+                    lines.push(format!("{pad}    {item}.as_str().hash(state);"));
+                    lines.push(format!("{pad}    {index} = {index} + 1;"));
+                    lines.push(format!("{pad}}}"));
+                } else {
+                    lines.push(format!("{pad}for {item} in {value}.iter() {{"));
+                    hash_value(holder, inner, &item, lines, depth + 1, names)?;
+                    lines.push(format!("{pad}}}"));
+                }
             }
             Container::Option(_) => {
                 let item = names.next("item");
-                lines.push(format!("{pad}match {value} {{"));
+                let item_ref = names.next("r");
+                lines.push(format!("{pad}let {item_ref} = &{value};"));
+                lines.push(format!("{pad}match {item_ref} {{"));
                 lines.push(format!("{pad}    Some({item}) => {{ state.write_u64(1);"));
                 hash_value(holder, inner, &item, lines, depth + 2, names)?;
                 lines.push(format!("{pad}    }}"));
@@ -1692,6 +1845,15 @@ fn hash_value(
             Container::Boxed(_) => {
                 hash_value(holder, inner, &format!("(*{value})"), lines, depth, names)?;
             }
+        }
+        return Ok(());
+    }
+    // A tuple mixes each element in turn and nothing between them — rustc's
+    // `Hash` for a tuple, whose fields are hashed in declaration order with no
+    // length or separator of its own.
+    if let TySrc::Tuple(elements) = ty {
+        for (index, element) in elements.iter().enumerate() {
+            hash_value(holder, element, &format!("{value}.{index}"), lines, depth, names)?;
         }
         return Ok(());
     }
