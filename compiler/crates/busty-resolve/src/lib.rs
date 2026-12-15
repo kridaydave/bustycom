@@ -3342,8 +3342,9 @@ impl Resolution {
             Ty::Option { elem } => {
                 let inner = self.subst_shape(store, elem.ty(store), args);
                 let resolved = match inner {
-                    Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
-                    Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+                    Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false }),
+                    Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
+                    Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: true }),
                     // A payload this shape cannot name — `Wrap<T>` comes back an
                     // open application, which `ElemTy::of` has no element for — is
                     // *not* answered here. Returning the still-open `ty` shadowed
@@ -3484,7 +3485,7 @@ impl Resolution {
             // `get` answers `Option<__ptr<T>>`, and at `OnceLock<Config>` that is
             // the one-word shape over `Config` — and over `i32`, `&str` and every
             // other element a pointee can be, not only a declared struct.
-            Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.subst_elem(store, elem, args), mutable },
+            Ty::OptRef { elem, mutable, raw } => Ty::OptRef { elem: self.subst_elem(store, elem, args), mutable, raw },
             // A reference whose pointee is an *element* carries a parameter the
             // same way a container does: `&(T, u8)` is `PrimRef` over
             // `ElemTy::Tuple`, and a tuple element is a row of `Ty` that can name a
@@ -6002,8 +6003,9 @@ impl Resolution {
                 }
                 let inner = self.subst_ty(store, elem.ty(store), args)?;
                 match inner {
-                    Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
-                    Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+                    Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false }),
+                    Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
+                    Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: true }),
                     Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
                     other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
                 }
@@ -6042,11 +6044,11 @@ impl Resolution {
             // `Option<__ptr<T>>` is an `OptRef` whose pointee is the parameter:
             // instantiating the item substitutes the argument into the pointee
             // the same way, so a settled option-of-address names a settled type.
-            Ty::OptRef { elem: ElemTy::Param(index), mutable } => match self.subst_ty(store, Ty::Param(index), args)? {
-                Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
-                Ty::Assoc(id) => Some(Ty::OptRef { elem: ElemTy::Assoc(id), mutable }),
-                Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
-                other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
+            Ty::OptRef { elem: ElemTy::Param(index), mutable, raw } => match self.subst_ty(store, Ty::Param(index), args)? {
+                Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw }),
+                Ty::Assoc(id) => Some(Ty::OptRef { elem: ElemTy::Assoc(id), mutable, raw }),
+                Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable, raw }),
+                other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable, raw }),
             },
             // A reference to an element that is a tuple or an instance carries the
             // parameter its element names, exactly as the shape walk does it:
@@ -6575,8 +6577,9 @@ impl Footprint for Resolution {
 
 /// The `Option` a written payload type names: the tag-and-payload shape
 /// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
-/// payload is an address — `&T`, and the `__ptr<T>` the prelude spells an
-/// address with. `None` when the payload is a shape an option cannot hold.
+/// payload is an address — `&T`, `*const T`, and the `__ptr<T>` the prelude
+/// spells an address with — carrying which of those spellings it was.
+/// `None` when the payload is a shape an option cannot hold.
 ///
 /// A bare type parameter is a payload an option *does* hold, in a template:
 /// `fn give<T>(x: T) -> Option<T>` is serde's generated `Some(value)` shape, and
@@ -6587,30 +6590,32 @@ impl Footprint for Resolution {
 /// reaches MIR, which is the same rule `Vec<T>` already follows.
 pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
     match inner {
-        Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
-        Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false }),
+        Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
         // `Option<&mut T>` where `T` is still a signature's parameter: a reference
         // is one word whatever it points at, so the payload is an address over the
         // parameter — the element row `Option<&__ptr<T>>` already carries, and
         // instantiation substitutes it. `Rc::get_mut` returns exactly this shape
         // from a template, so a signature is where it is written.
-        Ty::ParamRef { index, mutable } => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable }),
+        Ty::ParamRef { index, mutable } => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable, raw: false }),
         // `Option<__ptr<T>>`: the payload is an address, which is the one-word
         // shape `Ty::OptRef` is. The pointee's own type is what the reference
         // names, so a template keeps its parameter there and instantiation
         // substitutes it.
         Ty::Ptr(pointee) => match *store.pointees.get(pointee as usize)? {
-            Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable: false }),
-            Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable: false }),
-            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable: false }),
+            Ty::Adt(def) => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable: false, raw: false }),
+            Ty::Param(index) => Some(Ty::OptRef { elem: ElemTy::Param(index), mutable: false, raw: false }),
+            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable: false, raw: false }),
         },
         // `Option<*const T>` / `Option<*mut T>`: a raw pointer is one word, the
         // shape `Ty::OptRef` already is, and every pointee this build lays out is
-        // an element (`ElemTy::of`). The payload's own operations — `is_some`,
-        // `unwrap`, `?`, `map` — read the tag and the word, not the pointee's
-        // kind, so one shape answers both spellings. `memchr` asks for this at a
-        // closure signature (`impl FnMut(*const u8, *const u8) -> Option<*const u8>`).
-        Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+        // an element (`ElemTy::of`). The tag reads the same either way, so the row
+        // is shared; `raw` is what keeps `*const u8` a raw pointer and not the
+        // `&u8` beside it, which matters the moment a body reads the payload back
+        // and calls a method on it — `memchr`'s `Finder::find` is
+        // `Some(found.distance(hstart))` on a `*const u8`, and `distance` is a
+        // method of a trait implemented for the pointer, not for the reference.
+        Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: true }),
         // `Option<&String>`, `Option<&Vec<T>>`: a reference to a builtin
         // container is `Ty::RefTo` — one word over a named pointee — and its
         // payload is that pointee read as an element. It is the shape
@@ -6619,7 +6624,7 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // the rest.
         Ty::RefTo { pointee, mutable } => match *store.pointees.get(pointee as usize)? {
             Ty::Option { .. } => None,
-            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable }),
+            other => ElemTy::of(store, other).map(|elem| Ty::OptRef { elem, mutable, raw: false }),
         },
         // `Option<&dyn Trait>`, `Option<Box<dyn Trait + Send + Sync>>`: the payload
         // is the object's own two words beside the tag, so it is `Ty::Option` and

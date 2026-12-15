@@ -5791,8 +5791,16 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
-        Ty::OptRef { elem, mutable } => {
-            out.push_str(if mutable { "optrefmut(" } else { "optref(" });
+        // The payload's spelling is part of the type: `Option<&u8>` and
+        // `Option<*const u8>` are the same `{ i1, ptr }` layout and two types,
+        // so one instantiation apiece gets one mangled name apiece.
+        Ty::OptRef { elem, mutable, raw } => {
+            out.push_str(match (raw, mutable) {
+                (false, false) => "optref(",
+                (false, true) => "optrefmut(",
+                (true, false) => "optraw(",
+                (true, true) => "optrawmut(",
+            });
             type_id_elem(item, elem, out)?;
             out.push(')');
         }
