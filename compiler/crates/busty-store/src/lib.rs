@@ -1836,6 +1836,18 @@ impl Ty {
     pub fn is_numeric(self) -> bool {
         self.is_integral() || self.is_floating()
     }
+
+    /// Is this the text type — the `str` a parameter without a size stands for?
+    /// This build spells that type two ways and both are the same type: [`Ty::Str`]
+    /// is `&str`, the two words a value has, and [`Ty::StrPointee`] is `str` itself,
+    /// which is what a `?Sized` parameter's argument list carries. A question about
+    /// the type rather than about a value — a `Cow`'s payload, an `impl AsRef<_>` —
+    /// has to admit both, or the spelling a `?Sized` slot happens to hold answers
+    /// the same question the other way. `&mut str` is deliberately not here: it is
+    /// a view with a permission the payload never has.
+    pub fn is_text(self) -> bool {
+        matches!(self, Ty::Str | Ty::StrPointee)
+    }
 }
 
 /// How many bytes a value of `ty` occupies, laid out as LLVM lays out an unpacked

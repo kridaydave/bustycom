@@ -4265,7 +4265,7 @@ impl Resolution {
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Display") {
             if let Some(cow) = self.builtins.cow {
                 if let Some((template, args)) = self.decompose(ty) {
-                    if template == cow && args.len() == 1 && args[0] == Ty::Str {
+                    if template == cow && args.len() == 1 && args[0].is_text() {
                         return true;
                     }
                 }
