@@ -2504,30 +2504,33 @@ class MergeQueueTest(unittest.TestCase):
                              "`%s` starts on a pull request whose build failed, so it reads an "
                              "artifact that was never made" % name)
 
-    def test_the_llvm_arm_runs_outside_the_default_pull_request(self):
-        """Where `in-process` went, and why the bar it carries did not go with it.
+    def test_the_llvm_arm_runs_on_every_pull_request(self):
+        """`in-process` runs unlabelled, because it is the second encoder's only reader.
 
-        It left the default pull-request path on 14 Dec: over the 20 pull-request runs that
-        measured it, it cost 449-793 s (median 573 s) of a pull request's 1,485
-        runner-seconds — 37% — and it held a third slot at the same time as the required
-        pair. Nothing merges on it: branch protection wants `selftest` and `memory` by name.
-        So the lane moved and did not shrink: two arms, one job, `llvm_arm_verdicts.py`'s
-        two bars, one artifact per arm.
-
-        The half that must not regress silently is the other one: a lane that leaves the
-        pull request and lands nowhere else is a bar nobody reads. So this reads the lane's
-        `if` for each event it is supposed to serve, and reads its steps for the bars.
+        It was off the default path from 14 Dec for a wall argument — 449-793 s of a pull
+        request's 1,485 runner-seconds — and back on it on 15 Dec for a correctness one: it
+        is the only lane where a **new corpus case** is compiled by the LLVM backend, and
+        `heavy` was narrowed to changes that can move the graded row, which a corpus case
+        cannot. Gated on the label, every unlabelled case would have landed read by one
+        encoder and never by the other; #879's zero-byte layer was invisible to the native
+        arm and found only here. So the condition must not mention labels at all, and the
+        bars that made the lane worth its wall stay with it.
         """
         job = self.jobs(self.read("busty.yml"))["in-process"]
         condition = self.condition(job, "in-process")
-        self.assertFalse(
-            self.runs(condition, "pull_request", action="synchronize"),
-            "`in-process` is back on every pull request: it was 573 s of a three-slot pool's "
-            "four per run, and the default pull request is where the queue is")
         self.assertTrue(
-            self.runs(condition, "pull_request", action="synchronize", labels=("heavy",)),
-            "`in-process` no longer answers the `heavy` label, so there is no way to ask for "
-            "the LLVM arm before a merge")
+            self.runs(condition, "pull_request", action="synchronize"),
+            "`in-process` does not run on an unlabelled pull request: the LLVM arm is the only "
+            "lane that compiles a new corpus case with the second encoder, and a case-carrying "
+            "pull request does not carry `heavy`")
+        self.assertNotIn(
+            "labels", condition or "",
+            "`in-process` is gated on a pull request label again, so a case (or a diagnostic "
+            "fix) can land compiled by one encoder and unread by the other")
+        self.assertFalse(
+            self.runs(condition, "push"),
+            "`in-process` runs on every landing: that is 8-12 minutes added to the run the "
+            "trunk's verdict is read from")
         self.assertTrue(
             self.runs(condition, "schedule"),
             "nothing measures the LLVM backend on a scheduled run, so a codegen regression "
@@ -2647,10 +2650,11 @@ class MergeQueueTest(unittest.TestCase):
             "a landing whose memory was skipped by design": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "yes",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 0),
-            # `in-process` is the LLVM arm and not a required check: it left the default
-            # pull-request path on 14 Dec. Its own conclusion reddens the run; this job's
-            # job is only to name it, so neither a skip nor a failure of it may turn a
-            # green required pair red here, and the next case must still stay green.
+            # `in-process` is the LLVM arm and not a required check: it runs on every pull
+            # request, and on a merge-queue entry and a landing it is legitimately absent.
+            # Its own conclusion reddens the run; this job's job is only to name it, so
+            # neither a skip nor a failure of it may turn a green required pair red here,
+            # and the next case must still stay green.
             "a pull request the LLVM arm measured": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
@@ -2661,8 +2665,8 @@ class MergeQueueTest(unittest.TestCase):
                  "LANE_INPROCESS": "failure"}, 0),
         }
         for label, (env, expected) in cases.items():
-            # The LLVM arm's answer, defaulted to the skip a default pull request now gets
-            # and overridden by the two cases that are about it.
+            # The LLVM arm's answer, defaulted to the skip a landing and a merge-queue entry
+            # get (it runs on every pull request) and overridden by the two cases about it.
             given = dict({"LANE_INPROCESS": "skipped"}, **env)
             done = subprocess.run(["bash", "-c", script],
                                   env=dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **given),
