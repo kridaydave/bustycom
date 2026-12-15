@@ -1479,6 +1479,10 @@ pub struct Resolution {
     /// layout is refused by name rather than laid out at the width an unsettled
     /// projection reads as.
     pub stuck_projection: Option<DefId>,
+    /// The declarations whose layout never settled, and the field that stopped it.
+    /// An instantiation of one of them quotes this, so the refusal says which
+    /// field has no layout rather than only that the type has none.
+    layout_refusals: Vec<(DefId, String)>,
     /// Instantiations built while reading declarations, before the impls that
     /// bind their projections exist: their fields are substituted again once the
     /// bindings are in, and the layouts follow from that answer.
@@ -10220,6 +10224,7 @@ pub fn register(
         building: Vec::new(),
         infinite: None,
         stuck_projection: None,
+        layout_refusals: Vec::new(),
         pending_layouts: Vec::new(),
         impls_read: false,
         instantiation_settled: false,
@@ -10862,23 +10867,29 @@ pub fn register(
                 // field, because `BUSTY001 the fields of def 1849 could not be
                 // resolved` reached the reader as an internal code with no span and
                 // a number that meant nothing to them.
+                // Every kind of declaration, not only a `struct`: `anyhow` writes
+                // this shape as an enum variant (`ChainState::Buffered { rest:
+                // vec::IntoIter<&dyn StdError> }`), and an enum that got only the
+                // guard below said nothing a reader could act on.
                 let mut named = false;
-                if let PendingItem::Struct(s) = item {
-                    for field in &s.fields {
+                let adt_name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name)).map(str::to_owned).unwrap_or_default();
+                for (variant, fields) in adt_field_groups(item) {
+                    for field in fields {
                         let mut scratch = Diags::new();
-                        let what = format!("a field of `{}`", s.name);
+                        let what = format!("a field of `{adt_name}`");
                         if ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch).is_none()
                             && !scratch.has_errors()
                         {
+                            let where_ = match variant {
+                                Some(variant) => format!("field `{}` of variant `{variant}` of `{adt_name}`", field.describe()),
+                                None => format!("field `{}` of `{adt_name}`", field.describe()),
+                            };
                             diags.error(
                                 Code::UNSUPPORTED,
                                 field.span,
-                                format!(
-                                    "the type of field `{}` of `{}` has no layout in this build: the type or alias it names was refused where it was declared",
-                                    field.describe(),
-                                    s.name
-                                ),
+                                format!("the type of {where_} has no layout in this build: the type or alias it names was refused where it was declared"),
                             );
+                            res.layout_refusals.push((def, where_));
                             named = true;
                         }
                     }
@@ -15056,7 +15067,17 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
         if !res.instantiation_settled {
             return;
         }
-        refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build"));
+        // The declaration whose layout never settled named the field that stopped
+        // it, and this says the same thing: `an instantiation of `ChainState`` alone
+        // left the reader to guess which of its fields this build cannot build.
+        match res.layout_refusals.iter().find(|(unlaid, _)| *unlaid == template) {
+            Some((_, which)) => refusal(
+                diags,
+                span,
+                &format!("an instantiation of `{named}`, whose layout never settled: the type of {which} has no layout in this build"),
+            ),
+            None => refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build")),
+        }
         return;
     }
     diags.error(
@@ -15271,6 +15292,18 @@ fn report_alias_cycle(store: &Store, waiting: &[(DefId, &TypeAliasTree, ModuleId
             span,
             format!("cycle detected when expanding type alias `{}`: its definition names itself", tree.name),
         );
+    }
+}
+
+/// The field groups of a declaration, each with the variant that owns it: `None`
+/// for a struct or a union, whose fields belong to the type itself, and the
+/// variant's name for an enum, because `ChainState::Buffered { rest }` is a field
+/// no reader can find from the type alone.
+fn adt_field_groups<'a>(item: &'a PendingItem<'a>) -> Vec<(Option<&'a str>, &'a [busty_syntax::FieldTree])> {
+    match item {
+        PendingItem::Struct(s) | PendingItem::Union(s) => vec![(None, s.fields.as_slice())],
+        PendingItem::Enum(e) => e.variants.iter().map(|variant| (Some(variant.name.as_str()), variant.fields.as_slice())).collect(),
+        _ => Vec::new(),
     }
 }
 
