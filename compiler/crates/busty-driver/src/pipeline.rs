@@ -7348,7 +7348,7 @@ fn metadata_image(
     let aligned_beyond_natural = |def: DefId| -> bool {
         let Some(layout) = res.layouts.get(def) else { return false };
         let natural = layout
-            .members()
+            .members(&res.layouts, &store.tuples, &store.pointees)
             .iter()
             .map(|member| busty_store::align_of(*member, &res.layouts, &store.tuples, &store.pointees))
             .max()
