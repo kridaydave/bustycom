@@ -2,10 +2,11 @@
 // stdout = "[3, 1, 4, 1]\n[6, 2, 8, 2]\n9\n3\n24\n[8, 7]\n[1, 4, 1]\n"
 // exit = 0
 //
-// `cloned` and `copied` are the adapters that take the value out of rustc's
-// `&T` item. This build's item is already the value, so both are the same step
-// as reading it — and both compose with what comes after them, which is how a
-// chain that needs an owned value is written.
+// `cloned` and `copied` are the adapters that take the value out of `iter()`'s
+// `&T` item, which is the item this build hands as well: the step reads the value
+// through the address, and both compose with what comes after them, which is how a
+// chain that needs an owned value is written. An item that is already a value is
+// rustc's `expected `&_, found `T`` and is refused.`
 // ---
 fn main() {
     let a: [i64; 4] = [3, 1, 4, 1];

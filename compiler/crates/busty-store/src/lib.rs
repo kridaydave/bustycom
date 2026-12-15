@@ -1596,16 +1596,29 @@ impl ElemTy {
     /// The element behind this one, when this one is a reference to it: `&T`'s
     /// `T`. `None` for an element that is a value already, and for a reference
     /// whose pointee is not an element this build lays out.
-    pub fn pointee(self, store: &mut Store) -> Option<ElemTy> {
+    pub fn pointee(self, store: &Store) -> Option<ElemTy> {
+        self.pointee_in(&store.pointees)
+    }
+
+    /// [`pointee`](Self::pointee) against the pointee table alone, for a phase
+    /// that holds the table and not a `Store` to intern through.
+    pub fn pointee_in(self, pointees: &[Ty]) -> Option<ElemTy> {
         match self {
             ElemTy::Ref { def, .. } => Some(ElemTy::Adt(def)),
-            ElemTy::RefTo(id) => match *store.pointees.get(id as usize)? {
+            ElemTy::RefTo(id) => match *pointees.get(id as usize)? {
                 // A pointer to a scalar names the scalar itself.
                 Ty::PrimRef { elem, .. } => Some(elem),
                 // A reference to anything else names its own pointee's row.
                 Ty::RefTo { pointee, .. } => {
-                    let pointee = *store.pointees.get(pointee as usize)?;
-                    ElemTy::of(store, pointee)
+                    let pointee = *pointees.get(pointee as usize)?;
+                    match pointee {
+                        // A container is its row in this same table, which is what
+                        // the checker interned when it made the element.
+                        Ty::Vec { .. } => {
+                            pointees.iter().position(|row| *row == pointee).map(|index| ElemTy::Vec(index as u32))
+                        }
+                        other => ElemTy::inline_of(other),
+                    }
                 }
                 _ => None,
             },

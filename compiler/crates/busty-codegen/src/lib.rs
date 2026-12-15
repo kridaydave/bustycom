@@ -6901,7 +6901,9 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
     match elem {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
-        ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        ElemTy::Vec(id) | ElemTy::Option(id) | ElemTy::RefTo(id) => {
+            item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit)
+        }
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }

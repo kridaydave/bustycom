@@ -1316,6 +1316,13 @@ impl Builder<'_> {
                     };
                     let payload = self.temp(payload_ty);
                     self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                    // A payload that is itself a reference — `Option<&T>` where the
+                    // element row is a reference — prints the value behind it too:
+                    // rustc writes `Some(10)`, and an address is not that.
+                    let behind = match borrowed {
+                        true => None,
+                        false => elem.pointee(self.store),
+                    };
                     match (borrowed, elem) {
                         // A struct's Debug is a `fmt` call that borrows the value,
                         // and the payload *is* the address that names it, so the
@@ -1324,17 +1331,19 @@ impl Builder<'_> {
                         (true, ElemTy::Adt(def)) => {
                             self.write_adt_debug(formatter, Operand::Copy(payload), *def)?
                         }
-                        _ => {
-                            let payload = match borrowed {
-                                true => {
-                                    let read = self.temp(elem.ty(self.store));
-                                    self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
-                                    read
-                                }
-                                false => payload,
-                            };
-                            self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?;
+                        (true, _) => {
+                            let read = self.temp(elem.ty(self.store));
+                            self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                            self.write_debug_payload(formatter, Operand::Copy(read), elem.ty(self.store))?;
                         }
+                        (false, _) => match behind {
+                            Some(behind) => {
+                                let read = self.temp(behind.ty(self.store));
+                                self.assign(read, Rvalue::Deref(Operand::Copy(payload)));
+                                self.write_debug_payload(formatter, Operand::Copy(read), behind.ty(self.store))?;
+                            }
+                            None => self.write_debug_payload(formatter, Operand::Copy(payload), elem.ty(self.store))?,
+                        },
                     }
                     self.append_lit(formatter, ")");
                     self.terminate(Terminator::Goto(join));
@@ -1776,6 +1785,17 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// The type a reference names, for a printer that must write what is behind
+    /// one rather than the address. `None` for a type that is not a reference.
+    fn debug_pointee(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            _ => None,
+        }
+    }
+
     /// A struct's own Debug at a `{:?}` this build lowers itself: rustc's
     /// `Debug::fmt` takes `&self`, so the reference handed in is the argument —
     /// the struct is formatted where it lives rather than through a copy of it.
@@ -1794,6 +1814,14 @@ impl Builder<'_> {
     }
 
     fn write_debug_payload(&mut self, formatter: Operand, operand: Operand, ty: Ty) -> Result<(), ()> {
+        // A payload that is a reference prints the value behind it — rustc's
+        // `Debug for &T` forwards to `T`, so `{:?}` of a `Vec<&u8>` is the bytes
+        // and `Some(10)` is the number, never an address.
+        if let Some(behind) = self.debug_pointee(ty) {
+            let read = self.temp(behind);
+            self.assign(read, Rvalue::Deref(operand));
+            return self.write_debug_payload(formatter, Operand::Copy(read), behind);
+        }
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
             Ty::Int(int) => {
