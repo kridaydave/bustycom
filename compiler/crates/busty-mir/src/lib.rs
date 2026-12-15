@@ -3570,8 +3570,7 @@ impl Builder<'_> {
             }
             // `o.filter(f)`: the tag decides, and the predicate runs only where
             // there is a payload to test.
-            TExprKind::OptionFilter { option, predicate } => {
-                let value = self.lower_expr(option)?;
+            TExprKind::OptionFilter { option, predicate } => {                let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
                 self.assign(held, Rvalue::Use(value));
                 let callee = self.lower_expr(predicate)?;
@@ -3614,6 +3613,7 @@ impl Builder<'_> {
             }
             // `o.into_iter()`: a vector of one, or an empty one.
             TExprKind::OptionMap { option, f } => self.lower_option_map(expr, option, f),
+            TExprKind::OptionMapOr { option, f, default } => self.lower_option_map_or(expr, option, f, default),
             TExprKind::OptionAndThen { option, f } => self.lower_option_and_then(expr, option, f),
             TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
             TExprKind::ResultAndThen { value, f } => self.lower_result_and_then(expr, value, f),
@@ -5060,6 +5060,48 @@ impl Builder<'_> {
         self.terminate(Terminator::Goto(join));
         self.switch_to(none_bb);
         self.assign(dest, Rvalue::OptionNone { elem: out_elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `o.map_or(default, f)`: the tag picks the closure or the default value.
+    /// The closure takes the payload by value (rustc's `FnOnce(T) -> U`), so
+    /// `Some` moves it into a temp and calls `f` there; `None` writes the
+    /// default into the same temp. Both arms answer `U`, so the join needs no
+    /// merge.
+    fn lower_option_map_or(&mut self, expr: &TExpr, option: &TExpr, f: &TExpr, default: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(option)?;
+        let held = self.temp(option.ty);
+        self.assign(held, Rvalue::Use(value));
+        let callee = self.lower_expr(f)?;
+        let callee_ty = f.ty;
+        let fallback = self.lower_expr(default)?;
+        // An `OptRef` holds the reference itself as its payload, so the temp the
+        // closure is handed carries the reference type rather than its pointee.
+        let payload_ty = match option.ty {
+            Ty::Option { elem } => elem.ty(self.store),
+            Ty::OptRef { elem, mutable } => match elem {
+                ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                other => Ty::PrimRef { elem: other, mutable },
+            },
+            _ => return Err(()),
+        };
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let payload = self.temp(payload_ty);
+        self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+        let callee_kind = self.callable_callee(callee, callee_ty)?;
+        self.assign(dest, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::Use(fallback));
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         Ok(Operand::Copy(dest))

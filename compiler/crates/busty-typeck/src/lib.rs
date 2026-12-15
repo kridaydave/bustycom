@@ -647,6 +647,10 @@ pub enum TExprKind {
     /// `o.filter(f)`: the same `Option` when the predicate holds of its payload,
     /// and `None` otherwise. The predicate is called only where there is a payload.
     OptionFilter { option: Box<TExpr>, predicate: Box<TExpr> },
+    /// `o.map_or(default, f)`: the payload through `f` where there is one, and
+    /// the default value where there is none. `f` takes the payload by value,
+    /// as `map`'s does, and both arms answer the default's type.
+    OptionMapOr { option: Box<TExpr>, f: Box<TExpr>, default: Box<TExpr> },
     /// `o.map(f)`: `Some(f(payload))` where there is a payload, else `None`.
     /// The function runs only where there is a payload; `U` is its return.
     OptionMap { option: Box<TExpr>, f: Box<TExpr> },
@@ -2302,6 +2306,11 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::OptionFilter { option, predicate } => {
             shift_expr(option);
             shift_expr(predicate);
+        }
+        TExprKind::OptionMapOr { option, f, default } => {
+            shift_expr(option);
+            shift_expr(f);
+            shift_expr(default);
         }
         TExprKind::OptionMap { option, f } => {
             shift_expr(option);
@@ -15800,6 +15809,16 @@ self.is_place(base)
                         kind: TExprKind::OptionUnwrapOr { option: Box::new(receiver_expr), default: Box::new(default) },
                     });
                 }
+                // `o.map_or(default, f)`: the payload through `f`, or the default
+                // value where there is none. The closure takes the payload by
+                // value — rustc's bound is `FnOnce(T) -> U` — so this is `map`'s
+                // parameter with `unwrap_or`'s fallback, and both arms answer the
+                // type the default names. memchr's `Option::map_or` on a
+                // `get(..)` answer is the shape.
+                if let ("map_or", 2) = (name, args.len()) {
+                    self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
+                    return self.map_or_call(receiver_expr, elem.ty(self.store), span, args);
+                }
                 // `o.map(f)`: `Some(f(payload))` where there is a payload.
                 if let ("map", 1) = (name, args.len()) {
                     self.consume_option_receiver(receiver_local, Ty::Option { elem }, span)?;
@@ -16094,6 +16113,18 @@ self.is_place(base)
                             span,
                             kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
                         });
+                    }
+                    // `o.map_or(default, f)` on `Option<&T>`: the reference itself
+                    // is the payload, so the closure takes it by value — the shape
+                    // `Option::map_or` answers below, with the reference as the
+                    // parameter. An answer that is a reference is the caller's to
+                    // name; this build carries it as the type `f` returns.
+                    ("map_or", 2) => {
+                        let payload_ty = match elem {
+                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                            other => Ty::PrimRef { elem: other, mutable },
+                        };
+                        return self.map_or_call(receiver_expr, payload_ty, span, args);
                     }
                     // `o.map(f)` on `Option<&T>`: `Some(f(&payload))` where
                     // there is a payload — the same shape `Option::map` answers
@@ -19080,6 +19111,54 @@ self.is_place(base)
         }
         decl.moved = true;
         Ok(())
+    }
+
+    /// `o.map_or(default, f)`: the payload the closure takes on `Some`, the
+    /// default value on `None`. rustc's bound is `FnOnce(T) -> U`, so the
+    /// parameter is the payload's own type and `U` is whatever the default
+    /// names — an open generic until one side settles it. Both arms of the
+    /// lowered form answer `U`.
+    fn map_or_call(&mut self, receiver: TExpr, payload_ty: Ty, span: Span, args: &[ExprTree]) -> Result<TExpr, ()> {
+        let fresh = self.fresh_generic(span);
+        let default = self.check_expr_temp_ok(&args[0], Some(fresh))?;
+        let hint = FnSig { unsafety: false, params: vec![payload_ty], ret: fresh };
+        let f = match &args[1].kind {
+            ExprKind::Closure(payload) => {
+                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                self.check_closure(args[1].span, params, body, *by_move, ret, Some(&hint))?
+            }
+            _ => self.check_expr(&args[1], None)?,
+        };
+        let Some(sig) = self.callable_sig(f.ty) else {
+            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
+            return Err(());
+        };
+        if sig.params.len() != 1 {
+            self.diags.error(
+                Code::CLOSURE_WRONG_ARG_COUNT,
+                span,
+                format!(
+                    "this function takes {} argument{} but 0 were supplied",
+                    sig.params.len(),
+                    if sig.params.len() == 1 { "" } else { "s" }
+                ),
+            );
+            return Err(());
+        }
+        if !self.expr_diverges(&f) {
+            self.expect(span, payload_ty, Some(sig.params[0]))?;
+        }
+        // The default's type settles `U` (an integer literal in the default is
+        // `i32` by rustc's fallback, and the closure's answer has to be it).
+        let out_ty = self.expect(span, default.ty, None)?;
+        if !self.expr_diverges(&f) {
+            self.expect(span, out_ty, Some(sig.ret))?;
+        }
+        Ok(TExpr {
+            ty: out_ty,
+            span,
+            kind: TExprKind::OptionMapOr { option: Box::new(receiver), f: Box::new(f), default: Box::new(default) },
+        })
     }
 
     fn as_ref_call(
@@ -33425,6 +33504,11 @@ impl Finalize<'_> {
             TExprKind::OptionFilter { option, predicate } => {
                 self.expr(option, false);
                 self.expr(predicate, false);
+            }
+            TExprKind::OptionMapOr { option, f, default } => {
+                self.expr(option, false);
+                self.expr(f, false);
+                self.expr(default, false);
             }
             TExprKind::OptionMap { option, f } => {
                 self.expr(option, false);
