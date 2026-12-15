@@ -1770,6 +1770,49 @@ impl<'a> Parser<'a> {
         Ok(ExprTree { span, kind: ExprKind::For(Box::new(ForExpr { binding, second, iter: Box::new(iter), body })) })
     }
 
+    /// The `#[…]` run in front of a position an attribute gates — a struct-literal
+    /// field, a match arm — consumed and judged: `true` when a `#[cfg]` among them
+    /// decides the position is not written at all. The predicate is read from the
+    /// source and judged by the same `cfg_expr`/`CfgSet` the `syn` front end's arm
+    /// uses, so the two trees cannot disagree about one build; a predicate this
+    /// build cannot read keeps the position, and the judgement refuses it by name
+    /// downstream rather than dropping something quietly.
+    fn gated_attributes(&mut self) -> Result<bool, Refusal> {
+        let mut gated_out = false;
+        while self.at_punct("#") {
+            self.bump();
+            let open = self.expect_open(Delim::Bracket)?;
+            let mut close = open;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let token = self.bump();
+                match token.kind {
+                    Kind::Open(_) => depth += 1,
+                    Kind::Close(_) => {
+                        depth -= 1;
+                        close = token;
+                    }
+                    Kind::Eof => return Err(self.unexpected("`]`")),
+                    _ => {}
+                }
+            }
+            let inner = self.slice_between(open.hi, close.lo);
+            let argument = inner
+                .strip_prefix("cfg")
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix('('))
+                .and_then(|rest| rest.strip_suffix(')'));
+            if let Some(argument) = argument {
+                if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
+                    if !self.cfg.holds(&predicate) {
+                        gated_out = true;
+                    }
+                }
+            }
+        }
+        Ok(gated_out)
+    }
+
     fn match_expr(&mut self) -> Result<ExprTree, Refusal> {
         let start = self.pos;
         self.bump(); // match
@@ -1778,6 +1821,10 @@ impl<'a> Parser<'a> {
         let mut arms = Vec::new();
         while !self.at_close(Delim::Brace) && !self.at_eof() {
             let arm_start = self.pos;
+            // `#[cfg(span_locations)] Some((lo, _frame)) => …` beside the arm this
+            // host keeps: the gated arm is not compiled at all, so the pattern it
+            // names is never read.
+            let gated_out = self.gated_attributes()?;
             let pattern = self.pattern()?;
             let guard = if self.at_kw("if") {
                 self.bump();
@@ -1789,7 +1836,9 @@ impl<'a> Parser<'a> {
             let body = self.expr()?;
             self.eat_punct(",");
             let span = self.span_from(arm_start);
-            arms.push(ArmTree { pattern, guard, body, span });
+            if !gated_out {
+                arms.push(ArmTree { pattern, guard, body, span });
+            }
         }
         self.expect_close(Delim::Brace)?;
         let span = self.span_from(start);
@@ -1854,43 +1903,7 @@ impl<'a> Parser<'a> {
             }
             // `Cursor { rest, #[cfg(span_locations)] off: … }`: a field initializer an
             // attribute gates, which decides whether the field is written at all.
-            // The predicate is read from the source and judged by the same
-            // `cfg_expr`/`CfgSet` the `syn` front end's arm uses, so the two trees
-            // cannot disagree about one build; a predicate this build cannot read
-            // keeps the field, and the judgement refuses it by name downstream
-            // rather than dropping a name quietly.
-            let mut gated_out = false;
-            while self.at_punct("#") {
-                self.bump();
-                let open = self.expect_open(Delim::Bracket)?;
-                let mut close = open;
-                let mut depth = 1usize;
-                while depth > 0 {
-                    let token = self.bump();
-                    match token.kind {
-                        Kind::Open(_) => depth += 1,
-                        Kind::Close(_) => {
-                            depth -= 1;
-                            close = token;
-                        }
-                        Kind::Eof => return Err(self.unexpected("`]`")),
-                        _ => {}
-                    }
-                }
-                let inner = self.slice_between(open.hi, close.lo);
-                let argument = inner
-                    .strip_prefix("cfg")
-                    .map(str::trim_start)
-                    .and_then(|rest| rest.strip_prefix('('))
-                    .and_then(|rest| rest.strip_suffix(')'));
-                if let Some(argument) = argument {
-                    if let Ok(predicate) = syn::parse_str::<syn::Meta>(argument).map_err(|_| String::new()).and_then(|meta| crate::cfg_expr(&meta)) {
-                        if !self.cfg.holds(&predicate) {
-                            gated_out = true;
-                        }
-                    }
-                }
-            }
+            let gated_out = self.gated_attributes()?;
             let field_start = self.pos;
             let (field, name_span) = if self.cur().kind == Kind::Int {
                 let t = self.bump();
