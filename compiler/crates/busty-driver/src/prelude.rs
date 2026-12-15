@@ -3887,6 +3887,27 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
         }
 
+        /// One release of the description a `Command` owns: the block
+        /// `Command::new` allocated, the program's copy and every argument and
+        /// environment word appended to it. Declared and never compiled — a call
+        /// to it is the backend's own set of `free`s, and the destructor below is
+        /// its only caller.
+        fn __busty_command_free(spec: __ptr<Command>) {
+            loop {}
+        }
+
+        /// A `Command` gives its description back when the value is dropped. The
+        /// description is one block per `Command` and one copy per word in it, so a
+        /// program that builds a `Command` and runs it — or builds one and never
+        /// runs it — keeps nothing after the binding ends. Before this existed
+        /// nothing freed any of it: fifty `Command`s leaked 80.8 kB, and a loop of
+        /// fifty thousand leaked eighty megabytes.
+        impl Drop for Command {
+            fn drop(&mut self) {
+                __busty_command_free(self.spec)
+            }
+        }
+
         /// What a child wrote, and how it ended.
         pub struct Output {
             pub status: ExitStatus,
@@ -8712,6 +8733,10 @@ pub fn classify(
         def => Some(def),
     };
     let command = item(process_mod, "Command", true);
+    // `Command`'s destructor hands its description back through this one call. A
+    // declared item rather than a method of the type for the reason `File`'s
+    // `__busty_close` is one: the destructor passes the field, not a receiver.
+    let command_free = item(process_mod, "__busty_command_free", false);
     let output = item(process_mod, "Output", true);
     let exit_status = item(process_mod, "ExitStatus", true);
     let stdio = item(process_mod, "Stdio", true);
@@ -8961,6 +8986,7 @@ pub fn classify(
         (parallelism, Intrinsic::AvailableParallelism.code()),
         (str_eq, Intrinsic::StrEq.code()),
         (process_exit, Intrinsic::ProcessExit.code()),
+        (command_free, Intrinsic::CommandDrop.code()),
         (termination_exit, Intrinsic::ProcessExit.code()),
         (path_exists, Intrinsic::PathExists.code()),
         (path_is_dir, Intrinsic::PathIsDir.code()),
