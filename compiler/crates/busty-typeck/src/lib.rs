@@ -3011,6 +3011,25 @@ fn primitive_ty(name: &str) -> Option<Ty> {
     }
 }
 
+/// The containers this build models as shapes rather than as declared types, so
+/// their names reach no def and `Type::method(args)` has no type path to resolve
+/// through. `Box` is not here: every `Box::name` a program writes is a
+/// constructor or a raw-pointer conversion, and each is answered before a call
+/// is resolved at all.
+fn is_container_name(name: &str) -> bool {
+    matches!(name, "Vec" | "String" | "Option")
+}
+
+/// Whether `ty` is the container a bare `name` denotes.
+fn is_named_container(name: &str, ty: Ty) -> bool {
+    match name {
+        "Vec" => matches!(ty, Ty::Vec { .. }),
+        "String" => ty == Ty::String,
+        "Option" => matches!(ty, Ty::Option { .. }),
+        _ => false,
+    }
+}
+
 /// One inference variable: an unsuffixed integer or float literal whose type is
 /// still open, or a `let` binding that inherited such a variable.
 #[derive(Clone, Copy, Debug)]
@@ -10482,6 +10501,17 @@ self.is_place(base)
                 }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span, &[]);
             }
+            // `Vec::len(&v)`: the qualifier names a container this build models
+            // without a def, so no type path answers it and the module walk
+            // reported a name that plainly exists. The call is the container's own
+            // method — the one `v.len()` makes, which is why an inherent name still
+            // wins over a trait one — with the element the receiver settles, which
+            // `Vec`'s bare name cannot.
+            if qualifier.len() == 1 && !args.is_empty() {
+                if let Some(call) = self.container_path_call(&qualifier[0], item, args, callee_span, hint, span)? {
+                    return Ok(call);
+                }
+            }
             // `String` is a built-in type this build models without a def, so a path
             // over it has no type to resolve through: `String::item(…)` used to be
             // walked as modules, and the miss was reported against the type itself —
@@ -10652,6 +10682,19 @@ self.is_place(base)
                     },
                 };
                 return self.check_assoc_on(self_ty, &qualifier.join("::"), item, callee_span, args, hint, span, written);
+            }
+            // A qualifier that names a trait rustc's prelude carries: no module and
+            // no declared type answers the name, and the prelude is why the path
+            // resolves at all — `Clone::clone(&s)`, `Ord::cmp(&a, &b)`,
+            // `Default::default()`. The prelude flag is the whole gate, so a bare
+            // `Borrow::borrow` still refuses exactly as rustc does.
+            if qualifier.len() == 1 {
+                if let Some(trait_def) = self.res.prelude_trait_def(self.store, &qualifier[0]) {
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
+                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span);
+                }
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
             // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
@@ -12437,6 +12480,47 @@ self.is_place(base)
         Ok(Some(TExpr { ty, span, kind }))
     }
 
+    /// `Vec::len(&v)`: a container called through its own name.
+    ///
+    /// `Vec`, `String` and `Option` are types this build models without a def, so
+    /// `Vec::…` names no type path to resolve through and the miss was reported
+    /// against the name itself. rustc reads the spelling as the container's method
+    /// with `Self` settled by the receiver — `Vec::len(&v)` is `<Vec<_>>::len(&v)`
+    /// — and that is the call `v.len()` makes, which is what keeps an inherent
+    /// name ahead of a trait one. A receiver of another type is not this call, and
+    /// the readings after this one answer it as they did.
+    fn container_path_call(
+        &mut self,
+        name: &str,
+        item: &str,
+        args: &[ExprTree],
+        callee_span: Span,
+        hint: Option<Ty>,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        if !is_container_name(name) || self.lookup_type(name).is_some() {
+            return Ok(None);
+        }
+        let (receiver, rest) = args.split_first().expect("a call with an argument");
+        let receiver_ty = self.probe_rolled_back(|checker| {
+            checker.check_expr(receiver, None).ok().map(|found| {
+                let subject = checker.reference_pointee(found.ty).unwrap_or(found.ty);
+                checker.representative(subject)
+            })
+        });
+        if !receiver_ty.is_some_and(|ty| is_named_container(name, ty)) {
+            return Ok(None);
+        }
+        // The call the method spelling makes, and only if that spelling answers:
+        // a name the container does not have is read by the paths below as it
+        // was, rather than reported as a method this build then claims is
+        // missing.
+        if self.probe_rolled_back(|c| c.check_method_call(receiver, item, callee_span, &[], rest, span, hint).is_ok()) {
+            return self.check_method_call(receiver, item, callee_span, &[], rest, span, hint).map(Some);
+        }
+        Ok(None)
+    }
+
     /// `Point::new(…)` or `Shape::Circle(…)`: an associated item reached through a
     /// type. `self_ty` is the type the path names, which may be a template with its
     /// arguments still open — that is what makes `Pair::new(1, 2)` an inference.
@@ -12454,7 +12538,7 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
-        let Some(decl) = self.res.trait_of(trait_def).and_then(|row| row.methods.iter().find(|m| m.name == item).cloned()) else {
+        let Some(member) = self.res.trait_member_receiver(self.store, trait_def, item) else {
             self.diags.error(
                 Code::NO_METHOD,
                 callee_span,
@@ -12462,13 +12546,28 @@ self.is_place(base)
             );
             return Err(());
         };
-        let Some(receiver_kind) = decl.receiver else {
-            refusal(
-                self.diags,
-                callee_span,
-                &format!("an associated function of trait `{trait_name}` called without a self type (`{trait_name}::{item}(…)` names no receiver type)"),
-            );
-            return Err(());
+        // An associated function names no receiver, so nothing in the arguments
+        // settles `Self`: the type the position expects does, exactly as rustc
+        // reads `let n: u8 = Default::default()`. With no expected type there is
+        // nothing to settle it and rustc asks for an annotation.
+        let Some(receiver_kind) = member else {
+            let Some(want) = hint.map(|ty| self.representative(ty)).filter(|ty| self.res.is_closed(*ty)) else {
+                self.diags.error(
+                    Code::AMBIGUOUS_SELF_TYPE,
+                    callee_span,
+                    format!("type annotations needed: `{trait_name}::{item}(…)` names no receiver type and the expected type does not settle `Self`"),
+                );
+                return Err(());
+            };
+            // `From::from(x)` is rustc's blanket over `Into`, and this build's
+            // conversions are written as that call: the value's own type decides
+            // which conversion answers, exactly as `x.into()` does.
+            if item == "from" && args.len() == 1 {
+                if let Some(call) = self.probe_without_moving(|c| c.into_call(&args[0], span, Some(want)))? {
+                    return Ok(call);
+                }
+            }
+            return self.check_assoc_on(want, &trait_name, item, callee_span, args, hint, span, &[]);
         };
         let Some((receiver_arg, rest)) = args.split_first() else {
             self.diags.error(
@@ -12495,16 +12594,49 @@ self.is_place(base)
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
             }
         }
-        let Some((callee, inst)) = self.res.impl_method(receiver_ty, trait_def, item) else {
-            self.diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                callee_span,
-                format!(
-                    "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
-                    self.shown(receiver_ty)
-                ),
-            );
-            return Err(());
+        // `Self` is what a reference receiver points at: rustc unifies the
+        // declared `&Self` with the argument's `&String` and settles `Self =
+        // String`, so `Clone::clone(&s)` clones the string and not the reference.
+        let already_ref =
+            matches!(receiver_ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. });
+        let subject = match (receiver_kind, already_ref) {
+            (busty_syntax::ReceiverKind::Value, _) => receiver_ty,
+            (_, false) => receiver_ty,
+            (_, true) => self.reference_pointee(receiver_ty).unwrap_or(receiver_ty),
+        };
+        let (callee, inst) = match self.applicable_method(subject, item, callee_span, true) {
+            Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => (method.def, inst),
+            _ => {
+                // `Into::into(x)` is the blanket over `From`: the value's own type
+                // and the expected one are what pick the conversion, exactly as
+                // they do for `x.into()`.
+                if trait_name == "Into" {
+                    if let Some(call) = self.probe_without_moving(|c| c.into_call(receiver_arg, span, hint))? {
+                        return Ok(call);
+                    }
+                }
+                // A shape this build answers without an impl row — `String`'s own
+                // `clone`, a vector's — is the call the method spelling makes. The
+                // receiver that spelling is read on is what the written `&` points
+                // at, because that is `Self`: `Clone::clone(&s)` clones the string,
+                // where `(&s).clone()` would clone the reference.
+                let lowered = match (&receiver_arg.kind, already_ref) {
+                    (ExprKind::Ref { inner, .. }, true) => (**inner).clone(),
+                    _ => receiver_arg.clone(),
+                };
+                if self.probe_rolled_back(|c| c.check_method_call(&lowered, item, callee_span, &[], rest, span, hint).is_ok()) {
+                    return self.check_method_call(&lowered, item, callee_span, &[], rest, span, hint);
+                }
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    callee_span,
+                    format!(
+                        "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                        self.shown(subject)
+                    ),
+                );
+                return Err(());
+            }
         };
         let Some(found) = self.res.methods.iter().find(|method| method.def == callee).cloned() else {
             return Err(());
@@ -12513,10 +12645,6 @@ self.is_place(base)
         // The receiver borrows the way the declared receiver says, exactly as a
         // method call's does; a receiver already written as that reference is
         // taken as it stands.
-        let already_ref = matches!(
-            receiver_ty,
-            Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
-        );
         let autoref = match (receiver_kind, already_ref) {
             (busty_syntax::ReceiverKind::Value, _) => None,
             (busty_syntax::ReceiverKind::Ref, true) => None,
