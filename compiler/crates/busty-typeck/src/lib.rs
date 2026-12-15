@@ -11034,7 +11034,9 @@ self.is_place(base)
         let unified = match (op, left_ty, right_ty) {
             // A shift's count is any integer type, so the two sides need not agree:
             // `x << 3u32` on a `u8` is ordinary Rust. An open literal on either
-            // side settles on the fallback, because codegen needs a width.
+            // side stays open: a shift says nothing about what width its operand
+            // should be, and settling it on the fallback here decided a width the
+            // rest of the body had not been read for yet.
             (BinOp::Shl | BinOp::Shr, _, _) => {
                 if !left_ty.is_integral() || !right_ty.is_integral() {
                     if let Some(message) = self.unlowered_operator(op, left_ty) {
@@ -11053,23 +11055,31 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                // An open literal on the left settles on what the position asks
-                // for — `n < 1 << 83` on a `u128` shifts a `u128` — and on the
-                // fallback only when nothing asked.
-                let fallback = match expected.map(|ty| self.representative(ty)) {
-                    Some(Ty::Int(int)) => Ty::Int(int),
-                    _ => Ty::Int(IntTy::I32),
+                // An open literal on the left takes the width the *position* asks
+                // for — `n < 1 << 83` on a `u128` shifts a `u128` — and, when the
+                // position asks for nothing, stays open for the body's own
+                // evidence. `let mut idx = 0; let _ = idx >> 2; d[idx]` is a
+                // `usize` index under rustc: the shift is not one of the uses that
+                // decides `idx`'s width, so deciding it here refused the index that
+                // followed. The body's fallback settles what nothing else named.
+                let asked = match expected.map(|ty| self.representative(ty)) {
+                    Some(Ty::Int(int)) => Some(Ty::Int(int)),
+                    _ => None,
                 };
                 let settled = match left_ty {
-                    Ty::IntVar(_) => {
-                        self.unify(left.ty, fallback);
-                        fallback
-                    }
+                    Ty::IntVar(_) => match asked {
+                        Some(ty) => {
+                            self.unify(left.ty, ty);
+                            ty
+                        }
+                        None => left_ty,
+                    },
                     other => other,
                 };
-                if matches!(right_ty, Ty::IntVar(_)) {
-                    self.unify(right.ty, fallback);
-                }
+                // The count is a width of its own and the position says nothing
+                // about it: `let x: u8 = 3 >> n` is a `u8` shift whose count rustc
+                // still infers from `n`'s own uses, and painting it the position's
+                // width refused `let y: i32 = n;` after it.
                 settled
             }
             (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => Ty::Bool,
