@@ -6736,6 +6736,11 @@ impl Builder<'_> {
                 bindings.iter().any(|(_, local, by_ref)| !*by_ref && takes(local))
                     || nested.iter().any(|field| self.pattern_takes_payload(&field.inner))
             }
+            // A written `&P` reads the pointee into a local through the borrow and
+            // matches the inner pattern against that: nothing is taken out of the
+            // scrutinised place, and the checker refuses a non-`Copy` pointee by
+            // name (`E0507`), so every binding under this arm is a copy.
+            TPat::RefDeref { .. } => false,
             TPat::Slice { bindings, .. } => bindings.iter().any(|(_, local)| takes(local)),
             TPat::Or(alternatives) => alternatives.iter().any(|alternative| self.pattern_takes_payload(alternative)),
             TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,

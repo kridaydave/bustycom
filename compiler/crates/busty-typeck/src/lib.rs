@@ -26305,12 +26305,26 @@ self.is_place(base)
             // its `E0507` and is refused here by name rather than copied into a
             // second owner.
             PatTree::Reference { pattern, mutable: written_mut, span } => {
-                // The scrutinee is itself a reference this build already reads
-                // through — `&P { .. }` over a `&P` — so the written `&` names the
-                // reference the binding mode consumed. A binding under it would
-                // then take a copy of what the borrow still owns, so the shape is
-                // refused by name rather than given a second owner.
-                if deref {
+                // `whole_ty` is the scrutinee's own type: the entry point peels a
+                // reference for the binding mode, so `scrutinee_ty` here is already
+                // the pointee and it is `whole_ty` that still names the reference
+                // this written `&` consumes.
+                let Some(pointee) = self.reference_pointee(whole_ty).or_else(|| self.reference_pointee(scrutinee_ty)) else {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        format!("mismatched types: expected `{}`, found a reference pattern", self.shown(scrutinee_ty)),
+                    );
+                    return Err(());
+                };
+                // `&P { .. }` over a `&P`: a named struct's fields bound out of a
+                // place the borrow still owns is a copy of what the reference
+                // keeps. rustc runs it — a `Copy` struct's fields can be read out
+                // of the borrow — and this build refuses it by name rather than
+                // give the bindings a second owner, which is the widening this
+                // arm does not carry. A binding, a wildcard and a tuple pointee
+                // all bind what the borrow names and are matched below.
+                if matches!(self.representative(pointee), Ty::Adt(_)) {
                     refusal(
                         self.diags,
                         *span,
@@ -26321,14 +26335,6 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                let Some(pointee) = self.reference_pointee(scrutinee_ty) else {
-                    self.diags.error(
-                        Code::TYPE_MISMATCH,
-                        *span,
-                        format!("mismatched types: expected `{}`, found a reference pattern", self.shown(scrutinee_ty)),
-                    );
-                    return Err(());
-                };
                 // `&mut P` requires a mutable reference; `&P` reads either.
                 let mutable_ref = match self.representative(scrutinee_ty) {
                     Ty::Ref { mutable, .. }
@@ -26371,7 +26377,7 @@ self.is_place(base)
                     untyped: false,
                 });
                 let local = (self.locals.len() - 1) as LocalId;
-                let inner = self.check_pattern(pattern, pointee, pointee, local, false, None)?;
+                let inner = self.check_pattern(pattern, pointee, pointee, local, BindMode::Value, None)?;
                 let covers_all = covers_every_value(self.res, self.store, &inner, pointee);
                 Ok(TPat::RefDeref { local, inner: Box::new(inner), covers_all })
             }
