@@ -3368,6 +3368,10 @@ struct Checker<'a> {
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
     deferred_none: Vec<u32>,
+    /// The subset of [`Self::generic`] opened by a `Vec::new()` written with
+    /// nothing to expect, so the E0282 a body that never settles one gets names the
+    /// element the vector is waiting for rather than an undetermined call argument.
+    deferred_vec: Vec<u32>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// Whether a borrow of a literal (`&0`) is admitted here. rustc gives a
@@ -3902,6 +3906,7 @@ pub fn check_body(
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
     let deferred_none = std::mem::take(&mut checker.deferred_none);
+    let deferred_vec = std::mem::take(&mut checker.deferred_vec);
     let mut checked = CheckedBody {
         closure: None,
         statics: std::mem::take(&mut checker.statics),
@@ -3938,12 +3943,12 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
             return None;
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
         return None;
     }
     Some(checked)
@@ -3959,6 +3964,7 @@ fn finalize_closure_body(
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
+    deferred_vec: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -3971,7 +3977,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -3995,7 +4001,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, &merged, deferred_none, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
             return false;
         }
     }
@@ -4181,6 +4187,7 @@ impl<'a> Checker<'a> {
             use_scopes: Vec::new(),
             item_views: Vec::new(),
             deferred_none: Vec::new(),
+            deferred_vec: Vec::new(),
         }
     }
 
@@ -4750,7 +4757,64 @@ impl<'a> Checker<'a> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            // A container whose slot is a variable stands for the container of what
+            // the slot settled on: `Vec<?0>` is a `Vec<u8>` for every question asked
+            // after the `push` that made it one — a method lookup, an index read, a
+            // comparison — and the slot is what the `let` could not name.
+            Ty::Vec { elem } => match self.slot_now(elem) {
+                Some(elem) => Ty::Vec { elem },
+                None => ty,
+            },
+            Ty::Slice { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::Slice { elem, mutable },
+                None => ty,
+            },
+            Ty::Array { elem, len } => match self.slot_now(elem) {
+                Some(elem) => Ty::Array { elem, len },
+                None => ty,
+            },
+            Ty::PrimRef { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::PrimRef { elem, mutable },
+                None => ty,
+            },
+            Ty::OptRef { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::OptRef { elem, mutable },
+                None => ty,
+            },
+            Ty::Option { elem } => match self.slot_now(elem) {
+                Some(elem) => Ty::Option { elem },
+                None => ty,
+            },
             other => other,
+        }
+    }
+
+    /// The element a variable slot settled on, when the type alone can name it.
+    /// `depth` ends the walk on a slot bound to a container of itself — a shape only
+    /// a body that moves a vector into itself is written in, and one the borrow
+    /// check refuses — so that no reader recurses on it. A slot bound to a container
+    /// is `None` here: an element that is a container is a row in the store, which a
+    /// shape question does not have, and `generic_elem` is the reader with it.
+    fn slot_now(&self, elem: ElemTy) -> Option<ElemTy> {
+        self.slot_within(elem, 0)
+    }
+
+    fn slot_within(&self, elem: ElemTy, depth: usize) -> Option<ElemTy> {
+        if depth > 16 {
+            return None;
+        }
+        let ElemTy::GenVar(index) = elem else { return None };
+        let bound = self.generic.get(index as usize).and_then(|(bound, _)| *bound)?;
+        // A variable bound to another follows the chain to the type at its end,
+        // counting the steps: a slot bound to a container *of itself* is the shape
+        // moving a vector into itself writes, and it answers nothing rather than
+        // recursing on a type that names itself.
+        if let Ty::GenVar(next) = bound {
+            return self.slot_within(ElemTy::GenVar(next), depth + 1);
+        }
+        match ElemTy::inline_of(bound) {
+            Some(settled) if !settled.is_open() => Some(settled),
+            _ => None,
         }
     }
 
@@ -16300,6 +16364,10 @@ self.is_place(base)
         // them and no trait provides them.
         match base_ty {
             Ty::Vec { elem } => {
+                // The slot as the bindings made it: a vector whose element a
+                // constraining use settled answers its methods with that element,
+                // and one nothing has settled yet answers with the open slot.
+                let elem = self.generic_elem(elem);
                 // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
                 // through the same deref `get` and `first` take, so the vector's
                 // buffer is written where it is.
@@ -19646,6 +19714,23 @@ self.is_place(base)
         self.res.instantiate(self.store, template, &settled).map(Ty::Adt)
     }
 
+    /// The element a container's declared type still names by variable, as the
+    /// bindings have made it: `Vec::new()`'s slot is what the constraining use
+    /// wrote, and a read after that use answers with it. An element nothing has
+    /// settled stays the open slot, which is what a read before the use is owed —
+    /// no fallback is invented here, because E0282 at the vector's line is what
+    /// rustc gives a body that never settles one.
+    fn generic_elem(&mut self, elem: ElemTy) -> ElemTy {
+        if !elem.is_open() {
+            return elem;
+        }
+        let settled = self.representative(elem.ty(self.store));
+        if matches!(settled, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+            return elem;
+        }
+        ElemTy::of(self.store, settled).filter(|settled| !settled.is_open()).unwrap_or(elem)
+    }
+
     /// Unify two array or slice elements, binding an open one to what it meets.
     fn unify_elem(&mut self, a: ElemTy, b: ElemTy) -> Option<ElemTy> {
         if a == b {
@@ -20040,7 +20125,7 @@ self.is_place(base)
         let (mut place, ty) = self.read_through_reference(base)?;
         let sequence = self.representative(ty);
         match sequence {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, self.generic_elem(elem), sequence)),
             // `boxed[i]` where the box holds an array: the box's one word is the
             // allocation's address, so this is `(*boxed)[i]` — the star's own
             // dereference and no field in front of it.
@@ -22339,6 +22424,12 @@ self.is_place(base)
         let referenceable = match held {
             Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
             Ty::App(_) => true,
+            // An element the checker has not settled is a hole, not a shape it can
+            // judge: the answer is `Option<&?0>`, the pointer to a slot whose width
+            // the element settles at the constraining use, and a body that never
+            // settles it is E0282 at the vector. Refusing here would name the
+            // reference before the element exists.
+            _ if elem.is_open() => true,
             other => match ElemTy::of(self.store, other) {
                 Some(elem) => !elem.is_open() && !elem.owns_a_block(),
                 None => false,
@@ -25013,6 +25104,7 @@ self.is_place(base)
             probing_candidates: false,
             bytes_view_param: false,
             deferred_none: Vec::new(),
+            deferred_vec: Vec::new(),
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
@@ -25201,6 +25293,7 @@ self.is_place(base)
         // A `None` the closure's body opened is one the creating body finalises:
         // one index space, and one body's E0282 text.
         self.deferred_none.extend_from_slice(&sub.deferred_none);
+        self.deferred_vec.extend_from_slice(&sub.deferred_vec);
         let locals = std::mem::take(&mut sub.locals);
         drop(sub);
         // What the closure's body settled about the enclosing body's variables is
@@ -31158,8 +31251,9 @@ self.is_place(base)
                 return Some(Err(()));
             }
             None => {
-                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
-                return Some(Err(()));
+                let Ty::GenVar(index) = self.fresh_generic(span) else { unreachable!() };
+                self.deferred_vec.push(index);
+                ElemTy::GenVar(index)
             }
         };
         let capacity = match item.as_str() {
@@ -34700,6 +34794,7 @@ fn finalize_body(
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
+    deferred_vec: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -34717,6 +34812,7 @@ fn finalize_body(
         vars,
         generic,
         deferred_none,
+        deferred_vec,
         store,
         res,
         diags,
@@ -34791,6 +34887,9 @@ struct Finalize<'a> {
     /// Which of those a `None` opened, for the E0282 text a body that never
     /// settled one is owed.
     deferred_none: &'a [u32],
+    /// Which of those a `Vec::new()` opened, for the E0282 text a body that never
+    /// settled one is owed.
+    deferred_vec: &'a [u32],
     store: &'a mut Store,
     res: &'a mut Resolution,
     /// The generic variables already reported, so one unresolved call is one
@@ -35018,6 +35117,8 @@ impl Finalize<'_> {
                     // nothing used it at one.
                     let what = if self.deferred_none.contains(&index) {
                         "type annotations needed: `None` takes its payload's type from the place it is used".to_owned()
+                    } else if self.deferred_vec.contains(&index) {
+                        "type annotations needed: `Vec::new()` takes its element type from the place the vector is used".to_owned()
                     } else {
                         "type annotations needed: a generic argument is not determined by this call's arguments or its expected type".to_owned()
                     };
