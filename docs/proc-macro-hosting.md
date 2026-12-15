@@ -246,6 +246,66 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   only when its measurement step succeeded, so a cancelled or failed run does not
   publish a reading as if it were the run's result.
 
+## A proc-macro crate this compiler builds
+
+Everything above is the rustc-built path. `bustc` now also *builds* a
+`--crate-type proc-macro` crate, and what it builds is a real dylib with a real
+`proc_macro` crate of its own. Three things had to exist, each of them a wall a
+proc-macro crate hit first:
+
+- **`#[proc_macro_derive(Name, attributes(…))]` is a classified attribute.** It is
+  accepted on a `pub fn` of a proc-macro build and recorded as a declaration
+  (`busty_resolve::Resolution::proc_macro_derives`) — the macro's name, the
+  function that expands it, and its helper attributes. The argument text is read by
+  one function, `busty_resolve::proc_macro_derive_spec`, so the grammar cannot be
+  accepted by the generator and refused by the checker. Outside a
+  `--crate-type proc-macro` build it is refused **by name**, because a library that
+  exports nothing a loader reads is the silent failure the check exists to prevent;
+  `#[proc_macro]` and `#[proc_macro_attribute]` are refused **by kind**.
+- **The crate links as a shared object.** Two separate faults, both in the native
+  encoder, made every earlier attempt end in `ld: … bad value`. A shared object
+  resolves its own definitions to itself (`-Wl,-Bsymbolic` on the link line), and a
+  global the object does *not* define — `stderr`, in the panic machinery every crate
+  carries — is read through the global offset table
+  (`RelocKind::GotPcRel`, `R_X86_64_REX_GOTPCRELX`) rather than PC-relatively.
+  `NativeBackend::shared()` is the one switch, set from `Artifact::Shared`, so an
+  executable's code is unchanged.
+- **The `proc_macro` surface is real inside a proc-macro build.** The splice is
+  flavour-dependent: outside one, every bridge member panics exactly as rustc's does
+  (that behaviour is pinned by the `conformance/corpus/proc_macro/` cases); inside
+  one, `TokenStream` is a `Vec` of `TokenTree` — `from_str` lexes Rust token text
+  (idents and raw idents, lifetimes as a joint quote plus an ident, every quoted
+  literal form keeping its exact spelling, numbers through radix/fraction/exponent/
+  suffix, punctuation with joint spacing, nested groups, both comment forms), the
+  walk hands the trees out in order, and `Display` renders text that lexes back to
+  the same trees. `Group`, `Ident`, `Literal`, `Punct`, `Span`, `Delimiter` and
+  `Spacing` are the rustc surface at their rustc signatures. The build surface
+  forces the floor parts it reaches (`alloc`, `rc`, `text`, `exact_size`,
+  `builders`, `scalar_rows`) for that one crate type, so no other crate pays for
+  them, and the surface is shared (`Rc`) because this build clones no `Vec<T>`.
+
+What a loader gets. The compiler embeds a declaration table in the artifact — a
+marker line, one line per macro (`name|kind|helper,helper`), an end line — generated
+from the declarations above and kept live by a `pub fn __busty_proc_macro_decls` the
+crate never calls (`busty_driver::prelude::PROC_MACRO_DECLS_MARKER`, `…_END`).
+`busty_macro_host::bustc_declarations` reads that table out of the file's bytes, and
+`ProcMacroCrate::load` prefers it over rustc's `__rustc_proc_macro_decls_*` symbol —
+a `bustc` dylib exports no such symbol and could not, because the bridge is rustc's
+own client ABI. So a `bustc`-built dylib loads, and `macros()` lists its derives with
+their helper attributes.
+
+**Expansion is not wired yet, and the refusal says so.** `expand_derive` answers
+`host/bustc-abi` for a `bustc`-built crate: calling the crate's expander needs an
+entry point the loader can name, and the generated one is emitted `internal` under a
+def-id symbol — there is no exported-name channel for it yet. Two walls stand behind
+that one: `extern "C"` functions are refused by this build (so the entry point's ABI
+has to be scalar-only and documented), and `core::slice::from_raw_parts` is refused
+(so a caller's buffer is reached by raw pointer arithmetic, which this build does
+support). The surface itself is exercised inside the dylib today: the derive's body
+typechecks against real token trees and would read its own input, which is what
+`compiler/crates/busty-driver/tests/proc_macro_crate.rs` builds and what the crate
+`compiler/slice/derive` will be built with once the call path exists.
+
 ## What the next thread builds on
 
 - **The host is the seam.** `busty-macro-host` is a library (load, register, expand)

@@ -1175,6 +1175,21 @@ pub struct AliasDef {
     pub rhs: Ty,
 }
 
+/// One derive a `--crate-type proc-macro` crate declares: the name it is invoked
+/// by, the function that expands it, and the helper attributes it registers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcMacroDerive {
+    /// The name written in `#[proc_macro_derive(Name)]`, which is how a use site
+    /// asks for this derive.
+    pub name: String,
+    /// The function the attribute sits on. It is the expander: one `TokenStream`
+    /// in, one out.
+    pub function: String,
+    /// The helper attributes in `attributes(a, b)`, which rustc registers so a
+    /// use site may write `#[a]` beside the derive.
+    pub attributes: Vec<String>,
+}
+
 /// One dependency's decoded metadata image, indexed by the module that roots it
 /// in this crate's tree.
 ///
@@ -1260,6 +1275,14 @@ pub struct Resolution {
     /// crate root. Only the exported ones are reachable from another crate, and
     /// only by name: a macro's tokens are not an item a metadata image carries.
     pub macros: Vec<(String, ModuleId, bool)>,
+    /// The derives a `--crate-type proc-macro` crate declares, in the order it
+    /// wrote them: the name the macro is invoked by, the `pub fn` that expands it,
+    /// and the helper attributes it registered. Only a proc-macro build can carry
+    /// one — an attribute that declares a derive outside one is an error the driver
+    /// raises before this list is read — and the registration the driver appends to
+    /// such a crate is generated from this list, so a derive the crate wrote and
+    /// this list does not hold is a derive nothing could expand.
+    pub proc_macro_derives: Vec<ProcMacroDerive>,
     /// What a dependency's metadata image holds, by the module that roots it, so a
     /// path a dependent wrote into a crate this build *did* read is answered with
     /// the shape that withheld the item rather than as a name that does not exist.
@@ -9297,6 +9320,173 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
 /// blanket refusal of its own and no accepted attribute can be dropped in silence:
 /// an ignored one is reported as a warning naming what it decided that this build
 /// does not.
+/// The payload of `#[proc_macro_derive(…)]`: the name a use site invokes the
+/// derive by, and the helper attributes the attribute registers.
+///
+/// One function, because two readers ask the same question: [`judge_attrs`] turns
+/// a malformed payload into a diagnostic, and the driver reads the same answer to
+/// generate the table a loader reads. A grammar written twice would be two
+/// grammars, and a crate whose declaration one of them accepted and the other
+/// refused would compile into an artifact no loader could read.
+pub fn proc_macro_derive_spec(attr: &busty_syntax::Attr) -> Result<(String, Vec<String>), String> {
+    let args = attr.args.trim();
+    let mut terms = split_top_level(args).into_iter();
+    let Some(derive) = terms.next().filter(|term| !term.is_empty()) else {
+        return Err("it names no derive".to_owned());
+    };
+    let derive: &str = &derive;
+    if !is_one_identifier(derive) {
+        return Err(format!("it names `{derive}`, and a derive's name is one identifier"));
+    }
+    let mut helpers: Vec<String> = Vec::new();
+    for term in terms {
+        // The arguments are token text, so a space sits between `attributes` and
+        // its parentheses (`attributes (a , b)`): the term is matched on its name
+        // and its parentheses, and the spaces between tokens are skipped.
+        let term: &str = &term;
+        let Some(inner) = term.strip_prefix("attributes").map(str::trim) else {
+            return Err(format!(
+                "`{term}` is not `attributes(…)`, the one term that follows a derive's name"
+            ));
+        };
+        let Some(inner) = inner.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else {
+            return Err("its `attributes` term has no parentheses".to_owned());
+        };
+        for helper in inner.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+            if !is_one_identifier(helper) {
+                return Err(format!("it registers helper attribute `{helper}`, and a helper attribute's name is one identifier"));
+            }
+            helpers.push(helper.to_owned());
+        }
+    }
+    Ok((derive.to_owned(), helpers))
+}
+
+/// Decide one of the three proc-macro entry-point attributes, or answer `None` for
+/// every other attribute (which [`classify`] decides).
+///
+/// `#[proc_macro_derive(Name)]` declares a derive: a use site writes
+/// `#[derive(Name)]` and this crate's `pub fn` is the expander. rustc reads it on a
+/// function of a `--crate-type proc-macro` crate and nowhere else, so a function is
+/// the only shape it is accepted on here; the crate-type half is the driver's to
+/// check, because only the driver knows what artifact it was asked for.
+///
+/// `#[proc_macro]` (a function-like macro) and `#[proc_macro_attribute]` are
+/// **refused by kind**: the compiler has no surface that invokes either, so a
+/// declaration of one would be a macro nothing could expand, and the diagnostic
+/// says which kind rather than "an attribute this build has not classified".
+fn judge_proc_macro_attr(
+    attr: &busty_syntax::Attr,
+    shape: Shape<'_>,
+    span: Span,
+    name: &str,
+    subject: &str,
+    res: &mut Resolution,
+    diags: &mut Diags,
+) -> Option<Verdict> {
+    match attr.path.as_str() {
+        "proc_macro_derive" => {}
+        "proc_macro" | "proc_macro_attribute" => {
+            let kind = match attr.path.as_str() {
+                "proc_macro" => "a function-like proc macro",
+                _ => "an attribute proc macro",
+            };
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!(
+                    "{} on {subject} is not implemented in this build: it declares {kind}, and only a derive (`#[proc_macro_derive]`) is expanded"
+                , attr.describe()),
+            );
+            return Some(Verdict::Refused("it declares a proc macro kind this build cannot invoke"));
+        }
+        _ => return None,
+    }
+    match shape {
+        Shape::Fn => {}
+        _ => {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!(
+                    "{} on {subject} is not implemented in this build: it declares a derive, and only a function declares one",
+                    attr.describe()
+                ),
+            );
+            return Some(Verdict::Refused("only a function can be an expander"));
+        }
+    }
+    // `#[proc_macro_derive(Name)]` or `#[proc_macro_derive(Name, attributes(a, b))]`,
+    // read by the one function that knows that grammar: `judge_attrs` is where a
+    // malformed one becomes a diagnostic, and the pipeline reads the same function
+    // to generate the registration a loader calls.
+    let (derive, helpers) = match proc_macro_derive_spec(attr) {
+        Ok(spec) => spec,
+        Err(reason) => {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!("{} on {subject} is not implemented in this build: {reason}", attr.describe()),
+            );
+            return Some(Verdict::Refused("the attribute is not the derive grammar"));
+        }
+    };
+    // Two declarations of one macro name are rustc's `E0428` at the second one: a
+    // use site that asked for it could not be told which expander runs. Two derives
+    // may share an expander function (one function can declare several macros), so
+    // the name is what collides.
+    if res.proc_macro_derives.iter().any(|decl| decl.name == derive) {
+        diags.error(
+            Code::RESOLVE_FAILED,
+            span,
+            format!("the name `{derive}` is defined twice: `#[proc_macro_derive({derive})]` is already declared in this crate"),
+        );
+        return Some(Verdict::Refused("a derive of this name is already declared"));
+    }
+    res.proc_macro_derives.push(ProcMacroDerive { name: derive.to_owned(), function: name.to_owned(), attributes: helpers });
+    Some(Verdict::Honoured)
+}
+
+/// The comma-separated terms of one attribute's argument text, split where the
+/// comma is not inside parentheses: `Name , attributes (a , b)` is two terms, and
+/// the two helper names are one term's payload rather than terms of their own.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for ch in text.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                terms.push(current.trim().to_owned());
+                current.clear();
+            }
+            other => current.push(other),
+        }
+    }
+    terms.push(current.trim().to_owned());
+    terms
+}
+
+/// Whether the text is exactly one identifier: a name a macro or an attribute can
+/// be invoked by. Written as the same rule the lexer uses rather than as a
+/// character test, so `foo::bar` and `r#type` are not names this answers for.
+fn is_one_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else { return false };
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
 fn judge_attrs(
     attrs: &busty_syntax::Attrs,
     shape: Shape<'_>,
@@ -9342,6 +9532,16 @@ fn judge_attrs(
         false => format!("{} `{}`", shape.describe(), name),
     };
     for attr in &attrs.list {
+        // The three attributes that make a function an entry point of a proc-macro
+        // crate are decided here rather than in [`classify`]: they are the only
+        // attributes whose answer depends on what the *crate* is, and the only ones
+        // a declaration is read out of rather than a layout decided by.
+        if let Some(verdict) = judge_proc_macro_attr(attr, shape, span, name, &subject, res, diags) {
+            if !matches!(verdict, Verdict::Honoured) {
+                accepted = false;
+            }
+            continue;
+        }
         match classify(attr, shape) {
             Verdict::Honoured => {}
             // Said once per reason per crate: the message names the first item
@@ -9597,6 +9797,7 @@ pub fn register(
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         macros: Vec::new(),
+        proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
         foreign_methods: Vec::new(),
         ambiguous: Vec::new(),

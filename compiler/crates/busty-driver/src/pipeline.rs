@@ -3746,6 +3746,12 @@ pub(crate) struct Floor {
     /// the type parses it.
     pub vec_into_iter: bool,
     pub alloc: crate::prelude::AllocModules,
+    /// Whether this crate is a `--crate-type proc-macro` build. It is the one
+    /// thing that decides *which* `proc_macro` surface is spliced: outside a
+    /// proc-macro build every bridge member is a panic (rustc's own answer, and
+    /// what a program that touches the API gets there), and inside one the crate
+    /// *is* the macro, so the surface has to hold and walk real token trees.
+    pub proc_macro_build: bool,
 }
 
 impl Floor {
@@ -3779,6 +3785,7 @@ impl Floor {
             exact_size: true,
             vec_into_iter: true,
             alloc: crate::prelude::AllocModules { sync: true, collections: true, ffi: true },
+            proc_macro_build: false,
         }
     }
 }
@@ -3826,7 +3833,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("alloc_ffi", ALLOC_CRATE_FFI, with_alloc && wants.alloc.ffi),
         ("alloc_members", ALLOC_CRATE_MEMBERS, with_alloc),
         ("alloc_close", ALLOC_CRATE_CLOSE, with_alloc),
-        ("proc_macro", crate::prelude::PROC_MACRO_CRATE, wants.proc_macro),
+        ("proc_macro", crate::prelude::proc_macro_surface(wants.proc_macro_build), wants.proc_macro),
     ]
 }
 
@@ -3998,7 +4005,7 @@ fn splice_floor(wants: Floor) -> String {
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
-        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::PROC_MACRO_CRATE);
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::proc_macro_surface(wants.proc_macro_build));
     }
     text
 }
@@ -4596,6 +4603,16 @@ impl CcLinker {
         cmd.arg("-lm");
         if let Some(kind) = shared {
             cmd.arg(kind);
+            // A shared object binds its own definitions to itself. Without this,
+            // every symbol this crate defines is preemptible, so the object's own
+            // PC-relative reference to a string constant or the unwinder's flag is
+            // a relocation `ld` refuses in a shared object (`bad value`): the
+            // proc-macro dylib could hold no literal at all. A proc-macro dylib is
+            // loaded by the compiler and never interposed by another library, which
+            // is what makes binding it locally the right rule rather than a
+            // workaround — rustc's own dylibs are hidden-visibility for the same
+            // reason.
+            cmd.arg("-Wl,-Bsymbolic");
         }
         cmd.arg("-o").arg(out);
         match cmd.output() {
@@ -4971,7 +4988,16 @@ impl SelectedBackend {
 pub fn select_backend(inv: &Invocation) -> Box<dyn Backend> {
     match selected_backend() {
         SelectedBackend::Llvm => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
-        SelectedBackend::Native => Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
+        SelectedBackend::Native => {
+            // A shared object reads the globals it does not define through the
+            // global offset table: the loader may place an imported symbol
+            // anywhere, and `ld` refuses a PC-relative reference to one.
+            let backend = NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv));
+            match matches!(Artifact::of(inv), Artifact::Shared) {
+                true => Box::new(backend.shared()),
+                false => Box::new(backend),
+            }
+        }
     }
 }
 pub fn select_linker() -> Box<dyn Linker> {
@@ -5399,6 +5425,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             Some(texts) => {
                 let mut texts = texts.into_iter();
                 Floor {
+                    proc_macro_build: inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)),
                     // Set below from the demand set, which needs a floor to read.
                     mem: false,
                     cmp: false,
@@ -5427,6 +5454,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
             None => Floor::every(),
         };
+        // The `None` arm above builds `Floor::every()`, whose one false field is the
+        // proc-macro flavour: it is a property of the invocation, not of the crate's
+        // text, so it is set for every arm here rather than repeated in each.
+        let wants = Floor {
+            proc_macro_build: inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)),
+            ..wants
+        };
         // A test build wraps the crate in this compiler's own harness, which no
         // crate text describes; it keeps the superset.
         let mut wants = match inv.test {
@@ -5445,6 +5479,25 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             Some(forced) => Floor { alloc_crate: forced, ..wants },
             None => wants,
         };
+        let wants = match wants.proc_macro_build {
+            true => Floor {
+                alloc_crate: true,
+                alloc_rc: true,
+                exact_size: true,
+                builders: true,
+                scalar_rows: true,
+                text: true,
+                ..wants
+            },
+            false => wants,
+        };
+        let mut wants = wants;
+        // A proc-macro build's surface is not a name a crate writes: the crate names
+        // `proc_macro` and the surface *is* the shared token tree, so it reaches
+        // `Rc` (a stream is shared, not copied), `Vec`/`String` (the trees and their
+        // text), `format!` and the walk's `ExactSizeIterator` without the crate ever
+        // writing those names. Forced here for that one crate type, so no other
+        // crate pays for a surface it cannot reach.
         // The floor's `core::str` and the surface's `std::str` are spliced together or not
         // at all, and the surface's demand is read from the crate's own words — so the
         // answer is taken against a floor without `core::str` and carried into both.
@@ -5632,6 +5685,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if inv.test && !append_test_harness(s, &mut parsed.items) {
             return finish(s, inv, input_path.as_deref());
         }
+        // A proc-macro crate's registration is a generated item like the test
+        // harness: it exists because of what the crate *is*, it is not the crate's
+        // own source, and it has to be in the item list before lowering writes the
+        // defs the loader's table names.
+        if !append_proc_macro_registration(s, &mut parsed.items, inv) {
+            return finish(s, inv, input_path.as_deref());
+        }
         // The `const fn` bodies are read while signatures register, and lowering
         // moves every body out of the parsed tree first: the table is taken here,
         // from the last point at which the trees still hold their bodies. A
@@ -5708,6 +5768,25 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // in the surface table and no text in the crate, and a path through it must not
     // answer as though the emitted crate contained it.
     resolution.mark_unspliced(&crate::prelude::omitted(&demanded));
+    // A derive is a declaration about the artifact: `#[proc_macro_derive]` on a
+    // function is an expander, and only a `--crate-type proc-macro` build has a
+    // loader that would ever call it. rustc refuses the attribute in any other
+    // crate type, and so does this build — by name, at the declaration, because a
+    // library that "compiled" and exported nothing a loader reads is the silent
+    // failure this check exists to prevent.
+    let proc_macro_build = inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro));
+    if !proc_macro_build && !resolution.proc_macro_derives.is_empty() {
+        let first = &resolution.proc_macro_derives[0];
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::DUMMY,
+            format!(
+                "`#[proc_macro_derive({})]` on the function `{}` needs a `--crate-type proc-macro` build, and this crate is not one",
+                first.name, first.function
+            ),
+        );
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
     // A `--test` build's entry point is the generated harness, not the crate's
     // `main`: the crate's function stays callable, and the harness gets the `main`
     // symbol. Registration found the crate's `main` first, so it is replaced here.
@@ -8011,6 +8090,96 @@ fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(St
 /// `assert!`'s panic (exit 101) and no later test runs, a filter argument is
 /// ignored, and there is no `--list`. Three passing tests — the shape a crate
 /// with unit tests has — run and report exactly as they would under rustc.
+/// The registration a `--crate-type proc-macro` crate carries: one function that
+/// hands the crate's declaration table back as text, and the table itself.
+///
+/// A proc-macro dylib is loaded, not linked: something outside this compiler has
+/// to open it and learn what it declares before it can ask for an expansion, and
+/// rustc's own channel for that is a declaration symbol whose entries speak the
+/// `proc_macro` bridge's client ABI. This build has no bridge — its host speaks
+/// source text to both sides (`docs/proc-macro-hosting.md`) — so the table is
+/// text: a marker line, one line per macro (`name|kind|helper,helper`), and an
+/// end marker. `docs/proc-macro-hosting.md` is the contract, and
+/// `busty-macro-host`'s loader is the only reader.
+///
+/// The table lives in the crate as a string literal a `pub fn` reads, because a
+/// `static` is emitted only when something reaches it: a literal nothing reads is
+/// a table the loader would scan for and not find.
+fn append_proc_macro_registration(s: &mut Session, items: &mut Vec<ItemTree>, inv: &Invocation) -> bool {
+    if !inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro)) {
+        return true;
+    }
+    let mut declared: Vec<(String, Vec<String>)> = Vec::new();
+    collect_proc_macro_derives(items, &mut declared);
+    if declared.is_empty() {
+        return true;
+    }
+    let mut table = String::from(crate::prelude::PROC_MACRO_DECLS_MARKER);
+    table.push('\n');
+    for (name, helpers) in &declared {
+        table.push_str(name);
+        table.push_str("|derive|");
+        table.push_str(&helpers.join(","));
+        table.push('\n');
+    }
+    table.push_str(crate::prelude::PROC_MACRO_DECLS_END);
+    table.push('\n');
+    // The literal is escaped for a Rust string, because the table holds newlines
+    // and `|` and the crate must read it back byte for byte.
+    let mut escaped = String::new();
+    for ch in table.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    let source = format!(
+        "/// The declaration table this crate's loader reads (see `busty-macro-host`).\n\
+         /// `index` is a byte offset; the answer is that byte, so the table is emitted\n\
+         /// whether or not a loader ever asks.\n\
+         pub fn __busty_proc_macro_decls(index: usize) -> usize {{\n    \
+             crate::__busty_proc_macro_crate::table_byte(\"{escaped}\".as_bytes(), index)\n}}\n"
+    );
+    let Some(file) = s.sources.add("<proc-macro-registration>".to_owned(), source.clone()) else {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+        return false;
+    };
+    busty_syntax::census::pause();
+    let parsed = s.frontend.parse_file(file, &source, &mut s.diags);
+    busty_syntax::census::resume();
+    let Some(parsed) = parsed else { return false };
+    items.extend(parsed.items);
+    true
+}
+
+/// Every `#[proc_macro_derive(Name, attributes(…))]` a crate declares, in item
+/// order. The payload is read by the one function that knows the grammar
+/// (`busty_resolve::proc_macro_derive_spec`), and a malformed one is skipped here
+/// because [`busty_resolve`] reports it when the item is registered: a diagnostic
+/// written twice for one mistake is a mistake reported twice.
+fn collect_proc_macro_derives(items: &[ItemTree], out: &mut Vec<(String, Vec<String>)>) {
+    for item in items {
+        match &item.data {
+            ItemData::Fn(function) => {
+                for attr in &function.attrs.list {
+                    if attr.path != "proc_macro_derive" {
+                        continue;
+                    }
+                    if let Ok(spec) = busty_resolve::proc_macro_derive_spec(attr) {
+                        out.push(spec);
+                    }
+                }
+            }
+            ItemData::Mod(module) => if let Some(inner) = &module.items {
+                collect_proc_macro_derives(inner, out)
+            },
+            _ => {}
+        }
+    }
+}
+
 fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
     let mut tests: Vec<(String, String, bool)> = Vec::new();
     let mut prefix = Vec::new();
