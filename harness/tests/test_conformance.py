@@ -1290,15 +1290,36 @@ class GateTest(unittest.TestCase):
         self.assertIn("re-derives the reference side of 1 recorded row", joined, problems)
         self.assertNotIn("re-run `--write`", joined, problems)
 
-    def test_a_corpus_that_outgrew_its_record_fails_the_gate(self):
-        """The cases no row names: they may all fail while the floor's minima still hold."""
+    def test_a_branch_s_corpus_that_outgrew_the_record_is_measured_and_not_failed(self):
+        """`#1044`: a branch may not write the record, so its excess cases are owed, not red.
+
+        The corpus is 1841 cases and master's record is 1840 rows, which every
+        case-adding pull request in the queue read as a failure on nothing else.
+        """
         live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
         committed = self.artifact([self.row("a")])
-        problems = conformance.gate(live, committed, self.floor(live), fresh=False)
+        # The record's own floor, because the rungs are master's and a branch's growth
+        # is what a minimum absorbs: a floor derived from the branch would fail here for
+        # the rung and not for the count this test is about.
+        problems = conformance.gate(live, committed, self.floor(committed), fresh=False)
+        self.assertEqual(problems, [])
+        self.assertEqual(conformance.unrecorded_cases(live, committed), ["b", "c"])
+
+    def test_master_s_corpus_that_outgrew_the_record_fails_the_gate(self):
+        """The other side of the same count: on master a stalled writer is visible.
+
+        Same gap, same numbers, opposite verdict — which is the whole rule. `#999`
+        closed the silence here and a fix that tolerated the excess everywhere would
+        reopen it.
+        """
+        live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
+        committed = self.artifact([self.row("a")])
+        problems = conformance.gate(live, committed, self.floor(committed), fresh=False, on_master=True)
         joined = "\n".join(problems)
         self.assertIn("holds 3 cases and conformance/scoreboard.json on origin/master records 1 row", joined,
                       problems)
         self.assertIn("the 2 cases the record does not name are measured and no rule holds them", joined, problems)
+        self.assertIn("this head is the revision the writer records", joined, problems)
 
     def test_a_record_that_names_a_case_the_corpus_lost_fails_the_gate(self):
         live = self.artifact([self.row("a")])
