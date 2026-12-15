@@ -1627,27 +1627,41 @@ class DirectRunTest(unittest.TestCase):
 
 
 class SelfHostedLaneTest(unittest.TestCase):
-    """Every pull-request lane runs on a hosted runner, and the worker is one edit away.
+    """Two anchors: the hosted image for everything a merge waits on, the box for the rest.
 
     The box was the cheap answer and it became the fragile one: when `poopmachine`'s runner
     went offline, `build`, `in-process` and the required `memory` went with it, so nothing
     could merge and the repair could not get its last lane either. A worker lane is a lane
     the whole repository depends on, so it needs a fallback before it needs to be cheap —
-    and the way back is one anchor (`PR_LANE_RUNNER`), not four selectors to re-derive.
+    and the way back is one anchor per decision, not four selectors to re-derive.
+
+    So there are two. `PR_LANE_RUNNER` is where a lane runs when a required check may be
+    behind it: branch protection requires exactly `memory` and `selftest`, and `build` is
+    upstream of both, so those three resolve to `ubuntu-24.04` here and an offline box
+    cannot block a merge. `PR_CHEAP_RUNNER` is where a lane runs when nothing required is
+    behind it — a pre-flight or a freshness check — and it resolves to the box on a pull
+    request. What makes the second anchor safe is the `needs:` graph rather than the label
+    it names: an absent box queues a job instead of failing it, a queued job never starts so
+    its `timeout-minutes` never applies, and the only thing that then keeps the merge path
+    whole is that no required check is downstream of the lane.
 
     Two lanes were never right for the box on their own merits, and both reasons live in
     the workflow rather than in a run's history: `selftest` reads the allocator through
-    valgrind and the box has neither valgrind nor passwordless sudo, and `memory` grades the
+    valgrind and the box has no passwordless sudo to install it, and `memory` grades the
     10x block, where a ratio measured on a laptop is a different claim from one measured on
     the graded class.
 
-    What is read out of the workflow here: the lanes point at the one anchor, nothing else
-    names a self-hosted label, and the composite still installs rustup on a box that lacks
-    it — so the way back is honest when someone takes it.
+    What is read out of the workflow here: both anchors exist, every lane points at the one
+    that decides its host, nothing names a self-hosted label inline, the cheap anchor is
+    guarded on the event *and* on nothing required being behind it, and the composite still
+    installs rustup on a box that lacks it — so the way onto the box is honest too.
     """
 
-    LANES = ("build", "in-process", "memory", "refuse-freshness")
+    LANES = ("build", "in-process", "memory")
     ANCHOR = "pr-lane-runner"
+    CHEAP_LANES = ("refuse-freshness",)
+    CHEAP_ANCHOR = "cheap-runner"
+    REQUIRED = ("memory", "selftest")
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1664,11 +1678,31 @@ class SelfHostedLaneTest(unittest.TestCase):
         found = re.search(r"(?m)^    %s: (.+)$" % key, job)
         return found.group(1).strip() if found else None
 
-    def test_every_pull_request_lane_takes_its_host_from_one_place(self):
-        """One anchor, four aliases. Four copies of a selector is four places to forget.
+    def needs(self, job):
+        return re.findall(r"[A-Za-z][\w-]*", self.value(job, "needs") or "")
 
-        `PR_LANE_RUNNER` is where a pull-request lane runs. While it is a hosted image an
-        offline box cannot block a merge; restoring the worker form is one edit to that
+    def dependents(self, names):
+        """Every job that reaches `names` through `needs:`, transitively."""
+        jobs = self.jobs()
+        reached, changed = set(names), True
+        while changed:
+            changed = False
+            for name, job in jobs.items():
+                if name not in reached and reached.intersection(self.needs(job)):
+                    reached.add(name)
+                    changed = True
+        return reached
+
+    def selector(self, variable, anchor):
+        found = re.search(r"(?m)^  %s: &%s (.+)$" % (variable, anchor),
+                          self.read(".github/workflows/busty.yml"))
+        return found.group(1).strip() if found else None
+
+    def test_every_pull_request_lane_takes_its_host_from_one_place(self):
+        """One anchor per decision. Four copies of a selector is four places to forget.
+
+        `PR_LANE_RUNNER` is where a lane a required check depends on runs, `PR_CHEAP_RUNNER`
+        where a lane it does not. Restoring the worker form of either is one edit to one
         line, and this test is what keeps it one edit — an inlined selector in a fifth job
         would put the box back as a dependency without anyone deciding to.
         """
@@ -1676,13 +1710,18 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertIn("PR_LANE_RUNNER: &%s" % self.ANCHOR, text,
                       "the workflow no longer defines the lane-runner anchor, so the host is "
                       "decided in more than one place again")
+        self.assertIn("PR_CHEAP_RUNNER: &%s" % self.CHEAP_ANCHOR, text,
+                      "the workflow no longer defines the cheap-runner anchor, so the lane that "
+                      "is safe on the box has no host of its own")
         jobs = self.jobs()
-        for name in self.LANES:
-            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
-            selector = self.value(jobs[name], "runs-on") or ""
-            self.assertEqual(selector, "*%s" % self.ANCHOR,
-                             "`%s` names its runner inline instead of the one anchor, so the next "
-                             "host move is four edits and one of them will be missed" % name)
+        for anchor, names in ((self.ANCHOR, self.LANES), (self.CHEAP_ANCHOR, self.CHEAP_LANES)):
+            for name in names:
+                self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+                selector = self.value(jobs[name], "runs-on") or ""
+                self.assertEqual(selector, "*%s" % anchor,
+                                 "`%s` names its runner inline instead of the `%s` anchor, so the "
+                                 "next host move is four edits and one of them will be missed"
+                                 % (name, anchor))
         selectors = re.findall(r"(?m)^    runs-on: (.+)$", text.split("jobs:")[1])
         self.assertFalse([s for s in selectors if "self-hosted" in s],
                          "a job still selects a self-hosted label inline: with the box offline that "
@@ -1704,6 +1743,42 @@ class SelfHostedLaneTest(unittest.TestCase):
                          "the lanes resolve to something other than the hosted image: a worker "
                          "lane blocks every merge while its runner is offline, and tonight that "
                          "was the whole repository")
+
+    def test_nothing_a_merge_waits_on_is_behind_a_cheap_lane(self):
+        """The cheap anchor is defined by what it cannot reach, not by the label it names.
+
+        An absent box queues a lane instead of failing it, and a queued job never starts so
+        its `timeout-minutes` never applies: there is no cap that clears a lane no runner
+        ever picked up. What keeps an offline box off the merge path is the `needs:` graph —
+        `build` is upstream of both required checks, so it stays hosted, and nothing on the
+        cheap anchor feeds `memory` or `selftest`.
+        """
+        selector = self.selector("PR_CHEAP_RUNNER", self.CHEAP_ANCHOR) or ""
+        self.assertIn("github.event_name == 'pull_request'", selector,
+                      "a push resolves through the cheap anchor: a landing would then wait on a "
+                      "laptop whose lid may be shut")
+        self.assertIn("|| 'ubuntu-24.04'", selector,
+                      "the cheap anchor has no hosted fallback for an event that is not a pull "
+                      "request")
+        jobs = self.jobs()
+        behind = self.dependents(self.CHEAP_LANES)
+        lanes = ", ".join(sorted(behind & set(self.CHEAP_LANES)))
+        for name in self.REQUIRED + ("build",):
+            self.assertNotIn(name, behind,
+                             "`%s` is a lane a required check depends on and `%s` is behind it, so "
+                             "an absent box would hold the merge itself" % (name, lanes))
+            self.assertNotEqual(self.value(jobs[name], "runs-on"), "*%s" % self.CHEAP_ANCHOR,
+                                "`%s` resolves through the cheap anchor" % name)
+        for name in self.CHEAP_LANES:
+            self.assertNotIn("busty-build-${{ github.run_id }}", jobs[name],
+                             "`%s` consumes the artifact `build` uploads, so it is not a lane the "
+                             "box can own" % name)
+            self.assertIsNone(self.value(jobs[name], "needs"),
+                              "`%s` waits on another job, so it is not a lane the box can own"
+                              % name)
+            self.assertIsNotNone(re.search(r"(?m)^    timeout-minutes: \d+$", jobs[name]),
+                                 "`%s` has no timeout: a box that starts the job and then stalls "
+                                 "holds the runner until the run is cancelled" % name)
 
     def test_the_two_lanes_the_box_was_never_right_for_are_named(self):
         """`selftest` needs a root package; `memory` grades a number.
@@ -1745,7 +1820,7 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertIn("build", push)
         for name in push:
             selector = self.value(jobs[name], "runs-on") or ""
-            if "self-hosted" not in selector:
+            if "self-hosted" not in selector and "poopmachine" not in selector:
                 continue
             self.assertIn("github.event_name == 'pull_request'", selector,
                           "`%s` runs on a push and can resolve to the worker: the selector is not "
@@ -1774,6 +1849,10 @@ class SelfHostedLaneTest(unittest.TestCase):
                       "`preflight` decides in silence: the failure has to be readable beside the run")
         self.assertNotIn("preflight", ("selftest", "memory"),
                          "making `preflight` required would block every merge on a diagnostic")
+        for name in self.CHEAP_LANES:
+            self.assertIn(name, preflight,
+                          "`preflight` does not watch `%s`: the only lane the box owns can be "
+                          "queued forever with no job naming the label" % name)
 
     def test_the_watchdog_is_silent_while_the_box_is_busy(self):
         """A one-runner box answers one lane at a time; the rest queue behind it.

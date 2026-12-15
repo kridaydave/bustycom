@@ -105,6 +105,28 @@ env:
   # measured on a laptop is a different claim from one measured on the graded class.
   PR_LANE_RUNNER: &pr-lane-runner ubuntu-24.04
 
+  # The second anchor: a pull-request lane the box may own because **no required check is
+  # behind it**. Branch protection requires exactly `memory` and `selftest`, and `build` is
+  # upstream of both — each reads the artifact it uploads — so those three resolve through
+  # the anchor above whatever this one says. What is left is a pre-flight or a freshness
+  # check, and the box is a bonus for it rather than a dependency.
+  #
+  # The failure mode this anchor is shaped around: an absent box does not fail a job, it
+  # queues one, and a queued job never starts so its `timeout-minutes` never applies. A cap
+  # alone cannot clear that, so the anchor is defined by what it cannot reach — no lane here
+  # is required, and no lane a required check `needs:`. An offline box therefore reads as
+  # `preflight` (hosted, watching the lanes in `WATCHED`) failing red with the label named,
+  # while `build`, `selftest` and `memory` still run hosted and the merge path is untouched.
+  # The lane's own timeout is the other half: a box that picks the job up and then stalls
+  # fails there instead of holding a runner. `SelfHostedLaneTest` walks the `needs:` graph
+  # and fails if a lane on this anchor reaches `memory` or `selftest`.
+  #
+  # A single label, not `fromJSON('["self-hosted","poopmachine"]')`: GitHub's workflow
+  # reader rejects a bracketed sequence in an anchored value with `A sequence was not
+  # expected` at *Set up job* of every job that copies it. `poopmachine` is on all three of
+  # ours and on no hosted image, so one label selects the box and nothing else.
+  PR_CHEAP_RUNNER: &cheap-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
+
 jobs:
   settle:
     # A landing verifies the tip, not the push it happens to be: a merge queues a full
@@ -207,6 +229,11 @@ jobs:
     # It is a diagnostic and not a gate: it runs on hosted so it can speak while the
     # worker is mute, it names the label and the lanes in its failure, and it is not a
     # required check — the lanes it is about are.
+    #
+    # One lane is watched, because one is all the box owns: `refuse-freshness` is the only
+    # lane on `PR_CHEAP_RUNNER`. Every lane a required check depends on stays hosted, so
+    # there is deliberately nothing here to report about `build`, `selftest` or `memory` —
+    # those answer on the hosted image with or without the box.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -215,7 +242,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WATCH_S: '240'
-          WATCHED: ''
+          WATCHED: 'refuse-freshness'
         shell: bash
         run: |
           set -uo pipefail
@@ -2664,7 +2691,15 @@ jobs:
     # touch the floor or the scoreboard: `scripts/conformance.py --gate` is still
     # the gate, and a row nobody declared is still the gate's business.
     if: github.event_name == 'pull_request'
-    runs-on: *pr-lane-runner
+    # On the box, unlike the lanes above it, because this is the one pull-request lane the
+    # box can carry and no required check is behind it: it uploads nothing, it `needs:`
+    # nothing, and it builds both compilers it compares itself. Its only need outside cargo
+    # is valgrind, which the box has on the job PATH (`~/.local/bin`, 3.28.1) — and the
+    # install below is guarded by `command -v valgrind`, which is what makes that enough on
+    # a box with no passwordless sudo. A run of this lane on the box therefore costs the
+    # merge path nothing when all three runners are absent: the lane queues, `preflight`
+    # names the label, and `build`/`selftest`/`memory` are still on `ubuntu-24.04`.
+    runs-on: *cheap-runner
     # The build is the only slow part and it only happens when a `refuse` row is in
     # the diff. Generous, because a cold compiler build on a shared runner is not a
     # measurement and must not be a flake.
