@@ -1121,6 +1121,10 @@ pub enum IntMethod {
     NextPowerOfTwo,
     CheckedNextPowerOfTwo,
     SwapBytes,
+    ToLe,
+    ToBe,
+    FromLe,
+    FromBe,
     ToLeBytes,
     ToBeBytes,
     FromLeBytes,
@@ -1159,6 +1163,8 @@ impl IntMethod {
     /// them out of `of` is what makes this build refuse the method spelling.
     pub fn associated(name: &str) -> Option<IntMethod> {
         Some(match name {
+            "from_le" => IntMethod::FromLe,
+            "from_be" => IntMethod::FromBe,
             "from_le_bytes" => IntMethod::FromLeBytes,
             "from_be_bytes" => IntMethod::FromBeBytes,
             _ => return None,
@@ -1202,6 +1208,8 @@ impl IntMethod {
             "next_power_of_two" => IntMethod::NextPowerOfTwo,
             "checked_next_power_of_two" => IntMethod::CheckedNextPowerOfTwo,
             "swap_bytes" => IntMethod::SwapBytes,
+            "to_le" => IntMethod::ToLe,
+            "to_be" => IntMethod::ToBe,
             "to_le_bytes" => IntMethod::ToLeBytes,
             "to_be_bytes" => IntMethod::ToBeBytes,
             "wrapping_div" => IntMethod::WrappingDiv,
@@ -1248,6 +1256,8 @@ impl IntMethod {
             | IntMethod::NextPowerOfTwo
             | IntMethod::CheckedNextPowerOfTwo
             | IntMethod::SwapBytes
+            | IntMethod::ToLe
+            | IntMethod::ToBe
             | IntMethod::ToLeBytes
             | IntMethod::ToBeBytes
             | IntMethod::WrappingAbs
