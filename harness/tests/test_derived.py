@@ -2791,6 +2791,13 @@ class MergeQueueTest(unittest.TestCase):
         skipped, a pull request whose `memory` skipped, a landing that stood down, and a
         landing that skipped its build without standing down, and a red build whose dependents are
         skipped by design rather than by a gate.
+
+        The step also reads three things the runner supplies — `GITHUB_REPOSITORY`,
+        `GITHUB_RUN_ID`, and `settle`'s `SUPERSEDED_BY` output — and one it must not trust,
+        the `gh` on `PATH`. This test runs off a runner, so it supplies the first three and
+        answers `gh` from the case: an abort under `set -u` on a variable a runner would have
+        set is a red run for a reason that is not the lanes, and a verdict whose second
+        witness is whatever `gh` this machine happens to have is a verdict about this machine.
         """
         jobs = self.jobs(self.read("busty.yml"))
         self.assertIn("verdict", jobs, "no verdict job: a skipped required lane is still a pass")
@@ -2830,9 +2837,13 @@ class MergeQueueTest(unittest.TestCase):
             "a pull request whose build failed": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "failure", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+            # `#991` made this one red rather than exempt: a landing that stood down measured
+            # nothing, and a run that measured nothing is not a passing run — twenty of them
+            # read `success` between `48edc6f` and `43ba9df`. The line it prints is "this
+            # landing verified nothing", and the sha it names is `settle`'s own output.
             "a landing that stood down": (
-                {"EVENT_NAME": "push", "SETTLE_VERIFY": "no",
-                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 0),
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "no", "SUPERSEDED_BY": "43ba9df1c2e3",
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
             "a landing that skipped its build without standing down": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
@@ -2852,17 +2863,90 @@ class MergeQueueTest(unittest.TestCase):
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
                  "LANE_INPROCESS": "failure"}, 0),
+            # The second witness, which `#991` added so that a lane absent from the run rather
+            # than skipped in it is caught too — the case `needs` alone cannot see.
+            "a run whose own job list is readable and agrees": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "JOB_LIST": "build=success\nselftest=success\nmemory=success"}, 0),
+            "a run whose own job list does not contain a required lane": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "JOB_LIST": "build=success\nmemory=success"}, 1),
+            # The step reads three variables off the runner and none of them is this step's
+            # to require: absent is a verdict on `needs` alone, never an abort. This case is a
+            # stand-down so that the branch which *names* the superseding sha is walked too,
+            # and it carries all three missing at once — a bare `$GITHUB_REPOSITORY`, or a
+            # `SUPERSEDED_BY` trimmed without a default, cannot come back unnoticed here.
+            "a landing that stood down with none of the runner's variables set": (
+                {"EVENT_NAME": "push", "SETTLE_VERIFY": "no",
+                 "GITHUB_REPOSITORY": None, "GITHUB_RUN_ID": None, "SUPERSEDED_BY": None,
+                 "LANE_BUILD": "skipped", "LANE_SELFTEST": "skipped", "LANE_MEMORY": "skipped"}, 1),
+            # `gh` printed its answer *and* failed, which is what an error body on stdout looks
+            # like: a 404 from an API that answers unauthenticated. A failed read is no
+            # evidence, so the run must fall back to `needs` rather than report every lane
+            # absent — a red run for a reason that is not the tree.
+            "a run whose gh answered an error body on stdout": (
+                {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
+                 "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
+                 "JOB_LIST": '{"message":"Not Found","status":"404"}',
+                 "JOB_LIST_EXIT": "1"}, 0),
         }
-        for label, (env, expected) in cases.items():
-            # The LLVM arm's answer, defaulted to the skip a landing and a merge-queue entry
-            # get (it runs on every pull request) and overridden by the two cases about it.
-            given = dict({"LANE_INPROCESS": "skipped"}, **env)
-            done = subprocess.run(["bash", "-c", script],
-                                  env=dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **given),
-                                  capture_output=True, text=True, timeout=60)
-            self.assertEqual(done.returncode, expected,
-                             "%s: the verdict job exited %d, expected %d\n%s"
-                             % (label, done.returncode, expected, (done.stdout + done.stderr)[-800:]))
+        with tempfile.TemporaryDirectory() as tmp:
+            # `gh` answers from `BUSTY_JOB_LIST`, which is empty for every case that is not
+            # about the second witness: empty is the runner with no `GH_TOKEN`, where `gh`
+            # exits non-zero with nothing on stdout and the step falls back to `needs` with a
+            # warning. A developer's own authenticated `gh` answers for github.com and would
+            # make this test's evidence another repository's.
+            bin_ = os.path.join(tmp, "bin")
+            os.mkdir(bin_)
+            gh = os.path.join(bin_, "gh")
+            with open(gh, "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\n'
+                        'if [ -z "${BUSTY_JOB_LIST:-}" ]; then\n'
+                        '  echo "gh: set the GH_TOKEN environment variable" >&2\n'
+                        '  exit 1\n'
+                        'fi\n'
+                        'printf "%s\\n" "$BUSTY_JOB_LIST"\n'
+                        'exit "${BUSTY_JOB_LIST_EXIT:-0}"\n')
+            os.chmod(gh, 0o755)
+            for label, (env, expected) in cases.items():
+                # The LLVM arm's answer, defaulted to the skip a landing and a merge-queue
+                # entry get (it runs on every pull request) and overridden by the two cases
+                # about it.
+                given = dict({"LANE_INPROCESS": "skipped", "JOB_LIST": ""}, **env)
+                job_list = given.pop("JOB_LIST")
+                job_list_exit = given.pop("JOB_LIST_EXIT", "0")
+                # What the runner supplies, with the case overriding any of it.
+                runner = {"GITHUB_STEP_SUMMARY": os.devnull,
+                          "GITHUB_REPOSITORY": "kridaydave/bustycom",
+                          "GITHUB_RUN_ID": "49570726551", "SUPERSEDED_BY": "",
+                          "BUSTY_JOB_LIST": job_list,
+                          "BUSTY_JOB_LIST_EXIT": job_list_exit,
+                          # The abort below is refused by the words `bash` puts on stderr, so
+                          # the language it puts them in is pinned rather than inherited.
+                          "LC_ALL": "C",
+                          "PATH": bin_ + os.pathsep + os.environ.get("PATH", "")}
+                # A `None` removes a runner-supplied variable instead of setting it, which is
+                # the only way to ask the step what it does when one is missing.
+                for key, value in given.items():
+                    if value is None:
+                        runner.pop(key, None)
+                    else:
+                        runner[key] = value
+                done = subprocess.run(["bash", "-c", script],
+                                      env=dict(os.environ, **runner),
+                                      capture_output=True, text=True, timeout=60)
+                # A step that dies on an unset variable exits 1 in some shells and 127 in
+                # others, and half these cases expect 1: the exit code alone cannot tell a
+                # verdict on a lane from an abort, so the abort is refused by name.
+                self.assertNotIn("unbound variable", done.stderr,
+                                 "%s: the verdict job aborted on a variable the runner supplies, "
+                                 "so it failed for a reason that is not the lanes\n%s"
+                                 % (label, done.stderr[-800:]))
+                self.assertEqual(done.returncode, expected,
+                                 "%s: the verdict job exited %d, expected %d\n%s"
+                                 % (label, done.returncode, expected, (done.stdout + done.stderr)[-800:]))
 
     def test_the_peak_declaration_is_what_skips_the_memory_lane(self):
         """`memory` skips on one value and runs on everything else, including nothing.
