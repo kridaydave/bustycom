@@ -130,3 +130,5 @@ The end-to-end check is one real pull request, and it has to be done once:
 If checks are missing there, the trigger or a job's `if` regressed; `MergeQueueTest` names
 which one. If the entry never starts, the permission or the repository's plan changed, not
 the workflow.
+
+<!-- no-op: the routing check for PR_LANE_RUNNER, closed after it runs. -->
