@@ -1016,5 +1016,53 @@ class TheGatePricesWhatItNames(unittest.TestCase):
         self.assertIn("exit 6", step)
 
 
+class TheBinaryIsThisTreesBinary(unittest.TestCase):
+    """A row about a compiler this checkout did not produce is not a row about this tree.
+
+    `head_to_head.py` recorded the binary's md5 and nothing that says when it was built,
+    so a `bustc` older than the newest source under `compiler/` was priced silently --
+    the peak of a binary nobody built from this checkout. The record now carries
+    `written`, `newest_source` and `stale` from `harness.core.identity`, and a stale one
+    is its own exit code (7): rebuild, re-run.
+    """
+
+    def _stale(self, payload):
+        payload["bustc"].update({"stale": True, "written": "2026-12-15T08:00:00Z",
+                                 "newest_source": "2026-12-15T09:55:00Z",
+                                 "path": "/x/compiler/target/release/bustc"})
+        return payload
+
+    def test_a_stale_binary_is_not_judged(self):
+        verdict = check_bar.judge(self._stale(_payload([_row(own=12.0)])))
+        self.assertFalse(verdict["ok"], "a stale binary was priced as this tree's compiler")
+        self.assertTrue(verdict.get("unmeasured_binary"))
+        message = " ".join(verdict["problems"])
+        self.assertIn("not this tree's compiler", message)
+        self.assertIn("2026-12-15T08:00:00Z", message)
+        self.assertIn("2026-12-15T09:55:00Z", message)
+        self.assertIn("Rebuild", message)
+        self.assertEqual(check_bar._report(False, verdict["problems"], False, dict(verdict)), 7)
+
+    def test_a_fresh_binary_is_judged(self):
+        payload = _payload([_row(own=10.81)])
+        payload["bustc"]["stale"] = False
+        self.assertTrue(check_bar.judge(payload)["ok"])
+
+    def test_an_artifact_with_no_identity_is_not_treated_as_stale(self):
+        # Older artifacts carry no identity at all; the provenance check names the md5,
+        # and inventing staleness from an absence would fail rows nobody can rebuild.
+        verdict = check_bar.judge(_payload([_row(own=10.81)]))
+        self.assertTrue(verdict["ok"])
+
+    def test_the_lane_goes_red_on_a_stale_binary(self):
+        with open(TheWiring.WORKFLOW) as f:
+            text = f.read()
+        start = text.index("- name: Assert the 10x bar on the compiler's own peak")
+        step = text[start:text.index("\n\n      - name:", start)]
+        self.assertIn("7)", step)
+        self.assertIn("older than this tree", step)
+        self.assertIn("exit 7", step)
+
+
 if __name__ == "__main__":
     unittest.main()
