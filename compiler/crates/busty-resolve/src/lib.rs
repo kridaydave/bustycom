@@ -3313,6 +3313,18 @@ impl Resolution {
                 }
                 None => elem,
             },
+            // A function pointer's element holds a signature, and that signature
+            // carries the template's parameters: `Vec<fn(T) -> T>` under `T = u8`
+            // is a vector of `fn(u8) -> u8`, re-interned as its own row exactly
+            // as [`Ty::FnPtr`] substitutes.
+            ElemTy::FnPtr(id) => match store.fn_ptrs.get(id as usize).cloned() {
+                Some(sig) => {
+                    let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
+                    let ret = self.subst_shape(store, sig.ret, args);
+                    ElemTy::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
+                }
+                None => elem,
+            },
             // `T::Item` as a payload: the binding the `impl` gives it at the self
             // type this instantiation names — the normalisation `subst_ty` already
             // performs for a declared type.
@@ -4265,7 +4277,7 @@ impl Resolution {
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Display") {
             if let Some(cow) = self.builtins.cow {
                 if let Some((template, args)) = self.decompose(ty) {
-                    if template == cow && args.len() == 1 && args[0] == Ty::Str {
+                    if template == cow && args.len() == 1 && args[0].is_text() {
                         return true;
                     }
                 }
@@ -6221,6 +6233,9 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // compare: every object of `dyn Tr` is that shape, so it compares as
         // itself.
         ElemTy::Dyn { .. } => true,
+        // A function pointer is concrete whatever its signature, like a scalar:
+        // both sides named the same address type or the impls differ.
+        ElemTy::FnPtr(_) => true,
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
@@ -13456,7 +13471,7 @@ fn option_ty(
             refusal(
                 diags,
                 span,
-                &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+                &format!("an `Option` of `{}` (a payload here is {}, and `{}` is not)", res.ty_name(inner), PAYLOAD_ROWS, res.ty_name(inner)),
             );
             None
         }
@@ -13856,7 +13871,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("a vector of `{}` (a vector element is a number, a bool, a char, a `&str`, a `String`, a struct or an enum; a container element is carried without indirection, so a vector of vectors is its own change)", res.ty_name(inner)),
+                            &format!("a vector of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)),
                         );
                         None
                     }
@@ -14077,7 +14092,7 @@ fn ty_of(
                     ArrayLength::Param(param) => Ty::ArrayParam { elem, param },
                 }),
                 None => {
-                    refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
+                    refusal(diags, span, &format!("an array of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)));
                     None
                 }
             }
@@ -14091,7 +14106,7 @@ fn ty_of(
                 }
                 Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                 None => {
-                    refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
+                    refusal(diags, span, &format!("a slice of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)));
                     None
                 }
             }
@@ -14625,6 +14640,21 @@ fn resolve_fields(
 /// annotation or `Box::new` (the checker). One string, because a wall is only a
 /// wall where every path meets the same one.
 pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
+
+/// The element types a container here carries in a slot of its own row, spelled
+/// for a refusal — one string, because a container's element list was restated in
+/// a dozen messages and outgrew most of them: a `String`, a tuple, a `&str` and a
+/// `Vec` are elements, and `Option<String>` is a payload, so a list naming four
+/// kinds told a reader their working program was impossible.
+pub const ELEMENT_ROWS: &str =
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a struct, an enum, a `Vec` or an `Option`";
+
+/// What an `Option`'s payload may be: the element rows above, plus the one-word
+/// shapes an option carries beside its tag — a reference to a *sized* value (so
+/// not to a slice or a `str`, which the payload holds whole), a raw pointer, and
+/// a `Box<dyn Trait>`.
+pub const PAYLOAD_ROWS: &str =
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a struct, an enum, a `Vec`, an `Option` or a `Box<dyn Trait>`";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
