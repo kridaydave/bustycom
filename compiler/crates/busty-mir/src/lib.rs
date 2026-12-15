@@ -986,6 +986,30 @@ fn option_payload_place(place: &Place) -> Place {
     Place { local: place.local, projections }
 }
 
+/// The dereferences a reference scrutinee is read through before the patterns see
+/// it: rustc's default binding mode peels every reference layer, so a pattern over
+/// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
+/// payload's own address rather than the address of a pointer to it.
+fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
+    let mut projections = Vec::new();
+    let mut ty = ty;
+    loop {
+        let pointee = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::PrimRef { elem, .. } => elem.ty(store),
+            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
+                Some(pointee) => pointee,
+                None => break,
+            },
+            _ => break,
+        };
+        projections.push(Projection::Deref);
+        ty = pointee;
+    }
+    projections
+}
+
 /// Whether a pattern takes the matched value over: some binding of it by value
 /// that owns something, of the whole scrutinee (`x => …`) or of one of its fields
 /// (`E::A(n) => …`). A `_`, a tag-only variant arm (`E::B => …`) and a literal
@@ -1195,6 +1219,13 @@ impl Builder<'_> {
                     // binding with length 0.
                     let held = self.fmt_argument(value, pending)?;
                     let place = Place { local: held, projections: Vec::new() };
+                    // The payload is read out of the one local the whole value
+                    // was materialised into. Read from the argument expression
+                    // instead, a `Result` the statement built was *re-evaluated*
+                    // per arm — `println!("{:?}", f())` ran `f` twice — and the
+                    // copy each read took was a second owner of whatever the
+                    // payload held.
+                    let held_value = TExpr { ty: value.ty, span: value.span, kind: TExprKind::Local(held.0) };
                     let prelude = self.store.prelude.ok_or(())?;
                     let ok_slot = self.payload_slot(value.ty, prelude.ok)?;
                     let err_slot = self.payload_slot(value.ty, prelude.err)?;
@@ -1208,7 +1239,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
                     self.switch_to(ok_bb);
                     self.append_lit(formatter, "Ok(");
-                    let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: ok_slot } };
+                    let payload = TExpr { ty: *ok_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: ok_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     // A `String` payload borrows here; a numeric one lowers plain.
                     self.write_debug_payload(formatter, payload_op, *ok_ty)?;
@@ -1216,7 +1247,7 @@ impl Builder<'_> {
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(err_bb);
                     self.append_lit(formatter, "Err(");
-                    let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: value.clone(), deref: false, index: err_slot } };
+                    let payload = TExpr { ty: *err_ty, span: value.span, kind: TExprKind::ReadField { base: Box::new(held_value.clone()), deref: false, index: err_slot } };
                     let payload_op = self.lower_expr(&payload)?;
                     self.write_debug_payload(formatter, payload_op, *err_ty)?;
                     self.append_lit(formatter, ")");
@@ -2022,10 +2053,7 @@ impl Builder<'_> {
                             }
                         },
                     };
-                    let through = match init.ty {
-                        Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
-                        _ => Vec::new(),
-                    };
+                    let through = scrutinee_derefs(self.store, init.ty);
                     let place = Place { local: scrutinee_local, projections: through.clone() };
                     let bound_bb = self.new_block();
                     let otherwise_bb = self.new_block();
@@ -3539,6 +3567,49 @@ impl Builder<'_> {
                     _ => return Err(()),
                 };
                 self.assign(dest, Rvalue::Call { callee, args: Vec::new() });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::OptionMapOr { option, default, f } => {
+                // The default is a *value*, lowered before the branch: `map_or`
+                // evaluates it whether or not the option has a payload, which is
+                // the whole difference between it and `map_or_else`.
+                let fallback = self.lower_expr(default)?;
+                let held_fallback = self.temp(default.ty);
+                self.assign(held_fallback, Rvalue::Use(fallback));
+                let value = self.lower_expr(option)?;
+                let held = self.temp(option.ty);
+                self.assign(held, Rvalue::Use(value));
+                let callee = self.lower_expr(f)?;
+                let callee_ty = f.ty;
+                // An `Option<&T>` payload is a reference, and the closure takes the
+                // reference the option holds rather than the pointee: the payload
+                // temp carries that reference's type, as `map`'s does.
+                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
+                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                    other => Ty::PrimRef { elem: other, mutable },
+                };
+                let payload_ty = match option.ty {
+                    Ty::Option { elem } => elem.ty(self.store),
+                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    _ => return Err(()),
+                };
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                let dest = self.temp(expr.ty);
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                let payload = self.temp(payload_ty);
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                let callee = self.callable_callee(callee, callee_ty)?;
+                self.assign(dest, Rvalue::Call { callee, args: vec![Operand::Copy(payload)] });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.assign(dest, Rvalue::Use(Operand::Copy(held_fallback)));
                 self.terminate(Terminator::Goto(join));
                 self.switch_to(join);
                 Ok(Operand::Copy(dest))
@@ -6274,10 +6345,7 @@ impl Builder<'_> {
         // that row is walked too — the option rvalues read through the operand's
         // own type and ignore this projection, which is why it was not needed until
         // a payload was borrowed rather than copied.
-        let through = match scrutinee.ty {
-            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } => vec![Projection::Deref],
-            _ => Vec::new(),
-        };
+        let through = scrutinee_derefs(self.store, scrutinee.ty);
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
         // A payload taken out of a place is a move: the place no longer holds it,
         // so the scope that owns the place does not release it a second time.

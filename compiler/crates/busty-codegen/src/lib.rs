@@ -3196,15 +3196,7 @@ impl LlvmBackend {
                         // through. The reference is one word and holds no tag to extract,
                         // so the tag is loaded from the field the option's own layout
                         // puts it in.
-                        let (pointee, through) = match ty {
-                            Ty::Ref { def, .. } => (Ty::Adt(def), true),
-                            Ty::AppRef { app, .. } => (Ty::App(app), true),
-                            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
-                                Some(pointee) => (pointee, true),
-                                None => return Err(format!("a tag read through pointee {pointee}, which is not declared")),
-                            },
-                            other => (other, false),
-                        };
+                        let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
                         let option_ty = match pointee {
                             Ty::Option { elem } => format!("{{ i1, {} }}", item.value_llvm(elem_ty(item, elem))),
                             Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
@@ -3644,15 +3636,7 @@ impl LlvmBackend {
                         // The tag was read through the reference the scrutinee is, so
                         // the payload is too: a `&Option<T>`'s member is the field of
                         // the option it points at, not of the pointer.
-                        let (pointee, through) = match ty {
-                            Ty::Ref { def, .. } => (Ty::Adt(def), true),
-                            Ty::AppRef { app, .. } => (Ty::App(app), true),
-                            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
-                                Some(pointee) => (pointee, true),
-                                None => return Err(format!("a payload read through pointee {pointee}, which is not declared")),
-                            },
-                            other => (other, false),
-                        };
+                        let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
                         // An `OptRef` is `{ i1, ptr }`: its payload is the pointer.
                         let (elem, pointee_is_optref) = match pointee {
                             Ty::Option { elem } => (elem, false),
@@ -9866,6 +9850,48 @@ pub(crate) fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty
 pub(crate) fn literal_label(item: &CodegenItem<'_>, index: u32) -> Result<String, String> {
     let literal = item.mir.literals.get(index as usize).ok_or_else(|| format!("a literal {index}, which is not in the table"))?;
     Ok(format!("@{}", literal.label()))
+}
+
+/// The pointer a value behind one or more reference layers points at, the type
+/// behind the last of them, and whether any layer was read through at all.
+///
+/// A pattern's scrutinee may be a reference — `match r { Some(v) => … }` with
+/// `r: &Option<T>`, which rustc's default binding mode reads through — and every
+/// layer is read: a `&&Option<T>` holds a pointer to a pointer, so the option's
+/// tag and payload are where the second one points, one `load` further on.
+fn through_references(
+    item: &CodegenItem<'_>,
+    value: String,
+    ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty, bool), String> {
+    let mut pointer = value;
+    let mut ty = ty;
+    let mut through = false;
+    loop {
+        let pointee = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+                Some(pointee) => pointee,
+                None => return Err(format!("a read through pointee {pointee}, which is not declared")),
+            },
+            // A value carried inline points at its own storage: the pointer already
+            // names the value, so the layer is read with no load of its own.
+            Ty::PrimRef { elem, .. } => elem_ty(item, elem),
+            other => return Ok((pointer, other, through)),
+        };
+        // Another reference layer under this one: the word this pointer holds is
+        // the next pointer, so the value behind it is one load further on.
+        if matches!(pointee, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }) {
+            let loaded = temps.next();
+            ir.push_str(&format!("  %{loaded} = load ptr, ptr {pointer}\n"));
+            pointer = irwrite::ssa(&loaded);
+        }
+        ty = pointee;
+        through = true;
+    }
 }
 
 /// One operand as an SSA value: a constant, or a load of the local it names.
