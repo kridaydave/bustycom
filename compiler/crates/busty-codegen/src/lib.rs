@@ -8267,8 +8267,9 @@ fn sequence_parts(
         }
         // A boxed slice is the same two words again, with the block's address in
         // the first: `boxed.len()`, `boxed[i]` and a subslice of it read them
-        // exactly as a slice's fat pointer is read.
-        Ty::BoxSlice { elem } => {
+        // exactly as a slice's fat pointer is read. `Box<str>` is that pair whose
+        // bytes are text, so `boxed.as_bytes()` reads through the same arm.
+        Ty::BoxSlice { .. } | Ty::BoxStr => {
             let slot = temps.next();
             irwrite::gep(ir, &slot, item, ty, &pointer);
             ir.push_str(", i32 0, i32 0\n");
@@ -8280,7 +8281,11 @@ fn sequence_parts(
             ));
             let length = temps.next();
             irwrite::load_ty(ir, &length, "i64", &irwrite::ssa(&length_slot));
-            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem_ty(item, elem)))
+            let elem = match ty {
+                Ty::BoxSlice { elem } => elem_ty(item, elem),
+                _ => Ty::Int(busty_store::IntTy::U8),
+            };
+            Ok((irwrite::ssa(&data), irwrite::ssa(&length), elem))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
