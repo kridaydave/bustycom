@@ -2616,7 +2616,7 @@ def master_text(path, ref="origin/master"):
     return result.stdout
 
 
-def reference_problems(ref="origin/master", root=ROOT):
+def stale_base_problems(ref="origin/master", root=ROOT):
     """Whether the revision this gate reads is the base this checkout is testing against.
 
     A pull request is checked out as a merge commit: `HEAD^1` is the base tip the merge
@@ -2747,7 +2747,7 @@ def main(argv=None):
                 # Before anything else: a gate reading a base that has fallen behind
                 # this pull request's own merge commit would spend a corpus run judging
                 # against a floor nobody is being held to.
-                stale_base = reference_problems(args.master_ref)
+                stale_base = stale_base_problems(args.master_ref)
                 if stale_base:
                     return report(False, stale_base, text=args.text)
             # `--gate` reads the committed scoreboard first: a broken one costs a
