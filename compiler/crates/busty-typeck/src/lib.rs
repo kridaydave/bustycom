@@ -17305,9 +17305,6 @@ self.is_place(base)
     /// the actual problem rather than every element rule at once.
     fn element_refusal(&mut self, ty: Ty) -> &'static str {
         match self.representative(ty) {
-            Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                "an array whose element is a zero-sized struct"
-            }
             _ => "an array whose element is not a number, a bool, a char, a `&str`, a `String`, a struct or an enum",
         }
     }
@@ -17334,13 +17331,10 @@ self.is_place(base)
                 _ => return None,
             },
         };
-        // A zero-sized struct has no byte for an element to occupy, and `[3 x
-        // void]` is not a type any backend lays out.
-        if let ElemTy::Adt(def) = elem {
-            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                return None;
-            }
-        }
+        // A zero-sized struct is an element like any other: the array has no bytes
+        // either, the stride is zero, and every element address is the array's own.
+        // `[3 x {}]` is a type LLVM lays out, unlike the `void` the value's own
+        // spelling would give.
         Some(elem)
     }
 
@@ -18124,17 +18118,13 @@ self.is_place(base)
         let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
         let elem_ty = self.representative(elem.ty(self.store));
         let borrowed = match elem_ty {
-            Ty::Adt(def) => {
-                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to the zero-sized type `{}`", self.shown(elem_ty)),
-                    );
-                    return Err(());
-                }
-                Ty::Ref { def, mutable }
-            }
+            // A zero-sized element is borrowed as a thin pointer to it: it occupies
+            // no bytes, so the reference is the element's own address and reads
+            // nothing — the same shape a borrow of a zero-sized local already is.
+            // A zero-sized element is borrowed as the same `&Z` a local's borrow is:
+            // it occupies no bytes, so the reference is the element's own address and
+            // reads nothing.
+            Ty::Adt(def) => Ty::Ref { def, mutable },
             Ty::App(app) => Ty::AppRef { app, mutable },
             // Every other element is the reference `referenced` names, recursing
             // through the element type: `&v[0]` over a `Vec<&str>` is a pointer to
@@ -29778,17 +29768,7 @@ self.function_item_of(segments)
                         let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                         let elem_ty = self.representative(elem.ty(self.store));
                         let borrowed = match elem_ty {
-                            Ty::Adt(def) => {
-                                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                                    refusal(
-                                        self.diags,
-                                        span,
-                                        &format!("a reference to the zero-sized type `{}`", self.shown(elem_ty)),
-                                    );
-                                    return Err(());
-                                }
-                                Ty::Ref { def, mutable: *mutable }
-                            }
+                            Ty::Adt(def) => Ty::Ref { def, mutable: *mutable },
                             Ty::App(app) => Ty::AppRef { app, mutable: *mutable },
                             // The element's reference name, recursing through the
                             // element type exactly as a place borrow does: `&v[0]`
@@ -30405,14 +30385,21 @@ self.function_item_of(segments)
                     );
                     return Err(());
                 }
-                // `[v; N]` needs `Copy`, and that is the same question a second
-                // read asks, of the same type: the element's own, at the
-                // instantiation inference settled. `[One { v1: 7u8 }; 3]` is
-                // `[One<u8>; 3]` and copies; `[One { v1: String::… }; 3]` does
-                // not, and the message names the type that was asked about rather
-                // than the template it was written from.
+                // `[v; N]` needs `Clone` — rustc's word, and its requirement: the
+                // value is cloned once per element after the first. `Copy` is a
+                // Clone, so a `Copy` type answers it; what is *not* an answer is
+                // "reading this value copies it", which is a fact about the
+                // representation and not about the type's impls — a zero-sized
+                // struct with no derives at all was accepted here while rustc
+                // refuses it, which is a program a reader would believe satisfies a
+                // bound it does not.
+                //
+                // A type that implements `Clone` without `Copy` is refused for now:
+                // this build's repeat copies its element and never calls `clone`,
+                // and answering it correctly is a separate change. The message names
+                // `Clone` either way, because that is the bound rustc asks for.
                 let element_ty = self.settled(value.ty);
-                if !self.copy_on_read(element_ty) {
+                if !self.res.is_copy(self.store, element_ty) {
                     let name = self.shown(element_ty);
                     self.diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
