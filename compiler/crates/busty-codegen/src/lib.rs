@@ -10361,7 +10361,11 @@ pub(crate) fn literal_label(item: &CodegenItem<'_>, index: u32) -> Result<String
 /// A pattern's scrutinee may be a reference — `match r { Some(v) => … }` with
 /// `r: &Option<T>`, which rustc's default binding mode reads through — and every
 /// layer is read: a `&&Option<T>` holds a pointer to a pointer, so the option's
-/// tag and payload are where the second one points, one `load` further on.
+/// tag and payload are where the second one points, one `load` further on. The
+/// walk itself is [`busty_store::pattern_layers`], which the checker and MIR ask
+/// the same question of; this follows it and pays one load per layer, because a
+/// value carried inline (a tuple, a struct) names its own storage while every
+/// reference under it holds a pointer to the next.
 fn through_references(
     item: &CodegenItem<'_>,
     value: String,
@@ -10369,35 +10373,23 @@ fn through_references(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(String, Ty, bool), String> {
+    let layers = busty_store::pattern_layers(ty, item.pointees);
+    let Some(last) = layers.last() else { return Ok((value, ty, false)) };
     let mut pointer = value;
-    let mut ty = ty;
-    let mut through = false;
-    loop {
-        let pointee = match ty {
-            Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::AppRef { app, .. } => Ty::App(app),
-            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
-                Some(pointee) => pointee,
-                None => return Err(format!("a read through pointee {pointee}, which is not declared")),
-            },
-            // A value carried inline points at its own storage: the pointer already
-            // names the value, so the layer is read with no load of its own.
-            Ty::PrimRef { elem, .. } => elem_ty(item, elem),
-            other => return Ok((pointer, other, through)),
-        };
+    for (index, layer) in layers.iter().enumerate() {
         // Another reference layer under this one: the word this pointer holds is
-        // the next pointer, so the value behind it is one load further on.
-        if matches!(pointee, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }) {
+        // the next pointer, so the value behind it is one load further on. A value
+        // carried inline points at its own storage, so the layer costs no load.
+        if index + 1 < layers.len() && layer.ty.is_reference() {
             let loaded = temps.next();
             ir.push_str(&format!("  %{loaded} = load ptr, ptr {pointer}\n"));
             pointer = irwrite::ssa(&loaded);
         }
-        ty = pointee;
-        through = true;
     }
+    Ok((pointer, last.ty, true))
 }
 
-/// One operand as an SSA value: a constant, or a load of the local it names.
+/// One operand as an SSA value: a constant, or a load of the local it names./// One operand as an SSA value: a constant, or a load of the local it names.
 pub(crate) fn value_of(
     item: &CodegenItem<'_>,
     operand: &Operand,

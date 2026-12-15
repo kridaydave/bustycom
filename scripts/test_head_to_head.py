@@ -27,6 +27,7 @@ against a real child process, not a mocked record:
 """
 
 import os
+import re
 import sys
 import tempfile
 import textwrap
@@ -718,12 +719,118 @@ class TheBandHasAFloor(unittest.TestCase):
         self.assertEqual(len(band["process_rss_observed"]), 3)
 
 
+class TheControl(unittest.TestCase):
+    """The A/A: one binary as both arms, so a delta has a floor under it.
+
+    On 15 Dec a graded row was read from one rep on every pull request, and one rep
+    has no spread at all: `ratio_of` refuses it ("fewer than two paired reps"), so the
+    lane published peaks and no delta, and the `portable:20k` margin was argued about
+    with nothing under it. The control is the same compiler spawned twice per round and
+    paired copy to copy, which states what this session reads between two runs of *one*
+    binary and the smallest delta a change has to move the rung by to be attributable.
+    """
+
+    def test_two_runs_of_one_binary_are_inside_their_own_floor(self):
+        aa = h2h._aa_result("portable:2k", [8_000, 8_012, 8_004], [8_008, 8_000, 8_016])
+        self.assertTrue(aa["holds"])
+        self.assertIsNone(aa["refused"])
+        # The floor is the wider series' observed range (8,000-8,016), and the median
+        # gap (-8 kB) sits inside it: nothing smaller than the floor is attributable.
+        self.assertEqual(aa["noise_floor_kb"], 16.0)
+        self.assertEqual(aa["resolves_kb"], 16.0)
+        self.assertEqual(aa["reps"], 3)
+        self.assertEqual(aa["basis"], "page")
+
+    def test_a_host_that_moves_one_copy_against_the_other_says_so(self):
+        aa = h2h._aa_result("portable:20k", [13_000, 13_010, 13_020],
+                            [12_900, 12_905, 12_910])
+        self.assertFalse(aa["holds"], "a control outside its floor is the host, not the change")
+        self.assertEqual(aa["diff_median_kb"], 105.0)
+        # What a reader may attribute is the reading, not the floor it already falsified.
+        self.assertEqual(aa["resolves_kb"], 105.0)
+
+    def test_one_rep_cannot_carry_a_control(self):
+        aa = h2h._aa_result("portable:2k", [8_000], [8_010])
+        self.assertIsNone(aa["holds"])
+        self.assertIn("fewer than two paired reps", aa["refused"])
+
+    def test_a_rep_with_no_page_reading_is_not_a_pair(self):
+        aa = h2h._aa_result("portable:2k", [8_000, None, 8_004], [8_008, 8_000, None])
+        self.assertEqual(aa["reps"], 1)
+        self.assertIsNone(aa["holds"])
+
+
+class TheControlRunsOnARealBinary(unittest.TestCase):
+    """One real child twice: the artifact carries the control and the log shows it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.out = os.path.join(self.tmp, "out")
+        # `bash` + a sleep, for the reason `StopClassification` gives: the sampler only
+        # reads a child whose `/proc/<pid>/exe` differs from the harness's own.
+        self.same = _write(self.tmp, "same", "sleep 0.2\n", interpreter="/bin/bash")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_measure(self, bustc, aa=True):
+        return h2h.measure([_case(self.tmp, "aa")], bustc, 2, 0, self.out, 30, 0, None,
+                           rustc=self.same, aa=aa)
+
+    def test_the_row_carries_the_control_and_the_log_names_it(self):
+        rows = self.run_measure(self.same)
+        aa = rows[0]["aa"]
+        self.assertEqual(aa["reps"], 2)
+        self.assertEqual(len(aa["series"]["a"]), 2)
+        self.assertEqual(len(aa["series"]["b"]), 2)
+        self.assertGreater(aa["resolves_kb"], 0)
+        text = h2h._text({"rows": rows, "summary": h2h.summary_of(rows)})
+        self.assertIn("A/A control (same binary twice)", text)
+        self.assertIn("this session resolves", text)
+        block = "\n".join(h2h._aa_lines({"rows": rows}))
+        self.assertIn("| aa | 2 |", block)
+
+    def test_the_control_is_opt_in(self):
+        self.assertNotIn("aa", self.run_measure(self.same, aa=False)[0])
+
+    def test_a_refused_rung_gets_no_control(self):
+        refuses = _write(self.tmp, "refuses",
+                         "echo 'error[BUSTY002]: a wall this build cannot pass' >&2\nexit 1\n",
+                         interpreter="/bin/bash")
+        rows = self.run_measure(refuses)
+        self.assertEqual(rows[0]["status"], "refused")
+        self.assertNotIn("aa", rows[0])
+
+
 class LaneWiring(unittest.TestCase):
     def test_the_gate_runs_in_the_lane_every_merge_waits_on(self):
         with open(LANES) as f:
             lanes = f.read()
         harness_lane = lanes.split("harness() {", 1)[1].split("}", 1)[0]
         self.assertIn("scripts/test_head_to_head.py", harness_lane)
+
+    def test_a_pull_requests_sweep_carries_a_control(self):
+        """`REPS` has to be a count an A/A can be taken over, and the step has to ask.
+
+        One rep cannot carry the control -- `ratio_of` refuses a ratio under two paired
+        reps -- and one rep is what this line asked for on a pull request until 15 Dec
+        (`&& '1' || '3'`): every pull request published peaks and `own ratio refused:
+        fewer than two paired reps`, with no spread and no A/A under a margin that was
+        being argued about. Two reps buy a floor; three is the smallest odd count, so
+        one tail cannot become the median, and it is the landing row's sample size.
+        """
+        with open(os.path.join(ROOT, ".github", "workflows", "busty.yml")) as f:
+            text = f.read()
+        step = text.split("- name: Measure peak memory head to head", 1)[1] \
+                   .split("\n      - name:", 1)[0]
+        self.assertIn("--aa", step, "the sweep does not ask for the A/A control")
+        reps = [line for line in step.splitlines() if line.strip().startswith("REPS:")]
+        self.assertEqual(len(reps), 1, reps)
+        counts = [int(n) for n in re.findall(r"'(\d+)'", reps[0])]
+        self.assertTrue(counts, reps[0])
+        self.assertGreaterEqual(min(counts), 3,
+                                "no path may ask for fewer than three reps: %r" % reps[0])
 
 
 class TheBlocksBesideThePages(unittest.TestCase):

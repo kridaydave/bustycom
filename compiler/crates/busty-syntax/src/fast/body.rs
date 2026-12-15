@@ -508,7 +508,7 @@ impl<'a> Parser<'a> {
                     form: StmtForm::Unsupported("a pattern with a type annotation".to_owned()),
                 });
             }
-            Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, init, otherwise })) })
+            Ok(StmtTree { span, form: StmtForm::LetPat(Box::new(LetPatStmt { pattern: pat, ty: annotated, init, otherwise })) })
         } else {
             if !self.eat_punct(";") {
                 return Err(Refusal { span: self.tok_span(self.cur()), message: "expected `;`".to_owned() });
