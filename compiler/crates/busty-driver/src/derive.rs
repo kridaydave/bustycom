@@ -319,6 +319,28 @@ fn container_of(ty: &TySrc) -> Option<Container<'_>> {
     }
 }
 
+/// Whether the nested walk this build writes for a container's element is one it
+/// can carry out.
+///
+/// An `Option`'s payload is stepped into through a borrow, and a `Box`'s through
+/// its pointee, so either may hold a container in turn — `Option<Option<Str>>` is
+/// the `clap_builder` field this walk was written for, and its three payload
+/// walks (a `String`, an `Option`, a `Vec`) answer the same bytes as rustc's.
+///
+/// A `Vec` or an array whose element is itself a `Vec` is refused rather than
+/// walked: the element a `push` takes there is the inner vector's three words, and
+/// this build copies them out of the temporary the walk built, leaving two owners
+/// of one buffer. Measured, not assumed: `#[derive(Clone)] struct S { f:
+/// Vec<Vec<u32>> }` compiled and `t.f.iter()` freed the same block twice. The
+/// refusal is the safe direction and it is the one this build already took.
+fn nests_soundly(ty: &TySrc) -> bool {
+    match container_of(ty) {
+        Some(Container::Vec(inner)) | Some(Container::Array(inner, _)) => !matches!(container_of(inner), Some(Container::Vec(_))) && nests_soundly(inner),
+        Some(Container::Option(inner)) | Some(Container::Boxed(inner)) => nests_soundly(inner),
+        None => true,
+    }
+}
+
 /// A container whose own element is a container: `Vec<Vec<i32>>`, `Option<Box<T>>`.
 ///
 /// One container at a time is the walk this build writes: the element of a
@@ -425,7 +447,7 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
     }
     if let Some(container) = container_of(ty) {
         let inner = container.inner();
-        if container_of(inner).is_some() && !matches!(&container, Container::Boxed(_)) && !matches!(container_of(inner), Some(Container::Boxed(_))) {
+        if !nests_soundly(ty) {
             return Err(nested_container(holder, "Clone", ty));
         }
         return Ok(match container {
@@ -438,10 +460,10 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
             Container::Vec(_) if is_string(inner) => format!(
                 "{{ let mut __c: Vec<String> = Vec::new(); let mut __i: usize = 0; while __i < {place}.len() {{ let __e = &{place}[__i]; __c.push(String::from(__e.as_str())); __i = __i + 1; }} __c }}"
             ),
-            Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(inner, "v")?),
+            Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(holder, inner, "v")?),
             Container::Option(_) => format!(
                 "{{ let __r = &{place}; match __r {{ Some(v) => Some({}), None => None }} }}",
-                clone_element(inner, "v")?
+                clone_element(holder, inner, "v")?
             ),
             // `Box<str>`: the box owns a block of text, so its clone is a new block
             // holding a copy — rustc's `impl<T: ?Sized + Clone> Clone for Box<T>`
@@ -462,7 +484,7 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
                         lets.push_str(&format!("let __e{index} = &{element}; "));
                         values.push(format!("String::from(__e{index}.as_str())"));
                     } else {
-                        values.push(clone_element(inner, &element)?);
+                        values.push(clone_element(holder, inner, &element)?);
                     }
                 }
                 match lets.is_empty() {
@@ -493,14 +515,24 @@ fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal>
     }
 }
 
-/// One element's clone, inside a container's walk. A container inside a
-/// container was refused before the walk reached here.
-fn clone_element(ty: &TySrc, place: &str) -> Result<String, Refusal> {
+/// One element's clone, inside a container's walk.
+///
+/// An element that is itself a container is cloned the same way the field was:
+/// the walk does not stop at one level, it steps into the element's own shape
+/// with the element as the place. rustc's expansion is recursive for the same
+/// reason — its `clone` of a `Vec<Option<T>>` calls the element's `Clone`, and
+/// the element's own expansion is the nested walk. The element arrives as a
+/// reference (`v` in a `map`, the binding of an `Option`'s `match`), so the
+/// place the nested walk reads is its pointee.
+fn clone_element(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal> {
     if copied(ty) {
         return Ok(place.to_owned());
     }
     if is_string(ty) {
         return Ok(format!("String::from({place}.as_str())"));
+    }
+    if container_of(ty).is_some() {
+        return clone_value(holder, ty, &format!("(*{place})"));
     }
     match ty {
         TySrc::Unsupported(text) => Err(Refusal::not_built(format!("a `#[derive(Clone)]` on an element of type {text}"))),
