@@ -697,6 +697,10 @@ pub fn codegen_item(
         Err(reason) => {
             match reason.strip_prefix(CODEGEN_REFUSAL) {
                 Some(what) => diags.error(Code::UNSUPPORTED, span, what.to_owned()),
+                // Reached only by a backend failure that does not carry the
+                // `refused: ` prefix, which is a backend defect rather than a
+                // construct: every refusal a program can provoke is classified
+                // above. Kept so an unclassified failure cannot pass as a build.
                 None => diags.error(
                     Code::NOT_BUILT,
                     span,

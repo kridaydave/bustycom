@@ -3715,6 +3715,13 @@ pub fn check_body(
     // A template's signature is checked under the instantiation this body is the
     // clone of: every parameter becomes its argument, and every type that names a
     // generic struct becomes the instantiation the caller asked for.
+    // Unreachable from a program. The shapes that reached it — a parameter, a
+    // return type or an annotation naming a type whose declaration has no layout,
+    // `&mut vec::IntoIter<&dyn E>` and `Wrap<&dyn E>` among them — were answered
+    // `None` with no diagnostic by resolution, so a signature was never registered
+    // and this said the two phases disagreed. Resolution refuses the written type
+    // now (`report_instantiation_failure`), so this stays as the guard that notices
+    // if a future path leaves a def without a signature and without a sentence.
     let Some(template_sig) = res.sig(row.owner).cloned() else {
         diags.error(
             Code::NOT_BUILT,
@@ -3727,6 +3734,9 @@ pub fn check_body(
     for param in &template_sig.params {
         match res.subst_ty(store, *param, subst) {
             Some(ty) => sig.params.push(ty),
+            // Unreachable from a program: `subst_ty` answers `None` only for an
+            // instance row whose argument list disagrees with the template's, and
+            // `instantiate` mints those lists from the template's own parameters.
             None => {
                 diags.error(
                     Code::NOT_BUILT,
@@ -3845,7 +3855,7 @@ pub fn check_body(
         match checker.res.instantiate(&mut *checker.store, template, &[error]) {
             Some(instance) => report = Some(instance),
             None => {
-                busty_resolve::report_instantiation_failure(checker.store, checker.res, template, item_span, checker.diags);
+                busty_resolve::report_instantiation_failure(checker.store, checker.res, template, &[error], item_span, checker.diags);
                 return None;
             }
         }
@@ -6529,7 +6539,7 @@ impl<'a> Checker<'a> {
                 Some(clone)
             }
             None => {
-                busty_resolve::report_instantiation_failure(self.store, self.res, template, span, self.diags);
+                busty_resolve::report_instantiation_failure(self.store, self.res, template, args, span, self.diags);
                 None
             }
         }
@@ -7435,6 +7445,11 @@ self.is_place(base)
         match &stmt.form {
             // A block's `use` is resolved when the block opens, so this is only
             // reachable from a body position this build does not read as a block.
+            // No program reaches this: every block that is opened — a body, an
+            // `if`, a `while`, a `for`, a `match` arm, a closure, and a `use`
+            // written after `return` — resolves its imports as it opens, so no
+            // `Use` statement survives into the tree. Kept because the arm has to
+            // say something rather than lower a statement it does not understand.
             StmtForm::Use(_) => {
                 self.diags.error(
                     Code::NOT_BUILT,
@@ -34170,6 +34185,10 @@ self.function_item_of(segments)
                             // The placeholder's spec is the parser's, one per
                             // argument: it is never re-read from the format string
                             // here, so the two cannot disagree.
+                            // No program reaches this: the format reader and this
+                            // walk count the same placeholders in the same order, and
+                            // every spec this build cannot spell (`{:.*}`, `{:1$}`,
+                            // `{:.p$}`) is refused by name before a body is checked.
                             let Some(spec) = spec_of.next() else {
                                 self.diags.error(
                                     Code::NOT_BUILT,
@@ -34645,7 +34664,7 @@ impl Finalize<'_> {
             let method_def = match self.res.instantiate(self.store, method_def, &args) {
                 Some(clone) => clone,
                 None => {
-                    busty_resolve::report_instantiation_failure(self.store, self.res, method_def, span, self.diags);
+                    busty_resolve::report_instantiation_failure(self.store, self.res, method_def, &args, span, self.diags);
                     self.ok = false;
                     return NO_VTABLE;
                 }
@@ -34870,7 +34889,7 @@ impl Finalize<'_> {
                         Ty::Adt(clone)
                     }
                     None => {
-                        busty_resolve::report_instantiation_failure(self.store, self.res, def, self.span, self.diags);
+                        busty_resolve::report_instantiation_failure(self.store, self.res, def, &args, self.span, self.diags);
                         self.ok = false;
                         ty
                     }
@@ -35131,7 +35150,7 @@ impl Finalize<'_> {
                 inst.clear();
             }
             None => {
-                busty_resolve::report_instantiation_failure(self.store, self.res, *callee, span, self.diags);
+                busty_resolve::report_instantiation_failure(self.store, self.res, *callee, &args, span, self.diags);
                 self.ok = false;
             }
         }
@@ -35148,7 +35167,7 @@ impl Finalize<'_> {
         match self.res.instantiate(self.store, def, &args) {
             Some(clone) => Ty::Adt(clone),
             None => {
-                busty_resolve::report_instantiation_failure(self.store, self.res, def, span, self.diags);
+                busty_resolve::report_instantiation_failure(self.store, self.res, def, &args, span, self.diags);
                 self.ok = false;
                 ty
             }
@@ -36133,7 +36152,7 @@ impl Finalize<'_> {
                     match self.res.instantiate(self.store, *def, &args) {
                         Some(clone) => *def = clone,
                         None => {
-                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, expr.span, self.diags);
+                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, &args, expr.span, self.diags);
                             self.ok = false;
                         }
                     }
@@ -36149,7 +36168,7 @@ impl Finalize<'_> {
                     match self.res.instantiate(self.store, *def, &args) {
                         Some(clone) => *def = clone,
                         None => {
-                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, expr.span, self.diags);
+                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, &args, expr.span, self.diags);
                             self.ok = false;
                         }
                     }
