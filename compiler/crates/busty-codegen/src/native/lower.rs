@@ -1240,7 +1240,15 @@ impl<'a> FnCtx<'a> {
                     _ => { self.asm.mov_r64_mem(RAX, m); }
                 }
             }
-            Operand::Int(v) => self.load_imm64(*v as i64 as u64),
+            // An immediate is loaded at its own type's width, exactly as a
+            // variable of that type is: a narrow load zero-extends, so an `i32`
+            // pattern's `-1` has to arrive as `4294967295` and not as a
+            // sign-extended `-1`, or `icmp eq i32 %x, -1` compares two values
+            // that differ in the high half and answers false for every `-1`.
+            // The low bits are what a store of a narrow type keeps, so masking
+            // changes no arithmetic result; a signed predicate sign-extends both
+            // sides itself, after this.
+            Operand::Int(v) => self.load_imm64(narrow_immediate(ty, *v)),
             Operand::UInt(v) => self.load_imm64(*v as u64),
             Operand::Bool(b) => self.load_imm64(if *b {1} else {0}),
             Operand::Null => self.load_imm64(0),
@@ -2491,6 +2499,18 @@ fn lower_icmp(ctx: &mut FnCtx, dest: &str, pred: &str, ty: &Ty, a: &Operand, b: 
     Ok(())
 }
 fn is_narrow_int(ty: &Ty) -> bool { matches!(ty, Ty::I1|Ty::I8|Ty::I16|Ty::I32) }
+
+/// An integer immediate as the register holds it after a load of its own type: a
+/// narrow load zero-extends, so the immediate is masked to that width rather than
+/// sign-extended into the full register.
+fn narrow_immediate(ty: &Ty, value: i128) -> u64 {
+    match ty {
+        Ty::I1 | Ty::I8 => value as u8 as u64,
+        Ty::I16 => value as u16 as u64,
+        Ty::I32 => value as u32 as u64,
+        _ => value as i64 as u64,
+    }
+}
 /// Widening a narrow integer to the width the compare is made at, taking its sign.
 fn sign_extend_int(ctx: &mut FnCtx, ty: &Ty, reg: u32) {
     match ty {
@@ -2725,7 +2745,11 @@ fn lower_fptosi(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
     ctx.load_val(val, from);
     if matches!(from,Ty::Float) { ctx.asm.cvttss2si(RAX,0); } else { ctx.asm.cvttsd2si(RAX,0); }
     mask_int(ctx,to,RAX);
-    // for narrow targets cvtt..si gives 64-bit then trunc below (undefined-on-overflow parity with llc: llc saturates? cvtt gives INT_MIN on overflow, mask truncates -- documented divergence risk, corpus has no such case observed)
+    // Only a value inside the target's range reaches here: the guards that
+    // saturate it and the NaN that becomes zero are in the IR
+    // (`cast_value`'s float-to-int arm), which is the one description both
+    // encoders read. `cvtt..si` truncates toward zero, which is what rustc's
+    // `as` does inside the range, and the mask is then a no-op.
     ctx.store_rax_to_slot(dest,to); Ok(())
 }
 fn lower_fptoui(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) -> Result<(),String> {
@@ -2763,7 +2787,9 @@ fn lower_fptoui(ctx: &mut FnCtx, dest: &str, from: &Ty, val: &Operand, to: &Ty) 
         ctx.asm.label(&ldone);
         ctx.store_rax_to_slot(dest,to); return Ok(());
     }
-    // narrow unsigned: compute in 64-bit then mask (neg -> 0 via above small path? negative cvtt gives negative i64, mask gives huge -- wrong vs saturate 0, but LLVM poison anyway; llc saturates to 0 for fptoui neg? Accept parity risk, corpus-clean per probes: casts.ll had (-3.7 as u32)=4294967293 from llc?? run showed 4294967293 = -3 mod 2^32. That's cvtt trunc+mask! So masking matches llc observed. Good: do cvtt+mask.)
+    // A narrow unsigned target: the value is in `0..2^w` by the IR's guards, so
+    // the 64-bit conversion is exact for it and the mask only clears the register
+    // above the type's width.
     ctx.load_val(val, from);
     if matches!(from,Ty::Float){ctx.asm.cvttss2si(RAX,0);}else{ctx.asm.cvttsd2si(RAX,0);}
     mask_int(ctx,to,RAX);

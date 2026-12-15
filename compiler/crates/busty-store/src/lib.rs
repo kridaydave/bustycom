@@ -502,9 +502,10 @@ pub enum Intrinsic {
     /// record codegen laid out, answered 0 on the way in and non-zero when
     /// the unwind longjmps back.
     CatchSet,
-    /// `Cow::Owned(String)`: the owned aggregate — tag set, borrowed half
-    /// zeroed, the given `String` in the owned half. Appended after
-    /// `CatchSet` so no existing id moves.
+    /// `Cow::Owned(String)`'s aggregate. Retired: `Cow` is an enum, so its
+    /// `Owned` variant is built by the aggregate statement every enum variant
+    /// uses, and nothing emits this code. The position stays because `code()` is
+    /// the variant's own index — removing it would move every id after it.
     CowOwned,
     /// `str::from_utf8_unchecked(bytes) -> &str`: the same pair of words as
     /// `bytes`, with no validation — the caller has already vouched for the
@@ -632,6 +633,13 @@ pub enum Intrinsic {
     ThreadSleep,
     /// `thread::available_parallelism()`: one `sysconf(_SC_NPROCESSORS_ONLN)`.
     AvailableParallelism,
+    /// `c.encode_utf8(dst) -> &mut str`: the scalar's UTF-8 bytes written at the
+    /// front of the caller's buffer, and the pair of words over exactly those
+    /// bytes. Lowered from the checker's own arm rather than decoded from a
+    /// registered code (as `CellGet`'s and `CellSet`'s are), so `from_code`
+    /// answers `None` here and an id that moves breaks nothing. Appended last so
+    /// no existing id moves.
+    CharEncodeUtf8,
 }
 
 impl Intrinsic {
@@ -922,6 +930,11 @@ pub struct Prelude {
     /// checker needs the type because the method's answer is this one enum, and
     /// the backend needs the variant order the declaration gave it.
     pub fp_category: DefId,
+    /// The twelve `core::num` radix parsers, one per width, indexed by
+    /// [`IntTy::radix_slot`]: the body `u8::from_str_radix(…)` is rewritten into.
+    /// A width's zero is a body the prelude did not register, which the checker
+    /// refuses by name rather than calling address `0`.
+    pub from_str_radix: [DefId; 12],
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -1036,6 +1049,26 @@ impl IntTy {
 
     pub fn signed(self) -> bool {
         matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Isize)
+    }
+
+    /// This width's index in [`Prelude::from_str_radix`]. The order is the
+    /// declaration's, unsigned first, so the driver's registration and the
+    /// checker's lookup cannot drift apart.
+    pub fn radix_slot(self) -> usize {
+        match self {
+            IntTy::U8 => 0,
+            IntTy::U16 => 1,
+            IntTy::U32 => 2,
+            IntTy::U64 => 3,
+            IntTy::U128 => 4,
+            IntTy::Usize => 5,
+            IntTy::I8 => 6,
+            IntTy::I16 => 7,
+            IntTy::I32 => 8,
+            IntTy::I64 => 9,
+            IntTy::I128 => 10,
+            IntTy::Isize => 11,
+        }
     }
 
     /// The unsigned type of the same width: `i32`'s is `u32`, `isize`'s is
@@ -1228,6 +1261,13 @@ pub enum ElemTy {
     /// It is an id rather than a payload because an element is `Copy` and a
     /// container's element is not: the payload lives in the store's table.
     Vec(u32),
+    /// A nested option as an element: `Option<Option<T>>`, by the row in
+    /// [`Store::pointees`] that holds its `Ty::Option { elem }`. A tag beside a
+    /// payload is not an element shape an [`ElemTy`] can carry inline once the
+    /// payload is itself one of these, so it is held the way a vector is — an id,
+    /// because an element has to stay `Copy`. The layout is the inner option's
+    /// own: `{ i1, { i1, T } }`.
+    Option(u32),
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -1263,6 +1303,9 @@ impl ElemTy {
     pub fn of(store: &mut Store, ty: Ty) -> Option<ElemTy> {
         match ty {
             Ty::Vec { elem } => Some(ElemTy::Vec(store.intern_pointee(Ty::Vec { elem }))),
+            // A nested option's payload is an element as well, and the row that
+            // names it is what the layout walk reads: `{ i1, { i1, T } }`.
+            Ty::Option { elem } => Some(ElemTy::Option(store.intern_pointee(Ty::Option { elem }))),
             other => ElemTy::inline_of(other),
         }
     }
@@ -1321,7 +1364,7 @@ impl ElemTy {
     /// payload it has no `Store` to intern through.
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) => return None,
+            ElemTy::Vec(_) | ElemTy::Option(_) => return None,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
@@ -1345,20 +1388,27 @@ impl ElemTy {
         match self.inline() {
             Some(ty) => ty,
             None => match self {
-                ElemTy::Vec(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
+                ElemTy::Vec(id) | ElemTy::Option(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
                 _ => unreachable!("only a container element is out of line"),
             },
         }
     }
 
-    /// Whether this element's value owns a heap block: the three-word shapes —
-    /// a `String`'s buffer, a vector's block. A `&T` whose element is one of these
-    /// is the pointee-carrying `RefTo` row, never a `PrimRef` to the first word.
+    /// Whether this element's value is carried out of line: a `String`'s or a
+    /// vector's three words, or a nested option's tag and payload. A reference to
+    /// one of these is the pointee-carrying `RefTo` row, never a `PrimRef` to the
+    /// first word — the word would be a buffer's address rather than the value —
+    /// and a whole-value read of one hands its parts to a new owner, which is what
+    /// makes it move-only.
     pub fn owns_a_block(self) -> bool {
         // An owned trait object's payload is an allocation the object releases
         // through its table, so an `Option` holding one is move-only for the same
-        // reason a `Box` is.
-        matches!(self, ElemTy::String | ElemTy::Vec(_) | ElemTy::Dyn { owned: true, .. })
+        // reason a `Box` is. A nested option is out of line for its own reason: its
+        // width is the payload's, and a reference to it is the row that names it.
+        matches!(
+            self,
+            ElemTy::String | ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Dyn { owned: true, .. }
+        )
     }
 
     /// Whether the checker still has to settle this element.
@@ -1376,6 +1426,7 @@ impl ElemTy {
             // built where no store is in reach: `{vec}` is the same kind of
             // placeholder `{struct}` and `{tuple}` already are.
             ElemTy::Vec(_) => "{vec}".to_owned(),
+            ElemTy::Option(_) => "{option}".to_owned(),
             other => other.ty_ignoring_store().name(),
         }
     }
@@ -1805,22 +1856,38 @@ impl Ty {
 /// payload, which `AdtLayout::members` already carries — once.
 /// The width an element's value occupies, for a caller with no store: a container
 /// element is the three words a `Vec` is, and every other element carries its type.
-pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match elem.inline() {
-        Some(ty) => size_of(ty, layouts, tuples),
-        None => 24,
+        Some(ty) => size_of(ty, layouts, tuples, pointees),
+        // A nested option is a tag beside a payload, so its width is the option's
+        // own — read from the row that names it, which is the one table an element
+        // cannot carry inline.
+        None => match elem {
+            ElemTy::Option(id) => match pointees.get(id as usize) {
+                Some(inner) => size_of(*inner, layouts, tuples, pointees),
+                None => 0,
+            },
+            // A vector is three words whatever it holds.
+            _ => 24,
+        },
     }
 }
 
 /// The alignment an element's value has, on the same rule as [`elem_size`].
-pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match elem.inline() {
-        Some(ty) => align_of(ty, layouts, tuples),
-        None => 8,
+        Some(ty) => align_of(ty, layouts, tuples, pointees),
+        None => match elem {
+            ElemTy::Option(id) => match pointees.get(id as usize) {
+                Some(inner) => align_of(*inner, layouts, tuples, pointees),
+                None => 1,
+            },
+            _ => 8,
+        },
     }
 }
 
-pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 0,
         Ty::Bool => 1,
@@ -1867,13 +1934,13 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
         // `&self` into the two-word object.
         Ty::StrPointee | Ty::DynPointee { .. } => 0,
         Ty::Vec { .. } | Ty::String => 24,
-        Ty::Array { elem, len } => elem_size(elem, layouts, tuples).saturating_mul(len),
+        Ty::Array { elem, len } => elem_size(elem, layouts, tuples, pointees).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
         // alignment, which is 2 bytes for an `Option<u8>`.
         Ty::Option { elem } => {
-            let align = elem_align(elem, layouts, tuples).max(1);
+            let align = elem_align(elem, layouts, tuples, pointees).max(1);
             let at = 1u64.next_multiple_of(align);
-            (at + elem_size(elem, layouts, tuples)).next_multiple_of(align)
+            (at + elem_size(elem, layouts, tuples, pointees)).next_multiple_of(align)
         }
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             // `members()` carries an enum's tag as its first member, so the layout
@@ -1886,8 +1953,8 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
                 let mut size = 0u64;
                 let mut align = layout.align.max(1);
                 for member in layout.members() {
-                    align = align.max(align_of(member, layouts, tuples).max(1));
-                    size = size.max(size_of(member, layouts, tuples));
+                    align = align.max(align_of(member, layouts, tuples, pointees).max(1));
+                    size = size.max(size_of(member, layouts, tuples, pointees));
                 }
                 size.next_multiple_of(align)
             }
@@ -1899,9 +1966,9 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
                 // exactly as it is in rustc.
                 let mut align = layout.align.max(1);
                 for member in layout.members() {
-                    let member_align = align_of(member, layouts, tuples).max(1);
+                    let member_align = align_of(member, layouts, tuples, pointees).max(1);
                     align = align.max(member_align);
-                    offset = offset.next_multiple_of(member_align) + size_of(member, layouts, tuples);
+                    offset = offset.next_multiple_of(member_align) + size_of(member, layouts, tuples, pointees);
                 }
                 offset.next_multiple_of(align)
             }
@@ -1916,9 +1983,9 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
                 let mut offset = 0u64;
                 let mut align = 1u64;
                 for member in elements.iter() {
-                    let member_align = align_of(*member, layouts, tuples).max(1);
+                    let member_align = align_of(*member, layouts, tuples, pointees).max(1);
                     align = align.max(member_align);
-                    offset = offset.next_multiple_of(member_align) + size_of(*member, layouts, tuples);
+                    offset = offset.next_multiple_of(member_align) + size_of(*member, layouts, tuples, pointees);
                 }
                 offset.next_multiple_of(align)
             }
@@ -1946,7 +2013,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> 
 
 /// How much a value of `ty` has to be aligned: an aggregate is as aligned as its
 /// most aligned member, and a reference, a pointer and a function is a word.
-pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) -> u64 {
+pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
     match ty {
         Ty::Unit | Ty::Never => 1,
         Ty::Bool => 1,
@@ -1954,20 +2021,20 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         Ty::Int(int) => (int.bits() / 8).max(1) as u64,
         Ty::Float(FloatTy::F32) => 4,
         Ty::Float(FloatTy::F64) => 8,
-        Ty::Array { elem, .. } => elem_align(elem, layouts, tuples).max(1),
-        Ty::Option { elem } => elem_align(elem, layouts, tuples).max(1),
+        Ty::Array { elem, .. } => elem_align(elem, layouts, tuples, pointees).max(1),
+        Ty::Option { elem } => elem_align(elem, layouts, tuples, pointees).max(1),
         Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
             Some(layout) if layout.union => layout
                 .members()
                 .iter()
-                .map(|member| align_of(*member, layouts, tuples).max(1))
+                .map(|member| align_of(*member, layouts, tuples, pointees).max(1))
                 .max()
                 .unwrap_or(1)
                 .max(layout.align),
             Some(layout) => layout
                 .members()
                 .iter()
-                .map(|member| align_of(*member, layouts, tuples).max(1))
+                .map(|member| align_of(*member, layouts, tuples, pointees).max(1))
                 .max()
                 .unwrap_or(1)
                 .max(layout.align),
@@ -1976,7 +2043,7 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>]) ->
         // An aggregate is as aligned as its most aligned member, and a tuple is one.
         Ty::Tuple(index) => match tuples.get(index as usize) {
             Some(elements) => {
-                elements.iter().map(|member| align_of(*member, layouts, tuples).max(1)).max().unwrap_or(1)
+                elements.iter().map(|member| align_of(*member, layouts, tuples, pointees).max(1)).max().unwrap_or(1)
             }
             None => 1,
         },
@@ -2914,12 +2981,12 @@ mod tests {
         let mixed = Ty::Tuple(store.intern_tuple(&[byte, wide]));
         let single = Ty::Tuple(store.intern_tuple(&[wide]));
         let empty = Ty::Tuple(store.intern_tuple(&[]));
-        assert_eq!(size_of(wide, &[], &store.tuples), 16);
-        assert_eq!(align_of(wide, &[], &store.tuples), 16);
-        assert_eq!((size_of(pair, &[], &store.tuples), align_of(pair, &[], &store.tuples)), (32, 16));
-        assert_eq!((size_of(mixed, &[], &store.tuples), align_of(mixed, &[], &store.tuples)), (32, 16));
-        assert_eq!((size_of(single, &[], &store.tuples), align_of(single, &[], &store.tuples)), (16, 16));
-        assert_eq!((size_of(empty, &[], &store.tuples), align_of(empty, &[], &store.tuples)), (0, 1));
+        assert_eq!(size_of(wide, &[], &store.tuples, &store.pointees), 16);
+        assert_eq!(align_of(wide, &[], &store.tuples, &store.pointees), 16);
+        assert_eq!((size_of(pair, &[], &store.tuples, &store.pointees), align_of(pair, &[], &store.tuples, &store.pointees)), (32, 16));
+        assert_eq!((size_of(mixed, &[], &store.tuples, &store.pointees), align_of(mixed, &[], &store.tuples, &store.pointees)), (32, 16));
+        assert_eq!((size_of(single, &[], &store.tuples, &store.pointees), align_of(single, &[], &store.tuples, &store.pointees)), (16, 16));
+        assert_eq!((size_of(empty, &[], &store.tuples, &store.pointees), align_of(empty, &[], &store.tuples, &store.pointees)), (0, 1));
         // One element list is one type: the same pair written twice is one row.
         assert_eq!(store.intern_tuple(&[wide, narrow]), store.intern_tuple(&[wide, narrow]));
         assert_eq!(store.tuples.len(), 4);
@@ -2950,7 +3017,23 @@ mod tests {
         assert_eq!(Intrinsic::CellGet.code(), 101);
         assert_eq!(Intrinsic::CellSet.code(), 102);
         assert_eq!(Intrinsic::CurrentDir.code(), 127);
+        assert_eq!(Intrinsic::CharEncodeUtf8.code(), 132);
         assert_eq!(Intrinsic::ThreadStart.code(), 128);
         assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
+        // `from_code` is where a moved id goes wrong *quietly*: a call decodes to the
+        // wrong variant and the backend lowers the wrong instruction, which is what
+        // happened when a new pair of variants was inserted above `SetClear` and the
+        // `code == <variant> as u8` arms landed on `CellGet` and `CellSet`'s positions
+        // — a `Cell::get` became a `read(2)`. So the positions that must *not* decode
+        // are pinned as well as the ones that must, and the last variant below the
+        // append point is pinned by id.
+        assert_eq!(Intrinsic::SetClear.code(), 126);
+        assert_eq!(Intrinsic::from_code(101), None, "101 is `CellGet`'s position; an arm here steals an id that is lowered from its method");
+        assert_eq!(Intrinsic::from_code(102), None, "102 is `CellSet`'s position, for the same reason");
+        for code in 0u8..=255 {
+            if let Some(decoded) = Intrinsic::from_code(code) {
+                assert_eq!(decoded.code(), code, "`from_code({code})` answers a variant whose own id is {}", decoded.code());
+            }
+        }
     }
 }

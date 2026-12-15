@@ -1873,6 +1873,14 @@ pub enum ExprKind {
     /// `&place` / `&mut place`. The operand must be a place; a borrow of a
     /// temporary is refused by name rather than given a lifetime it does not have.
     Ref { mutable: bool, inner: Box<ExprTree> },
+    /// `ptr::addr_of!(place)` / `addr_of_mut!(place)`: the address of a place as
+    /// a raw pointer of the pointee's own type. It is its own shape rather than a
+    /// `Ref` under a cast because the whole point of rustc's macro is that no
+    /// reference is formed — a place that may be unaligned or uninitialised can
+    /// still have its address taken — and because its type cannot be written: the
+    /// macro has no turbofish, so the pointer's pointee is whatever the place's
+    /// type is.
+    AddrOfRaw { mutable: bool, inner: Box<ExprTree> },
     /// `[a, b, c]`: every element written out.
     Array { elements: Vec<ExprTree> },
     /// `(a, b, c)`: a tuple value. `()` is [`ExprKind::Unit`], not an empty tuple.
@@ -2405,8 +2413,13 @@ pub enum PatTree {
     /// for `ref x`, `Some(true)` for `ref mut x` — and `mutable` is the binding's
     /// own mutability, which `ref mut x`'s reference does not give it.
     Binding { name: String, mutable: bool, by_ref: Option<bool>, span: Span },
-    /// `0`, `1`, `true`, `false`. Anything else is [`PatTree::Unsupported`].
+    /// `0`, `1`, `true`, `false`, `'a'`, `b'a'`, `-1`. Anything else is
+    /// [`PatTree::Unsupported`].
     Literal(ExprTree),
+    /// `lo ..= hi` / `lo .. hi`: a literal range, both ends as written. The
+    /// checker reads the two ends as one scalar each and the test is a pair of
+    /// comparisons.
+    Range { lo: Box<PatTree>, hi: Box<PatTree>, inclusive: bool, span: Span },
     Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool },
     /// `[a, b]`, `[a, .., b]`, `[]`: a slice or array pattern. `elems` are the
     /// element patterns in source order and `rest` is the index the `..` stands
@@ -4208,7 +4221,7 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 expr(l, base);
                 expr(r, base);
             }
-            ExprKind::Ref { inner, .. } => expr(inner, base),
+            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => expr(inner, base),
             ExprKind::Array { elements } => {
                 for a in elements.iter_mut() {
                     expr(a, base);
@@ -4327,6 +4340,11 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
         match p {
             PatTree::Binding { span, .. } => shift(span, base),
             PatTree::Literal(e) => expr(e, base),
+            PatTree::Range { lo, hi, span, .. } => {
+                shift(span, base);
+                pat(lo, base);
+                pat(hi, base);
+            }
             PatTree::Variant { path_span, args, .. } => {
                 shift(path_span, base);
                 for a in args.iter_mut() {
@@ -5785,7 +5803,7 @@ pub fn nested_items_here(body: &BodyTree) -> Vec<ItemTree> {
                 from_expr(l, out);
                 from_expr(r, out);
             }
-            ExprKind::Ref { inner, .. } => from_expr(inner, out),
+            ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => from_expr(inner, out),
             ExprKind::Array { elements } => {
                 for a in elements {
                     from_expr(a, out);
@@ -8586,20 +8604,54 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
         syn::Pat::Lit(literal) => {
             let span = lines.span_of(literal.lit.span(), file);
             match &literal.lit {
-                syn::Lit::Int(int) => match int_suffix_and_value(int) {
-                    Some((value, suffix)) => {
-                        PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
+                // `-1` in a pattern is one literal, and `syn` keeps the sign in
+                // the token stream it hands over: read it here rather than
+                // taking it for a parse failure.
+                syn::Lit::Int(int) => {
+                    let (negative, digits) = match int.to_string().strip_prefix('-') {
+                        Some(digits) => (true, digits.to_owned()),
+                        None => (false, int.to_string()),
+                    };
+                    match signed_int_value(&digits) {
+                        Some((value, suffix)) => {
+                            let value = if negative { -value } else { value };
+                            PatTree::Literal(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
+                        }
+                        None => PatTree::Unsupported {
+                            what: format!("the integer literal `{}`", int.to_token_stream()),
+                            span,
+                        },
                     }
-                    None => PatTree::Unsupported {
-                        what: format!("the integer literal `{}`", int.to_token_stream()),
-                        span,
-                    },
-                },
+                }
                 syn::Lit::Bool(value) => PatTree::Literal(ExprTree { span, kind: ExprKind::Bool(value.value) }),
+                syn::Lit::Char(value) => {
+                    PatTree::Literal(ExprTree { span, kind: ExprKind::Char(value.value() as u32) })
+                }
+                // `b'x'` is the `u8` literal it is everywhere else.
+                syn::Lit::Byte(value) => PatTree::Literal(ExprTree {
+                    span,
+                    kind: ExprKind::Int { value: (value.value() as i128).into(), suffix: Some(IntTy::U8) },
+                }),
                 other => PatTree::Unsupported {
                     what: format!("the pattern `{}`", other.to_token_stream()),
                     span,
                 },
+            }
+        }
+        // `lo ..= hi` / `lo .. hi`: both ends are literals here as they are in the
+        // zero-`syn` front end, and a bound that is not one is named.
+        syn::Pat::Range(range) => {
+            let span = lines.span_of(range.span(), file);
+            let bound = |expr: &Option<Box<syn::Expr>>| -> Option<ExprTree> {
+                let expr = expr.as_deref()?;
+                let bound_span = lines.span_of(expr.span(), file);
+                literal_pattern_expr(expr, bound_span)
+            };
+            let inclusive = matches!(range.limits, syn::RangeLimits::Closed(_));
+            match (bound(&range.start), bound(&range.end)) {
+                (Some(lo), Some(hi)) => PatTree::Range { lo: Box::new(PatTree::Literal(lo)), hi: Box::new(PatTree::Literal(hi)), inclusive, span },
+                (None, _) => PatTree::Unsupported { what: "a range pattern with no start bound".to_owned(), span },
+                (_, None) => PatTree::Unsupported { what: "a range pattern with no end bound".to_owned(), span },
             }
         }
         // `Color::Red` is a path pattern: a unit variant, or a constant this
@@ -8723,6 +8775,56 @@ fn binop(op: syn::BinOp) -> Option<BinOp> {
 #[cfg(feature = "syn-frontend")]
 fn op_text(op: &syn::BinOp) -> String {
     quote::ToTokens::to_token_stream(op).to_string()
+}
+
+#[cfg(feature = "syn-frontend")]
+/// One literal expression of a pattern, or `None` for anything that is not one:
+/// a range bound is a literal in the zero-`syn` front end, and this is the same
+/// reading of it here.
+#[cfg(feature = "syn-frontend")]
+fn literal_pattern_expr(expr: &syn::Expr, span: Span) -> Option<ExprTree> {
+    match expr {
+        syn::Expr::Lit(literal) => literal_pattern_lit(&literal.lit, span),
+        syn::Expr::Unary(unary) => match (&unary.op, &*unary.expr) {
+            (syn::UnOp::Neg(_), syn::Expr::Lit(literal)) => match literal_pattern_lit(&literal.lit, span)? {
+                ExprTree { kind: ExprKind::Int { value, suffix }, .. } => {
+                    Some(ExprTree { span, kind: ExprKind::Int { value: (-value.get()).into(), suffix } })
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A pattern's literal as an expression: an integer (by its suffix), a `char`, or
+/// a byte literal, which is a `u8` integer.
+#[cfg(feature = "syn-frontend")]
+fn literal_pattern_lit(lit: &syn::Lit, span: Span) -> Option<ExprTree> {
+    match lit {
+        syn::Lit::Int(int) => {
+            let (negative, digits) = match int.to_string().strip_prefix('-') {
+                Some(digits) => (true, digits.to_owned()),
+                None => (false, int.to_string()),
+            };
+            let (value, suffix) = signed_int_value(&digits)?;
+            let value = if negative { -value } else { value };
+            Some(ExprTree { span, kind: ExprKind::Int { value: value.into(), suffix } })
+        }
+        syn::Lit::Char(value) => Some(ExprTree { span, kind: ExprKind::Char(value.value() as u32) }),
+        syn::Lit::Byte(value) => {
+            Some(ExprTree { span, kind: ExprKind::Int { value: (value.value() as i128).into(), suffix: Some(IntTy::U8) } })
+        }
+        _ => None,
+    }
+}
+
+/// The value and suffix of an integer literal's digits (no sign), read at the
+/// literal's own radix.
+#[cfg(feature = "syn-frontend")]
+fn signed_int_value(digits: &str) -> Option<(i128, Option<IntTy>)> {
+    syn::parse_str::<syn::LitInt>(digits).ok().and_then(|int| int_suffix_and_value(&int))
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -10142,6 +10244,10 @@ impl BuiltinExpansion {
             }
             ExprKind::Str(_) | ExprKind::ByteStr(_) | ExprKind::Unit => keep(expr.kind.clone()),
             ExprKind::Try(inner) => keep(ExprKind::Try(Box::new(self.expr(inner, diags, failed, depth)))),
+            ExprKind::AddrOfRaw { mutable, inner } => keep(ExprKind::AddrOfRaw {
+                mutable: *mutable,
+                inner: Box::new(self.expr(inner, diags, failed, depth)),
+            }),
             ExprKind::Ref { mutable, inner } => {
                 keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
             }
@@ -11240,6 +11346,38 @@ fn expand_macro(
     // joint/spacing rule rustc's `stringify!` uses.
     if !leading_colon && path.len() == 1 && path[0] == "stringify" {
         return Some(ExprKind::Str(stringify_text(tokens)));
+    }
+    // `ptr::addr_of!(place)` / `addr_of_mut!(place)`: the address of a place as a
+    // raw pointer of its own pointee. rustc declares both in `core::ptr` and
+    // re-exports them at `std::ptr`, and a crate reaches them by any of those
+    // paths or bare through a `use`. The fold is the place and nothing else: the
+    // checker reads it as the address the `&` walk would form, typed as the
+    // pointer instead of the reference, which is the reason the macro exists (a
+    // place that may be unaligned or uninitialised still has an address, and a
+    // reference may not be formed to it).
+    // Only the qualified spellings: the macro's name is not in the prelude, so a
+    // bare `addr_of!` is a name rustc cannot resolve and this build must not
+    // either. (`use core::ptr::addr_of;` is still refused — a macro name is not
+    // an item this build's imports carry — so the bare form buys nothing until
+    // that exists.)
+    let addr_of = match path {
+        [head, name] if head == "ptr" && (name == "addr_of" || name == "addr_of_mut") => Some(name.as_str()),
+        [root, module, name] if (root == "core" || root == "std") && module == "ptr" && (name == "addr_of" || name == "addr_of_mut") => {
+            Some(name.as_str())
+        }
+        _ => None,
+    };
+    if let Some(name) = addr_of {
+        let mutable = name == "addr_of_mut";
+        let [operand] = args else {
+            refuse(diags, format!("`{dotted}!` takes exactly one place, and {} were given", args.len()));
+            return None;
+        };
+        if format.is_some() {
+            refuse(diags, format!("`{dotted}!` takes a place, and a string literal is not one"));
+            return None;
+        }
+        return Some(ExprKind::AddrOfRaw { mutable, inner: Box::new(operand.clone()) });
     }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this

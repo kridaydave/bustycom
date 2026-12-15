@@ -422,6 +422,10 @@ pub enum Rvalue {
     /// `a == b` over two sequences of one element type: the runtime compares the
     /// lengths and then every element by the kind its type names.
     VecEq { left: Place, right: Place, stride: u64, kind: u8 },
+    /// `a < b` over two sequences of one element type: the runtime answers the
+    /// order as a sign, and `2` for a pair with no order (a `NaN`), which makes
+    /// every one of the four operators false.
+    VecOrd { left: Place, right: Place, stride: u64, kind: u8, op: BinOp },
     /// `s.trim()`: the text with ASCII whitespace stripped from both ends.
     StrTrim(Operand),
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
@@ -607,7 +611,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrRepeat { base, count } => vec![base, count],
         Rvalue::StrFind { base, pat } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
-        Rvalue::VecEq { .. } => Vec::new(),
+        Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
         Rvalue::BTreeNew { .. } | Rvalue::BTreeLen(_) => Vec::new(),
@@ -769,7 +773,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             // a release a panicking destructor interrupted has to be resumable — so
             // it carries a flag that says it still holds its buffer, set here rather
             // than left as the record's own "not yet built" false.
-            if owns_something(store, ty) || owns_buffer(ty) || option_owns(store, ty) {
+            if releases_on_drop(store, ty) {
                 builder.set_flag(local, true);
             }
         }
@@ -941,11 +945,20 @@ fn owns_something(store: &Store, ty: Ty) -> bool {
         // `Option` payload asks — so it is asked here as well.
         Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| {
             elements.iter().any(|element| {
-                owns_something(store, *element) || owns_buffer(*element) || option_owns(store, *element)
+                releases_on_drop(store, *element)
             })
         }),
         _ => false,
     }
+}
+
+/// Whether a value of this type releases anything when it goes: its own glue (a
+/// `Drop` impl, a box's block, an owning field), the buffer a `String` or a `Vec`
+/// holds, or a payload of either behind an `Option` tag — which `owns_something`
+/// already asks through its `Option` arm, so `option_owns` is not a third question
+/// here and the sites that used to spell all three out are asking this one.
+fn releases_on_drop(store: &Store, ty: Ty) -> bool {
+    owns_something(store, ty) || owns_buffer(ty)
 }
 
 /// Whether a type owns a buffer the runtime frees rather than one its own glue
@@ -995,7 +1008,7 @@ fn option_payload_place(place: &Place) -> Place {
 fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
     let owns = |local: &u32| {
         let ty = locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
-        owns_something(store, ty) || owns_buffer(ty)
+        releases_on_drop(store, ty)
     };
     match pattern {
         TPat::Bind(local) => owns(local),
@@ -1011,7 +1024,7 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::OptionNone => false,
+        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
     }
 }
 
@@ -1732,13 +1745,21 @@ impl Builder<'_> {
             // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
             Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
-            // A `&[u8]` payload prints as the list rustc prints, through the same
-            // loop a slice's own Debug uses.
-            Ty::Slice { elem: busty_store::ElemTy::Int(busty_store::IntTy::U8), .. } => {
-                let temp = self.temp(ty);
-                self.assign(temp, Rvalue::Use(operand));
-                let place = Place { local: temp, projections: Vec::new() };
-                self.write_slice_debug(formatter, place, busty_store::ElemTy::Int(busty_store::IntTy::U8))?;
+            // A payload whose own Debug is a *sequence* — a vector, a slice, an
+            // array — prints as the list rustc prints, through the same loop a
+            // sequence's own Debug uses. `{:?}` of `Some(vec![1, 2, 3])` had no arm
+            // here at all and was `BUSTY001`: the payload printer knew `&[u8]` and
+            // nothing else that iterates.
+            //
+            // The value is read, not owned. A copy of a vector's three words shares
+            // the buffer with whoever holds it, so this local is never registered
+            // for release — the binding's own drop is the one that frees it.
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
+                let place = Place { local: held, projections: Vec::new() };
+                self.write_slice_debug(formatter, place, elem)?;
             }
             Ty::String => {
                 // `operand` is a value: put it in a temp and view it.
@@ -1762,6 +1783,35 @@ impl Builder<'_> {
                 self.assign(held, Rvalue::Use(operand));
                 let reference = self.borrow_adt(Operand::Copy(held), ty)?;
                 self.write_adt_debug(formatter, reference, def)?;
+            }
+            // A nested option as a payload: `Some(Some(7))`, `Some(None)`,
+            // `None` — the same tag-and-payload walk the `Option` format part
+            // makes, one level in. The value is read, never owned: the copy this
+            // takes of it, and of its payload, is not registered for release, so
+            // nothing here frees what the option the caller holds still owns.
+            Ty::Option { elem } => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
+                let set = self.temp(Ty::Bool);
+                self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                self.append_lit(formatter, "Some(");
+                let payload_ty = elem.ty(self.store);
+                let payload = self.temp(payload_ty);
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.set_flag(payload, false);
+                self.write_debug_payload(formatter, Operand::Copy(payload), payload_ty)?;
+                self.append_lit(formatter, ")");
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.append_lit(formatter, "None");
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
             }
             Ty::Tuple(index) => {
                 // A tuple payload's Debug: `(a, b, c)` with each element read
@@ -1913,7 +1963,7 @@ impl Builder<'_> {
                             } else {
                                 let value = self.lower_expr(init)?;
                                 self.assign(Local(*local), Rvalue::Use(value));
-                                if owns_something(self.store, init.ty) || owns_buffer(init.ty) || option_owns(self.store, init.ty) {
+                                if releases_on_drop(self.store, init.ty) {
                                     self.set_flag(Local(*local), true);
                                 }
                             }
@@ -1924,7 +1974,7 @@ impl Builder<'_> {
                         // destructor runs only on the paths that assigned it.
                         None => {
                             let ty = self.mir.locals.get(*local as usize).copied();
-                            if ty.is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty)) {
+                            if ty.is_some_and(|ty| releases_on_drop(self.store, ty)) {
                                 self.set_flag(Local(*local), false);
                             }
                         }
@@ -2490,7 +2540,7 @@ impl Builder<'_> {
                 // A whole-value use is a move: the checker has already refused a
                 // second use, and the value's new owner is the one that drops it.
                 // A type that owns nothing has no flag and nothing to clear.
-                if owns_something(self.store, expr.ty) || option_owns(self.store, expr.ty) {
+                if owns_something(self.store, expr.ty) {
                     self.set_flag(Local(*local), false);
                 }
                 // A buffer leaves through `MoveVec`, which empties the binding it
@@ -2599,7 +2649,7 @@ impl Builder<'_> {
                 let whole_binding = place.projections.is_empty();
                 let target_ty = self.mir.locals.get(target.0 as usize).copied();
                 let target_owns = target_ty
-                    .is_some_and(|ty| owns_something(self.store, ty) || owns_buffer(ty) || option_owns(self.store, ty));
+                    .is_some_and(|ty| releases_on_drop(self.store, ty));
                 if whole_binding && target_owns {
                     // A binding that was moved out of holds nothing: its new owner
                     // drops it, and freeing it here as well is a double free
@@ -2628,9 +2678,7 @@ impl Builder<'_> {
                 // assignment wrote. Dropping in place instead would let the
                 // enclosing value's glue release the old value a second time as the
                 // panic unwinds, which is a drop of memory that is already gone.
-                if owns_something(self.store, value_ty)
-                    || owns_buffer(value_ty)
-                    || option_owns(self.store, value_ty)
+                if releases_on_drop(self.store, value_ty)
                 {
                     let old = self.temp(value_ty);
                     self.assign(old, Rvalue::Read(place.clone()));
@@ -2879,6 +2927,19 @@ impl Builder<'_> {
                 self.assign(bytes, Rvalue::Use(value));
                 Ok(Operand::Copy(bytes))
             }
+            // `c.encode_utf8(dst)`: the write into the caller's buffer and the
+            // `&mut str` over the bytes it laid — one call, because the width the
+            // pair's second word carries is the width the write returned.
+            TExprKind::CharEncodeUtf8 { value, dst } => {
+                let value = self.lower_expr(value)?;
+                let dst = self.lower_expr(dst)?;
+                let out = self.temp(expr.ty);
+                self.assign(
+                    out,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), args: vec![value, dst] },
+                );
+                Ok(Operand::Copy(out))
+            }
             TExprKind::MapNew { .. } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNew), args: Vec::new() });
@@ -3108,7 +3169,7 @@ impl Builder<'_> {
                                 | TExprKind::BoxTake { .. }
                         );
                         let built = !from_storage;
-                        if built && (owns_something(self.store, receiver.ty) || owns_buffer(receiver.ty) || option_owns(self.store, receiver.ty)) {
+                        if built && (releases_on_drop(self.store, receiver.ty)) {
                             self.set_flag(temp, true);
                             self.temps.push(temp);
                         }
@@ -3170,7 +3231,7 @@ impl Builder<'_> {
                         | TExprKind::DerefRead { .. }
                         | TExprKind::BoxTake { .. }
                 );
-                if !from_storage && (owns_something(self.store, base.ty) || owns_buffer(base.ty) || option_owns(self.store, base.ty)) {
+                if !from_storage && (releases_on_drop(self.store, base.ty)) {
                     self.set_flag(held, true);
                     self.temps.push(held);
                 }
@@ -3279,9 +3340,31 @@ impl Builder<'_> {
                 // The value gets a slot of its own so there is an address to take:
                 // the borrow of a temporary is the borrow of that slot.
                 let inner_ty = value.ty;
+                let from_storage = matches!(
+                    value.kind,
+                    TExprKind::Local(_)
+                        | TExprKind::Read { .. }
+                        | TExprKind::ReadField { .. }
+                        | TExprKind::DerefRead { .. }
+                        | TExprKind::BoxTake { .. }
+                );
                 let lowered = self.lower_expr(value)?;
                 let slot = self.temp(inner_ty);
                 self.assign(slot, Rvalue::Use(lowered));
+                // The slot holds a value this statement built, so its glue is the
+                // statement's: `take(&Noisy(String::from("hi")))` allocates a
+                // buffer the callee reads for the length of the call, and a slot
+                // nothing releases loses it (valgrind's "definitely lost" on the
+                // bytes, and the `Drop` of a wrapper never runs — rustc prints its
+                // line at the end of the statement). Registering it on `temps`
+                // releases it after the statement, which is rustc's scope for a
+                // temporary in an expression. A value that is a copy of *storage*
+                // is not registered for the same reason the receiver path does not:
+                // releasing it would free what that storage still owns.
+                let built = !from_storage;
+                if built && (releases_on_drop(self.store, inner_ty)) {
+                    self.defer_temp_drop(slot);
+                }
                 // A slot retyped as a slice (`b"…" ` where `&[u8]` is
                 // wanted): the slice is made from the slot, as a bare
                 // `&arr` makes one, rather than borrowed thin.
@@ -3559,6 +3642,13 @@ impl Builder<'_> {
                 let left = self.place(left);
                 let right = self.place(right);
                 self.assign(temp, Rvalue::VecEq { left, right, stride: *stride, kind: *kind });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecOrd { left, right, stride, kind, op } => {
+                let temp = self.temp(expr.ty);
+                let left = self.place(left);
+                let right = self.place(right);
+                self.assign(temp, Rvalue::VecOrd { left, right, stride: *stride, kind: *kind, op: *op });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::VecJoin { base, sep, stride, .. } => {
@@ -6042,7 +6132,7 @@ impl Builder<'_> {
         // body releases it too, at the same point in the order.
         self.scopes.push(Scope { locals: vec![Local(var)] });
         let bound = self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit);
-        let owns = owns_something(self.store, bound) || owns_buffer(bound) || option_owns(self.store, bound);
+        let owns = releases_on_drop(self.store, bound);
         let head = self.new_block();
         let body_bb = self.new_block();
         let step = self.new_block();
@@ -6251,18 +6341,32 @@ impl Builder<'_> {
             // `Some(A | B)`: the payload is read out of the option into a local and
             // the nested pattern is matched against that local, so the value has
             // one owner and the alternatives have a place to be compared in.
-            TPat::OptionNested { payload, inner, .. } => {
+            TPat::OptionNested { payload, inner, by_ref, .. } => {
                 let matched = self.new_block();
                 let Some(cond) = self.pattern_test(pattern, place) else { return Err(()) };
                 self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail });
                 self.switch_to(matched);
-                self.assign(Local(*payload), Rvalue::OptionPayload(Operand::Copy(place.local)));
-                if owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
-                    || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                // Read through a reference the payload is its address: the local
+                // holds the borrow and the nested pattern walks it, so nothing here
+                // owns what the option behind the reference still owns. A copy would
+                // be a second owner, and the arm's end would free it.
+                let value = match by_ref {
+                    true => Rvalue::Borrow(option_payload_place(place)),
+                    false => Rvalue::OptionPayload(Operand::Copy(place.local)),
+                };
+                self.assign(Local(*payload), value);
+                if !*by_ref
+                    && !pattern_moves_owned(self.store, &self.mir.locals, inner)
+                    && (owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                        || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit)))
                 {
                     self.set_flag(Local(*payload), true);
                 }
-                let payload_place = Place { local: Local(*payload), projections: Vec::new() };
+                let through = match by_ref {
+                    true => vec![Projection::Deref],
+                    false => Vec::new(),
+                };
+                let payload_place = Place { local: Local(*payload), projections: through };
                 self.lower_pattern(inner, &payload_place, on_match, on_fail)?;
                 Ok(())
             }
@@ -6351,6 +6455,21 @@ impl Builder<'_> {
             TPat::Bool(value) => {
                 self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
             }
+            // Both ends of a range are one comparison each, and the test is their
+            // conjunction. The bound is the scrutinee's own type, so a `char`
+            // range compares code points and an integer one its values.
+            TPat::IntRange { lo, hi, inclusive, .. } => {
+                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let above = self.temp(Ty::Bool);
+                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                let below = self.temp(Ty::Bool);
+                let op = match inclusive {
+                    true => BinOp::Le,
+                    false => BinOp::Lt,
+                };
+                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
+            }
             // The length is the whole test: `[a, b]` matches a slice of two and
             // `[a, b, ..]` a slice of at least two, and against an array the type
             // already decided it, so there is no test to make.
@@ -6416,7 +6535,7 @@ impl Builder<'_> {
         let bind = |builder: &mut Self, local: Local, value: Rvalue| {
             builder.assign(local, value);
             let ty = builder.mir.locals.get(local.0 as usize).copied().unwrap_or(Ty::Unit);
-            if owns_something(builder.store, ty) || owns_buffer(ty) {
+            if releases_on_drop(builder.store, ty) {
                 builder.set_flag(local, true);
             }
         };
@@ -6495,7 +6614,7 @@ impl Builder<'_> {
                     bind(self, Local(*local), value);
                 }
             }
-            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::Bool(_) => {}
+            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
             // `lower_pattern` sends each alternative here on its own path, so no
             // or-pattern and no `Some(or)` payload reaches this walk.
             TPat::Or(_) | TPat::OptionNested { .. } => {
@@ -6583,6 +6702,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             }
                         }
                         Rvalue::SliceDataPtr(operand) => read.extend(operand_local(operand)),
+                        Rvalue::VecOrd { left, right, .. } => {
+                            read.push(left.local);
+                            read.push(right.local);
+                        }
                         Rvalue::ElementLen { base, index } => {
                             read.push(base.local);
                             read.extend(operand_local(index));

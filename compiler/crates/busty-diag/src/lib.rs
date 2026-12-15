@@ -512,6 +512,10 @@ impl Code {
     /// the type it landed in. It carries one here so a build system can classify
     /// it like every other refusal.
     pub const LITERAL_OUT_OF_RANGE: Code = Code("BUSTY003");
+    /// A range pattern whose lower bound is above its upper bound: rustc's
+    /// `E0030`, which is its own code because the error is about the pair of
+    /// bounds rather than about either one.
+    pub const RANGE_BOUND_ORDER: Code = Code("E0030");
     /// A proc macro failed: it panicked, emitted an error diagnostic, produced
     /// tokens that are not items, or the host that was running it died. Distinct
     /// from `BUSTY002`, which is this compiler not implementing what was asked.
