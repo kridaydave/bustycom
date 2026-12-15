@@ -10018,6 +10018,35 @@ self.is_place(base)
                 }
             }
         }
+        // A type parameter nothing determined on one side of a numeric operator,
+        // with an unascribed literal on the other: the unification below hands the
+        // parameter the literal's fallback width, so `fn nothing<T: Default>() -> T`
+        // called with nothing to infer `T` from, then `x + 1`, compiled as
+        // `i32 + i32` and printed a value on a program rustc asks an annotation for
+        // (`E0283`). A parameter is not a width, so it is refused here — the answer
+        // `x + x` over two open parameters already got — and the binding is left
+        // alone, because a literal *argument* of a parameter's own type does settle
+        // it (`report(7)`). An operator this crate's impls dispatch is answered
+        // above and never reaches this test.
+        if dispatched.is_none() {
+            let open = |ty: Ty| matches!(ty, Ty::GenVar(_) | Ty::Assoc(_));
+            let literal_var = |ty: Ty| matches!(ty, Ty::IntVar(_) | Ty::FloatVar(_));
+            if let Some(ty) = [left_ty, right_ty]
+                .into_iter()
+                .find(|ty| open(*ty) && (literal_var(left_ty) || literal_var(right_ty)))
+            {
+                self.diags.error(
+                    Code::AMBIGUOUS_SELF_TYPE,
+                    span,
+                    format!(
+                        "type annotations needed: `{}` is an operand of `{}`, and an operator's width comes from a type this call never determines",
+                        self.shown(ty),
+                        op.symbol()
+                    ),
+                );
+                return Err(());
+            }
+        }
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
         // types without an annotation on the literal.
