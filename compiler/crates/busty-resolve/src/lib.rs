@@ -1487,6 +1487,13 @@ pub struct Resolution {
     /// that is still open before this point may yet be bound; after it, an
     /// instantiation that still carries one is one nothing binds.
     pub impls_read: bool,
+    /// Whether every declared struct's fields have been settled. Until they have,
+    /// an instantiation a path asks for can be missing because its fields are
+    /// still waiting on an alias, which is an ordering fact rather than a defect:
+    /// the alias pass runs before the fields and again after them, and only the
+    /// second answer is about the program (`type A2 = Foo<u8>` where `Foo`'s field
+    /// is itself an alias).
+    pub instantiation_settled: bool,
     /// The bounds each trait's declaration puts on its associated types, keyed by
     /// the trait and the *interned* name a projection row holds. Written as each
     /// declaration is read, because an impl registered later asks about them
@@ -10215,6 +10222,7 @@ pub fn register(
         stuck_projection: None,
         pending_layouts: Vec::new(),
         impls_read: false,
+        instantiation_settled: false,
         pending_sites: HashMap::new(),
         len_self_ty: None,
         builtin: Builtins::default(),
@@ -10594,8 +10602,14 @@ pub fn register(
     //     parameters held as slots. It runs after the fields above because
     //     `type R<T> = Result<T, Error>` instantiates an enum whose layout this
     //     pass has just built, and to a fixpoint for the same reason a field is:
-    //     an alias may name another declared below it. An alias that names only
-    //     itself never resolves, and is refused rather than looping.
+    //     an alias may name another declared below it.
+    //
+    //     A right-hand side that instantiates a struct whose own fields were still
+    //     waiting on an alias finds no layout yet — `type A2 = Foo<u8>` where
+    //     `Foo`'s field is `Alias<T>` — which is ordering rather than a defect:
+    //     [`Resolution::instantiation_settled`] keeps that answer quiet, the alias
+    //     is left waiting, and it is asked again once the struct retries are done.
+    //     Only what is still waiting then is a cycle.
     let mut alias_pending: Vec<(DefId, &TypeAliasTree, ModuleId)> = pending
         .iter()
         .filter_map(|(def, item, module)| match item {
@@ -10603,65 +10617,27 @@ pub fn register(
             _ => None,
         })
         .collect();
-    while !alias_pending.is_empty() {
-        let mut next: Vec<(DefId, &TypeAliasTree, ModuleId)> = Vec::new();
-        let mut resolved_any = false;
-        for (def, tree, module) in alias_pending {
-            let params = res.params(def).to_vec();
-            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied());
-            let span = store
-                .defs
-                .get(def as usize)
-                .map(|row| Span::new(row.file, row.span_lo, 0))
-                .unwrap_or(Span::DUMMY);
-            // `type Target = dyn StdError + Send + Sync;` names the unsized object
-            // type itself: one of the three positions an object may sit with no
-            // value behind it.
-            match object_type(store, &mut res, module, &tree.rhs, "a type alias", span, diags) {
-                Ok(Some(rhs)) => {
-                    res.aliases.push(def, AliasDef { rhs });
-                    resolved_any = true;
-                    continue;
-                }
-                Ok(None) => {}
-                Err(()) => continue,
-            }
-            let mut scratch = Diags::new();
-            match ty_of(store, &mut res, module, &tree.rhs, &scope, "a type alias", span, &mut scratch) {
-                Some(rhs) => {
-                    res.aliases.push(def, AliasDef { rhs });
-                    resolved_any = true;
-                }
-                None if scratch.has_errors() => {
-                    for diagnostic in scratch.items() {
-                        diags.push(diagnostic.clone());
-                    }
-                }
-                None => next.push((def, tree, module)),
-            }
-        }
-        if next.is_empty() {
+    let mut alias_waiting = resolve_alias_rows(store, &mut res, alias_pending, diags);
+
+    // 4c. The two fixpoints above wait on each other where an alias names a struct
+    //     whose own field names another alias, so they alternate until neither has
+    //     anything left to give: each round retries the structs the field pass
+    //     deferred, then the aliases that wanted one of them. Silent, because a
+    //     field or an alias that still fails is reported where its other reasons
+    //     are known — the deferred pass after the impls and the one after the
+    //     constants.
+    loop {
+        let (left, moved) = retry_adt_fields(store, &mut res, deferred);
+        deferred = left;
+        let before = alias_waiting.len();
+        let waiting = resolve_alias_rows(store, &mut res, std::mem::take(&mut alias_waiting), diags);
+        let aliases_moved = waiting.len() < before;
+        alias_waiting = waiting;
+        if !moved && !aliases_moved {
             break;
         }
-        if !resolved_any {
-            // Nothing in this batch could be built and none failed on its own
-            // terms: each names an alias that never settles, which is a cycle.
-            for (def, tree, _) in next {
-                let span = store
-                    .defs
-                    .get(def as usize)
-                    .map(|row| Span::new(row.file, row.span_lo, 0))
-                    .unwrap_or(Span::DUMMY);
-                diags.error(
-                    Code::RECURSIVE_ALIAS,
-                    span,
-                    format!("cycle detected when expanding type alias `{}`: its definition names itself", tree.name),
-                );
-            }
-            break;
-        }
-        alias_pending = next;
     }
+    res.instantiation_settled = true;
 
     // 4c. The fields that waited for an alias. The field pass above runs before
     //     the alias pass because an alias may name a struct whose fields are laid
@@ -10815,7 +10791,6 @@ pub fn register(
             None => waiting.push((def, item, module)),
         }
     }
-
     // Module-level constants: their declared type, which every read site is checked
     // against. After the impls, because a type may be sized by an associated
     // constant (`const TABLE: [u16; u8::M]`). The initialiser is kept for the
@@ -10923,6 +10898,12 @@ pub fn register(
             }
         }
     }
+
+    // Every struct that can be built has been, so the aliases still waiting asked
+    // for one that cannot be: each names a type whose fields never settled, and is
+    // a cycle or a second report of a refusal already given.
+    alias_waiting = resolve_alias_rows(store, &mut res, alias_waiting, diags);
+    report_alias_cycle(store, &alias_waiting, diags);
 
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
@@ -15072,6 +15053,9 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
         _ => false,
     };
     if declared_without_layout {
+        if !res.instantiation_settled {
+            return;
+        }
         refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build"));
         return;
     }
@@ -15156,6 +15140,138 @@ fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
         }
     }
     align
+}
+
+/// Retry the structs whose fields were waiting, without reporting anything.
+///
+/// The two fixpoints wait on each other in both directions: `type A2 = Foo<u8>`
+/// needs `Foo`'s fields substituted, and `Foo`'s field may name an alias that is
+/// itself still waiting. This runs one round of each so the caller can alternate
+/// them until neither moves; a field that still fails here is retried where the
+/// diagnostics are owed (the deferred pass after the impls, and the one after the
+/// constants).
+fn retry_adt_fields<'a, 'p>(
+    store: &mut Store,
+    res: &mut Resolution,
+    pending: Vec<(DefId, &'a PendingItem<'p>, ModuleId)>,
+) -> (Vec<(DefId, &'a PendingItem<'p>, ModuleId)>, bool) {
+    let mut left: Vec<(DefId, &'a PendingItem, ModuleId)> = Vec::new();
+    let mut moved = false;
+    for (def, item, module) in pending {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None);
+        let mut scratch = Diags::new();
+        res.building.push(def);
+        let resolved = resolve_adt(store, res, module, item, &scope, &mut scratch);
+        res.building.pop();
+        match resolved {
+            Some(adt_def) if !scratch.has_errors() => {
+                res.adts.push(def, adt_def);
+                moved = true;
+            }
+            _ => left.push((def, item, module)),
+        }
+    }
+    (left, moved)
+}
+
+/// Resolve a batch of type aliases to a fixpoint, returning the ones that never
+/// settled.
+///
+/// A right-hand side that fails with a diagnostic of its own has failed for good
+/// and is reported once. One that fails silently is waiting for a name this pass
+/// has not built yet, and is returned rather than refused: an alias may name an
+/// instantiation of a struct whose own *fields* name an alias, so the two
+/// fixpoints wait on each other — `type A2 = Foo<u8>` needs `Foo`'s fields
+/// substituted, and `Foo`'s field is `Alias<T>`. The caller runs the struct pass's
+/// retry between two calls to this one, and what is still waiting then is a cycle.
+fn resolve_alias_rows<'a>(
+    store: &mut Store,
+    res: &mut Resolution,
+    alias_pending: Vec<(DefId, &'a TypeAliasTree, ModuleId)>,
+    diags: &mut Diags,
+) -> Vec<(DefId, &'a TypeAliasTree, ModuleId)> {
+    let mut alias_pending = alias_pending;
+    while !alias_pending.is_empty() {
+        let mut next: Vec<(DefId, &'a TypeAliasTree, ModuleId)> = Vec::new();
+        let mut resolved_any = false;
+        for (def, tree, module) in alias_pending {
+            let params = res.params(def).to_vec();
+            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied());
+            let span = store
+                .defs
+                .get(def as usize)
+                .map(|row| Span::new(row.file, row.span_lo, 0))
+                .unwrap_or(Span::DUMMY);
+            // `type Target = dyn StdError + Send + Sync;` names the unsized object
+            // type itself: one of the three positions an object may sit with no
+            // value behind it.
+            match object_type(store, res, module, &tree.rhs, "a type alias", span, diags) {
+                Ok(Some(rhs)) => {
+                    res.aliases.push(def, AliasDef { rhs });
+                    resolved_any = true;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(()) => continue,
+            }
+            let mut scratch = Diags::new();
+            match ty_of(store, res, module, &tree.rhs, &scope, "a type alias", span, &mut scratch) {
+                Some(rhs) => {
+                    res.aliases.push(def, AliasDef { rhs });
+                    resolved_any = true;
+                }
+                None if scratch.has_errors() => {
+                    for diagnostic in scratch.items() {
+                        diags.push(diagnostic.clone());
+                    }
+                }
+                None => next.push((def, tree, module)),
+            }
+        }
+        if next.is_empty() {
+            return Vec::new();
+        }
+        if !resolved_any {
+            return next;
+        }
+        alias_pending = next;
+    }
+    Vec::new()
+}
+
+/// Refuse the aliases a batch left waiting **that name one another** as a cycle.
+///
+/// A cycle is a definition that names itself, so the sentence is right only where
+/// the right-hand side names another alias this batch could not build. An alias
+/// whose right-hand side names an instantiation instead is the *second* report of
+/// a refusal already given — `type A = Bad<u8>` over a struct whose field has no
+/// type is `E0220` at the field, and a cycle claim there names a defect the
+/// program does not have — so it stays silent: its own uses are refused by name,
+/// exactly as an alias whose right-hand side was refused is.
+fn report_alias_cycle(store: &Store, waiting: &[(DefId, &TypeAliasTree, ModuleId)], diags: &mut Diags) {
+    for (def, tree, _) in waiting {
+        let names_a_waiting_alias = match &tree.rhs {
+            busty_syntax::TySrc::Named(name) => waiting.iter().any(|(_, other, _)| &other.name == name),
+            busty_syntax::TySrc::Path(path) => path
+                .last()
+                .is_some_and(|last| waiting.iter().any(|(_, other, _)| &other.name == last)),
+            _ => false,
+        };
+        if !names_a_waiting_alias {
+            continue;
+        }
+        let span = store
+            .defs
+            .get(*def as usize)
+            .map(|row| Span::new(row.file, row.span_lo, 0))
+            .unwrap_or(Span::DUMMY);
+        diags.error(
+            Code::RECURSIVE_ALIAS,
+            span,
+            format!("cycle detected when expanding type alias `{}`: its definition names itself", tree.name),
+        );
+    }
 }
 
 /// One struct or enum, with its fields resolved.
