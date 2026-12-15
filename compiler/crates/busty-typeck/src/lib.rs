@@ -3466,6 +3466,14 @@ struct Checker<'a> {
     /// item, or — for a closure body — the item the closure was written in. A shim
     /// has no parameters of its own, and `let y: T = t;` inside a closure written in
     /// `fn go<T>(t: T)` names `T` one scope out.
+    ///
+    /// A body being checked at an instantiation names its **template** here. The
+    /// instantiation's own row has no parameter list — the rows the template
+    /// declared were the promise about the arguments, and the arguments are the
+    /// `subst` beside them — so reading it made every name a generic body writes
+    /// for its own parameter a name the module tree had to find, and
+    /// `F::Sig::from(0)` in `fn write<F: FloatTraits>` was `E0433 could not find
+    /// `F` in the crate root` the moment the body was checked at `F = S`.
     param_owner: DefId,
     /// A closure's parameter types as its source wrote them, `Ty::Param` and all,
     /// where the checked signature has the instantiation substituted in. A call
@@ -4240,6 +4248,9 @@ impl<'a> Checker<'a> {
         prelude: Vec<busty_span::FileId>,
     ) -> Self {
         let owner_trait = res.methods.iter().find(|method| method.def == owner).and_then(|method| method.trait_def);
+        // A body checked at an instantiation reads its parameter names off the
+        // template: the instance row carries the arguments, not the names.
+        let param_owner = res.instantiation_of(owner).unwrap_or(owner);
         Checker {
             store,
             res,
@@ -4256,7 +4267,7 @@ impl<'a> Checker<'a> {
             owner,
             scope_owner: owner,
             owner_trait,
-            param_owner: owner,
+            param_owner,
             prelude,
             written_params: Vec::new(),
             generic: Vec::new(),
@@ -7131,6 +7142,137 @@ impl<'a> Checker<'a> {
                 None
             }
         }
+    }
+
+    /// The types an associated type's **declared bounds** promise as a
+    /// conversion's source: `type SigType: UInt` with `UInt: From<u8> + From<bool>`
+    /// promises `u8` and `bool`, and each is a source the bound names and the
+    /// program did not have to write a `where` clause for.
+    ///
+    /// The walk starts at the traits the base parameter's bounds reach, takes the
+    /// bounds each *declares* on this associated type (`assoc_decl_bounds`), and
+    /// follows those bounds' own supertraits — which is how `UInt: From<u8>` puts
+    /// `u8` in the list. The count bounds a cycle of supertraits rather than a
+    /// budget: `traits::UInt` writes nineteen of them, and a walk that stopped at
+    /// sixteen missed `From<u8>`. A row with unresolvable arguments contributes
+    /// nothing, because a bound this build cannot read names no source.
+    fn assoc_bound_from_sources(&mut self, base: &str, assoc: &str) -> Vec<Ty> {
+        let mut declaring: Vec<DefId> = Vec::new();
+        if base == "Self" {
+            if let Some(owner) = self.owner_trait {
+                if let Some(def) = self.res.assoc_declaring(owner, assoc) {
+                    declaring.push(def);
+                }
+            }
+        } else if let Some(index) = self.res.param_index(self.param_owner, base) {
+            let bounds: Vec<DefId> =
+                self.res.params(self.param_owner).get(index as usize).map(|param| param.bounds.clone()).unwrap_or_default();
+            for bound in bounds {
+                if let Some(def) = self.res.assoc_declaring(bound, assoc) {
+                    if !declaring.contains(&def) {
+                        declaring.push(def);
+                    }
+                }
+            }
+        }
+        let Some(carrier) = (match base {
+            "Self" => self.self_ty,
+            other => self.param_ty(other),
+        }) else {
+            return Vec::new();
+        };
+        let Some(from) = self.res.prelude_trait_def(self.store, "From") else { return Vec::new() };
+        let name = self.store.intern_str(assoc);
+        let mut frontier: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        for def in declaring {
+            let Some((_, bounds)) =
+                self.res.assoc_decl_bounds.iter().find(|((owner, id), _)| *owner == def && *id == name)
+            else {
+                continue;
+            };
+            for bound in bounds {
+                let args = bound.args.clone().unwrap_or_default();
+                frontier.push((bound.def, args));
+            }
+        }
+        let mut sources: Vec<Ty> = Vec::new();
+        // Keyed by the bound *and its arguments*: `From<u8>` and `From<bool>` are
+        // two promises of one trait, and visiting the second must not read as
+        // having visited the first.
+        let mut seen: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        while let Some((trait_def, args)) = frontier.pop() {
+            let visit = (trait_def, args.clone());
+            if seen.contains(&visit) || seen.len() > 64 {
+                continue;
+            }
+            seen.push(visit);
+            if trait_def == from {
+                // The source is the bound's own argument, with the carrier where
+                // the declaration wrote `Self`.
+                if let Some(written) = args.first().copied() {
+                    let source = self.res.subst_shape(self.store, written, &[carrier]);
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+                continue;
+            }
+            let supers: Vec<(DefId, Vec<Ty>)> = self
+                .res
+                .trait_of(trait_def)
+                .map(|decl| decl.supertraits.iter().map(|bound| (bound.def, bound.args.clone().unwrap_or_default())).collect())
+                .unwrap_or_default();
+            frontier.extend(supers);
+        }
+        sources
+    }
+
+    /// `T::Assoc::from(x)` where the conversion comes from the **bound** rather
+    /// than from an impl row: `zmij` writes `Float::SigType::from(0)` inside
+    /// `fn write<Float: FloatTraits>`, with `type SigType: traits::UInt` and
+    /// `traits::UInt: From<u8>`. This build's widening conversions are the table
+    /// `u32::from` reads and not `impl From<u8> for u32`, so no impl row answers
+    /// the call and the value it builds is the cast that conversion is — the same
+    /// expression `u32::from(flag)` lowers to.
+    ///
+    /// The written argument is what picks among the sources the bound names: an
+    /// integer literal fits one `From<u8>` and not `From<bool>`, exactly as
+    /// rustc's method resolution picks. Two sources that both fit are not this
+    /// function's to choose between, so it answers nothing and the ordinary
+    /// lookup reports the call — a program rustc refuses is never compiled by a
+    /// guess made here.
+    #[allow(clippy::too_many_arguments)]
+    fn assoc_bound_conversion(
+        &mut self,
+        base: &str,
+        assoc: &str,
+        carrier: Ty,
+        item: &str,
+        args: &[ExprTree],
+        hint: Option<Ty>,
+        span: Span,
+        callee_span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        if item != "from" || args.len() != 1 {
+            return Ok(None);
+        }
+        let Ty::Int(dst) = self.representative(carrier) else { return Ok(None) };
+        let sources = self.assoc_bound_from_sources(base, assoc);
+        let mut fitting: Option<Ty> = None;
+        for source in sources {
+            if !matches!(self.representative(source), Ty::Int(_) | Ty::Bool) {
+                continue;
+            }
+            let fits = self.probe_rolled_back(|c| c.check_expr(&args[0], Some(source)).is_ok());
+            if fits && fitting.replace(source).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(source) = fitting else { return Ok(None) };
+        let value = self.check_expr(&args[0], Some(source))?;
+        let value = self.coerce(callee_span, source, value)?;
+        let ty = self.expect(span, Ty::Int(dst), hint)?;
+        Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) } }))
     }
 
     /// The binding a trait gives `name` for `self_ty`, read from the impl that
@@ -12039,6 +12181,43 @@ self.is_place(base)
                     return Err(());
                 }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span, &[]);
+            }
+            // `T::Assoc::method(…)`: the qualifier's first segment is a type
+            // parameter in scope, and its second names an associated type of that
+            // parameter's bound. rustc reads the qualifier in the type namespace —
+            // the projection the bound binds — and dispatches the item on that
+            // type, so it is never a module. `zmij` writes it as
+            // `Float::SigType::from(0)` inside `fn write<Float: FloatTraits>`,
+            // where `SigType: UInt` and `UInt: From<u8>`: this build walked
+            // `Float` as a module and answered `E0433 could not find `Float` in
+            // the crate root`, a name the program plainly declares.
+            //
+            // A binding the instantiation does not settle has no type to dispatch
+            // on, and `assoc_type_in` refuses it by name — picking the bound's
+            // default would compile a call on a type the program never chose.
+            if qualifier.len() == 2 && self.assoc_base(&qualifier[0]) {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                let Some(base) = self.assoc_type_in(&qualifier[0], &qualifier[1], callee_span) else {
+                    return Err(());
+                };
+                // An impl for the type the binding answered is the first answer:
+                // `F::Sig::new()` where `impl UInt for u32` writes `new`.
+                let answered = self.probe_rolled_back(|c| {
+                    c.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args).is_ok()
+                });
+                if answered {
+                    return self.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args);
+                }
+                // A method the *bound* promises and no impl row spells — the
+                // conversions are the table `u32::from` reads, not `impl From<u8>
+                // for u32` — is answered from the bound, which is what names the
+                // argument's type.
+                if let Some(call) = self.assoc_bound_conversion(&qualifier[0], &qualifier[1], base, item, args, hint, span, callee_span)? {
+                    return Ok(call);
+                }
+                return self.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args);
             }
             // `Vec::len(&v)`: the qualifier names a container this build models
             // without a def, so no type path answers it and the module walk
