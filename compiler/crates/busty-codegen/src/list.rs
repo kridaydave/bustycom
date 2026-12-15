@@ -240,6 +240,7 @@ pub fn emit_pop(
     elem: Ty,
     from_front: bool,
     dest: Local,
+    dest_ty: Ty,
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
@@ -260,7 +261,7 @@ pub fn emit_pop(
     ));
     let loaded = temps.next();
     ir.push_str(&format!("  %{loaded} = load {}, ptr %{payload}\n", item.llvm(elem)));
-    store_option_value(item, dest, elem, &format!("%{status}"), &format!("%{loaded}"), temps, ir);
+    store_option_value(item, dest, dest_ty, elem, &format!("%{status}"), &format!("%{loaded}"), temps, ir);
     Ok(())
 }
 

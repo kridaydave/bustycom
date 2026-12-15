@@ -72,16 +72,28 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         Ty::Vec { .. } => out.push_str("{ ptr, i64, i64 }"),
         Ty::String => out.push_str("{ ptr, i64, i64 }"),
         Ty::Option { elem } => {
-            out.push_str("{ i1, ");
-            value_ty(out, item, elem_ty(item, elem));
-            out.push_str(" }");
+            // An option whose payload leaves a bit pattern unused *is* that payload:
+            // `None` is the pattern, `Some(v)` the value itself.
+            if busty_store::elem_niche(elem).is_some() {
+                value_ty(out, item, elem_ty(item, elem));
+            } else {
+                out.push_str("{ i1, ");
+                value_ty(out, item, elem_ty(item, elem));
+                out.push_str(" }");
+            }
         }
         Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => out.push_str("ptr"),
         Ty::RefTo { .. } => out.push_str("ptr"),
         // The raw pointer beside it: `*const CStr` is the same pair.
         Ty::RawPtr { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
         Ty::PrimRef { .. } => out.push_str("ptr"),
-        Ty::OptRef { .. } => out.push_str("{ i1, ptr }"),
+        // `Option<&T>` is the reference itself, and `Option<&mut T>` the same: the
+        // null data word is its `None`. A raw pointer's null is a value, so
+        // `Option<*const T>` keeps its tag beside the address.
+        Ty::OptRef { raw: true, .. } => out.push_str("{ i1, ptr }"),
+        Ty::OptRef { elem, mutable, .. } => {
+            value_ty(out, item, Ty::optref_payload(elem, mutable, false))
+        }
         Ty::Closure(_) => out.push_str("{ ptr, ptr }"),
         Ty::Dyn { .. } => out.push_str("{ ptr, ptr }"),
         Ty::Adt(def) => match item.layout(def) {
@@ -130,6 +142,15 @@ pub(crate) fn value_ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
     } else {
         self::ty(out, item, ty);
     }
+}
+
+/// Whether a value of `ty` is a pair of words: the `{ ptr, i64 }` a fat pointer or
+/// a slice is, and the only struct an option's payload can be once a niche puts
+/// its `None` in the payload's own first word.
+pub(crate) fn ty_is_pair(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    let mut out = String::with_capacity(16);
+    self::ty(&mut out, item, ty);
+    out.starts_with('{')
 }
 
 /// Whether a reference-like type is the two-word pair: a reference, or a raw
