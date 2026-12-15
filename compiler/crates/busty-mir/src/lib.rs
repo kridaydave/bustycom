@@ -426,6 +426,13 @@ pub enum Rvalue {
     /// `s.starts_with(p)` (`kind` 0), `ends_with` (1), `contains` (2): a
     /// byte-wise test, answered as a `bool`.
     StrTest { base: Operand, pat: Operand, kind: u8 },
+    /// `s.rfind(p)`: the byte index of the last occurrence, as an `Option<usize>`
+    /// the runtime packs the way `find`'s is packed.
+    StrRfind { base: Operand, pat: Operand },
+    /// `s.trim_start_matches(p)` / `trim_end_matches(p)`: the view of the text
+    /// with every repeat of the pattern stripped from one end. `suffix` names the
+    /// end.
+    StrTrimMatches { base: Operand, pat: Operand, suffix: bool },
     /// `c.into_owned()`: the owned half's words, or a copy of the borrowed text.
     CowIntoOwned(Operand),
     /// `s.to_string()` on a `&str`: a copy of the text as a `String`.
@@ -605,6 +612,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrAsciiCase { base, .. } => vec![base],
         Rvalue::StrRepeat { base, count } => vec![base, count],
         Rvalue::StrFind { base, pat } => vec![base, pat],
+        Rvalue::StrRfind { base, pat } => vec![base, pat],
+        Rvalue::StrTrimMatches { base, pat, .. } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -3789,6 +3798,20 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::StrTest { base, pat, kind: *kind });
                 Ok(Operand::Copy(dest))
             }
+            TExprKind::StrRfind { base, pat } => {
+                let base = self.lower_expr(base)?;
+                let pat = self.lower_expr(pat)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrRfind { base, pat });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::StrTrimMatches { value, pat, suffix } => {
+                let base = self.lower_expr(value)?;
+                let pat = self.lower_expr(pat)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::StrTrimMatches { base, pat, suffix: *suffix });
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::CowIntoOwned(value) => {
                 let value = self.lower_expr(value)?;
                 let dest = self.temp(expr.ty);
@@ -6965,6 +6988,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         }
                         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => read.extend(operand_local(operand)),
                         Rvalue::StrTest { base, pat, .. } => { read.extend(operand_local(base)); read.extend(operand_local(pat)); }
+                        Rvalue::StrRfind { base, pat } | Rvalue::StrTrimMatches { base, pat, .. } => {
+                            read.extend(operand_local(base));
+                            read.extend(operand_local(pat));
+                        }
                         Rvalue::BTreeNew { .. } => {}
                         Rvalue::BTreeInsert { map, key, value } => {
                             read.push(map.local);

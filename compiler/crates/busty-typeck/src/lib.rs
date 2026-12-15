@@ -716,6 +716,16 @@ pub enum TExprKind {
     /// none. `s` is the text and `p` the pattern as the `&str` the byte kernels
     /// compare (`pattern_arg` has already turned a one-byte `char` into one).
     StrFind { base: Box<TExpr>, pat: Box<TExpr> },
+    /// `s.rfind(p)`: the byte index of the **last** occurrence, or none. The same
+    /// two words and the same pattern as [`Self::StrFind`]; only the walk's
+    /// direction differs, and the kernel is the one that walks from the end.
+    StrRfind { base: Box<TExpr>, pat: Box<TExpr> },
+    /// `s.trim_start_matches(p)` / `s.trim_end_matches(p)`: the receiver with
+    /// every repeat of the pattern removed from one end, as a view into it.
+    /// `suffix` is which end — `false` the front, `true` the back — and an empty
+    /// pattern strips nothing, which is rustc's answer rather than an endless
+    /// walk.
+    StrTrimMatches { value: Box<TExpr>, pat: Box<TExpr>, suffix: bool },
     /// A float's own method (`to_bits`, `abs`): bits out, or the magnitude.
     FloatMethod { op: FloatMethod, value: Box<TExpr> },
     /// `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits name.
@@ -2393,6 +2403,10 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => shift_expr(inner),
         TExprKind::StrAsciiCase { value: inner, .. } => shift_expr(inner),
         TExprKind::StrFind { base, pat } => {
+            shift_expr(base);
+            shift_expr(pat);
+        }
+        TExprKind::StrRfind { base, pat } | TExprKind::StrTrimMatches { value: base, pat, .. } => {
             shift_expr(base);
             shift_expr(pat);
         }
@@ -6247,8 +6261,27 @@ impl<'a> Checker<'a> {
         // `BUSTY001` — proc-macro2's `self.rest.starts_with(ch)` on the `&str`
         // field of a cursor was eight lines of this.
         let pat = self.check_expr(arg, None)?;
-        if matches!(self.representative(pat.ty), Ty::Char) {
+        let representative = self.representative(pat.ty);
+        if matches!(representative, Ty::Char) {
             return Ok(TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CharText(Box::new(pat)) });
+        }
+        // A type the pattern position cannot take is refused by the bound rustc
+        // poses — `P: Pattern` is not implemented for it, which is E0277 — and not
+        // by the coercion's own type mismatch (E0308): the code is what a build
+        // system reads. The coercion is *probed* rather than guessed at, so the
+        // set of types this build already accepts as a pattern is exactly the one
+        // it accepted before, and a shape outside it keeps rustc's code.
+        let refused = self.probe_rolled_back(|check| check.coerce(span, Ty::Str, pat.clone()).is_err());
+        if refused {
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!(
+                    "the trait bound `{}: Pattern` is not satisfied: this position takes a `char`, a `&str` or a `String`",
+                    self.shown(representative)
+                ),
+            );
+            return Err(());
         }
         self.coerce(span, Ty::Str, pat)
     }
@@ -15721,6 +15754,22 @@ self.is_place(base)
                     let mode = match name { "trim_start" => 1u8, "trim_end" => 2u8, _ => 0u8 };
                     return Ok(TExpr { ty: Ty::Str, span, kind: TExprKind::StrTrim { base: Box::new(receiver_expr), mode } });
                 }
+                // `trim_start_matches(p)` / `trim_end_matches(p)`: every repeat of
+                // the pattern stripped from one end, as a view into the receiver.
+                // The pattern is the same `P: Pattern` position `starts_with`
+                // takes, so a `char` variable arrives as the text it spells.
+                if let ("trim_start_matches" | "trim_end_matches", 1) = (name, args.len()) {
+                    let pat = self.pattern_arg(&args[0], span)?;
+                    return Ok(TExpr {
+                        ty: Ty::Str,
+                        span,
+                        kind: TExprKind::StrTrimMatches {
+                            value: Box::new(receiver_expr),
+                            pat: Box::new(pat),
+                            suffix: name == "trim_end_matches",
+                        },
+                    });
+                }
                 if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                     let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
                     let pat = self.pattern_arg(&args[0], span)?;
@@ -15784,6 +15833,17 @@ self.is_place(base)
                         ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
                         span,
                         kind: TExprKind::StrFind { base: Box::new(receiver_expr), pat: Box::new(pat) },
+                    });
+                }
+                // `rfind` answers the **last** occurrence's byte index: the same
+                // `Option<usize>` and the same pattern as `find`, and the walk
+                // starts at the far end.
+                if let ("rfind", 1) = (name, args.len()) {
+                    let pat = self.pattern_arg(&args[0], span)?;
+                    return Ok(TExpr {
+                        ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
+                        span,
+                        kind: TExprKind::StrRfind { base: Box::new(receiver_expr), pat: Box::new(pat) },
                     });
                 }
                 // `to_str` on a `&str`: this build spells a borrowed OS name as a
@@ -33557,6 +33617,7 @@ impl Finalize<'_> {
             // `StrReplace`, `StrRepeat`, `StrAsciiCase`, `CowIntoOwned` — is not
             // walked, because what it answers owns its bytes.
             TExprKind::StrTrim { base: inner, .. }
+            | TExprKind::StrTrimMatches { value: inner, .. }
             | TExprKind::StrAsBytes(inner)
             | TExprKind::CowView { value: inner }
             | TExprKind::StrSplit { value: inner, .. }
@@ -34086,6 +34147,10 @@ impl Finalize<'_> {
             TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => self.expr(inner, false),
             TExprKind::StrAsciiCase { value, .. } => self.expr(value, false),
             TExprKind::StrFind { base, pat } => {
+                self.expr(base, false);
+                self.expr(pat, false);
+            }
+            TExprKind::StrRfind { base, pat } | TExprKind::StrTrimMatches { value: base, pat, .. } => {
                 self.expr(base, false);
                 self.expr(pat, false);
             }
@@ -34761,6 +34826,7 @@ fn str_own_method(name: &str, args: usize) -> bool {
         // outlives its frame, and a `str` view taken here would bypass that check.
         ("chars" | "bytes" | "trim" | "to_string" | "to_str" | "parse", 0) => true,
         ("starts_with" | "ends_with" | "contains" | "strip_prefix" | "strip_suffix" | "split_at" | "split", 1) => true,
+        ("trim_start_matches" | "trim_end_matches" | "rfind", 1) => true,
         ("replace", 2) => true,
         _ => false,
     }

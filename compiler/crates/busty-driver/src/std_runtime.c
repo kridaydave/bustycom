@@ -1303,6 +1303,66 @@ const char *busty_str_ascii_case(
  * An empty pattern is found at zero, which is rustc's rule; the scan is the same
  * left-to-right non-overlapping compare `replace` counts with, stopped at the
  * first hit. A pattern longer than the text never matches. */
+/* `str::rfind`: the byte index of the **last** occurrence, or -1. The same walk
+ * as `busty_str_find` from the far end, so a pattern that occurs many times
+ * answers the last one; an empty pattern is found at the end, which is rustc's
+ * answer (`"ab".rfind("")` is `Some(2)`). */
+long busty_str_rfind(
+    const char *text,
+    size_t text_len,
+    const char *pat,
+    size_t pat_len
+) {
+    if (pat_len == 0) {
+        return (long)text_len;
+    }
+    if (pat_len > text_len) {
+        return -1;
+    }
+    size_t at = text_len - pat_len;
+    for (;;) {
+        if (memcmp(text + at, pat, pat_len) == 0) {
+            return (long)at;
+        }
+        if (at == 0) {
+            return -1;
+        }
+        at--;
+    }
+}
+
+/* `str::trim_start_matches` (mode 0) and `str::trim_end_matches` (mode 1): the
+ * text with every repeat of the pattern removed from one end, answered as the
+ * narrowed pair — the data pointer and, through `out_len`, the length. An empty
+ * pattern strips nothing: it matches at every position, so a walk over it would
+ * never advance, and rustc answers the text unchanged. */
+const char *busty_str_trim_matches(
+    const char *text,
+    size_t text_len,
+    const char *pat,
+    size_t pat_len,
+    size_t *out_len,
+    size_t mode
+) {
+    size_t lo = 0;
+    size_t hi = text_len;
+    if (pat_len == 0) {
+        *out_len = text_len;
+        return text;
+    }
+    if (mode == 1) {
+        while (hi >= pat_len && memcmp(text + hi - pat_len, pat, pat_len) == 0) {
+            hi -= pat_len;
+        }
+    } else {
+        while (lo + pat_len <= hi && memcmp(text + lo, pat, pat_len) == 0) {
+            lo += pat_len;
+        }
+    }
+    *out_len = hi - lo;
+    return text + lo;
+}
+
 long busty_str_find(
     const char *text,
     size_t text_len,

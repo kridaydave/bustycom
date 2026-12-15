@@ -410,6 +410,8 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrAsciiCase { base, .. } => vec![base],
                     Rvalue::StrRepeat { base, count } => vec![base, count],
                     Rvalue::StrFind { base, pat } => vec![base, pat],
+                    Rvalue::StrRfind { base, pat } => vec![base, pat],
+                    Rvalue::StrTrimMatches { base, pat, .. } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -1337,6 +1339,8 @@ impl LlvmBackend {
         let mut uses_str_ascii_case = false;
         let mut uses_str_repeat = false;
         let mut uses_str_find = false;
+        let mut uses_str_rfind = false;
+        let mut uses_str_trim_matches = false;
         let mut uses_str_join = false;
         let mut uses_vec_eq = false;
         let mut uses_elem_eq = false;
@@ -1536,6 +1540,12 @@ impl LlvmBackend {
                 }
                 if matches!(rvalue, Rvalue::StrFind { .. }) {
                     uses_str_find = true;
+                }
+                if matches!(rvalue, Rvalue::StrRfind { .. }) {
+                    uses_str_rfind = true;
+                }
+                if matches!(rvalue, Rvalue::StrTrimMatches { .. }) {
+                    uses_str_trim_matches = true;
                 }
                 match rvalue {
                     Rvalue::PtrCopy { overlapping: true, .. } if !needed_libc.contains(&"llvm.memmove") => {
@@ -1928,6 +1938,12 @@ impl LlvmBackend {
         }
         if used_str_trim {
             declares.push_str("declare ptr @busty_str_trim(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
+        }
+        if uses_str_rfind {
+            declares.push_str("declare i64 @busty_str_rfind(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
+        }
+        if uses_str_trim_matches {
+            declares.push_str("declare ptr @busty_str_trim_matches(ptr noundef, i64 noundef, ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
         }
         if used_str_test {
             declares.push_str("declare i32 @busty_str_test(ptr noundef, i64 noundef, ptr noundef, i64 noundef, i64 noundef)\n");
@@ -2863,6 +2879,9 @@ impl LlvmBackend {
                     Rvalue::StrFind { base, pat } => {
                         emit_str_find(item, *dest, base, pat, dest_ty, &mut temps, &mut ir)?;
                     }
+                    Rvalue::StrRfind { base, pat } => {
+                        emit_str_rfind(item, *dest, base, pat, dest_ty, &mut temps, &mut ir)?;
+                    }
                     Rvalue::StrJoin { base, sep, stride } => {
                         emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
                     }
@@ -2877,6 +2896,9 @@ impl LlvmBackend {
                     }
                     Rvalue::StrTest { base, pat, kind } => {
                         emit_str_test(item, *dest, base, pat, *kind, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::StrTrimMatches { base, pat, suffix } => {
+                        emit_str_trim_matches(item, *dest, base, pat, *suffix, &mut temps, &mut ir)?;
                     }
                     Rvalue::CowIntoOwned(value) => {
                         emit_cow_into_owned(item, *dest, value, &mut temps, &mut ir)?;
@@ -4683,6 +4705,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(pat, site, uses);
         }
         Rvalue::StrTest { base, pat, .. } => {
+            note(base, site, uses);
+            note(pat, site, uses);
+        }
+        Rvalue::StrRfind { base, pat } | Rvalue::StrTrimMatches { base, pat, .. } => {
             note(base, site, uses);
             note(pat, site, uses);
         }
@@ -8706,6 +8732,81 @@ fn emit_str_find(
     let filled = temps.next();
     ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, i64 %{payload}, 1\n"));
     ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `s.rfind(p)`: the byte index of the **last** occurrence, packed into an
+/// `Option<usize>` the way `find`'s is. The kernel walks from the far end, so a
+/// pattern that occurs many times answers the last one rustc names.
+fn emit_str_rfind(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    pat: &Operand,
+    dest_ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !is_text(text_ty) {
+        return Err(format!("`rfind` on a `{}`", text_ty.name()));
+    }
+    let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
+    if !is_text(pat_ty) {
+        return Err(format!("`rfind` pattern `{}`", pat_ty.name()));
+    }
+    let index = temps.next();
+    ir.push_str(&format!(
+        "  %{index} = call i64 @busty_str_rfind(ptr noundef {text_data}, i64 {text_len}, ptr noundef {pat_data}, i64 {pat_len})\n"
+    ));
+    let found = temps.next();
+    ir.push_str(&format!("  %{found} = icmp sge i64 %{index}, 0\n"));
+    let payload = temps.next();
+    ir.push_str(&format!("  %{payload} = select i1 %{found}, i64 %{index}, i64 0\n"));
+    let option = item.llvm(dest_ty);
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 %{found}, 0\n"));
+    let filled = temps.next();
+    ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, i64 %{payload}, 1\n"));
+    ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+    Ok(())
+}
+
+/// `s.trim_start_matches(p)` / `trim_end_matches(p)`: the receiver's bytes with
+/// every repeat of the pattern removed from one end, answered as a view — the
+/// same `{ptr, i64}` pair the text already was, narrowed. An empty pattern strips
+/// nothing (it is found everywhere, so a walk would never end), which is rustc's
+/// answer rather than an endless loop.
+fn emit_str_trim_matches(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    base: &Operand,
+    pat: &Operand,
+    suffix: bool,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
+    if !is_text(text_ty) {
+        return Err(format!("`trim_*_matches` on a `{}`", text_ty.name()));
+    }
+    let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
+    if !is_text(pat_ty) {
+        return Err(format!("`trim_*_matches` pattern `{}`", pat_ty.name()));
+    }
+    let len_slot = temps.slot("i64");
+    let mode = if suffix { "1" } else { "0" };
+    let buf = temps.next();
+    ir.push_str(&format!(
+        "  %{buf} = call ptr @busty_str_trim_matches(ptr noundef {text_data}, i64 {text_len}, ptr noundef {pat_data}, i64 {pat_len}, ptr noundef %{len_slot}, i64 {mode})\n"
+    ));
+    let len = temps.next();
+    irwrite::load_ty(ir, &len, "i64", &irwrite::ssa(&len_slot));
+    let whole = temps.next();
+    ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64 }} undef, ptr %{buf}, 0\n"));
+    let with_len = temps.next();
+    ir.push_str(&format!("  %{with_len} = insertvalue {{ ptr, i64 }} %{whole}, i64 %{len}, 1\n"));
+    ir.push_str(&format!("  store {{ ptr, i64 }} %{with_len}, ptr %l{}\n", dest.0));
     Ok(())
 }
 
