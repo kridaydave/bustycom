@@ -459,6 +459,16 @@ impl<'a> CodegenItem<'a> {
                     _ => {}
                 }
             }
+            // A body can *be* the address: `fn pick() -> fn(i32) -> i32 { double }`
+            // returns the function item's own symbol in its `ret`, with no
+            // statement in between. Nothing else in a body names a symbol outside
+            // a statement — a branch and a switch carry places, not operands — so
+            // the terminator is the one operand site left to read.
+            if let Some(Terminator::Return(Some(item))) = &block.terminator {
+                if let Operand::FnAddr(def) = item {
+                    addressed.push(*def);
+                }
+            }
         }
         Ok(addressed)
     }
