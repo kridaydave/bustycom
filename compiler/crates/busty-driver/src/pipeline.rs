@@ -10735,7 +10735,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
                 // same macro: a body that cannot be expanded here declares nothing.
                 s.expansion.set_scope(item.scope.clone());
                 s.expansion.set_item_dir(item.dir.as_deref().map(|dir| dir.as_path()));
-                match s.expansion.expand_body(&body, &mut scratch) {
+                match s.expansion.probe_body(&body, &mut scratch) {
                     Some(expanded) if !scratch.has_errors() => owned = Some(expanded),
                     _ => return Vec::new(),
                 }

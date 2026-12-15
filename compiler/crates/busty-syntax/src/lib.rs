@@ -2737,6 +2737,17 @@ pub trait Expand {
     /// compiler cannot expand must not reach a later phase half-expanded.
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree>;
 
+    /// The same expansion, asked as a question rather than as the phase's own
+    /// work: the driver reads a body it is about to hoist items out of, and the
+    /// item pass still has to report a refusal in its own words, at the item that
+    /// wrote the macro. So a refusal here leaves no trace — the bounds an engine
+    /// keeps (`halted`, the expansion counts) are exactly what a refusal spends,
+    /// and spending them here would silence the pass that owns the diagnostic.
+    /// An engine that keeps no state between calls needs no override.
+    fn probe_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
+        self.expand_body(body, diags)
+    }
+
     /// Point the engine at the item whose body it is about to expand: a call in a
     /// body is in the scope the item was written or produced in, and an item a
     /// macro wrote carries that scope from the walk that wrote it.
@@ -11703,6 +11714,16 @@ impl Expand for BuiltinExpansion {
             true => None,
             false => Some(expanded),
         }
+    }
+
+    fn probe_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
+        let (halted, expanded, tokens, included) = (self.halted, self.expanded, self.expanded_tokens, self.included);
+        let out = self.expand_body(body, diags);
+        self.halted = halted;
+        self.expanded = expanded;
+        self.expanded_tokens = tokens;
+        self.included = included;
+        out
     }
 }
 
