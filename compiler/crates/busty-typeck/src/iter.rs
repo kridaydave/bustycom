@@ -298,7 +298,7 @@ impl<'a> Checker<'a> {
             return Ok(None);
         }
         let mut prelude = Vec::new();
-        let Some(mut chain) = self.chain_of(&mut prelude, receiver)? else { return Ok(None) };
+        let Some(mut chain) = self.chain_of(&mut prelude, receiver, expected)? else { return Ok(None) };
         chain.prelude = prelude;
         self.apply_iter(name, chain, args, span, expected).map(Some)
     }
@@ -408,7 +408,12 @@ match name.as_str() {
 
     /// A chain read from the syntax down. `None` when the receiver is not a chain
     /// this build reads as one — the caller's cue to try the ordinary surface.
-    fn chain_of(&mut self, prelude: &mut Vec<TStmt>, expr: &ExprTree) -> Result<Option<Chain>, ()> {
+    /// `expected` is the demand the call above this chain makes of the item it
+    /// produces — a `collect::<Vec<T>>()`'s element type, say. It reaches the last
+    /// adapter written, because that is the one whose answer the consumer reads;
+    /// every adapter below it is checked with no demand, as rustc's inference has
+    /// nothing to say about it either.
+    fn chain_of(&mut self, prelude: &mut Vec<TStmt>, expr: &ExprTree, expected: Option<Ty>) -> Result<Option<Chain>, ()> {
         let ExprKind::MethodCall(payload) = &expr.kind else { return Ok(None) };
         let MethodCallExpr { receiver, name, name_span: span, args, .. } = &**payload;
         match name.as_str() {
@@ -423,8 +428,17 @@ match name.as_str() {
             // where an iterator would have to be, so the call above it is checked
             // against what `count` answered, by the ordinary surface.
             _ if is_adapter(name) => {
-                let Some(mut chain) = self.chain_of(prelude, receiver)? else { return Ok(None) };
-                self.push_step(&mut chain, name, args, *span)?;
+                // A transparent adapter — `filter`, `take`, `skip`, `copied`, `rev` —
+                // hands the same item on, so the consumer's demand keeps travelling
+                // down to the `map` that makes it. One that makes a new item
+                // (`map`, `enumerate`, `zip`) is where the demand stops: `map` is
+                // the step it belongs to, and a pair is not what the consumer named.
+                let below = match name.as_str() {
+                    "map" | "enumerate" | "zip" => None,
+                    _ => expected,
+                };
+                let Some(mut chain) = self.chain_of(prelude, receiver, below)? else { return Ok(None) };
+                self.push_step(&mut chain, name, args, *span, expected)?;
                 Ok(Some(chain))
             }
             _ => Ok(None),
@@ -567,7 +581,7 @@ match name.as_str() {
     }
 
     /// One adapter, checked against the item type the chain hands it.
-    fn push_step(&mut self, chain: &mut Chain, name: &str, args: &[ExprTree], span: Span) -> Result<(), ()> {
+    fn push_step(&mut self, chain: &mut Chain, name: &str, args: &[ExprTree], span: Span, expected: Option<Ty>) -> Result<(), ()> {
         let item = chain.elem().ty(self.store);
         if name == "enumerate" {
             if !args.is_empty() {
@@ -627,8 +641,36 @@ match name.as_str() {
         }
         match name {
             "map" => {
-                let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
-                let (f, ret) = self.iter_closure(&args[0], &want, span)?;
+                // `v.iter().map(|x| x.into()).collect::<Vec<T>>()`: the only thing
+                // that says what `into` converts to is the collection, so the
+                // consumer's element type is *offered* to the body as an
+                // expectation. Offered, not imposed: a body that answers something
+                // else (`|x| &x`) keeps its own type, because `Vec<T>` built from
+                // `&T` is rustc's E0277 and `chain_block` reads that off the
+                // *answered* type. So a hinted check that fails is taken back and
+                // the closure is checked again with no expectation at all, which is
+                // the shape that goes on to produce that refusal.
+                let hint = self.collected_element(expected);
+                let mut checked = None;
+                if let Some(hint) = hint {
+                    let mark = self.diags.checkpoint();
+                    let locals = self.locals.len();
+                    let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
+                    match self.iter_closure(&args[0], &want, Some(hint), span) {
+                        Ok(pair) => checked = Some(pair),
+                        Err(()) => {
+                            self.diags.rewind(mark);
+                            self.locals.truncate(locals);
+                        }
+                    }
+                }
+                let (f, ret) = match checked {
+                    Some(pair) => pair,
+                    None => {
+                        let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
+                        self.iter_closure(&args[0], &want, None, span)?
+                    }
+                };
                 // A closure answering a reference (`|p| &p.x`) hands this build the
                 // pointee by value — the same reading every chain has here (values,
                 // not `&T`) — and the answer is remembered: `impl Sum<&i64> for i64`
@@ -683,7 +725,7 @@ match name.as_str() {
             }
             "filter" => {
                 let want = FnSig { unsafety: false, params: vec![item], ret: Ty::Bool };
-                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 chain.steps.push(Step::Filter { f });
                 Ok(())
             }
@@ -726,7 +768,7 @@ match name.as_str() {
     /// rustc's `zip` takes through `IntoIterator`.
     fn collect_operand(&mut self, expr: &ExprTree, span: Span) -> Result<(TExpr, ElemTy), ()> {
         let mut prelude = Vec::new();
-        let chain = match self.chain_of(&mut prelude, expr)? {
+        let chain = match self.chain_of(&mut prelude, expr, None)? {
             Some(mut chain) => {
                 chain.prelude = prelude;
                 chain
@@ -755,7 +797,7 @@ match name.as_str() {
     /// against the signature the chain calls it with. The item type is what the
     /// closure's parameter is: without it `|x| x * 2` would have nothing to infer
     /// from, which is why rustc's `Map` carries the same signature.
-    fn iter_closure(&mut self, arg: &ExprTree, want: &FnSig, span: Span) -> Result<(TExpr, Ty), ()> {
+    fn iter_closure(&mut self, arg: &ExprTree, want: &FnSig, hint: Option<Ty>, span: Span) -> Result<(TExpr, Ty), ()> {
         if let ExprKind::Closure(payload) = &arg.kind {
             let ClosureExpr { params, body, by_move, ret } = &**payload;
             if params.len() != want.params.len() {
@@ -771,7 +813,14 @@ match name.as_str() {
                 );
                 return Err(());
             }
-            let closure = self.check_closure(arg.span, params, body, *by_move, ret, Some(want))?;
+            // A hinted answer is what the body is checked against; the closure's
+            // own answer is still the step's item type, so a body that answers
+            // something else is read from `have.ret` below rather than refused here.
+            let asked_sig = match hint {
+                Some(hint) => FnSig { unsafety: want.unsafety, params: want.params.clone(), ret: hint },
+                None => want.clone(),
+            };
+            let closure = self.check_closure(arg.span, params, body, *by_move, ret, Some(&asked_sig))?;
             self.apply_call_hint(closure.ty, want);
             let Some(id) = closure_id(self.representative(closure.ty)) else {
                 self.diags.error(Code::TYPE_MISMATCH, span, "mismatched types: this closure is not one of this build's");
@@ -785,7 +834,7 @@ match name.as_str() {
             // `bool` and a body that answers anything else is rustc's E0308.
             let ret = self.settle(have.ret, span)?;
             let asked = self.settle(want.ret, span)?;
-            if asked != ret {
+            if asked != ret && hint.is_none() {
                 return self.mismatch(span, asked, ret);
             }
             return Ok((closure, ret));
@@ -847,6 +896,16 @@ match name.as_str() {
         }
     }
 
+    /// The element type a consumer asks the chain for, when it names a collection:
+    /// `collect::<Vec<T>>()` written or inferred as `Vec<T>`. Nothing else is read
+    /// as a demand — a `sum` into an integer is `chain_block`'s own case.
+    fn collected_element(&mut self, expected: Option<Ty>) -> Option<Ty> {
+        match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Vec { elem }) => Some(elem.ty(self.store)),
+            _ => None,
+        }
+    }
+
     /// A value type settled the way an item is: what `fold`'s accumulator is typed
     /// by when the closure above it did not name one.
     fn settled_value(&mut self, ty: Ty) -> Ty {
@@ -888,7 +947,7 @@ match name.as_str() {
         }
         let elem = chain.elem().ty(self.store);
         if is_adapter(name) {
-            self.push_step(&mut chain, name, args, span)?;
+            self.push_step(&mut chain, name, args, span, expected)?;
             return self.chain_block(chain, Ask::Collect, span, expected);
         }
         if name == "iter" || name == "into_iter" {
@@ -930,7 +989,7 @@ match name.as_str() {
                     return Err(());
                 }
                 let want = FnSig { unsafety: false, params: vec![elem], ret: Ty::Unit };
-                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 self.chain_block(chain, Ask::ForEach(f), span, expected)
             }
             "last" => {
@@ -947,7 +1006,7 @@ match name.as_str() {
                     return Err(());
                 }
                 let want = FnSig { unsafety: false, params: vec![elem], ret: Ty::Bool };
-                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 self.chain_block(chain, Ask::Find(f), span, expected)
             }
             "next" => {
@@ -984,7 +1043,7 @@ match name.as_str() {
                 // something else is E0308 rather than a second guess.
                 let init = self.check_expr(&args[0], None)?;
                 let want = FnSig { unsafety: false, params: vec![init.ty, elem], ret: init.ty };
-                let (f, _) = self.iter_closure(&args[1], &want, span)?;
+                let (f, _) = self.iter_closure(&args[1], &want, None, span)?;
                 self.chain_block(chain, Ask::Fold { init, f }, span, expected)
             }
             "any" | "all" | "position" => {
@@ -997,7 +1056,7 @@ match name.as_str() {
                     return Err(());
                 }
                 let want = FnSig { unsafety: false, params: vec![elem], ret: Ty::Bool };
-                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 let ask = match name {
                     "any" => Ask::Any(f),
                     "all" => Ask::All(f),

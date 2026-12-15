@@ -1005,7 +1005,7 @@ fn pattern_moves_owned(store: &Store, locals: &[Ty], pattern: &TPat) -> bool {
         // Every alternative binds the same locals out of the same value, so an
         // or-pattern takes the value over when any alternative does.
         TPat::Or(alternatives) => alternatives.iter().any(|alternative| pattern_moves_owned(store, locals, alternative)),
-        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::OptionNone => false,
+        TPat::Wild | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } | TPat::OptionNone => false,
     }
 }
 
@@ -6409,6 +6409,21 @@ impl Builder<'_> {
             TPat::Bool(value) => {
                 self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
             }
+            // Both ends of a range are one comparison each, and the test is their
+            // conjunction. The bound is the scrutinee's own type, so a `char`
+            // range compares code points and an integer one its values.
+            TPat::IntRange { lo, hi, inclusive, .. } => {
+                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let above = self.temp(Ty::Bool);
+                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                let below = self.temp(Ty::Bool);
+                let op = match inclusive {
+                    true => BinOp::Le,
+                    false => BinOp::Lt,
+                };
+                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
+            }
             // The length is the whole test: `[a, b]` matches a slice of two and
             // `[a, b, ..]` a slice of at least two, and against an array the type
             // already decided it, so there is no test to make.
@@ -6553,7 +6568,7 @@ impl Builder<'_> {
                     bind(self, Local(*local), value);
                 }
             }
-            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::Bool(_) => {}
+            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::IntRange { .. } | TPat::Bool(_) => {}
             // `lower_pattern` sends each alternative here on its own path, so no
             // or-pattern and no `Some(or)` payload reaches this walk.
             TPat::Or(_) | TPat::OptionNested { .. } => {
