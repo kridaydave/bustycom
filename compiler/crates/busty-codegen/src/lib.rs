@@ -4156,6 +4156,7 @@ impl LlvmBackend {
                                 | Intrinsic::CommandStderr
                                 | Intrinsic::CommandStatus
                                 | Intrinsic::CommandEnvRemove
+                                | Intrinsic::CommandDrop
                                 | Intrinsic::ProcessExit
                                 | Intrinsic::RawAlloc
                                 | Intrinsic::RawDealloc
@@ -5624,7 +5625,12 @@ fn sub_word_atomic(name: &str) -> Option<(&'static str, &'static str, u64)> {
 /// guard so no route reaches an arm that would answer `0` for an unsized type.
 fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
-        Ty::Str => true,
+        // The bare `str` — the unsized pointee an `impl` may name — has no size, and
+        // `size_of::<str>()` is rustc's `E0277`. `Ty::Str` is **not** that type: it
+        // is the `&str` pair, two words this build lays out at 16, so answering "no
+        // size" for it refused `size_of::<&str>()` — a legal one-liner — while the
+        // message named a type the program did not contain.
+        Ty::StrPointee => true,
         Ty::Adt(def) => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Adt(def), .. } => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Str | ElemTy::Bytes, .. } => true,
@@ -6569,7 +6575,7 @@ fn intrinsic_call(
                 .and_then(|args| args.first().copied())
                 .ok_or_else(|| "`size_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
             if size_answer_has_no_size(item, ty) {
-                return Err("`size_of` of a type with no size (`core::ffi::CStr`, or a type the driver marks with no size): this build's sized stand-in would answer 0, so the call is refused".to_owned());
+                return Err(format!("`size_of` of `{}`, a type with no size: this build's sized stand-in would answer 0, so the call is refused", ty.name()));
             }
             store_result(ir, "i64", &size_of(item, ty).to_string());
         }
@@ -6581,7 +6587,7 @@ fn intrinsic_call(
                 .and_then(|args| args.first().copied())
                 .ok_or_else(|| "`align_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
             if size_answer_has_no_size(item, ty) {
-                return Err("`align_of` of a type with no size (`core::ffi::CStr`, or a type the driver marks with no size): this build's sized stand-in would answer 0, so the call is refused".to_owned());
+                return Err(format!("`align_of` of `{}`, a type with no size: this build's sized stand-in would answer 0, so the call is refused", ty.name()));
             }
             store_result(ir, "i64", &align_of(item, ty).to_string());
         }
@@ -6675,6 +6681,62 @@ fn intrinsic_call(
                     ir.push_str(&format!("  store {text} zeroinitializer, ptr %l{}\n", dest.0));
                 }
             }
+        }
+        // `mem::transmute`: one value's bytes read back as a type of the same
+        // width. Nothing is converted, so the lowering is the operation the equal
+        // widths make well defined — a store into a slot of the answer's type and
+        // a load out of it, at the stricter of the two alignments. A width
+        // mismatch is refused and names both types and both sizes, because a
+        // transmute that truncated would answer a wrong value where rustc's own
+        // error (E0512) answers nothing.
+        "__busty_transmute" => {
+            let value_ty = param(0);
+            let ret_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
+            if size_answer_has_no_size(item, value_ty) || size_answer_has_no_size(item, ret_ty) {
+                return Err(format!(
+                    "{}`transmute` of `{}` to `{}`: a type this build marks with no size has no bytes to reinterpret",
+                    CODEGEN_REFUSAL,
+                    value_ty.name(),
+                    ret_ty.name()
+                ));
+            }
+            let from = size_of(item, value_ty);
+            let to = size_of(item, ret_ty);
+            if from != to {
+                return Err(format!(
+                    "{}`transmute` of `{}` ({from} bytes) to `{}` ({to} bytes): the two types are different widths, and a transmute reads one value's bytes back as the other",
+                    CODEGEN_REFUSAL,
+                    value_ty.name(),
+                    ret_ty.name()
+                ));
+            }
+            if from == 0 {
+                // A value of no bytes has nothing to move, and the answer has no
+                // bytes either: the equal widths above say so, and this is the
+                // same store `uninit` writes for the same reason.
+                if let Some((text, _)) = sized_llvm(item, ret_ty) {
+                    ir.push_str(&format!("  store {text} zeroinitializer, ptr %l{}\n", dest.0));
+                }
+                return Ok(());
+            }
+            let (value, _) = argument(0, temps, ir)?;
+            let (Some((from_text, from_align)), Some((to_text, to_align))) =
+                (sized_llvm(item, value_ty), sized_llvm(item, ret_ty))
+            else {
+                return Err(format!(
+                    "{}`transmute` of `{}` to `{}`: one of the two types has no load this build emits",
+                    CODEGEN_REFUSAL,
+                    value_ty.name(),
+                    ret_ty.name()
+                ));
+            };
+            let align = from_align.max(to_align);
+            let slot = temps.next();
+            let read = temps.next();
+            ir.push_str(&format!("  %{slot} = alloca {to_text}, align {align}\n"));
+            ir.push_str(&format!("  store {from_text} {value}, ptr %{slot}, align {align}\n"));
+            ir.push_str(&format!("  %{read} = load {to_text}, ptr %{slot}, align {align}\n"));
+            store_result(ir, &to_text, &irwrite::ssa(&read));
         }
         // `unwrap` on an `Err` is a panic rustc would print; this build unwinds
         // the frames above it and ends the process with rustc's exit status and no
@@ -10293,7 +10355,11 @@ pub(crate) fn literal_label(item: &CodegenItem<'_>, index: u32) -> Result<String
 /// A pattern's scrutinee may be a reference — `match r { Some(v) => … }` with
 /// `r: &Option<T>`, which rustc's default binding mode reads through — and every
 /// layer is read: a `&&Option<T>` holds a pointer to a pointer, so the option's
-/// tag and payload are where the second one points, one `load` further on.
+/// tag and payload are where the second one points, one `load` further on. The
+/// walk itself is [`busty_store::pattern_layers`], which the checker and MIR ask
+/// the same question of; this follows it and pays one load per layer, because a
+/// value carried inline (a tuple, a struct) names its own storage while every
+/// reference under it holds a pointer to the next.
 fn through_references(
     item: &CodegenItem<'_>,
     value: String,
@@ -10301,35 +10367,23 @@ fn through_references(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(String, Ty, bool), String> {
+    let layers = busty_store::pattern_layers(ty, item.pointees);
+    let Some(last) = layers.last() else { return Ok((value, ty, false)) };
     let mut pointer = value;
-    let mut ty = ty;
-    let mut through = false;
-    loop {
-        let pointee = match ty {
-            Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::AppRef { app, .. } => Ty::App(app),
-            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
-                Some(pointee) => pointee,
-                None => return Err(format!("a read through pointee {pointee}, which is not declared")),
-            },
-            // A value carried inline points at its own storage: the pointer already
-            // names the value, so the layer is read with no load of its own.
-            Ty::PrimRef { elem, .. } => elem_ty(item, elem),
-            other => return Ok((pointer, other, through)),
-        };
+    for (index, layer) in layers.iter().enumerate() {
         // Another reference layer under this one: the word this pointer holds is
-        // the next pointer, so the value behind it is one load further on.
-        if matches!(pointee, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }) {
+        // the next pointer, so the value behind it is one load further on. A value
+        // carried inline points at its own storage, so the layer costs no load.
+        if index + 1 < layers.len() && layer.ty.is_reference() {
             let loaded = temps.next();
             ir.push_str(&format!("  %{loaded} = load ptr, ptr {pointer}\n"));
             pointer = irwrite::ssa(&loaded);
         }
-        ty = pointee;
-        through = true;
     }
+    Ok((pointer, last.ty, true))
 }
 
-/// One operand as an SSA value: a constant, or a load of the local it names.
+/// One operand as an SSA value: a constant, or a load of the local it names./// One operand as an SSA value: a constant, or a load of the local it names.
 pub(crate) fn value_of(
     item: &CodegenItem<'_>,
     operand: &Operand,

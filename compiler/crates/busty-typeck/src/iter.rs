@@ -303,6 +303,87 @@ impl<'a> Checker<'a> {
         self.apply_iter(name, chain, args, span, expected).map(Some)
     }
 
+    /// `s.iter()` where `s` is a sequence in a place and the position names
+    /// `core::slice::Iter<T>`: the shipped type, built as the two-field value it
+    /// is — a view of the sequence and the offset nought.
+    ///
+    /// A slice receiver is already the view. An array or a vector is viewed through
+    /// the place that holds it, which is why a receiver with no place of its own is
+    /// left to the materialising path below: the iterator borrows, so it would
+    /// borrow a temporary that dies with the call.
+    fn slice_iter_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.slice_iter else { return Ok(None) };
+        // Only where the position names the type. Every other `.iter()` — a `for`
+        // head's, an adapter's answer — keeps the lowering it had, and the builtin
+        // derives are the reason this cannot be unconditional: `PartialEq`'s
+        // expansion writes `self.items.iter()` and then folds over it.
+        let Some(want) = expected.map(|ty| self.representative(ty)).and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 1).then(|| args[0])
+        }) else {
+            return Ok(None);
+        };
+        let place_of = |value: &TExpr| -> Option<TPlace> {
+            match &value.kind {
+                TExprKind::Local(local) => Some(place(*local)),
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            }
+        };
+        let sequence = self.representative(receiver.ty);
+        let (elem, view) = match sequence {
+            Ty::Slice { elem, .. } => (elem, receiver),
+            Ty::Array { elem, len } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                };
+                (elem, view)
+            }
+            Ty::Vec { elem } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                };
+                (elem, view)
+            }
+            _ => return Ok(None),
+        };
+        let elem_ty = elem.ty(self.store);
+        let want = self.representative(want);
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("an iterator over `{}` (the instantiation does not settle)", self.shown(sequence)),
+            );
+            return Err(());
+        };
+        // A mismatch is between the two iterator *types*, which is what rustc
+        // reports and what the program wrote: `expected `Iter<char>`, found
+        // `Iter<u8>``. Naming the elements instead reads `expected `char`, found
+        // `u8``, a sentence about a type the signature never mentioned.
+        if elem_ty != want && self.unify(elem_ty, want).is_none() {
+            let message = format!(
+                "mismatched types: expected `slice::Iter<{}>`, found `slice::Iter<{}>`",
+                self.shown(want),
+                self.shown(elem_ty)
+            );
+            self.diags.error(Code::TYPE_MISMATCH, span, message);
+            return Err(());
+        }
+        let at = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![view, at] },
+        }))
+    }
+
     /// One iterator call on a receiver already checked: `iter`/`into_iter` over a
     /// sequence value, or an adapter or a consumer over this build's iterator — a
     /// vector, or the materialised chain a name was bound to.
@@ -327,6 +408,17 @@ impl<'a> Checker<'a> {
             if let Some(reason) = refusing_adapter(name) {
                 refusal(self.diags, span, reason);
                 return Err(());
+            }
+        }
+        // `s.iter()` on a sequence in a place answers the shipped
+        // `core::slice::Iter` where the position names that type, rather than a
+        // materialised copy of the sequence: they are different types, and a caller
+        // that writes rustc's answer in a signature (`fn iter(&self) ->
+        // slice::Iter<T>`, which proc-macro2's `RcVec` and syn's `Punctuated` both
+        // do) demands the one rustc's `.iter()` has.
+        if name == "iter" {
+            if let Some(value) = self.slice_iter_value(receiver.clone(), expected, span)? {
+                return Ok(Some(value));
             }
         }
         let mut prelude = Vec::new();
@@ -384,25 +476,34 @@ impl<'a> Checker<'a> {
                     return Ok(Some(TExpr { ty, span, kind: receiver.kind }));
                 }
                 Ty::Vec { elem } => {
-                    // The vector a chain above this one built — `vec![…].into_iter()
-                    // .count()`, `xs.iter().collect::<Vec<_>>().into_iter()` — is
-                    // nobody else's: the block an inner chain lowered declares it,
-                    // marks it moved and answers it. Walking it by borrow would hand
-                    // a closure a copy of an element that owns a buffer, so the
-                    // buffer is taken over exactly as `v.into_iter()` takes a name's.
-                    let owned_temp = matches!(receiver.kind, TExprKind::Block(_));
-                    let source = self.vec_source(&mut prelude, &receiver, elem, owned_temp, span)?;
+
                     let bound = match &receiver.kind {
                         TExprKind::Local(local) => Some(place(*local)),
                         TExprKind::Read { place } => Some(place.clone()),
                         _ => None,
                     };
-                    // `next` takes the element *out* of the place the binding
-                    // holds, so its item is the sequence's own element — not the
-                    // `&T` `item_of` hands a chain over a borrowed sequence, which
-                    // is the address of a slot the next call shifts a neighbour
-                    // over. A receiver with no place has nothing to take from: it
-                    // is read where it sits, and `item_of` decides.
+                    // A vector bound to a name whose element owns a buffer is this
+                    // build's *owned* iterator: `let it = v.into_iter()` binds the
+                    // vector itself, so an adapter above it reads each element out
+                    // of its slot rather than borrowing it, and the binding is
+                    // spent. A chain over a borrowed sequence materialises into a
+                    // vector of the addresses it hands on, so its element never owns
+                    // one, and an element that copies is read where it sits either
+                    // way — which leaves `it.map(..)` over a `Vec<&T>` exactly as it
+                    // was. A consumer keeps the borrowing source: `next` takes from
+                    // the front of the binding through `take_first`, which needs the
+                    // binding still whole.
+                    // The vector a chain above this one built — `vec![…].into_iter()
+                    // .count()`, `let it = xs.iter().collect::<Vec<_>>().into_iter()`
+                    // — is nobody else's: the block an inner chain lowered declares
+                    // it, marks it moved and answers it. Walking it by borrow would
+                    // hand a closure a copy of an element that owns a buffer, so the
+                    // buffer is taken over exactly as `v.into_iter()` takes a name's.
+                    let by_move = matches!(receiver.kind, TExprKind::Block(_))
+                        || (bound.is_some()
+                            && is_adapter(name)
+                            && self.copy_is_a_second_owner(elem.ty(self.store), 0));
+                    let source = self.vec_source(&mut prelude, &receiver, elem, by_move, span)?;
                     let item = match (&bound, name) {
                         (Some(_), "next") => elem,
                         _ => self.item_of(&source, span)?,
