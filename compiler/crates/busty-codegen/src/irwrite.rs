@@ -33,32 +33,6 @@ pub(crate) fn dec(out: &mut String, v: u64) {
     out.push_str(std::str::from_utf8(&buf[at..]).unwrap_or("0"));
 }
 
-/// `v` in decimal with its sign, appended.
-pub(crate) fn sdec(out: &mut String, v: i128) {
-    if v < 0 {
-        out.push('-');
-        // `i128::MIN` negates out of range, so the magnitude is taken unsigned.
-        dec_u128(out, v.unsigned_abs());
-    } else {
-        dec_u128(out, v as u128);
-    }
-}
-
-pub(crate) fn dec_u128(out: &mut String, v: u128) {
-    let mut buf = [0u8; 40];
-    let mut at = buf.len();
-    let mut n = v;
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.push_str(std::str::from_utf8(&buf[at..]).unwrap_or("0"));
-}
-
 /// The LLVM type text of `ty`, appended: `LlvmBackend::llvm` with no `String`
 /// per call and no allocation at all below an array or a tuple element.
 pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
