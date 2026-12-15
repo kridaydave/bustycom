@@ -16751,6 +16751,39 @@ fn ty_of_in_signature(
     built
 }
 
+/// Whether a by-value parameter's type carries an address this frame does not own:
+/// a raw pointer, or a struct the crate wrote over one (`NonNull<T>`, and the
+/// `Ref<'a, T>`/`Own<T>` wrappers `anyhow` and `once_cell` put around it).
+///
+/// A `&T` is *not* one: that is the source `borrow_source` already names, and it
+/// answers a narrower question (the borrow points at the returned pointee). This
+/// one only says the parameter holds an address at all, which is what an `unsafe
+/// fn`'s elided output lifetime needs. The walk stops at a reference (its storage
+/// is the caller's already) and at a depth that bounds a recursive type.
+fn carries_address(store: &Store, res: &Resolution, ty: Ty, depth: u32) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match ty {
+        Ty::RawPtr { .. } | Ty::Ptr(_) => true,
+        Ty::Option { elem } => carries_address(store, res, elem.ty(store), depth + 1),
+        Ty::Array { elem, .. } => carries_address(store, res, elem.ty(store), depth + 1),
+        Ty::Tuple(row) => match store.tuple_of(row) {
+            Some(elements) => elements.iter().any(|element| carries_address(store, res, *element, depth + 1)),
+            None => false,
+        },
+        Ty::Adt(def) => match res.adt(def) {
+            Some(adt) => adt
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .any(|field| carries_address(store, res, field.ty, depth + 1)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 fn signature_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -16886,10 +16919,22 @@ fn signature_of(
         ret,
         Ty::Ref { mutable: true, .. } | Ty::ParamRef { mutable: true, .. } | Ty::Slice { mutable: true, .. }
     );
+    // A third source belongs beside those two on an `unsafe fn` only: a parameter
+    // or a by-value receiver that *carries an address* — a raw pointer, or a struct
+    // the crate wrote over one (`anyhow`'s `Ref<'a, T>`, a `NonNull<T>` with a
+    // lifetime). rustc ties the returned borrow's lifetime to that parameter's own,
+    // and the unsafe contract already puts the storage's liveness on the caller, so
+    // the body's raw dereference is the assertion rustc accepts. A safe function
+    // keeps refusing it: there the dereference is the build's to prove and it has no
+    // lifetimes to prove it with. The body check below still holds the returned
+    // value to a place the dereference reached, so `&local` stays refused.
     let sourced = match receiver {
         Some(Ty::Ref { mutable: false, .. }) => !mutable_return,
         Some(Ty::Ref { .. }) => true,
-        _ => params.iter().any(|param| res.borrow_source(store, *param, ret)),
+        _ => {
+            params.iter().any(|param| res.borrow_source(store, *param, ret))
+                || (f.unsafety && params.iter().any(|param| carries_address(store, res, *param, 0)))
+        }
     };
     if ref_return && !sourced {
         // The sentence keeps the prefix the refusal table already names, and says

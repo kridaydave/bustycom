@@ -33727,6 +33727,20 @@ self.function_item_of(segments)
                                 let ty = self.expect(span, Ty::Str, expected)?;
                                 return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Str } });
                             }
+                            // `&*p` over a **thin** raw pointer whose value is not a
+                            // place — the pointer a call returned, `&*self.ptr.as_ptr()`:
+                            // the reference is the pointer's own word, so the borrow is
+                            // that address and no place is named. A pointer that *is* a
+                            // place keeps the walk below, which is where a write through
+                            // a `&mut` is checked against the slot that holds it.
+                            Ty::RawPtr { .. } if !self.is_place(pointed) => {
+                                if let Some(pointee) = self.deref_scalar_pointee(pointed_ty, span)? {
+                                    if let Some(borrowed) = busty_resolve::referenced(self.store, pointee, *mutable) {
+                                        let ty = self.expect(span, borrowed, expected)?;
+                                        return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: borrowed } });
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
