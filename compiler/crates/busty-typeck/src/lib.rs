@@ -3102,6 +3102,77 @@ fn builtin_trait_shape(ty: Ty) -> bool {
     )
 }
 
+/// The traits rustc's prelude puts in every module, in the order a path call tries
+/// them. Only `Clone` and `ToString` collide with anything a container declares
+/// here, and a container's own method is read first.
+const PRELUDE_TRAITS: &[&str] = &[
+    "Clone",
+    "Copy",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "AsRef",
+    "AsMut",
+    "ToOwned",
+    "ToString",
+    "Iterator",
+    "IntoIterator",
+    "FromIterator",
+    "Extend",
+];
+
+/// What a container's own methods declare as their receiver. `Type::method(args)`
+/// does no autoref and no autoderef, so this is the only thing the first argument
+/// is checked against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerReceiver {
+    /// `&self`.
+    Shared,
+    /// `&mut self`.
+    Exclusive,
+    /// `self`.
+    ByValue,
+}
+
+/// The methods each modelled container declares, and the receiver each takes.
+///
+/// The set is what rustc's own inherent list holds for the type, not what the
+/// method spelling answers: `Vec`'s `sort`, `first`, `iter`, `get` and `to_vec`
+/// live on `[T]` and are reached through `Vec`'s deref, so a path call to one is
+/// `E0599` — `v.sort()` compiles and `Vec::sort(&mut v)` does not, under rustc
+/// too. Same for `String`'s `str` surface (`trim`, `chars`, `parse`).
+fn container_method(name: &str, item: &str) -> Option<ContainerReceiver> {
+    use ContainerReceiver::{ByValue, Exclusive, Shared};
+    match name {
+        "Vec" => match item {
+            "len" | "is_empty" | "capacity" | "as_slice" | "as_ptr" | "as_mut_ptr" => Some(Shared),
+            "push" | "pop" | "clear" | "reserve" | "truncate" | "remove" | "retain" | "swap" | "insert"
+            | "extend" | "extend_from_slice" | "dedup" | "append" => Some(Exclusive),
+            _ => None,
+        },
+        "String" => match item {
+            "len" | "is_empty" | "capacity" | "as_str" | "as_bytes" | "as_ptr" => Some(Shared),
+            "push" | "push_str" | "clear" | "reserve" | "truncate" | "insert" | "insert_str" | "pop"
+            | "remove" | "extend" => Some(Exclusive),
+            _ => None,
+        },
+        "Option" => match item {
+            "is_some" | "is_none" | "as_ref" | "as_mut" => Some(Shared),
+            "take" | "replace" => Some(Exclusive),
+            "unwrap" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" | "expect" | "map" | "map_or"
+            | "and_then" | "or" | "or_else" | "ok_or" | "ok_or_else" => Some(ByValue),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `ty` is the container a bare `name` denotes.
 fn is_named_container(name: &str, ty: Ty) -> bool {
     match name {
@@ -12750,18 +12821,13 @@ self.is_place(base)
     ///
     /// `Vec`, `String` and `Option` are types this build models without a def, so
     /// `Vec::…` names no type path to resolve through and the miss was reported
-    /// against the name itself. rustc reads the spelling as the container's method
-    /// with `Self` settled by the receiver — `Vec::len(&v)` is `<Vec<_>>::len(&v)`
-    /// — and that is the call `v.len()` makes, which is what keeps an inherent
-    /// name ahead of a trait one. A receiver of another type is not this call, and
-    /// the readings after this one answer it as they did.
-    ///
-    /// This form does **no autoref**: the declared receiver is already written, so
-    /// a `&self` method called on a `Vec` is `E0308` — `Vec::len(v)` does not
-    /// compile under rustc either — and only a written `&`/`&mut` reaches the
-    /// method. The `&mut` case dispatches on the place the borrow names, because
-    /// that is the receiver the method's own autoref rebuilds; a `&` is read as
-    /// written.
+    /// against the name itself. rustc reads the spelling as the container's own
+    /// item, and this form does **no autoref and no autoderef**: the first
+    /// argument is the receiver the method declares, so `Vec::len(v)` is `E0308`,
+    /// `Option::unwrap(&mut o)` is `E0308`, and a `[T]` method reached through
+    /// `Vec`'s deref — `Vec::sort`, `Vec::first` — is `E0599`, because it is not
+    /// `Vec`'s own. `container_method` is the whole of what `Vec`, `String` and
+    /// `Option` declare here, so the check and the call cannot disagree.
     fn container_path_call(
         &mut self,
         name: &str,
@@ -12774,6 +12840,30 @@ self.is_place(base)
         if !is_container_name(name) || self.lookup_type(name).is_some() {
             return Ok(None);
         }
+        let Some(declared) = container_method(name, item) else {
+            // A name the container does not declare of its own may still be a
+            // prelude trait's: `String::clone(s)` is `Clone::clone(s)` and takes a
+            // `&String`, so it is `E0308` and not "no such item". Only when no
+            // prelude trait carries the name — `sort`, `first`, `trim`, `iter` are
+            // `[T]`'s and `str`'s, reached through the containers' deref and not
+            // theirs — is it rustc's `E0599`.
+            if let Some(trait_def) = self.prelude_trait_declaring(item).or_else(|| self.trait_in_scope_declaring(item)) {
+                return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span).map(Some);
+            }
+            // `String`'s associated items are answered below, by the reading that
+            // already knows `String::from`, `String::try_from` and the miss
+            // `String::bogus(…)` is: an item this table does not carry is not
+            // refused here, it is handed back.
+            if name == "String" {
+                return Ok(None);
+            }
+            self.diags.error(
+                Code::NO_METHOD,
+                callee_span,
+                format!("no function or associated item named `{item}` found for `{name}` in the current scope"),
+            );
+            return Err(());
+        };
         let Some((receiver, rest)) = args.split_first() else {
             self.diags.error(
                 Code::WRONG_ARG_COUNT,
@@ -12782,62 +12872,93 @@ self.is_place(base)
             );
             return Err(());
         };
-        let receiver_ty = self.probe_rolled_back(|checker| checker.check_expr(receiver, None).ok().map(|found| found.ty));
-        let Some(receiver_ty) = receiver_ty else { return Ok(None) };
-        let Some(mutable) = self.reference_mutability(receiver_ty) else {
-            // The container itself where its `&self` receiver belongs: rustc's
-            // E0308, and the reason this call form takes an argument rather than
-            // a place.
-            if is_named_container(name, self.representative(receiver_ty)) {
-                self.diags.error(
-                    Code::TYPE_MISMATCH,
-                    span,
-                    format!(
-                        "mismatched types: expected `&{ty}`, found `{ty}`",
-                        ty = self.shown(self.representative(receiver_ty))
-                    ),
-                );
-                return Err(());
-            }
-            return Ok(None);
+        let receiver_ty = match self.probe_rolled_back(|checker| checker.check_expr(receiver, None).ok().map(|found| found.ty)) {
+            Some(ty) => ty,
+            None => return Ok(None),
         };
-        let Some(pointee) = self.reference_pointee(receiver_ty) else { return Ok(None) };
-        if !is_named_container(name, pointee) {
-            return Ok(None);
+        let receiver_ty = self.representative(receiver_ty);
+        let wanted = match declared {
+            ContainerReceiver::Shared => "&",
+            ContainerReceiver::Exclusive => "&mut ",
+            ContainerReceiver::ByValue => "",
+        };
+        let fits = match declared {
+            ContainerReceiver::Shared => self
+                .reference_pointee(receiver_ty)
+                .is_some_and(|pointee| is_named_container(name, pointee)),
+            ContainerReceiver::Exclusive => {
+                self.reference_mutability(receiver_ty) == Some(true)
+                    && self
+                        .reference_pointee(receiver_ty)
+                        .is_some_and(|pointee| is_named_container(name, pointee))
+            }
+            ContainerReceiver::ByValue => is_named_container(name, receiver_ty),
+        };
+        if !fits {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected `{wanted}{ty}`, found `{found}`",
+                    ty = match declared {
+                        ContainerReceiver::ByValue => self.shown(receiver_ty),
+                        _ => self
+                            .reference_pointee(receiver_ty)
+                            .filter(|pointee| is_named_container(name, *pointee))
+                            .map(|pointee| self.shown(pointee))
+                            .unwrap_or_else(|| self.shown(receiver_ty)),
+                    },
+                    found = self.shown(receiver_ty)
+                ),
+            );
+            return Err(());
         }
-        let dispatch = match (mutable, &receiver.kind) {
-            (true, ExprKind::Ref { inner, .. }) => &**inner,
+        // The written reference is the receiver the method's own autoref rebuilds,
+        // and a by-value receiver is the value itself.
+        let dispatch = match (&receiver.kind, declared) {
+            (ExprKind::Ref { inner, .. }, ContainerReceiver::Shared | ContainerReceiver::Exclusive) => &**inner,
             _ => receiver,
         };
-        // The call the method spelling makes, and only if that spelling answers:
-        // a name the container does not have is read by the paths below as it
-        // was, rather than reported as a method this build then claims is
-        // missing.
-        if self.probe_rolled_back(|c| c.check_method_call(dispatch, item, callee_span, &[], rest, span, hint).is_ok()) {
-            return self.check_method_call(dispatch, item, callee_span, &[], rest, span, hint).map(Some);
-        }
-        // A `&` written where the method wants `&mut`: the name is the container's
-        // and its receiver is the one the method declares, so the argument is the
-        // mismatch — `Vec::push(&v, 2)` is E0308 and not "no such method".
-        if !mutable {
-            let place = match &receiver.kind {
-                ExprKind::Ref { inner, .. } => &**inner,
-                _ => receiver,
-            };
-            if self.probe_rolled_back(|c| c.check_method_call(place, item, callee_span, &[], rest, span, hint).is_ok()) {
-                self.diags.error(
-                    Code::TYPE_MISMATCH,
-                    span,
-                    format!(
-                        "mismatched types: expected `&mut {ty}`, found `{found}`",
-                        ty = self.shown(pointee),
-                        found = self.shown(receiver_ty)
-                    ),
-                );
-                return Err(());
+        self.check_method_call(dispatch, item, callee_span, &[], rest, span, hint).map(Some)
+    }
+
+    /// The prelude trait that declares `item`, made on demand. This is what makes a
+    /// container path call to a trait's method resolve: `String::clone(s)` names
+    /// `Clone`'s `clone` with `Self = String`, and `Vec::to_string(…)` names none at
+    /// all, so it stays `E0599`.
+    fn prelude_trait_declaring(&mut self, item: &str) -> Option<DefId> {
+        for name in PRELUDE_TRAITS {
+            let Some(trait_def) = self.res.prelude_trait_def(self.store, name) else { continue };
+            if matches!(self.res.trait_member_receiver(self.store, trait_def, item), Some(Some(_))) {
+                return Some(trait_def);
             }
         }
-        Ok(None)
+        None
+    }
+
+    /// The same question over every trait the body can name — the prelude's and the
+    /// one a `use` brought in (`String::from_str` with `FromStr` in scope). Only a
+    /// member that takes a receiver counts: an associated function keeps the
+    /// reading it had, because a trait's associated function needs a `Self` this
+    /// path does not settle.
+    fn trait_in_scope_declaring(&mut self, item: &str) -> Option<DefId> {
+        let candidates: Vec<DefId> = self
+            .res
+            .traits
+            .iter()
+            .filter(|decl| {
+                decl.methods.iter().any(|method| method.name == item && method.receiver.is_some())
+                    || (busty_resolve::trait_provided_members(&decl.name).contains(&item)
+                        && self.res.trait_of(decl.def).is_some())
+            })
+            .map(|decl| decl.def)
+            .collect();
+        for def in candidates {
+            if self.res.trait_in_scope_owned(self.store, def, self.module, Some(self.scope_owner)) {
+                return Some(def);
+            }
+        }
+        None
     }
 
     /// Whether `ty` is a reference, and whether it is a mutable one. `None` for a
