@@ -2156,6 +2156,29 @@ jobs:
           fi
           against=""
           [ -x "$base/bustc" ] && against="--against $base/bustc"
+          # Settle the host before the sweep this gate judges, and here rather than in a
+          # step above: `check_bar.py` without `--artifact` takes the reading itself, at
+          # the start of its own `head_to_head.py`, which is *after* the base build two
+          # lines above -- so a wait placed before this step would sleep off the sweeps
+          # above it and then hand the gate a load this step had just created.
+          #
+          # The wait is not a relaxation and changes nothing this gate judges: its
+          # threshold is `harness.core.host.noise()`'s, the same call `head_to_head.py`
+          # records as `noise.before` and the dict `check_bar.py` reads for `quiet`. A
+          # lane that used to exit 6 at 2.13 on 4 threads because its own predecessor
+          # work loaded the box now waits for the 1-minute load to fall under the number
+          # the gate already uses, and fails at 8 -- the gate's own "host was too busy"
+          # -- with the load in the message if it never does. Neither the bar's rungs,
+          # its arithmetic, nor its exit codes move.
+          echo "::group::Settle the host before the bar sweep"
+          python3 scripts/settle_host.py --cap-seconds 300 --interval 10 \
+            --summary "${GITHUB_STEP_SUMMARY:-/dev/null}" --text
+          settled=$?
+          echo "::endgroup::"
+          if [ "$settled" -ne 0 ]; then
+            echo "::error::the host was busy and did not settle within 300 s, so nothing was measured and no ratio was judged -- this is a busy host, not a memory reading and not a shortfall against the bar. The settle step's own readings are in the 'Host settle, immediately before the bar sweep' block of this job's summary. Re-run the lane."
+            exit 8
+          fi
           ./scripts/check_bar.py --bustc "$PWD/compiler/target/release/bustc" $against \
             --out memory/bar --text 2>&1 | tee memory/bar/report.txt
           code=${PIPESTATUS[0]}
@@ -2168,7 +2191,9 @@ jobs:
             # `can_claim_differences` false). That is neither a pass nor a violation of
             # the bar, so it is its own red: re-running this lane on a quiet runner is the
             # fix, and a green check over a busy-host row is the reading this code exists
-            # to stop.
+            # to stop. The settle above exists to keep this unreachable: reaching it means
+            # the load arrived between that wait and this sweep, which is the one thing a
+            # wait in this job cannot see, and the log says which numbers both read.
             6) echo "::error::the host was too busy for a bar reading, so nothing was judged -- re-run this lane; see memory/bar/report.txt" ; exit 6 ;;
             # The binary is older than a source under `compiler/`, so this run describes a
             # compiler this checkout did not produce. The step above already built it: a
