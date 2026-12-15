@@ -10082,6 +10082,38 @@ pub fn register(
         alias_pending = next;
     }
 
+    // 4c. The fields that waited for an alias. The field pass above runs before
+    //     the alias pass because an alias may name a struct whose fields are laid
+    //     out there (`type R<T> = Result<T, Error>`), and the alias pass runs to a
+    //     fixpoint for the reason it gives. The two orders are both needed, so a
+    //     struct whose field names a generic alias applied to its own parameter
+    //     (`type Buf<T> = Vec<T>; struct Bufs<T> { buf: Buf<T> }`) was deferred by
+    //     the field pass and had no row when an `impl` below instantiated it at
+    //     step 7 — refused as `an instantiation of `Bufs`, a type declared without a
+    //     layout`. Every alias has a row now, so the wait is over here.
+    //     A field still unresolved after this names something this pass cannot lay
+    //     out — a length written as an associated constant is the shape — and it
+    //     keeps waiting for the pass after the impls, which is where `deferred` goes.
+    let mut still_deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::with_capacity(deferred.len());
+    for (def, item, module) in deferred {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None);
+        let mut scratch = Diags::new();
+        res.building.push(def);
+        let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
+        res.building.pop();
+        match resolved {
+            Some(adt_def) => res.adts.push(def, adt_def),
+            None if scratch.has_errors() => {
+                for diagnostic in scratch.items() {
+                    diags.push(diagnostic.clone());
+                }
+            }
+            None => still_deferred.push((def, item, module)),
+        }
+    }
+    let deferred = still_deferred;
+
     // 5. Signatures, now that `Ty` can name a struct or an enum.
     for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
