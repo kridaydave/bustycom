@@ -1,13 +1,13 @@
 // kind = "refuse"
 // code = "BUSTY002"
 // phrase = "more than 8 re-exports"
-// stdout = ""
+// stdout = "7\n"
 // exit = 0
 // ---
 // A re-export chain longer than this build follows is refused *as a limit*, not as
-// an unresolved import: rustc follows it and prints `7`, so `E0432` would claim it
-// refuses a program it accepts. Twelve hops here, one name each, every hop a
-// `pub(crate) use` of the previous module's name.
+// an unresolved import: rustc follows it and prints `7` (the `stdout` this case
+// declares), so `E0432` would claim it refuses a program it accepts. Twelve hops
+// here, one name each, every hop a `pub(crate) use` of the previous module's name.
 macro_rules! m0 {
     () => {
         7
