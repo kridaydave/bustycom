@@ -1171,10 +1171,23 @@ fn open_head(head: Ty) -> bool {
         Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. } | Ty::Slice { elem, .. }
             if elem.is_open()
     )
-        // Every `Ty::Box` is a blanket head: its pointee is a row in the store, and
-        // this predicate has no store to ask whether that row is still open. A box
-        // impl is a handful per crate, so a by-name list is the right price for not
-        // threading the store through here.
+        // Every box is a blanket head. `Ty::Box`'s pointee is a row in the store
+        // and this predicate has no store to ask whether that row is still open, so
+        // `impl<T> Show for Box<T>` would otherwise be filed under the one pointee
+        // it was written with — its own parameter — and a subject of `Box<Num>`
+        // would find no impl at all. A box impl is a handful per crate, so keeping
+        // all of them in the blanket list is the price of not threading the store
+        // through here; the pointee itself is what `match_template_in` compares, so
+        // nothing is accepted that the two boxes' pointees do not agree on.
+        || box_shaped(head)
+}
+
+/// The five shapes a box has: `Box<T>` and `Box<unsized T>`, which name their
+/// pointee by a row in the store's pointee table, and the three that carry it
+/// inline — the text box, the boxed slice and the owning trait object. Every
+/// question that treats a box as a box asks this rather than spelling the list.
+fn box_shaped(ty: Ty) -> bool {
+    matches!(ty, Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::BoxSlice { .. } | Ty::Dyn { owned: true, .. })
 }
 
 impl std::ops::Deref for Methods {
@@ -1333,6 +1346,10 @@ pub struct Resolution {
     /// rustc gives a block's items the block's scope, so this is the scope a name
     /// a body writes is looked up in; a module-level item has no entry here.
     nested: HashMap<DefId, DefId>,
+    /// The block an expansion declared an item in, by the item's def: the scope
+    /// [`Resolution::nested_name`] keeps the name to, beside the owner that keeps
+    /// it out of the module.
+    block_scoped: HashMap<DefId, (FileId, u32)>,
     /// Every function's signature, keyed by def — templates included, and every
     /// instantiation appended as its own row. A call is checked against this
     /// table, which is what makes forward and recursive references ordinary.
@@ -2053,24 +2070,51 @@ impl Resolution {
 
     /// Whether `owner`'s own block already declares `name` in this namespace:
     /// rustc's `E0428` inside one body, and nothing at all between two bodies.
-    fn nested_taken(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace, owner: DefId) -> bool {
+    fn nested_taken(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace, owner: DefId, block: Option<(FileId, u32)>) -> bool {
         if name == "_" {
             return false;
         }
         let scope = self.module(module);
         let names = if ns == Namespace::Type { &scope.types } else { &scope.values };
-        names.iter().any(|entry| entry.owner == Some(owner) && store.get_str(entry.name) == Some(name))
+        // A name a block declares collides inside that block and nowhere else: two
+        // arms that each declare `FN` are two blocks one body holds, which rustc
+        // accepts, and a name written in the body itself is a third block that
+        // shadows them both.
+        names.iter().any(|entry| {
+            entry.owner == Some(owner)
+                && store.get_str(entry.name) == Some(name)
+                && self.block_scoped.get(&entry.def).copied() == block
+        })
     }
 
     /// The item a body's own name names, in one namespace: the innermost block's
     /// declaration wins, then the block around it, then the item that holds both.
     /// `None` leaves the module's names — and the prelude's — to answer.
-    pub fn nested_name(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace, owner: DefId) -> Option<DefId> {
+    pub fn nested_name(
+        &self,
+        store: &Store,
+        module: ModuleId,
+        name: &str,
+        ns: Namespace,
+        owner: DefId,
+        blocks: &[(FileId, u32)],
+    ) -> Option<DefId> {
         let scope = self.module(module);
         let names = if ns == Namespace::Type { &scope.types } else { &scope.values };
         let mut at = Some(owner);
         while let Some(current) = at {
-            if let Some(entry) = names.iter().find(|entry| entry.owner == Some(current) && store.get_str(entry.name) == Some(name)) {
+            if let Some(entry) = names.iter().find(|entry| {
+                entry.owner == Some(current)
+                    && store.get_str(entry.name) == Some(name)
+                    // A name an expansion declared lives in the block it declared it
+                    // in, and in no block that merely sits in the same body: the
+                    // caller names the blocks it has open, and a name from another
+                    // invocation's block is not one of them.
+                    && match self.block_scoped.get(&entry.def) {
+                        Some(block) => blocks.contains(block),
+                        None => true,
+                    }
+            }) {
                 return Some(entry.def);
             }
             at = self.nested.get(&current).copied();
@@ -2095,6 +2139,12 @@ impl Resolution {
     /// one in the value namespace.
     pub fn lookup_value(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
         self.binding(store, module, name, Namespace::Value).map(|entry| entry.def)
+    }
+
+    /// The block an expansion declared this item in, when one did: the scope its
+    /// name belongs to, and the only place it belongs.
+    pub fn block_of(&self, def: DefId) -> Option<(FileId, u32)> {
+        self.block_scoped.get(&def).copied()
     }
 
     /// A module-level constant or static by def.
@@ -2733,11 +2783,11 @@ impl Resolution {
     /// Whether `ty` implements one of the prelude's traits by name — `Copy`,
     /// `Clone`, `PartialEq` — which is what a `#[derive(…)]` writes and what a
     /// value's copy, comparison and clone are keyed by.
-    pub fn implements_builtin(&self, ty: Ty, name: &str) -> bool {
+    pub fn implements_builtin(&self, store: &Store, ty: Ty, name: &str) -> bool {
         // Keyed on the synthesised row, not the name: a crate that declares its own
         // `trait Copy {}` has a row of the same name and is not the marker.
         match self.traits.iter().find(|decl| decl.builtin && decl.name == name) {
-            Some(decl) => self.implements(ty, decl.def),
+            Some(decl) => self.implements(store, ty, decl.def),
             None => false,
         }
     }
@@ -2959,7 +3009,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 None => false,
             },
             Ty::Adt(_) | Ty::App(_) => match (self.builtin_trait_def("Copy"), self.head(ty)) {
-                (Some(copy_marker), Ty::Adt(def)) => self.copies.contains(&def) && self.implements(ty, copy_marker),
+                (Some(copy_marker), Ty::Adt(def)) => self.copies.contains(&def) && self.implements(store, ty, copy_marker),
                 _ => false,
             },
             // A closure copies when its environment does: a capture that was written
@@ -3341,7 +3391,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return true;
             }
             self.param_bounds(param).into_iter().all(|(bound, bound_args)| {
-                self.bound_holds_in(arg, bound, bound_args, args)
+                self.bound_holds_in(store, arg, bound, bound_args, args)
                     && (!param.higher_ranked.contains(&bound) || self.higher_ranked_holds(arg, bound))
             })
         })
@@ -4059,7 +4109,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// describes another type.
     fn header_binds(&self, header: &ImplHeader, ty: Ty) -> Option<Vec<Option<Ty>>> {
         let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-        if self.match_template(header.self_ty, ty, &mut binds) {
+        if self.match_template(&[], header.self_ty, ty, &mut binds) {
             return Some(binds);
         }
         // A template header (`Wrap<T>`) against an instantiated subject (the
@@ -4069,7 +4119,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // arguments), which is that question.
         let matched = match (self.shape(header.self_ty), self.shape(ty)) {
             (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
-                hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_template_in(*harg, *sarg, &mut binds, &[]))
+                hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_template_in(&[], *harg, *sarg, &mut binds, &[]))
             }
             _ => false,
         };
@@ -4150,7 +4200,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// the prelude's markers without an impl row of its own — `u64: Copy` is true
     /// because the primitive is copyable, and nothing writes `impl Copy for u64` —
     /// and everything else is asked of the impls.
-    fn bound_holds(&self, arg: Ty, bound: DefId) -> bool {
+    fn bound_holds(&self, store: &Store, arg: Ty, bound: DefId) -> bool {
         // The text family answers a marker by its spelling and not by its head, the
         // same way `implements_args` does: `&str` is `Copy`, the bare `str` is not,
         // and a `Copy` bound is the one thing that tells the two apart here.
@@ -4158,7 +4208,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         if marker && self.scalar(arg) {
             return true;
         }
-        self.implements(arg, bound)
+        self.implements(store, arg, bound)
     }
 
     /// Whether a value of this type is one of the primitives: a shape that
@@ -4388,11 +4438,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         for (template, params, assoc, trait_args) in headers {
             let Some((_, binding)) = assoc.iter().find(|(declared, _)| declared == name) else { continue };
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
-            if !self.match_template(template, self_ty, &mut binds) {
+            if !self.match_template(&store.pointees, template, self_ty, &mut binds) {
                 continue;
             }
             if let Some(wanted) = args {
-                if !self.trait_args_match(&trait_args, wanted, &mut binds, &[]) {
+                if !self.trait_args_match(store, &trait_args, wanted, &mut binds, &[]) {
                     continue;
                 }
             }
@@ -4472,10 +4522,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
             let Some((_, binding)) = header.assoc().iter().find(|(declared, _)| declared == name) else { continue };
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-            if !self.match_template(header.self_ty, self_ty, &mut binds) {
+            if !self.match_template(&store.pointees, header.self_ty, self_ty, &mut binds) {
                 continue;
             }
-            if !self.trait_args_match(&header.trait_args(), args, &mut binds, &[]) {
+            if !self.trait_args_match(store, &header.trait_args(), args, &mut binds, &[]) {
                 continue;
             }
             found = Some((binds, *binding));
@@ -4594,8 +4644,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// parameter bounds are obligations too — `impl<T: Show> Show for Wrap<T>`
     /// applies to `Wrap<X>` only where `X: Show` — and they are followed down the
     /// argument the parameter took.
-    pub fn implements(&self, ty: Ty, trait_def: DefId) -> bool {
-        self.implements_from(ty, trait_def, &[])
+    pub fn implements(&self, store: &Store, ty: Ty, trait_def: DefId) -> bool {
+        self.implements_from(store, ty, trait_def, &[])
     }
 
     /// The same question with the parameter bounds of the impl that is asking in
@@ -4603,15 +4653,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// carrying it back to the bounds its caller already wrote. `impl<T: Sealed>
     /// Sealed for Wrap<T>` answers `Wrap<T>: Sealed` for `impl<T: Sealed> Enc for
     /// Wrap<T>`, because `T: Sealed` is on both sides — and only then.
-    pub fn implements_from(&self, ty: Ty, trait_def: DefId, own: &[GenericParam]) -> bool {
-        self.implements_args(ty, trait_def, &[], own, &[])
+    pub fn implements_from(&self, store: &Store, ty: Ty, trait_def: DefId, own: &[GenericParam]) -> bool {
+        self.implements_args(store, ty, trait_def, &[], own, &[])
     }
 
     /// `ty: trait_def<args>` — the same question with the arguments the bound
     /// wrote. `Carrier<u8>` is not `Carrier<i64>`, so an impl header that named
     /// other arguments does not answer it. `subst` is the argument list of the item
     /// that wrote the bound, applying to the bound's own `Ty::Param`s.
-    pub fn implements_args(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+    pub fn implements_args(&self, store: &Store, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         // An obligation can re-ask itself: `impl<T: Copy + Show> Show for T`
         // answers `u8: Show` by asking its own parameter for `u8: Show`, and
         // nothing in the question ever becomes smaller. rustc reports that as
@@ -4629,18 +4679,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             ENTER.with(|cell| cell.set(depth));
             return false;
         }
-        let answer = self.implements_args_inner(ty, trait_def, args, own, subst);
+        let answer = self.implements_args_inner(store, ty, trait_def, args, own, subst);
         ENTER.with(|cell| cell.set(depth));
         answer
     }
 
-    fn implements_args_inner(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+    fn implements_args_inner(&self, store: &Store, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         // A reference is a type of its own, and the question is asked of it first:
         // `where &'a Bag: IntoIterator` is answered by `impl IntoIterator for
         // &'a Bag`, and the erasure below reads the same obligation as one about
         // the pointee — an approximation that made every implementation written for
         // a reference invisible to a bound.
-        if matches!(ty, Ty::Ref { .. }) && self.impls_answer(ty, trait_def, args, own, subst) {
+        if matches!(ty, Ty::Ref { .. }) && self.impls_answer(store, ty, trait_def, args, own, subst) {
             return true;
         }
         let ty = ty_matched(self, ty);
@@ -4779,7 +4829,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return true;
                     }
                     if let Some(from_def) = self.builtin_trait_def("From") {
-                        return self.implements_args(settled(args[0]), from_def, &[ty], own, subst);
+                        return self.implements_args(store, settled(args[0]), from_def, &[ty], own, subst);
                     }
                 }
                 "From" if args.len() == 1 && settled(args[0]) == ty => return true,
@@ -4819,7 +4869,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 _ => {}
             }
         }
-        self.impls_answer(ty, trait_def, args, own, subst)
+        self.impls_answer(store, ty, trait_def, args, own, subst)
     }
 
     /// The impl rows of this crate against one question: does a header whose self
@@ -4827,18 +4877,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// bounds? The bottom of [`implements_args_inner`], split out because a
     /// reference subject is asked this question as written before the pointee's
     /// answer is tried.
-    fn impls_answer(&self, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
+    fn impls_answer(&self, store: &Store, ty: Ty, trait_def: DefId, args: &[Ty], own: &[GenericParam], subst: &[Ty]) -> bool {
         self.implementers_of(ty, trait_def).any(|header| {
             let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
             // The answering impl is generic over the subject: unifying its header
             // with the open subject is the direction that records what its own
             // parameters stand for, so both directions are tried.
-            if !self.match_template_in(header.self_ty, ty, &mut binds, subst)
-                && !self.match_template(ty, header.self_ty, &mut binds)
+            if !self.match_template_in(&store.pointees, header.self_ty, ty, &mut binds, subst)
+                && !self.match_template(&store.pointees, ty, header.self_ty, &mut binds)
             {
                 return false;
             }
-            if !self.trait_args_match(&header.trait_args(), args, &mut binds, subst) {
+            if !self.trait_args_match(store, &header.trait_args(), args, &mut binds, subst) {
                 return false;
             }
             // A parameter the self type does not settle is still settled by a
@@ -4858,7 +4908,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return true;
                     }
                 }
-                self.param_answers(param, arg, &binds)
+                self.param_answers(store, param, arg, &binds)
             })
         })
     }
@@ -4866,11 +4916,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// Whether one impl's parameter bounds hold for the type the header's match
     /// bound it to — including the arguments each bound wrote, read through the
     /// same binding.
-    fn param_answers(&self, param: &GenericParam, arg: Ty, binds: &[Option<Ty>]) -> bool {
+    ///
+    /// The bound is asked [`Resolution::bound_holds_in_with`], because the match
+    /// that bound the parameter is the one that had the store in hand: a box's
+    /// pointee is a row in the tuple and container tables, so `Box<[u8]>:
+    /// PartialEq` is `[u8]`'s answer from its element rather than a missing impl.
+    fn param_answers(&self, store: &Store, param: &GenericParam, arg: Ty, binds: &[Option<Ty>]) -> bool {
         let subst: Vec<Ty> = binds.iter().map(|slot| (*slot).unwrap_or(Ty::Unit)).collect();
         self.param_bounds(param)
             .into_iter()
-            .all(|(bound, bound_args)| self.bound_holds_in(arg, bound, bound_args, &subst))
+            .all(|(bound, bound_args)| self.bound_holds_in_with(store, arg, bound, bound_args, &subst))
     }
 
     /// Fill the slots an impl row's own bindings determine, and refute the row when
@@ -4985,7 +5040,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// asks for. An argument the header wrote with its own parameter is a slot to
     /// bind; a concrete one has to be the same argument, once the bound's own
     /// parameters are read through `subst`.
-    fn trait_args_match(&self, header: &[Ty], wanted: &[Ty], binds: &mut [Option<Ty>], subst: &[Ty]) -> bool {
+    fn trait_args_match(&self, store: &Store, header: &[Ty], wanted: &[Ty], binds: &mut [Option<Ty>], subst: &[Ty]) -> bool {
         if header.len() != wanted.len() {
             return false;
         }
@@ -4996,7 +5051,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if !open && !self.closed_under(*asked, subst) {
                 continue;
             }
-            if !self.match_template_in(*wrote, *asked, binds, subst) {
+            if !self.match_template_in(&store.pointees, *wrote, *asked, binds, subst) {
                 return false;
             }
         }
@@ -5078,8 +5133,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
 
     /// Whether a type satisfies one bound, at the arguments that bound wrote, with
     /// the bound's own parameters read through `subst`.
-    pub fn bound_holds_in(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
-        self.bound_answer(arg, bound, bound_args, subst) == BoundAnswer::Holds
+    pub fn bound_holds_in(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+        self.bound_answer(store, arg, bound, bound_args, subst) == BoundAnswer::Holds
     }
 
     /// [`Resolution::bound_holds_in`] with the tuple table in reach, the same way
@@ -5120,14 +5175,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     .all(|member| self.bound_holds_in_with(store, *member, bound, bound_args, subst));
             }
         }
-        self.bound_holds_in(arg, bound, bound_args, subst)
+        self.bound_holds_in(store, arg, bound, bound_args, subst)
     }
 
     /// The same question, with a third answer: a bound that re-asks itself runs
     /// out of depth rather than being refuted, which is rustc's E0275 and not its
     /// E0277. A caller with diagnostics in hand names the difference; every other
     /// caller reads [`Resolution::bound_holds_in`], where only a proof holds.
-    pub fn bound_answer(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> BoundAnswer {
+    pub fn bound_answer(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> BoundAnswer {
         // Only the outermost question owns the flag: a nested one — an impl's own
         // bound asking the next question — would otherwise clear the record on its
         // way out and the cycle would read as a plain failure at the top.
@@ -5135,7 +5190,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         if outermost {
             OVERFLOWED.with(|flag| flag.set(false));
         }
-        let holds = self.bound_holds_args(arg, bound, bound_args, subst);
+        let holds = self.bound_holds_args(store, arg, bound, bound_args, subst);
         if holds {
             BoundAnswer::Holds
         } else if outermost && OVERFLOWED.with(|flag| flag.replace(false)) {
@@ -5145,7 +5200,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
     }
 
-    fn bound_holds_args(&self, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
+    fn bound_holds_args(&self, store: &Store, arg: Ty, bound: DefId, bound_args: &[Ty], subst: &[Ty]) -> bool {
         // The bound's own arguments are written in the item's parameter space: one
         // that is not a settled type here says nothing decidable, and judging it
         // would refuse `T: Into<U>` for a `U` the instantiation has not named yet.
@@ -5214,10 +5269,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // bound by it. The same rule `obligation_holds` reads, reached from the
         // instantiation side — where a signature naming `Result<T, Self::Error>`, or
         // an impl binding `type Variant = A::Variant`, asks it.
-        if assoc_bound_declared(self, arg, bound, bound_args) {
+        if assoc_bound_declared(store, self, arg, bound, bound_args) {
             return true;
         }
-        self.implements_args(arg, bound, bound_args, &[], subst)
+        self.implements_args(store, arg, bound, bound_args, &[], subst)
     }
 
     /// One bound as a diagnostic writes it: `Carrier<u8>`, or `Carrier<K>` when the
@@ -5484,15 +5539,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
 
     /// Match a template type against a concrete one, recording what each of the
     /// template's parameters stands for.
-    fn match_template(&self, template: Ty, actual: Ty, binds: &mut [Option<Ty>]) -> bool {
-        self.match_template_in(template, actual, binds, &[])
+    fn match_template(&self, pointees: &[Ty], template: Ty, actual: Ty, binds: &mut [Option<Ty>]) -> bool {
+        self.match_template_in(pointees, template, actual, binds, &[])
     }
 
     /// The same match, with the *actual* side's parameters read through `subst`.
     /// A bound written on one item (`C: Carrier<K>`) is asked at a call to
     /// another, and its `Ty::Param(0)` there means whatever that call gave the
     /// first parameter of the item that wrote it.
-    fn match_template_in(&self, template: Ty, actual: Ty, binds: &mut [Option<Ty>], subst: &[Ty]) -> bool {
+    fn match_template_in(&self, pointees: &[Ty], template: Ty, actual: Ty, binds: &mut [Option<Ty>], subst: &[Ty]) -> bool {
         let actual = match actual {
             Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(actual),
             Ty::ParamRef { index, mutable } => match subst.get(index as usize).copied() {
@@ -5529,13 +5584,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 (Some((ours, our_args)), Some((theirs, their_args))) => {
                     ours == theirs
                         && our_args.len() == their_args.len()
-                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.match_template_in(*left, *right, binds, subst))
+                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.match_template_in(pointees, *left, *right, binds, subst))
                 }
                 _ => false,
             },
             Ty::Ref { def, mutable } => match actual {
                 Ty::Ref { def: theirs, mutable: mutability } if mutability == mutable => {
-                    self.match_template_in(Ty::Adt(def), Ty::Adt(theirs), binds, subst)
+                    self.match_template_in(pointees, Ty::Adt(def), Ty::Adt(theirs), binds, subst)
                 }
                 _ => false,
             },
@@ -5571,6 +5626,20 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     self.match_template_elem(elem, theirs, binds)
                 }
                 _ => false,
+            },
+            // `impl<T: Debug> Debug for Box<T>` against `Box<str>`: the pointee
+            // binds the impl's parameter exactly as a vector's element does, which
+            // is what makes a bound on a boxed type answerable from the one blanket
+            // impl rustc writes in `alloc` rather than from a row per trait and
+            // per pointee shape. The pointee is read through
+            // [`Self::box_pointee`]: `Box<str>`, `Box<[T]>` and `Box<dyn Trait>`
+            // carry it inline, and `Ty::Box`/`Ty::BoxUnsized` name it by a row in
+            // the store's pointee table — the one read this matcher cannot make for
+            // itself, which is why a caller that has no store passes `pointees: &[]`
+            // and gets the two-round comparison this arm had before.
+            other if box_shaped(other) => match (box_pointee(pointees, other), box_pointee(pointees, actual)) {
+                (Some(mine), Some(theirs)) => self.match_template_in(pointees, mine, theirs, binds, subst),
+                _ => other == actual,
             },
             other => other == actual,
         }
@@ -5671,7 +5740,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
         self.param_bounds(mine)
             .into_iter()
-            .all(|(bound, bound_args)| self.bound_holds_in(arg, bound, bound_args, &[]))
+            .all(|(bound, bound_args)| self.bound_holds_in(store, arg, bound, bound_args, &[]))
     }
 
     fn overlaps_direction(&self, store: &Store, template: Ty, params: &[GenericParam], other: Ty) -> bool {
@@ -5698,14 +5767,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return template == other;
             }
             let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
-            if !self.match_template(template, other, &mut binds) {
+            if !self.match_template(&store.pointees, template, other, &mut binds) {
                 return false;
             }
             let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
             return self.bounds_hold(store, params, &args);
         };
         let mut binds: Vec<Option<Ty>> = vec![None; self.params(def).len().max(params.len())];
-        if !self.match_template(template, other, &mut binds) {
+        if !self.match_template(&store.pointees, template, other, &mut binds) {
             return false;
         }
         let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
@@ -5717,7 +5786,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// its bounds. A template instantiated with parameters of its own (a signature
     /// inside another template) has nothing to check yet, and says so by checking
     /// nothing.
-    pub fn broken_bounds(&self, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
+    pub fn broken_bounds(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
         let mut broken = Vec::new();
         for (param, arg) in self.params(template).iter().zip(args.iter()) {
             if !self.is_closed(*arg) {
@@ -5729,27 +5798,6 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 // `for<'a> Tr<'a>` and `impl Tr<'static> for X` are one row here,
                 // and asking only the erased question would accept the promise
                 // the source did not make.
-                let rank_broken = param.higher_ranked.contains(&bound) && !self.higher_ranked_holds(*arg, bound);
-                if rank_broken || !self.bound_holds_in(*arg, bound, bound_args, args) {
-                    broken.push((*arg, bound, bound_args.to_vec()));
-                }
-            }
-        }
-        broken
-    }
-
-    /// [`Resolution::broken_bounds`] with the tuple table in reach, for the same
-    /// reason [`Resolution::bound_holds_in_with`] takes it: a tuple's comparison
-    /// traits are its members' own, and a caller holding the store asks the
-    /// question this way so `fn pick<T: Ord>(a: T, b: T)` may be instantiated at a
-    /// tuple.
-    pub fn broken_bounds_with(&self, store: &Store, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId, Vec<Ty>)> {
-        let mut broken = Vec::new();
-        for (param, arg) in self.params(template).iter().zip(args.iter()) {
-            if !self.is_closed(*arg) {
-                continue;
-            }
-            for (bound, bound_args) in self.param_bounds(param) {
                 let rank_broken = param.higher_ranked.contains(&bound) && !self.higher_ranked_holds(*arg, bound);
                 if rank_broken || !self.bound_holds_in_with(store, *arg, bound, bound_args, args) {
                     broken.push((*arg, bound, bound_args.to_vec()));
@@ -5854,7 +5902,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 continue;
             }
             for (bound, bound_args) in Self::bounds_written(&predicate.bounds, &predicate.applied) {
-                if self.bound_holds_in(ty, bound, bound_args, &[]) {
+                if self.bound_holds_in(store, ty, bound, bound_args, &[]) {
                     continue;
                 }
                 let wanted = self.bound_name(bound, bound_args, &[]);
@@ -5914,7 +5962,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     continue;
                 }
                 for (bound, bound_args) in Self::bounds_written(&predicate.bounds, &predicate.applied) {
-                    if !self.bound_holds_in(subject, bound, bound_args, args) {
+                    if !self.bound_holds_in(store, subject, bound, bound_args, args) {
                         broken.push((subject, bound, bound_args.to_vec()));
                     }
                 }
@@ -6581,6 +6629,28 @@ fn object_trait(
     Some(def)
 }
 
+/// The type a box-shaped value points at, for a template that writes `Box<T>` and
+/// a subject that is one of the five box shapes.
+///
+/// `Box<str>`, `Box<[T]>` and `Box<dyn Trait>` carry their pointee inline, so the
+/// answer needs nothing but the type: the bare `str` (which is never a value and
+/// has no other spelling, so the bound it answers — `str: Debug` — is read from the
+/// text shapes rather than from a row), the slice view this build spells a `&[T]`
+/// as, and the object type. `Box<T>` and `Box<unsized T>` name their pointee by a
+/// row in the store's table, which is why `pointees` is an argument: a caller with
+/// no store passes an empty slice and gets `None`, and the matcher then falls back
+/// to comparing the two rows, which is what it did before this arm existed rather
+/// than a wrong answer.
+fn box_pointee(pointees: &[Ty], ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Box(row) | Ty::BoxUnsized(row) => pointees.get(row as usize).copied(),
+        Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false }),
+        Ty::BoxStr => Some(Ty::StrPointee),
+        Ty::Dyn { def, markers, owned: true, .. } => Some(Ty::DynPointee { def, markers }),
+        _ => None,
+    }
+}
+
 /// The type a match should compare heads of: a reference is its pointee's type
 /// for the purpose of `implements`, since `&self` is how a trait method is called.
 fn ty_matched(res: &Resolution, ty: Ty) -> Ty {
@@ -6794,6 +6864,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
 fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
         ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
+        // `()` is one type however it is written, so two sides naming it are the
+        // same shape.
+        ElemTy::Unit => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
         ElemTy::Ref { def, mutable } => comparable_shape(store, res, Ty::Ref { def, mutable }),
         ElemTy::Tuple(id) => store
@@ -6949,9 +7022,19 @@ impl DefIndex {
 struct Hoisted {
     items: Vec<(Span, DefId)>,
     starts: HashMap<(FileId, u32), DefId>,
+    /// The block an expansion declared the item in, by the item's span: rustc's
+    /// block scope, which the item's owner cannot carry. A macro's expansion is
+    /// a block at the invocation, and two invocations in one body are two
+    /// blocks — a name one declared is not a name the other can see.
+    blocks: HashMap<(FileId, u32), (FileId, u32)>,
 }
 
 impl Hoisted {
+    /// The block an expansion declared this item in, if one did.
+    fn block_of(&self, span: Span) -> Option<(FileId, u32)> {
+        self.blocks.get(&(span.file, span.lo)).copied()
+    }
+
     fn owner_of(&self, span: Span, inside: bool) -> Option<DefId> {
         if self.items.is_empty() {
             return None;
@@ -7105,6 +7188,9 @@ fn register_items<'a>(
         let owner = owners.owner_of(item.span, matches!(item.data, ItemData::Impl(_)));
         if let Some(owner) = owner {
             res.nested.insert(def, owner);
+        }
+        if let Some(block) = owners.block_of(item.span) {
+            res.block_scoped.insert(def, block);
         }
         let Some(row) = store.defs.get(def as usize).cloned() else { continue };
         match (&item.data, row.kind) {
@@ -7595,6 +7681,15 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     // would then read differently from the library's, so the
                     // image's structs keep their natural alignment.
                     align: 0,
+                    // A `repr(C)` promise is not in the image either, so this
+                    // struct takes rustc's default order — which is what the
+                    // library this image came from produced for every struct that
+                    // did not ask for `repr(C)`. A `repr(C)` struct that crosses a
+                    // crate boundary is therefore laid out in rustc's order by its
+                    // dependent, where the library laid it out in declaration
+                    // order: a known gap, and the repair is a `repr(C)` bit in the
+                    // image beside the symbol, not a guess here.
+                    c_order: false,
                 },
             );
         }
@@ -7661,6 +7756,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 variants,
                 transparent: false,
                 align: 0,
+                c_order: false,
             };
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
                 res.unit_structs.push(def);
@@ -8382,6 +8478,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
             }],
             transparent: false,
             align,
+            c_order: false,
         },
     ));
     opaques.known.insert((size, align), def);
@@ -9439,13 +9536,69 @@ pub fn builtin_path_name(name: &str) -> Option<&'static str> {
 }
 
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
+    builtin_carried_by(res, module, last)
+}
+
+/// Whether `module` is the module rustc declares `name` in: `Vec` in `vec`, `Box`
+/// in `boxed`, `String` in `string`, under either sysroot root.
+///
+/// The test is the module, not the spelling, because one module has several
+/// spellings — `alloc::vec`, `std::vec`, and whatever a crate's own `use` binds
+/// the module to — and every one of them names the same builtin. A crate's own
+/// module of the same name is not a root this compiler ships, so it does not
+/// answer here and its `Vec` stays the crate's own type.
+fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> bool {
     let module_name = res.module_name(module);
-    match last {
-        "Vec" => module_name == "std::vec" || module_name == "alloc::vec",
-        "String" => module_name == "std::string" || module_name == "alloc::string",
-        "Box" => module_name == "std::boxed" || module_name == "alloc::boxed",
+    let Some((root, tail)) = module_name.split_once("::") else { return false };
+    if root != "std" && root != "alloc" {
+        return false;
+    }
+    match name {
+        "Vec" => tail == "vec",
+        "Box" => tail == "boxed",
+        "String" => tail == "string",
         _ => false,
     }
+}
+
+/// The builtin collection type a written path names, when the path is one of the
+/// three reached through the module that really carries it: `alloc::vec::Vec`,
+/// `std::vec::Vec`, and the same under a crate's own alias — `use alloc::vec;`
+/// then `vec::Vec<T>` is the name written at the point of use, and rustc resolves
+/// it to the one type.
+///
+/// A path is read through modules and the last segment is an item of the module
+/// it lands in; for these three there is no item row to land on (they are
+/// builtins this compiler models without a declaration), so the walk would report
+/// the name missing in a module that really carries it.
+pub fn builtin_type_path(res: &Resolution, store: &Store, from: ModuleId, segments: &[String]) -> Option<&'static str> {
+    if segments.len() < 2 {
+        return None;
+    }
+    // `start` may consume more than one segment — a leading `::` names a crate in
+    // two — so the item and its module prefix are read from what it left.
+    let (start, consumed) = res.start(store, from, segments, false, Span::DUMMY).ok()?;
+    let (last, prefix) = segments[consumed.min(segments.len())..].split_last()?;
+    let module = res.walk_modules(store, start, prefix, from).ok()?;
+    builtin_carried_by(res, module, last).then(|| match last.as_str() {
+        "Vec" => "Vec",
+        "Box" => "Box",
+        _ => "String",
+    })
+}
+
+/// The builtin collection type a written *type* names, in any spelling: the
+/// absolute path ([`builtin_path_name`]) or one reached through a crate's module
+/// alias ([`builtin_type_path`]).
+pub fn builtin_type_spelling(res: &Resolution, store: &Store, from: ModuleId, name: &str) -> Option<&'static str> {
+    if let Some(bare) = builtin_path_name(name) {
+        return Some(bare);
+    }
+    if !name.contains("::") {
+        return None;
+    }
+    let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+    builtin_type_path(res, store, from, &segments)
 }
 
 fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
@@ -10416,18 +10569,29 @@ struct Scope<'a> {
     /// The item whose body this signature is written in, when it is a block's:
     /// the names that body declares are the ones this signature may use.
     owner: Option<DefId>,
+    /// The blocks whose names this declaration may use: the one an expansion
+    /// declared it in, when one did. An `impl` a macro wrote names the struct the
+    /// same macro wrote, and rustc's block scope is what lets it.
+    blocks: Vec<(FileId, u32)>,
 }
 
 impl<'a> Scope<'a> {
     /// A scope with no trait and no impl bindings: a function's own parameters.
     fn plain(params: &'a [GenericParam], self_ty: Option<Ty>) -> Scope<'a> {
-        Scope { params, self_ty, self_trait: None, bindings: &[], owner: None }
+        Scope { params, self_ty, self_trait: None, bindings: &[], owner: None, blocks: Vec::new() }
     }
 
     /// The same scope, for a signature written in `owner`'s block: a `struct` that
     /// body declares is a type this signature may name.
     fn owned(mut self, owner: Option<DefId>) -> Scope<'a> {
         self.owner = owner;
+        self
+    }
+
+    /// The same scope, for a declaration an expansion wrote inside a block: the
+    /// names that block declares are ones it may use.
+    fn within(mut self, block: Option<(FileId, u32)>) -> Scope<'a> {
+        self.blocks.extend(block);
         self
     }
 }
@@ -10531,7 +10695,7 @@ pub fn register(
     files: &[ParsedFile],
     const_fns: ConstFns,
     externs: &Externs,
-    hoisted: &[(Span, (FileId, u32))],
+    hoisted: &[(Span, (FileId, u32), Option<(FileId, u32)>)],
     diags: &mut Diags,
 ) -> Resolution {
     // The items a body declared — their span, and the def of the item that
@@ -10544,10 +10708,13 @@ pub fn register(
         for (def, row) in store.defs.iter().enumerate() {
             by_span.entry((row.file, row.span_lo)).or_insert(def as DefId);
         }
-        for (span, owner) in hoisted {
+        for (span, owner, block) in hoisted {
             if let Some(def) = by_span.get(owner) {
                 owners.items.push((*span, *def));
                 owners.starts.insert((span.file, span.lo), *def);
+                if let Some(block) = block {
+                    owners.blocks.insert((span.file, span.lo), *block);
+                }
             }
         }
     }
@@ -10555,6 +10722,7 @@ pub fn register(
         assoc_decl_bounds: Vec::new(),
         builtins: Builtins::default(),
         nested: HashMap::new(),
+        block_scoped: HashMap::new(),
         modules: ModuleTree { modules: vec![Module {
             def: None,
             parent: None,
@@ -10813,7 +10981,7 @@ pub fn register(
     for (def, item, module) in &pending {
         let PendingItem::Trait(t) = item else { continue };
         let params = res.params(*def).to_vec();
-        let scope = Scope { params: &params, self_ty: Some(Ty::Param(0)), self_trait: Some(*def), bindings: &[], owner: res.nested.get(def).copied() };
+        let scope = Scope { params: &params, self_ty: Some(Ty::Param(0)), self_trait: Some(*def), bindings: &[], owner: res.nested.get(def).copied(), blocks: res.block_scoped.get(def).copied().into_iter().collect() };
         let mut supertraits = Vec::new();
         for bound in &t.supertraits {
             let (name, written, bound_bindings): (&String, &[TySrc], &[(String, TySrc)]) = match bound {
@@ -11074,7 +11242,7 @@ pub fn register(
         let PendingItem::Fn(f) = item else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
-        let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied());
+        let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied()).within(res.block_scoped.get(def).copied());
         let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) else { continue };
         if f.foreign && !declare_c_abi(&mut res, *def, f, &sig, span, diags) {
             continue;
@@ -11390,7 +11558,7 @@ pub fn register(
         // argument does not implement `Sealed`, and rustc answers `E0277` at the
         // place it was written rather than at the projection that cannot settle.
         let params = res.params(template).to_vec();
-        let broken = res.broken_bounds(template, &args).into_iter().find(|(arg, bound, _)| {
+        let broken = res.broken_bounds(store, template, &args).into_iter().find(|(arg, bound, _)| {
             let copy = res.trait_of(*bound).is_some_and(|decl| decl.builtin && decl.name == "Copy");
             !copy || !res.is_copy(store, *arg)
         });
@@ -11884,7 +12052,7 @@ fn derived_containers_are_plain(store: &Store, res: &Resolution, diags: &mut Dia
                 // The trait this impl names is the one the element is obliged by:
                 // no lookup by name, so a crate's own `trait Clone` cannot be
                 // mistaken for the prelude's builtin one.
-                if res.implements(inner, trait_def) {
+                if res.implements(store, inner, trait_def) {
                     continue;
                 }
                 let field = adt.field(variant as u32, index as u32);
@@ -11993,12 +12161,12 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // field is `Copy` can be holding one.
         Ty::Const(_) | Ty::ConstParam(_) => FieldCopy::NotCopy,
         Ty::IntVar(_) | Ty::FloatVar(_) => FieldCopy::Copy,
-        Ty::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
+        Ty::Adt(def) => match res.implements_builtin(store, Ty::Adt(def), "Copy") {
             true => FieldCopy::Copy,
             false => FieldCopy::NotCopy,
         },
         Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } => match elem {
-            ElemTy::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
+            ElemTy::Adt(def) => match res.implements_builtin(store, Ty::Adt(def), "Copy") {
                 true => FieldCopy::Copy,
                 false => FieldCopy::NotCopy,
             },
@@ -12761,7 +12929,7 @@ fn apply_bound(
                 "FnMut" => CallKind::FnMut,
                 _ => CallKind::FnOnce,
             };
-            let scope = Scope { params: all, self_ty, self_trait, bindings: &[], owner: None };
+            let scope = Scope { params: all, self_ty, self_trait, bindings: &[], owner: None, blocks: Vec::new() };
             let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
             let mut resolved = true;
             for input in inputs {
@@ -13056,7 +13224,7 @@ fn where_subject_bound(
     // phase reads.
     let mark = diags.checkpoint();
     let subject = {
-        let scope = Scope { params, self_ty, self_trait, bindings, owner: None };
+        let scope = Scope { params, self_ty, self_trait, bindings, owner: None, blocks: Vec::new() };
         ty_of(store, res, module, subject_src, &scope, "a `where` clause's subject", span, diags)
     };
     let Some(subject) = subject else {
@@ -13269,7 +13437,7 @@ fn register_name(
     // path can spell, so any number of them coexist (`itoa` expands one per
     // integer type).
     let taken = match owner {
-        Some(owner) => res.nested_taken(store, module, name, Namespace::Value, owner),
+        Some(owner) => res.nested_taken(store, module, name, Namespace::Value, owner, res.block_scoped.get(&def).copied()),
         None => name != "_" && res.binding(store, module, name, Namespace::Value).is_some(),
     };
     if taken {
@@ -13312,7 +13480,7 @@ fn register_type_name(
     }
     let owner = res.nested.get(&def).copied();
     let taken = match owner {
-        Some(owner) => res.nested_taken(store, module, name, Namespace::Type, owner),
+        Some(owner) => res.nested_taken(store, module, name, Namespace::Type, owner, res.block_scoped.get(&def).copied()),
         None => res.binding(store, module, name, Namespace::Type).is_some(),
     };
     if taken {
@@ -14740,7 +14908,7 @@ fn ty_of(
             // path: `impl Point` written beside `struct Point` names that one.
             let declared = scope
                 .owner
-                .and_then(|owner| res.nested_name(store, module, name, Namespace::Type, owner));
+                .and_then(|owner| res.nested_name(store, module, name, Namespace::Type, owner, &scope.blocks));
             match declared.or_else(|| res.lookup_type(store, module, name)) {
                 Some(def) => {
                     // An alias names a type like a struct does, but a bare use
@@ -14891,7 +15059,7 @@ fn ty_of(
             // written beside `struct P` inside one function names that `P`, and no
             // other item's signature may.
             let nested = match (segments.len(), scope.owner) {
-                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner),
+                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner, &scope.blocks),
                 _ => None,
             };
             let found = match nested {
@@ -14920,9 +15088,11 @@ fn ty_of(
         }
         // A builtin written as a path (`alloc::boxed::Box<u8>`, `std::vec::Vec<u8>`):
         // the same name the `use` spelling binds, so it is read as the bare one and
-        // every arm below answers it exactly as it answers `Box<u8>`.
-        TySrc::App { name, args } if builtin_path_name(name).is_some() => {
-            let name = builtin_path_name(name).expect("guarded above").to_owned();
+        // every arm below answers it exactly as it answers `Box<u8>`. The path is
+        // read by module as well as by spelling, so `use alloc::vec;` and then
+        // `vec::Vec<u8>` names the same type the absolute spelling does.
+        TySrc::App { name, args } if builtin_type_spelling(res, store, module, name).is_some() => {
+            let name = builtin_type_spelling(res, store, module, name).expect("guarded above").to_owned();
             let rewritten = TySrc::App { name, args: args.clone() };
             ty_of(store, res, module, &rewritten, scope, what, span, diags)
         }
@@ -15208,6 +15378,10 @@ fn ty_of(
             Some(Ty::Str) => Some(Ty::Str),
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
+            // A pointer to `()`: one word whose pointee has no byte to read. It is
+            // the type a function's address is stored in (memchr's `type Fn =
+            // *mut ();`), and every operation on it is a pointer's.
+            Some(Ty::Unit) => Some(Ty::RawPtr { elem: ElemTy::Unit, mutable: *mutable }),
             // A declaration may name a parameter: `fn peek<T>(p: *const T)` is a
             // pointer whose pointee the instantiation supplies, and both
             // substitutions now walk an `ElemTy`, so what reaches a body at a call is
@@ -15649,6 +15823,17 @@ fn repr_transparent(attrs: &busty_syntax::Attrs) -> bool {
         .any(|term| term.trim() == "transparent")
 }
 
+/// Whether `#[repr(C)]` asks for declaration order, read the same way
+/// [`repr_transparent`] reads transparency.
+fn repr_c(attrs: &busty_syntax::Attrs) -> bool {
+    attrs
+        .list
+        .iter()
+        .filter(|attr| attr.path == "repr")
+        .flat_map(|attr| attr.args.split(','))
+        .any(|term| term.trim() == "C")
+}
+
 fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
     let mut align = 0;
     for attr in &attrs.list {
@@ -15725,7 +15910,7 @@ fn resolve_alias_rows<'a>(
         let mut resolved_any = false;
         for (def, tree, module) in alias_pending {
             let params = res.params(def).to_vec();
-            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied());
+            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied()).within(res.block_scoped.get(&def).copied());
             let span = store
                 .defs
                 .get(def as usize)
@@ -15844,6 +16029,10 @@ fn resolve_adt(
                 name: s.name.clone(),
                 kind: AdtKind::Struct,
                 transparent: repr_transparent(&s.attrs),
+                // The one layout attribute this build already produced: `#[repr(C)]`
+                // lays the fields out in declaration order, and rustc's default
+                // representation, which reorders by alignment, must not touch it.
+                c_order: repr_c(&s.attrs),
                 variants: vec![VariantDef {
                     name: s.name.clone(),
                     fields,
@@ -15885,6 +16074,9 @@ fn resolve_adt(
                 // size" in a type whose fields are all at the same place.
                 transparent: false,
                 align: repr_align(&s.attrs),
+                // `#[repr(C)]` on a union says nothing a union does not already
+                // mean, and no union's layout is order-dependent.
+                c_order: true,
             })
         }
         PendingItem::Enum(e) => {
@@ -15965,6 +16157,9 @@ fn resolve_adt(
                 variants,
                 transparent: false,
                 align: repr_align(&e.attrs),
+                // A `#[repr(C)]` enum is refused where it is written, so every enum
+                // that reaches here is rustc's default representation.
+                c_order: false,
             })
         }
     }
@@ -16106,6 +16301,17 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         has_tag: adt.kind == AdtKind::Enum && adt.variants.len() > 1,
         union: adt.kind == AdtKind::Union,
         variants: Vec::with_capacity(adt.variants.len()),
+        // rustc's default representation reorders a struct's fields by alignment;
+        // only `#[repr(C)]`, transparency and a union ask for something else, and
+        // each of those is a layout this build already produces.
+        //
+        // An **enum's** payload stays in declaration order: a place names an enum
+        // field by its member index plus the tag and cannot say which variant it is
+        // inside, so the member order the checker writes and the order the backend
+        // stores must be one order. The enum's own size already diverges from
+        // rustc's — this build is a tag beside every variant's payload, not beside
+        // the largest — so a reordered payload could not make that agree.
+        reorder: !adt.c_order && !adt.transparent && adt.kind == AdtKind::Struct,
         align: adt.align,
         // Set by the driver for the one prelude type whose body rustc declares
         // unsized (`core::ffi::CStr`); a declaration cannot say it here.
@@ -16530,6 +16736,9 @@ fn transparent_layout(
         has_tag: false,
         union: false,
         variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect(), tag: 0 }],
+        // The promise is the one sized field's layout, so there is nothing to
+        // reorder: every other field is a 1-ZST at alignment 1.
+        reorder: false,
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
@@ -17174,7 +17383,7 @@ fn register_trait(
     // The declaration's own parameter scope, with `Self` at index 0, so a bound
     // written after a colon can name both: `type Seq: SerializeSeq<Ok = Self::Ok>`
     // and `type Deserializer: Deserializer<'de, Error = E>`.
-    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
+    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied(), blocks: res.block_scoped.get(&def).copied().into_iter().collect() };
     let mut assoc_types = Vec::with_capacity(tree.assoc_types.len());
     let mut seen_assoc: Vec<&str> = Vec::new();
     for assoc in &tree.assoc_types {
@@ -17415,7 +17624,7 @@ fn register_trait(
             return;
         }
         let own_params = method_params[own_start..].to_vec();
-        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
+        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied(), blocks: res.block_scoped.get(&def).copied().into_iter().collect() };
         let mut params = Vec::with_capacity(method.f.params.len());
         let mut failed = false;
         for param in &method.f.params {
@@ -17568,8 +17777,9 @@ fn register_impl(
             let segments: Vec<String> = path.split("::").map(str::to_owned).collect();
             // A trait the enclosing body declared answers first: two functions may
             // each write `trait T` and `impl T for …` means the one next to it.
+            let blocks: Vec<(FileId, u32)> = res.block_scoped.get(&impl_def).copied().into_iter().collect();
             let nested = match (segments.len(), res.nested.get(&impl_def).copied()) {
-                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner),
+                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner, &blocks),
                 _ => None,
             };
             let local = nested
@@ -17724,7 +17934,7 @@ fn register_impl(
     // concrete one. An inherent impl is only for a struct or an enum this crate
     // declares — a primitive has no fields to project. An impl a body declares
     // names that body's types, exactly as the body does.
-    let scope = Scope::plain(&params, None).owned(res.nested.get(&impl_def).copied());
+    let scope = Scope::plain(&params, None).owned(res.nested.get(&impl_def).copied()).within(res.block_scoped.get(&impl_def).copied());
     // `impl Trait for str`: `str` is unsized, and this build spells the value it is
     // reached through — `&str`, two words — as `Ty::Str`. An impl block is the one
     // other place rustc allows the bare name, so the header takes the same type its
@@ -18027,7 +18237,7 @@ fn register_impl(
                     );
                     return;
                 };
-                let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings, owner: res.nested.get(&impl_def).copied() };
+                let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings, owner: res.nested.get(&impl_def).copied(), blocks: res.block_scoped.get(&impl_def).copied().into_iter().collect() };
                 // `type Target = dyn StdError + Send + Sync;` binds the unsized
                 // object type itself, the same exception a free alias gets.
                 let ty = match object_type(
@@ -18436,6 +18646,7 @@ fn register_impl(
             self_trait: trait_def,
             bindings: &bindings,
             owner: res.nested.get(&def).copied(),
+            blocks: res.block_scoped.get(&def).copied().into_iter().collect(),
         };
         let Some(sig) = signature_of(store, res, module, def, f, receiver_ty, &method_scope, span, diags) else { continue };
         // What the trait asks for is a signature, not just a name: rustc's E0050
@@ -18980,7 +19191,7 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             // `impl<R> Add2<R> for Other` promises nothing about `S`, and taking it
             // answered every open-argument obligation in the crate.
             let mut binds: Vec<Option<Ty>> = vec![None; row.params().len()];
-            if !res.match_template(row.self_ty, subject, &mut binds) && !res.match_template(subject, row.self_ty, &mut binds) {
+            if !res.match_template(&store.pointees, row.self_ty, subject, &mut binds) && !res.match_template(&store.pointees, subject, row.self_ty, &mut binds) {
                 return false;
             }
             if !res.solve_assoc_slots(&row.params(), own, &mut binds) {
@@ -19032,7 +19243,7 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             }
         }
     }
-    res.implements_args(subject, bound, args, own, &[])
+    res.implements_args(store, subject, bound, args, own, &[])
 }
 
 /// The binding the asking impl's own header wrote for `trait_def`'s `name`, at
@@ -19096,7 +19307,7 @@ fn implies_unargued(res: &Resolution, declared: DefId, wanted: DefId) -> bool {
 /// the declaration has to put the asked bound, or one implying it, on that same
 /// name: `type Raw;` with no bound answers nothing, and a bound on a different
 /// name is about a different projection.
-fn assoc_bound_declared(res: &Resolution, subject: Ty, wanted: DefId, wanted_args: &[Ty]) -> bool {
+fn assoc_bound_declared(store: &Store, res: &Resolution, subject: Ty, wanted: DefId, wanted_args: &[Ty]) -> bool {
     let (self_ty, trait_def, name) = match subject {
         Ty::Assoc(id) => match res.projection_row(id) {
             Some(row) => (row.self_ty, row.trait_def, row.name),
@@ -19126,7 +19337,7 @@ fn assoc_bound_declared(res: &Resolution, subject: Ty, wanted: DefId, wanted_arg
     // says its binding is an `Iterator`.
     match self_ty {
         Ty::Param(_) | Ty::ParamRef { .. } => {}
-        other if res.implements(other, trait_def) => {}
+        other if res.implements(store, other, trait_def) => {}
         _ => return false,
     }
     res.assoc_decl_bound_holds(trait_def, name, wanted, wanted_args)
@@ -19159,7 +19370,7 @@ fn pins_disagree(store: &mut Store, res: &mut Resolution, subject: Ty, bound: De
         .collect();
     for (self_ty, params, pins) in rows {
         let mut binds: Vec<Option<Ty>> = vec![None; params.len()];
-        if !res.match_template(self_ty, subject, &mut binds) {
+        if !res.match_template(&store.pointees, self_ty, subject, &mut binds) {
             continue;
         }
         for (index, pin) in pins {
@@ -19191,7 +19402,7 @@ fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, 
     // Wrap<T>` owes `Wrap<T>: Sealed`, which is a claim about the wrapper and only
     // an impl of `Sealed` for `Wrap` can answer it. A bound that names a supertrait
     // of the obligation discharges it too (`T: Sub`, `Sub: Sealed`).
-    if assoc_bound_declared(res, subject, bound, &[]) {
+    if assoc_bound_declared(store, res, subject, bound, &[]) {
         return true;
     }
     if let Ty::Param(index) = subject {
@@ -19201,7 +19412,7 @@ fn obligation_holds(store: &Store, res: &Resolution, subject: Ty, bound: DefId, 
             }
         }
     }
-    res.implements_from(subject, bound, own)
+    res.implements_from(store, subject, bound, own)
 }
 
 /// The first parameter a type names, if it names one.
@@ -19345,7 +19556,7 @@ fn impl_header_bounds(
                 // An open argument is the impl's own parameter, and it satisfies the
                 // bound only by declaring it.
                 Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(&bound)),
-                concrete => res.bound_holds_in(*concrete, bound, bound_args, &args),
+                concrete => res.bound_holds_in(store, *concrete, bound, bound_args, &args),
             };
             if !satisfied {
                 let arg_name = obligation_name(store, res, *arg, own);
@@ -19452,7 +19663,7 @@ fn trait_arg_bounds(
         for (bound, bound_args) in res.param_bounds(param) {
             let satisfied = match arg {
                 Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(&bound)),
-                concrete => res.bound_holds_in(*concrete, bound, bound_args, args),
+                concrete => res.bound_holds_in(store, *concrete, bound, bound_args, args),
             };
             if !satisfied {
                 let arg_name = obligation_name(store, res, *arg, own);

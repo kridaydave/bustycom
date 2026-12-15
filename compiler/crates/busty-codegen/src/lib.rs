@@ -415,6 +415,7 @@ impl<'a> CodegenItem<'a> {
                     },
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
+                    Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
                     Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
@@ -599,7 +600,7 @@ impl<'a> CodegenItem<'a> {
         if layout.is_zst() {
             return;
         }
-        for member in layout.members() {
+        for member in layout.members(self.layouts, self.tuples, self.pointees) {
             self.collect_adts_into(member, order, seen);
         }
         // A `LinkedList`'s element is not one of its members — the value is three
@@ -1286,13 +1287,21 @@ fn const_data_ir(
             let chosen_variant = tag.unwrap_or(0);
             for (index, variant) in layout.variants.iter().enumerate() {
                 let chosen = index as u32 == chosen_variant;
-                for (field, field_ty) in variant.fields.iter().enumerate() {
+                // The members are written in the order the type declares them, which
+                // for a `repr(Rust)` struct is rustc's alignment order and not the
+                // order the fields were written in. A constant laid out in
+                // declaration order against a type declared in member order is a
+                // static whose bytes are read as different fields: `struct Table {
+                // data: [u16; 4], count: u32 }` put `count` where `data[0]` is read.
+                for field in layout.member_order(index as u32, item.layouts, item.tuples, item.pointees) {
+                    let field = field as usize;
+                    let field_ty = variant.fields[field];
                     match (chosen, payload.get(field)) {
                         (true, Some(value)) => {
-                            let (member_ty, member) = const_data_ir(item, *field_ty, value, arrays, written)?;
+                            let (member_ty, member) = const_data_ir(item, field_ty, value, arrays, written)?;
                             members.push(format!("{member_ty} {member}"));
                         }
-                        _ => members.push(zero_member(item, *field_ty)),
+                        _ => members.push(zero_member(item, field_ty)),
                     }
                 }
             }
@@ -1368,6 +1377,15 @@ fn const_data_ir(
             let label = blob_label(arrays, written, busty_mir::Literal::data(bytes.clone()));
             Ok(("ptr".to_owned(), format!("@{label}")))
         }
+        // A function's address, where the type is the pointer it is: one `ptr` to
+        // the function's own symbol, which the linker resolves. An integer target
+        // is refused rather than written, because a number in read-only data is an
+        // address that is wrong the moment the program is linked.
+        (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        (Ty::Int(_), ConstData::FnAddr(_)) => Err(
+            "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
+                .to_owned(),
+        ),
         (other, _) => Err(format!("a `static` of `{}` whose initialiser this backend cannot place", other.name())),
     }
 }
@@ -1471,7 +1489,7 @@ impl LlvmBackend {
             irwrite::dec(&mut ir, def as u64);
             ir.push_str(" = type { ");
             let mut first = true;
-            for ty in layout.members() {
+            for ty in layout.members(item.layouts, item.tuples, item.pointees) {
                 if !first {
                     ir.push_str(", ");
                 }
@@ -1791,6 +1809,9 @@ impl LlvmBackend {
                     }
                     Rvalue::PtrCopy { .. } if !needed_libc.contains(&"llvm.memcpy") => {
                         needed_libc.push("llvm.memcpy");
+                    }
+                    Rvalue::PtrWriteBytes { .. } if !needed_libc.contains(&"llvm.memset") => {
+                        needed_libc.push("llvm.memset");
                     }
                     _ => {}
                 }
@@ -2957,7 +2978,7 @@ impl LlvmBackend {
                                     // member exists in the struct and holds nothing.
                                     continue;
                                 }
-                                let Some(slot) = layout.llvm_index(variant_index, index as u32) else {
+                                let Some(slot) = layout.llvm_index(variant_index, index as u32, item.layouts, item.tuples, item.pointees) else {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
                                 };
                                 let temp = temps.next();
@@ -4016,6 +4037,36 @@ impl LlvmBackend {
                             ));
                         }
                     }
+                    Rvalue::PtrWriteBytes { dst, value, count } => {
+                        let (to, _) = value_of(item, dst, &mut temps, &mut ir)?;
+                        let (val, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (n, _) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Unit => match operand_ty(item, dst) {
+                                Some(Ty::RawPtr { elem, .. }) => elem,
+                                _ => ElemTy::Int(busty_store::IntTy::U8),
+                            },
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => {
+                                return Err(format!("a fill of a `{}`, which is not a raw pointer", other.name()))
+                            }
+                        };
+                        // The count is in elements of the pointee, so the length
+                        // is scaled here exactly as `PtrCopy`'s is: a
+                        // `write_bytes::<u32>(p, 0, 2)` fills eight bytes. The
+                        // fill byte itself is never scaled — it is a `u8` at
+                        // every pointee width.
+                        let size = elem_bytes(item, elem);
+                        let bytes = temps.next();
+                        if size == 1 {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, 1\n"));
+                        } else {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, {size}\n"));
+                        }
+                        ir.push_str(&format!(
+                            "  call void @llvm.memset.p0.i64(ptr {to}, i8 {val}, i64 %{bytes}, i1 false)\n"
+                        ));
+                    }
                     Rvalue::Use(operand) => {
                         // The same copy through an operand: a wide aggregate is
                         // bytes in one place and bytes in the other, never an SSA
@@ -5056,6 +5107,11 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(dst, site, uses);
             note(count, site, uses);
         }
+        Rvalue::PtrWriteBytes { dst, value, count } => {
+            note(dst, site, uses);
+            note(value, site, uses);
+            note(count, site, uses);
+        }
         Rvalue::Call { callee, args } => {
             for arg in args {
                 note(arg, site, uses);
@@ -5623,7 +5679,7 @@ fn option_shape(
             let some = layout.variants.iter().position(|variant| !variant.fields.is_empty()).unwrap_or(0);
             let none = layout.variants.iter().position(|variant| variant.fields.is_empty()).unwrap_or(1);
             let payload_ty = layout.variants[some].fields.first().copied().unwrap_or(Ty::Unit);
-            let Some(slot) = layout.llvm_index(some as u32, 0) else {
+            let Some(slot) = layout.llvm_index(some as u32, 0, item.layouts, item.tuples, item.pointees) else {
                 return Err(format!("the `Option` `{what}` returns has no payload slot"));
             };
             let member = member_llvm(item, payload_ty);
@@ -5738,6 +5794,85 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
         Ty::Array { elem: ElemTy::Adt(def), .. } => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Str | ElemTy::Bytes, .. } => true,
         _ => false,
+    }
+}
+
+/// The refusal for a `size_of` whose answer rustc would not give, or `None` when
+/// the layouts agree.
+///
+/// A struct's fields are laid out in rustc's order — sorted by alignment — so a
+/// struct's size is rustc's. A **tuple**'s elements are not: this build lays them
+/// out in declaration order and reads them back the same way, consistently, so the
+/// only place the difference shows is the number itself. `(u8, u64, u16)` is 24
+/// bytes here and 16 in rustc, and an array or a `Vec` of one strides 24. Answering
+/// 24 would be a number rustc never gives, so the call refuses and names the type;
+/// a tuple whose two orders agree (`(u8, u64)` is 16 either way) is answered.
+fn size_answer_reorders_a_tuple(item: &CodegenItem<'_>, ty: Ty) -> Option<String> {
+    let offending = first_padded_tuple(item, ty)?;
+    let (ours, rustc) = match offending {
+        Ty::Tuple(row) => busty_store::tuple_sizes(item.tuples.get(row as usize)?, item.layouts, item.tuples, item.pointees),
+        _ => return None,
+    };
+    Some(format!(
+        "`size_of` of {}, which rustc lays out in a different order: a tuple's elements are stored in declaration order here and sorted by alignment there, so this would answer {ours} bytes where rustc answers {rustc}. Wrap the elements in a struct, whose fields this build does lay out the way rustc does",
+        rust_spelling(item, offending)
+    ))
+}
+
+/// The first tuple inside `ty` whose repr(Rust) size this build's declaration order
+/// gets wrong.
+fn first_padded_tuple(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Tuple(row) => {
+            let elements = item.tuples.get(row as usize)?;
+            if busty_store::tuple_size_disagrees(elements, item.layouts, item.tuples, item.pointees) {
+                return Some(ty);
+            }
+            elements.iter().find_map(|element| first_padded_tuple(item, *element))
+        }
+        Ty::Array { elem, .. } | Ty::Option { elem } => elem.inline().and_then(|element| first_padded_tuple(item, element)),
+        Ty::Adt(def) => {
+            let layout = item.layout(def)?;
+            if layout.union {
+                return None;
+            }
+            layout
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .find_map(|field| first_padded_tuple(item, *field))
+        }
+        _ => None,
+    }
+}
+
+/// A tuple's source spelling, for a refusal a program's author reads: `(u8, u64,
+/// u16)`, `([u8; 3], f64)`. Only the members a tuple can hold by value are spelled
+/// out; anything else — a struct with no name in this table — is "a struct".
+fn rust_spelling(item: &CodegenItem<'_>, ty: Ty) -> String {
+    match ty {
+        Ty::Bool => "bool".to_owned(),
+        Ty::Char => "char".to_owned(),
+        Ty::Int(int) => int.name().to_owned(),
+        Ty::Float(float) => float.name().to_owned(),
+        Ty::Unit => "()".to_owned(),
+        Ty::Array { elem, len } => match elem.inline() {
+            Some(element) => format!("[{}; {len}]", rust_spelling(item, element)),
+            None => "an array".to_owned(),
+        },
+        Ty::Tuple(row) => match item.tuples.get(row as usize) {
+            Some(elements) => {
+                let members: Vec<String> = elements.iter().map(|element| rust_spelling(item, *element)).collect();
+                match members.len() {
+                    1 => format!("({},)", members[0]),
+                    _ => format!("({})", members.join(", ")),
+                }
+            }
+            None => "a tuple".to_owned(),
+        },
+        Ty::Ref { mutable: true, .. } => "a `&mut` reference".to_owned(),
+        Ty::Ref { .. } => "a reference".to_owned(),
+        _ => "a struct".to_owned(),
     }
 }
 
@@ -6071,8 +6206,12 @@ fn intrinsic_call(
             // The two *write* indices, which only this arm needs: everything it
             // reads — which variant is which, and how the tag is compared — comes
             // from `cow_halves`, so the convention lives in one place.
-            let borrowed_at = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
-            let owned_at = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+            let borrowed_at = layout
+                .llvm_index(0, 0, item.layouts, item.tuples, item.pointees)
+                .ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+            let owned_at = layout
+                .llvm_index(1, 0, item.layouts, item.tuples, item.pointees)
+                .ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
             let value = temps.next();
             ir.push_str(&format!("  %{value} = load {adt_ty}, ptr {pointer}\n"));
             let (borrowed, owned, owned_flag) = cow_halves(item, ret_ty, &format!("%{value}"), temps, ir)?;
@@ -6233,6 +6372,44 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{observed} = extractvalue {{ i8, i1 }} %{pair}, 0\n"));
             ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
             store_result(ir, "i1", &irwrite::ssa(&value));
+        }
+        // `AtomicPtr<T>`: one pointer, so every operation is the eight-byte
+        // family's at `ptr`. The `store` is an `atomicrmw xchg` rather than a
+        // `store atomic` because the native backend lowers a `store atomic` as a
+        // plain `mov` — atomic, and a release store, but not the `seq_cst` store
+        // the ordering argument asks for — while `xchg` carries the lock prefix
+        // that makes the write sequentially consistent. A pointer's address is
+        // the value; nothing here reads through it.
+        "__busty_atomic_load_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic ptr, ptr {pointer} seq_cst, align 8\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&value));
+        }
+        "__busty_atomic_store_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+        }
+        "__busty_atomic_swap_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&previous));
+        }
+        "__busty_atomic_compare_exchange_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (current, _) = argument(1, temps, ir)?;
+            let (new, _) = argument(2, temps, ir)?;
+            let pair = temps.next();
+            let observed = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = cmpxchg ptr {pointer}, ptr {current}, ptr {new} seq_cst seq_cst\n"
+            ));
+            ir.push_str(&format!("  %{observed} = extractvalue {{ ptr, i1 }} %{pair}, 0\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&observed));
         }
         // An `Arc` is the same block an `Rc` is: `{ value: T, strong: i64, weak:
         // i64 }`, which is what makes it one word wherever it is held and what
@@ -6684,6 +6861,9 @@ fn intrinsic_call(
             if size_answer_has_no_size(item, ty) {
                 return Err(format!("`size_of` of `{}`, a type with no size: this build's sized stand-in would answer 0, so the call is refused", ty.name()));
             }
+            if let Some(disagreement) = size_answer_reorders_a_tuple(item, ty) {
+                return Err(disagreement);
+            }
             store_result(ir, "i64", &size_of(item, ty).to_string());
         }
         "__busty_align_of" => {
@@ -6710,6 +6890,9 @@ fn intrinsic_call(
                     ty.name()
                 ));
             };
+            if let Some(disagreement) = size_answer_reorders_a_tuple(item, pointee) {
+                return Err(disagreement);
+            }
             store_result(ir, "i64", &size_of(item, pointee).to_string());
         }
         // `core::any::TypeId::of`: the type argument is the whole of the answer,
@@ -7628,13 +7811,12 @@ fn shape_fields(item: &CodegenItem<'_>, shape: GlueShape) -> Result<Vec<GlueFiel
                     if !needs_glue(item, *field_ty) {
                         continue;
                     }
-                    let slot = if layout.has_tag {
-                        layout
-                            .llvm_index(variant as u32, field as u32)
-                            .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?
-                    } else {
-                        field as u32
-                    };
+                    // The field's slot, not its declared index: a repr(Rust)
+                    // payload's members sit in rustc's order, so field 3 of a
+                    // struct may be member 0 of the aggregate.
+                    let slot = layout
+                        .llvm_index(variant as u32, field as u32, item.layouts, item.tuples, item.pointees)
+                        .ok_or_else(|| format!("no slot for field {field} of variant {variant}"))?;
                     fields.push(GlueField { variant, slot: Some(slot), release: RecordRelease::Value(*field_ty) });
                 }
                 // A struct has one variant to walk; an enum's other arms are
@@ -8007,12 +8189,17 @@ fn emit_adt_glue(
             if !needs_glue(item, *field_ty) {
                 continue;
             }
+            // Declaration order is the release order rustc gives a struct's fields;
+            // the address is the member's, which rustc's layout may have moved.
+            let Some(slot) = layout.llvm_index(0, field as u32, item.layouts, item.tuples, item.pointees) else {
+                return Err(format!("no slot for field {field} of `{}`", ty.name()));
+            };
             let address = temps.next();
             ir.push_str(&format!(
-                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
+                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
                 item.llvm(ty)
             ));
-            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: Some(field as u32), release: RecordRelease::Value(*field_ty) }));
+            let entry = plan.and_then(|plan| plan.entry(&GlueField { variant: 0, slot: Some(slot), release: RecordRelease::Value(*field_ty) }));
             emit_field_release(item, RecordRelease::Value(*field_ty), &irwrite::ssa(&address), entry, temps, ir, glues)?;
         }
         return Ok(());
@@ -8050,7 +8237,7 @@ fn emit_adt_glue(
             if !needs_glue(item, *field_ty) {
                 continue;
             }
-            let Some(slot) = layout.llvm_index(index as u32, field as u32) else {
+            let Some(slot) = layout.llvm_index(index as u32, field as u32, item.layouts, item.tuples, item.pointees) else {
                 return Err(format!("no slot for field {field} of variant {index}"));
             };
             let address = temps.next();
@@ -9904,8 +10091,8 @@ fn cow_halves(item: &CodegenItem<'_>, ty: Ty, v: &str, temps: &mut TempCounter, 
         return Err(format!("no layout for def {def}"));
     };
     let adt_ty = item.llvm(ty);
-    let borrowed_slot = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
-    let owned_slot = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+    let borrowed_slot = layout.llvm_index(0, 0, item.layouts, item.tuples, item.pointees).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+    let owned_slot = layout.llvm_index(1, 0, item.layouts, item.tuples, item.pointees).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
     let tag = temps.next();
     ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
     let owned_flag = temps.next();
@@ -10485,6 +10672,18 @@ fn place_address(
                         .ok_or_else(|| format!("union def {def} has no field {index}"))?;
                     continue;
                 }
+                // The place names the field by its **declared** index, which is
+                // the order a payload is written in, not the order codegen stores
+                // it in: a repr(Rust) struct's members follow rustc's alignment
+                // order. An enum's payload keeps its declared position plus the
+                // tag, because its members are declaration-ordered here and a
+                // projection cannot say which variant it is inside.
+                let member = match layout.has_tag {
+                    true => *index,
+                    false => layout
+                        .llvm_index(0, *index, item.layouts, item.tuples, item.pointees)
+                        .ok_or_else(|| format!("def {def} has no field {index}"))?,
+                };
                 let temp = temps.next();
                 ir.push_str("  %");
                 ir.push_str(&temp);
@@ -10493,11 +10692,11 @@ fn place_address(
                 ir.push_str(", ptr ");
                 ir.push_str(&pointer);
                 ir.push_str(", i32 0, i32 ");
-                irwrite::dec(ir, *index as u64);
+                irwrite::dec(ir, member as u64);
                 ir.push('\n');
                 pointer = irwrite::ssa(&temp);
                 // The tag is an `i32`; every other slot has its payload's type.
-                ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                ty = layout.field_ty(member, item.layouts, item.tuples, item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
             }
         }
     }
@@ -10735,6 +10934,14 @@ fn cast_value(
         }
         (Ty::Int(_), Ty::RawPtr { .. }) => {
             irwrite::cast(ir, &temp, "inttoptr", &from_llvm, text, "ptr")
+        }
+        // A function item's operand is already the address it names (`@symbol`)
+        // and a function pointer's value is one, so the cast is the same two
+        // instructions a data pointer's is: nothing at all to a raw pointer, and
+        // `ptrtoint` to an integer.
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => return Ok(text.to_owned()),
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => {
+            irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
         }
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::Int(_)) => {
             irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
@@ -12035,6 +12242,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
         "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n",
         "llvm.memmove" => "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "llvm.memset" => "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n",
         "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
         "close" => "declare i32 @close(i32 noundef)\n",
         "read" => "declare i64 @read(i32 noundef, ptr noundef, i64 noundef)\n",
@@ -14064,6 +14272,10 @@ mod tests {
                     VariantLayout { first: 1, fields: Vec::new(), tag: 0 },
                     VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool], tag: 1 },
                 ],
+                // A payload's members follow rustc's order here, so an enum whose
+                // second variant is `(i32, bool)` is declared `{ i32, i32, i1 }` —
+                // the 4-byte alignment first, then the byte.
+                reorder: true,
                 align: 0,
                 no_size: false,
             },
@@ -14105,7 +14317,7 @@ mod tests {
         let fn_ptrs = vec![FnSig { unsafety: false, params: Vec::new(), ret: Ty::Int(IntTy::I64) }];
         let vtables = vec![busty_store::VTableRow { trait_def: 5, concrete: 9, methods: vec![42, 43] }];
         use busty_store::VariantLayout;
-        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], align: 0, no_size: false })].into_iter().collect();
+        let layouts: busty_resolve::Table<AdtLayout> = [(9, AdtLayout { has_tag: false, union: false, variants: vec![VariantLayout { first: 0, fields: vec![Ty::Int(IntTy::I64)], tag: 0 }], reorder: true, align: 0, no_size: false })].into_iter().collect();
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,

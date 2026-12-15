@@ -882,6 +882,77 @@ order: Ordering,
 ) -> i32 {
 loop {}
 }
+/// `AtomicPtr<T>`: one raw pointer, which is what rustc's is — width 8,
+/// alignment 8 on this target, so `size_of::<AtomicPtr<u8>>()` is 8 here and
+/// in rustc. `new`, `load`, `store`, `swap`, `compare_exchange` and
+/// `compare_exchange_weak` are built; `get_mut` and `into_inner` are not,
+/// which is the gap every other row in this module has and reads as `no
+/// method named get_mut`. The operations are the eight-byte family's on a
+/// pointer: `load atomic ptr`, a locked exchange for `store` and `swap`, and
+/// `cmpxchg` over `ptr`, so the value the pointer names is never read as a
+/// number here and a program cannot observe a half-written pointer.
+pub struct AtomicPtr<T> {
+v: *mut T,
+}
+impl<T> AtomicPtr<T> {
+pub const fn new(value: *mut T) -> AtomicPtr<T> {
+AtomicPtr { v: value }
+}
+pub fn load(&self, order: Ordering) -> *mut T {
+__busty_atomic_load_ptr(self, order)
+}
+pub fn store(&self, value: *mut T, order: Ordering) {
+__busty_atomic_store_ptr(self, value, order)
+}
+pub fn swap(&self, value: *mut T, order: Ordering) -> *mut T {
+__busty_atomic_swap_ptr(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: *mut T,
+new: *mut T,
+success: Ordering,
+failure: Ordering,
+) -> Result<*mut T, *mut T> {
+let observed = __busty_atomic_compare_exchange_ptr(self, current, new, success);
+if observed as usize == current as usize {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+pub fn compare_exchange_weak(
+&self,
+current: *mut T,
+new: *mut T,
+success: Ordering,
+failure: Ordering,
+) -> Result<*mut T, *mut T> {
+let observed = __busty_atomic_compare_exchange_ptr(self, current, new, success);
+if observed as usize == current as usize {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+fn __busty_atomic_load_ptr<T>(a: &AtomicPtr<T>, order: Ordering) -> *mut T {
+loop {}
+}
+fn __busty_atomic_store_ptr<T>(a: &AtomicPtr<T>, value: *mut T, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_swap_ptr<T>(a: &AtomicPtr<T>, value: *mut T, order: Ordering) -> *mut T {
+loop {}
+}
+fn __busty_atomic_compare_exchange_ptr<T>(
+a: &AtomicPtr<T>,
+current: *mut T,
+new: *mut T,
+order: Ordering,
+) -> *mut T {
+loop {}
+}
 }
 pub use crate::std::option::Option;
 pub use crate::std::result::Result;
@@ -5685,6 +5756,19 @@ const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
 /// crate may not need, which costs peak and never a resolution.
 pub fn names_range_syntax<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| text.contains(".."))
+}
+
+/// Whether the crate names `Box`: the one shape a bound on a boxed type can be
+/// about. The box is a builtin type of this compiler rather than a floor
+/// declaration, so its impl rows are spliced by this scan rather than by a
+/// module a crate imports — and `hello`, which names no box, pays for none of
+/// them.
+pub fn names_boxed<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    words.contains("Box")
 }
 
 pub fn names_rc<'a>(texts: impl Iterator<Item = &'a str>) -> bool {

@@ -349,10 +349,16 @@ impl Builder<'_, '_> {
                 let chosen_variant = tag.unwrap_or(0);
                 for (index, variant) in layout.variants.iter().enumerate() {
                     let chosen = index as u32 == chosen_variant;
-                    for (field, field_ty) in variant.fields.iter().enumerate() {
+                    // Members in the order the type declares them: a repr(Rust)
+                    // struct's are rustc's alignment order, not the order the fields
+                    // were written in, and a constant laid out in written order
+                    // against that declaration reads as different fields.
+                    for field in layout.member_order(index as u32, self.item.layouts, self.item.tuples, self.item.pointees) {
+                        let field = field as usize;
+                        let field_ty = variant.fields[field];
                         match (chosen, payload.get(field)) {
-                            (true, Some(value)) => members.push(self.const_data(*field_ty, value)?),
-                            _ => members.push((self.ty(*field_ty), Init::Zero)),
+                            (true, Some(value)) => members.push(self.const_data(field_ty, value)?),
+                            _ => members.push((self.ty(field_ty), Init::Zero)),
                         }
                     }
                 }
@@ -420,6 +426,14 @@ impl Builder<'_, '_> {
                 let label = blob(self, bytes.clone(), false);
                 Some((IrTy::Ptr, Init::Ptr(label)))
             }
+            // A function's address is one relocated word pointing at the
+            // function's own symbol — the same `Abs64` a `&str` static's pointer
+            // is, with the callee where the bytes would be. An integer target is
+            // left to the text path, which refuses it by name.
+            (Ty::FnPtr(_), ConstData::FnAddr(def)) => {
+                let symbol = symbol_of_with(self.item.prefix, self.item.externs, *def);
+                Some((IrTy::Ptr, Init::Ptr(symbol)))
+            }
             _ => None,
         }
     }
@@ -454,7 +468,7 @@ impl Builder<'_, '_> {
         let adts = item.adt_defs();
         for def in adts.iter().copied() {
             let Some(layout) = item.layout(def) else { continue };
-            let members: Vec<IrTy> = layout.members().iter().map(|ty| self.value_ty(*ty)).collect();
+            let members: Vec<IrTy> = layout.members(self.item.layouts, self.item.tuples, self.item.pointees).iter().map(|ty| self.value_ty(*ty)).collect();
             let mut name = String::from("adt");
             irwrite::dec(&mut name, def as u64);
             self.module.named.insert(name, IrTy::Struct(members));
@@ -715,7 +729,7 @@ impl Builder<'_, '_> {
                     if irwrite::is_void(self.item, ty) {
                         continue;
                     }
-                    let Some(slot_index) = layout.llvm_index(0, index as u32) else { return Err("no slot for an aggregate field".into()) };
+                    let Some(slot_index) = layout.llvm_index(0, index as u32, self.item.layouts, self.item.tuples, self.item.pointees) else { return Err("no slot for an aggregate field".into()) };
                     let temp = self.temps.new();
                     self.emit(Instr::Insert {
                         dest: temp.clone(),
@@ -958,13 +972,22 @@ impl Builder<'_, '_> {
                         }
                         Ty::Adt(def) => {
                             let Some(layout) = self.item.layout(def) else { return Err("no layout for a field's struct".into()) };
-                            let field_ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+                            // A place names the field by its declared index; an
+                            // enum's members keep declaration order beside the tag,
+                            // and a struct's follow rustc's alignment order.
+                            let member = match layout.has_tag {
+                                true => *index,
+                                false => layout
+                                    .llvm_index(0, *index, self.item.layouts, self.item.tuples, self.item.pointees)
+                                    .ok_or_else(|| format!("def {def} has no field {index}"))?,
+                            };
+                            let field_ty = layout.field_ty(member, self.item.layouts, self.item.tuples, self.item.pointees).unwrap_or(Ty::Int(busty_store::IntTy::I32));
                             let temp = self.temps.new();
                             self.emit(Instr::Gep {
                                 dest: temp.clone(),
                                 ty: self.ty(ty),
                                 base: pointer,
-                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(*index as i128))],
+                                indices: vec![(IrTy::I32, Operand::Int(0)), (IrTy::I32, Operand::Int(member as i128))],
                             });
                             pointer = Operand::Var(temp);
                             ty = field_ty;
