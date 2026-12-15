@@ -75,6 +75,7 @@ comparison. Neither is a discovery.
 | `sync_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
 | `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
 | `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
+| `sync_rwlock` | `RwLock<T>`: two readers holding at once, `try_write` reporting the readers, a writer excluding `try_read` and writing through its guard, and both sides free again once the guards go |
 | `p37_reference_to_primitive` | a reference to a primitive as a type: an annotated parameter and return, a `&mut` write through the caller's binding, and a struct field borrowed out of a place |
 | `p38_build_script` | the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time |
 | `mem_ops` | `core::mem`: `size_of` on a scalar, a `char`, a struct, an array, a `Vec`, a `String`, an enum with a payload and an `Option`; `align_of` on a scalar and an array; `size_of_val` on a borrow; `swap` on two scalars and on two structs; `replace` on a scalar and a struct; `take` on a scalar; `forget` on a `Box`; `drop` on a value with its own `Drop` impl; and `MaybeUninit` through `uninit`, `write` and `assume_init`. Every number is compared with rustc's, so the program is a claim that this build's layout and rustc's agree on these shapes |
@@ -220,6 +221,11 @@ comparison. Neither is a discovery.
 | `p_chars_consumer_methods` | `count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator` |
 | `p_char_indices_backward_walk` | `str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives |
 | `p_text_iterator_chain` | `bytes()`/`chars()`/`char_indices()` as iterator chain heads — `count`, `collect`, `map`, and the byte offset in the pair |
+| `p_unary_operand_expectation` | `!a` and `-a` under a typed binding, with a shift literal under the operator |
+| `labelled_loop_outer_exit` | `break 'a` / `continue 'a` leave the loop the label names, from a `while` inside a `for` and a `for` inside a `while`, with the unlabelled jumps still innermost |
+| `p_compound_assign_call_index` | `a[f()] op= b` reads the place once, `+=` and `|=` through a call index |
+| `p_unit_struct_path_args` | a generic unit struct's arguments from the field it fills, under a qualified path and a shortened one |
+| `p_cfg_tail_survives` | a `#[cfg]` block dropped after a kept one leaves the kept block as the body's value; a kept one in the middle stays a statement |
 
 <!-- /corpus:programs -->
 
@@ -1690,8 +1696,25 @@ because they are runtime behaviour this layer deliberately does not implement:
     on an `AtomicU8` wraps at 256 the way rustc's does. `sync_atomic_widths` pins
     the layout and all five operations for the six, and
     `conformance/corpus/items/atomic_widths_shape.rs` is the same claim at the
-    conformance floor. `swap` is absent at every width, as it is for the 8-byte
-    family: rustc's is `atomicrmw xchg`, and this build has no arm for it.
+    conformance floor. `swap` is absent at every integer width: rustc's is
+    `atomicrmw xchg`, and this build has no arm for it there.
+  - **`AtomicPtr<T>` is one raw pointer** — width 8, alignment 8, one address and
+    never a number the program could mistake for a value — and its operations are
+    the eight-byte family's on `ptr`: `load atomic ptr` for `load`, `atomicrmw xchg`
+    for `store` and `swap`, and `cmpxchg` over `ptr` for `compare_exchange` and
+    `compare_exchange_weak`. `store` is an exchange rather than a `store atomic`
+    on purpose: the native backend lowers `store atomic` as a plain `mov`, which
+    is atomic and a release store but not the `seq_cst` store the ordering
+    argument asks for, while a locked `xchg` is one. `swap` exists here and at no
+    integer width. `get_mut` and `into_inner` are absent, as they are for every
+    row in the module. A `static` slot is **not** available: this build has no
+    pointer constant in a static initialiser, so `static P: AtomicPtr<u8> =
+    AtomicPtr::new(ptr::null_mut())` is refused as a constant expression
+    (`a cast to *mut T`), and that is a unit about pointer constants rather than
+    about this row.
+    `conformance/corpus/expr/atomic_ptr_ops.rs` pins all five operations, the
+    slot a lost `compare_exchange` must leave alone, and a thousand stores
+    through one alias read back through another.
   - **An atomic's width is its pointee's, at every operation, and that is a rule rather
     than three matches.** The native backend lowers `load atomic`, `store atomic`,
     `cmpxchg`, `xadd` and `xchg` through one `atomic_width` enum, because the three

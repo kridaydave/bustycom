@@ -2,23 +2,16 @@
 // stdout = "true\n"
 // exit = 0
 //
-// This row was a refusal, and the *walk* is still the subject: a signature is read
-// by registration, before the declaration's own field walk, and the position used
-// to be answered `BUSTY001 `make` has no registered signature: registration and
-// lowering disagree` — an internal code on a program rustc compiles. The element
-// row for `&dyn E` exists now, so the signature registers and the program prints
-// rustc's answer.
+// A return type naming an instantiation of `Wrap<T>`: `Option<Wrap<&'static dyn
+// E>>` is `struct Wrap<T> { inner: Vec<T> }` at a reference to a trait object,
+// which `#1046` made an element row, so the signature registers and the program
+// runs.
 //
-// The positions of one shape are kept apart because three different walks read
-// them: a return type by registration (here), a body's annotation by the checker
-// (`dyn_element_annotation_no_layout_refused.rs`), and a declaration's field by
-// the field walk, which names the field (`enum_field_no_layout_refused.rs`).
-//
-// A return type naming an instantiation this build cannot lay out. A signature is
-// read by registration, before the declaration's own field walk, so this position
-// was answered `BUSTY001 `make` has no registered signature: registration and
-// lowering disagree` — an internal code on a program rustc compiles — rather than
-// by the refusal for the type the program wrote.
+// A signature is read by registration, before the declaration's own field walk,
+// so this position was answered `BUSTY001 `make` has no registered signature:
+// registration and lowering disagree` — an internal code on a program rustc
+// compiles — and then `#1047` refused it by name. Neither is the answer now: the
+// row is a `pass` row and compares rustc 1.100.1's bytes.
 //
 // The three positions of one shape are kept apart because they are read by three
 // different walks: a parameter and a return type by registration

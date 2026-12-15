@@ -1768,8 +1768,13 @@ jobs:
           python3 scripts/check_derived.py --check --base "$base" --text $publisher
           python3 scripts/check_derived.py --mutate --text
           python3 scripts/check_derived.py --simulate --text
-          python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
-          grep -q 'conflicted in' /tmp/legacy.txt
+          # The control: the pre-change layout, rebuilt on purpose, green only while the
+          # four files it shared still conflict in both orders. It says `control:` on
+          # every line and carries its own verdict, so this log cannot read as a red
+          # `--simulate` above it — the `grep -q 'conflicted in'` this replaces passed on
+          # any conflict at all, and its unlabelled output sent two threads hunting a
+          # trunk red that master never had.
+          python3 scripts/check_derived.py --simulate --legacy --text
 
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two

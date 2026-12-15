@@ -3698,7 +3698,7 @@ pub use crate::std::ffi::CString;
 const CORE_ATOMIC: &str = r#"pub mod sync {
 pub mod atomic {
 pub use crate::std::sync::atomic::{
-AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicPtr, AtomicU16, AtomicU32, AtomicU64,
 AtomicU8, AtomicUsize, Ordering,
 };
 }
