@@ -2698,6 +2698,37 @@ class ShardTest(unittest.TestCase):
             self.union(records)
         self.assertIn("different compilers", str(refused.exception))
 
+    def test_shards_that_staged_one_binary_apart_are_one_run(self):
+        """Three machines, one binary, three landing times: the union is still one run.
+
+        `written` is when the copy arrived on that host and `newest_source` is what
+        was newest in its checkout; both are provenance and both differ by seconds
+        between machines that measured identical bytes (`md5`, and `bustc_sha256` in
+        the `compilers` block). A union that compared the whole block refused a
+        sharded run of a single build for the order its copies were made.
+        """
+        records = [self.record(os.path.join(self.work, "0.json"),
+                               [case for case in self.cases if case["category"] == "path"], 0, 2),
+                   self.record(os.path.join(self.work, "1.json"),
+                               [case for case in self.cases if case["category"] == "str"], 1, 2,
+                               binary=dict(self.binary(md5="aaaa"), written="2026-12-13T00:01:09Z",
+                                           newest_source="2026-12-13T00:00:12Z"))]
+        merged = self.union(records)
+        self.assertEqual(merged["totals"]["cases"], len(self.cases))
+        self.assertEqual([block["binary"]["md5"] for block in merged["shards"]], ["aaaa", "aaaa"],
+                         "the union does not carry the binary each shard measured")
+
+    def test_shards_that_measured_different_binaries_are_refused(self):
+        records = [self.record(os.path.join(self.work, "0.json"),
+                               [case for case in self.cases if case["category"] == "path"], 0, 2,
+                               bustc="aaaa"),
+                   self.record(os.path.join(self.work, "1.json"),
+                               [case for case in self.cases if case["category"] == "str"], 1, 2,
+                               binary=self.binary(md5="bbbb"))]
+        with self.assertRaises(conformance.NoSubject) as refused:
+            self.union(records)
+        self.assertIn("measured by different binaries", str(refused.exception))
+
     def test_records_from_different_splits_are_refused(self):
         records = [self.record(os.path.join(self.work, "0.json"),
                                [case for case in self.cases if case["category"] == "path"], 0, 2),
