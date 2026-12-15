@@ -1,24 +1,26 @@
 // kind = "pass"
-// stdout = "abcd 4\n1 7\n"
+// stdout = "abcd 4 true\n1 7\n"
 // exit = 0
 //
-// `String::reserve`: room for `n` more bytes in the string's buffer. The buffer is the
-// three words a `Vec<u8>` has, so this is the vector's own reservation applied to the
-// string's header — and the element is one byte by the string's definition, never the
-// count's width (a reservation sized as if the element were a `usize` allocates a
-// quarter of what four pushes need and corrupts the heap on the fourth). The second
-// line is the same call on a `Vec<u8>` from the same source: the two must stay one
-// mechanism, so a change that special-cased strings by breaking the vector shows here.
-// The text after both reservations is printed, because a reservation that lost the
-// buffer's contents or its length prints a shorter string rather than a wrong capacity.
+// `String::reserve`: room for `n` more **bytes** in the string's buffer. The buffer is
+// the three words a `Vec<u8>` has, so this is the vector's own reservation applied to
+// the string's header — and the element is one byte by the string's definition, never
+// the count's width. The capacity assertion is what makes the case a test of the
+// reservation rather than of `push_str`: `abcd 4` prints whether `reserve(100)`
+// allocated nothing, allocated a quarter of the ask as if the element were a `usize`,
+// or allocated an eighth, so only the capacity can see the difference — and rustc
+// answers true for it, which is what makes the row comparable at all. The text after
+// both reservations is printed because a reservation that lost the buffer's contents
+// or its length prints a shorter string rather than a wrong capacity. The second line
+// is the same call on a `Vec<u8>`: the two must stay one mechanism.
 // ---
 fn main() {
     let mut acc = String::new();
     acc.reserve(32);
     acc.push_str("abc");
-    acc.reserve(64);
+    acc.reserve(100);
     acc.push('d');
-    println!("{} {}", acc, acc.len());
+    println!("{} {} {}", acc, acc.len(), acc.capacity() >= 100);
     let mut v: Vec<u8> = Vec::new();
     v.reserve(2);
     v.push(7);

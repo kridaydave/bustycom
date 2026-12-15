@@ -6490,10 +6490,10 @@ pub fn names_text<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// in the pipeline fails on it.
 pub const TEXT_NAMES: &[&str] = &[
     // `String::from_utf8` and its unchecked sibling are floor functions in
-    // `__busty_alloc_crate::string_bytes`, and they name `std::str::Utf8Error`:
-    // a crate that calls one reaches the text surface.
-    "from_utf8",
-    "from_utf8_unchecked",
+    // `core::string_bytes`, and they name `std::str::Utf8Error`: a crate that calls
+    // one reaches the text surface. `from_utf8`/`from_utf8_unchecked` are already
+    // listed below with the rest of the bytes the module declares; only the type
+    // is new here.
     "FromUtf8Error",
     "FromStr",
     "ParseError",
