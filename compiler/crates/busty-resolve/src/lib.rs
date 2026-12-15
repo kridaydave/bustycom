@@ -13456,7 +13456,7 @@ fn option_ty(
             refusal(
                 diags,
                 span,
-                &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
+                &format!("an `Option` of `{}` (a payload here is {}, and `{}` is not)", res.ty_name(inner), PAYLOAD_ROWS, res.ty_name(inner)),
             );
             None
         }
@@ -14077,7 +14077,7 @@ fn ty_of(
                     ArrayLength::Param(param) => Ty::ArrayParam { elem, param },
                 }),
                 None => {
-                    refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
+                    refusal(diags, span, &format!("an array of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)));
                     None
                 }
             }
@@ -14091,7 +14091,7 @@ fn ty_of(
                 }
                 Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                 None => {
-                    refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
+                    refusal(diags, span, &format!("a slice of `{}` (an element here is {}, and `{}` is not)", res.ty_name(inner), ELEMENT_ROWS, res.ty_name(inner)));
                     None
                 }
             }
@@ -14625,6 +14625,20 @@ fn resolve_fields(
 /// annotation or `Box::new` (the checker). One string, because a wall is only a
 /// wall where every path meets the same one.
 pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi::CStr>`): rustc's is a two-word pointer and this build's `Box<T>` is one word";
+
+/// The element types a container here carries in a slot of its own row, spelled
+/// for a refusal — one string, because a container's element list was restated in
+/// a dozen messages and outgrew most of them: a `String`, a tuple, a `&str` and a
+/// `Vec` are elements, and `Option<String>` is a payload, so a list naming four
+/// kinds told a reader their working program was impossible.
+pub const ELEMENT_ROWS: &str =
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a tuple, a reference to a struct, a struct, an enum, a `Vec` or an `Option`";
+
+/// What an `Option`'s payload may be: the element rows above, plus the one-word
+/// shapes an option carries beside its tag — a reference to anything, a raw
+/// pointer, and a `Box<dyn Trait>`.
+pub const PAYLOAD_ROWS: &str =
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a tuple, a reference, a raw pointer, a struct, an enum, a `Vec`, an `Option` or a `Box<dyn Trait>`";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has

@@ -1261,27 +1261,27 @@ impl TySrc {
             TySrc::ConstParam(name) => format!("the const parameter `{name}`"),
             TySrc::ConstExpr(expr) => format!("the constant expression `{}`", expr.spelling()),
             TySrc::App { name, args } => {
-                let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
+                let args: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
                 format!("the type `{name}<{}>`", args.join(", "))
             }
-            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
+            TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.spelling()),
             TySrc::Fn { unsafety, params, ret } => {
-                let params: Vec<String> = params.iter().map(|param| param.describe()).collect();
-                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.describe())
+                let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
+                format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.spelling())
             }
-            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
+            TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.spelling()),
             TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
-                format!("the type `<{} as {}{}>::{name}`", self_ty.describe(), trait_path.join("::"), args_of(trait_args))
+                format!("the type `<{} as {}{}>::{name}`", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
-            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
-            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
-            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
-            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
-            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
+            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.spelling(), len.describe()),
+            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
+            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
+            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
+            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
             TySrc::Dyn { path, bounds } => format!("the type `{}`", dyn_spelling(path, bounds)),
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
-                let listed: Vec<String> = elements.iter().map(|element| element.describe()).collect();
+                let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
                 format!("the type `({})`", listed.join(", "))
             }
             TySrc::Unsupported(text) => text.clone(),
@@ -11022,7 +11022,7 @@ impl BuiltinExpansion {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
                 span,
-                format!("a `#[path]` on `mod {name};` is not implemented in this build: it names its own file, and a module is otherwise resolved by name"),
+                format!("a `#[path]` on a `mod {name};` that a macro wrote is not implemented in this build: the attribute is read for a module a file declares, and a module a macro declares is found by the name beside the invocation"),
             );
             return None;
         }
