@@ -39,6 +39,7 @@
 
 use std::collections::HashMap;
 
+mod const_data;
 mod const_fn;
 pub use const_fn::{ConstFn, ConstFns};
 
@@ -721,6 +722,15 @@ pub struct ValueItem {
     pub ty: Ty,
     pub value: ExprTree,
     pub is_static: bool,
+    /// `static mut NAME: T`: a place whose writes need an `unsafe` block.
+    pub mutable: bool,
+    /// A `static`'s initialiser, evaluated at compile time into the value its
+    /// storage starts with — one address for the program, never a per-body copy.
+    /// `None` for a `const` (whose value is the initialiser itself) and for a
+    /// `static` whose initialiser could not be folded, with the reason in
+    /// [`ValueItem::fold_refusal`].
+    pub folded: Option<busty_store::ConstData>,
+    pub fold_refusal: Option<String>,
     pub span: Span,
 }
 
@@ -1343,6 +1353,11 @@ pub struct Resolution {
     /// initialiser: a call is a constant expression only when its body can be
     /// evaluated, and that needs the body.
     pub const_fns: ConstFns,
+    /// The same bodies by the def the name resolved to. A call site knows the
+    /// callee's def, and two constructors called `new` are two bodies: the name
+    /// table cannot tell them apart, so the one that folds a `static` reads this
+    /// one.
+    pub const_fn_bodies: std::collections::HashMap<DefId, ConstFn>,
     /// Whether every `impl` has been read, so a constant's impl can no longer
     /// appear: a length written as an associated constant waits for it silently
     /// and is an error only afterwards.
@@ -6653,6 +6668,15 @@ fn register_items<'a>(
                         );
                     }
                 }
+                // A `const fn`'s body is kept by def as well as by name: folding a
+                // `static`'s initialiser calls one, and a call site has the def the
+                // name resolved to — two constructors called `new` are two bodies
+                // a name-keyed table has already dropped as ambiguous.
+                if f.constness {
+                    if let Some(body) = res.const_fns.at(f.name_span.file.0, f.name_span.lo).cloned() {
+                        res.const_fn_bodies.insert(def, body);
+                    }
+                }
                 // The signature itself is built after the type names exist, because
                 // a parameter may name a struct declared below.
                 pending.push((def, PendingItem::Fn(f), module));
@@ -6769,8 +6793,8 @@ fn register_items<'a>(
                 // rather than dropped because the item's own shape lost the list.
                 // An attribute that refuses the item means it does not exist.
                 if judge_attrs(&c.attrs, Shape::Item, item.span, &c.name, res, diags) {
-                    if c.mutable {
-                        refusal(diags, item.span, "a `static mut` (only an immutable `static` is a value here)");
+                    if c.mutable && !c.is_static {
+                        refusal(diags, item.span, "a `mut const` (no such item: `mut` is a `static`'s)");
                     } else if c.value.is_none() {
                         diags.error(Code::NOT_BUILT, item.span, format!("the constant `{}` has no value", c.name));
                     } else {
@@ -7366,6 +7390,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 ty,
                 value,
                 is_static: false,
+                mutable: false,
+                folded: None,
+                fold_refusal: None,
                 span: Span::DUMMY,
             });
         }
@@ -9809,6 +9836,7 @@ pub fn register(
         drops: Vec::new(),
         consts: Vec::new(),
         const_fns,
+        const_fn_bodies: HashMap::new(),
         consts_settled: false,
         values: Vec::new(),
         places: Vec::new(),
@@ -10453,6 +10481,21 @@ pub fn register(
         let scope = Scope::plain(&[], None);
         let what = format!("the type of `{}`", c.name);
         if let Some(ty) = ty_of(store, &mut res, *module, &c.ty, &scope, &what, span, diags) {
+            // A `static`'s initialiser is evaluated here, at the item: the value
+            // it starts with is data in the object, and every body that names the
+            // static reads that one place. A `const` is the value itself and needs
+            // no storage.
+            let (folded, fold_refusal) = match c.is_static {
+                false => (None, None),
+                true => {
+                    let mut seen = vec![*def];
+                    match const_data::fold(store, &mut res, *module, ty, &value, &mut seen) {
+                        Ok(data) => (Some(data), None),
+                        Err(LenMiss::Refused(reason)) => (None, Some(reason)),
+                        Err(LenMiss::Waiting) => (None, Some("an initialiser this pass could not settle".to_owned())),
+                    }
+                }
+            };
             res.values.push(ValueItem {
                 def: *def,
                 module: *module,
@@ -10460,6 +10503,9 @@ pub fn register(
                 ty,
                 value,
                 is_static: c.is_static,
+                mutable: c.mutable,
+                folded,
+                fold_refusal,
                 span,
             });
         }
@@ -13020,7 +13066,7 @@ fn array_len(
 /// A value a length expression folded to: an integer, or the `bool` a comparison
 /// produced, which `(PTR_BYTES < 8) as usize` turns into 0 or 1.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LenVal {
+pub(crate) enum LenVal {
     Int(i128),
     Bool(bool),
     /// `()` — and a block with no tail — so a statement-shaped constant
@@ -13176,10 +13222,27 @@ fn collect_const_fns(items: &[busty_syntax::ItemTree], into: &mut ConstFns) {
     for item in items {
         match &item.data {
             busty_syntax::ItemData::Fn(function) if function.constness => {
-                into.insert(
+                into.insert_at(
                     function.name.clone(),
+                    function.name_span.file.0,
+                    function.name_span.lo,
                     ConstFn { params: function.params.iter().map(|p| p.name.clone()).collect(), body: function.body.clone() },
                 );
+            }
+            // A constructor written in an `impl` block is a `const fn` like any
+            // other: `AtomicUsize::new` is what a `static` atomics counter is
+            // initialised with, and its body is only reachable through here.
+            busty_syntax::ItemData::Impl(tree) => {
+                for method in &tree.methods {
+                    if method.constness {
+                        into.insert_at(
+                            method.name.clone(),
+                            method.name_span.file.0,
+                            method.name_span.lo,
+                            ConstFn { params: method.params.iter().map(|p| p.name.clone()).collect(), body: method.body.clone() },
+                        );
+                    }
+                }
             }
             busty_syntax::ItemData::Mod(module) => {
                 if let Some(nested) = &module.items {
@@ -13382,7 +13445,7 @@ fn len_value_env(
 /// One operator over two folded values. Every arithmetic arm is checked, so a
 /// length that would wrap is refused rather than folded to a number the source
 /// never wrote.
-fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<LenVal, LenMiss> {
+pub(crate) fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<LenVal, LenMiss> {
     use busty_syntax::BinOp;
     let overflow = || LenMiss::Refused("its value overflows an `i128`".to_owned());
     match (op, left, right) {
@@ -13417,7 +13480,7 @@ fn len_binary(op: busty_syntax::BinOp, left: LenVal, right: LenVal) -> Result<Le
 /// One `as` cast over a folded value: a `bool` is 0 or 1, and an integer keeps the
 /// low bits of the type it is cast to, sign-extended when that type is signed —
 /// which is what `as` means, so a cast to a narrow type can change the answer.
-fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
+pub(crate) fn len_cast(value: LenVal, ty: &TySrc) -> Result<LenVal, LenMiss> {
     let int = match ty {
         TySrc::Int(int) => *int,
         TySrc::Bool => {
@@ -17427,6 +17490,13 @@ fn register_impl(
                     ),
                 );
                 continue;
+            }
+        }
+        // A `const fn` written in an `impl` block is a body the fold may call —
+        // `AtomicUsize::new` is one — and its def is the one the method row holds.
+        if f.constness {
+            if let Some(body) = res.const_fns.at(f.name_span.file.0, f.name_span.lo).cloned() {
+                res.const_fn_bodies.insert(def, body);
             }
         }
         res.push_params(def, method_params.clone());

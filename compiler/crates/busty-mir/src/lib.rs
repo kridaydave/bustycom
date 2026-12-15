@@ -91,6 +91,11 @@ pub struct MirBody {
     pub ret: Ty,
     /// One entry per local, parameters first. Index is the [`Local`]'s number.
     pub locals: Vec<Ty>,
+    /// Each `static` this body names: the local that stands for it and the row of
+    /// [`busty_store::Store::globals`] it stands for. The local has no frame slot;
+    /// its place is the global's address, so codegen emits no `alloca` for it and
+    /// every read and write through it reaches that one place.
+    pub globals: Vec<(Local, u32)>,
     pub params: u32,
     pub blocks: Vec<BasicBlock>,
     pub literals: Vec<Literal>,
@@ -737,6 +742,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             owner: checked.owner,
             ret: checked.sig.ret,
             locals: checked.locals.iter().map(|local| local.ty).collect(),
+            globals: checked.statics.iter().map(|(local, row)| (Local(*local), *row)).collect(),
             params: checked.params.len() as u32,
             blocks: vec![BasicBlock::default()],
             literals: Vec::new(),
@@ -993,17 +999,9 @@ fn option_payload_place(place: &Place) -> Place {
 fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
     let mut projections = Vec::new();
     let mut ty = ty;
-    loop {
-        let pointee = match ty {
-            Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::AppRef { app, .. } => Ty::App(app),
-            Ty::PrimRef { elem, .. } => elem.ty(store),
-            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
-                Some(pointee) => pointee,
-                None => break,
-            },
-            _ => break,
-        };
+    // The layer map is the checker's own, so the projection the patterns are
+    // matched in is the type the checker typed them against.
+    while let Some(pointee) = busty_typeck::pattern_pointee_once(store, ty) {
         projections.push(Projection::Deref);
         ty = pointee;
     }
@@ -3008,6 +3006,28 @@ impl Builder<'_> {
                     Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), args: vec![value, dst] },
                 );
                 Ok(Operand::Copy(out))
+            }
+            // A `char` pattern as the text it spells: the scalar written into a
+            // four-byte slot of this frame's — the widest encoding a scalar has —
+            // and read back as the pair of words the byte kernels take. The slot
+            // is zeroed first so the bytes past the encoding are defined, and the
+            // length is the width the encoder returned rather than the slot's.
+            TExprKind::CharText(inner) => {
+                let code = self.lower_expr(inner)?;
+                let byte = Ty::Int(IntTy::U8);
+                let buffer = self.temp(Ty::Array { elem: ElemTy::Int(IntTy::U8), len: 4 });
+                self.assign(buffer, Rvalue::ArrayRepeat { value: Operand::Int(0, byte), len: 4 });
+                let view = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true });
+                self.assign(
+                    view,
+                    Rvalue::MakeSlice { place: Place { local: buffer, projections: Vec::new() }, elem: ElemTy::Int(IntTy::U8), len: 4 },
+                );
+                let text = self.temp(expr.ty);
+                self.assign(
+                    text,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), args: vec![code, Operand::Copy(view)] },
+                );
+                Ok(Operand::Copy(text))
             }
             TExprKind::MapNew { .. } => {
                 let temp = self.temp(expr.ty);
@@ -6694,25 +6714,26 @@ impl Builder<'_> {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
             }
             TPat::Int { value, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Int(*value, ty)));
+                let (operand, ty) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Int(*value, ty)));
             }
             TPat::Bool(value) => {
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
+                let (operand, _) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
             TPat::IntRange { lo, hi, inclusive, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let (operand, ty) = self.pattern_value(place);
                 let above = self.temp(Ty::Bool);
-                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                self.assign(above, Rvalue::Binary(BinOp::Ge, operand, Operand::Int(*lo, ty)));
                 let below = self.temp(Ty::Bool);
                 let op = match inclusive {
                     true => BinOp::Le,
                     false => BinOp::Lt,
                 };
-                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(below, Rvalue::Binary(op, operand, Operand::Int(*hi, ty)));
                 self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
             }
             // The length is the whole test: `[a, b]` matches a slice of two and
@@ -6751,6 +6772,32 @@ impl Builder<'_> {
             }
         }
         Some(Operand::Copy(yes))
+    }
+
+    /// The operand a pattern's scalar test compares, and the type that value has.
+    /// A pattern over a reference is matched against the value the reference names
+    /// — the checker peels the same layers to type it — so the place the pattern
+    /// hands the test carries those dereferences, and the comparison reads through
+    /// them into a temporary rather than testing the address the scrutinee local
+    /// holds. The layer types come from the checker's own
+    /// `pattern_pointee_once`, so the two cannot disagree about what is behind a
+    /// reference.
+    fn pattern_value(&mut self, place: &Place) -> (Operand, Ty) {
+        let mut ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+        if place.projections.is_empty() {
+            return (Operand::Copy(place.local), ty);
+        }
+        for projection in &place.projections {
+            match projection {
+                Projection::Deref => ty = busty_typeck::pattern_pointee_once(self.store, ty).unwrap_or(ty),
+                // A scalar test is made against the pattern's own place, whose only
+                // projections are the dereferences above; a field has its own local.
+                _ => {}
+            }
+        }
+        let value = self.temp(ty);
+        self.assign(value, Rvalue::Read(place.clone()));
+        (Operand::Copy(value), ty)
     }
 
     /// Whether this pattern takes a `Copy`-less value out of the scrutinised
@@ -7310,6 +7357,7 @@ mod tests {
             params: Vec::new(),
             block: TBlock { stmts: stmt.into_iter().collect(), tail: None, ty: Ty::Unit, diverges: false },
             closure: None,
+            statics: Vec::new(),
             generic: Vec::new(),
             closures: Vec::new(),
             opaque_needed: false,

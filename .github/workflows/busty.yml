@@ -5,11 +5,23 @@ on:
     branches: [master]
   pull_request:
     # `labeled` and `unlabeled` are the point: `heavy` is the one label that buys a
-    # runner's worth of measurement, and without these types a label added to an
-    # already-pushed head started no run at all. It means one thing, in both places
-    # that read it: the whole memory ladder (`TIERS`, below) and a deeper bar sweep
-    # (`HEAD_TIERS`, `PORTABLE_RUNGS`, `REPS`, `WARMUP`). A label that reached only
-    # one of them would buy a full ladder the sweep did not measure, or the reverse.
+    # runner's worth of graded measurement, and without these types a label added to an
+    # already-pushed head started no run at all. It means one thing: **this change can
+    # move the graded row**, so the whole memory ladder (`TIERS`, below) and the deeper
+    # bar sweep (`HEAD_TIERS`, `PORTABLE_RUNGS`, `REPS`, `WARMUP`) are asked for. The
+    # two are read together because a label that reached only one would buy a full
+    # ladder the sweep did not measure, or the reverse. `distance` reads it too, as
+    # advisory work on a change that might move a real tree.
+    #
+    # `in-process` deliberately does NOT read it any more. The label is now narrowed to
+    # what can move the graded row — prelude, floor, pipeline, codegen — so a pull
+    # request that adds a corpus case or fixes a diagnostic does not carry it; and the
+    # LLVM arm is the only lane that reads a *new case* on the second encoder. Leaving
+    # the arm behind the label would have made every unlabelled case land compiled by
+    # one encoder and unread by the other, which is the class of defect that arm exists
+    # to find (#879's zero-byte layer was invisible to the native arm). So the arm runs
+    # on every pull request and the label buys the ladder: the arm is correctness, the
+    # ladder is a number.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
     # The merge queue's event: a queued entry is checked on a synthesized
@@ -778,19 +790,21 @@ jobs:
           fi
           echo "every required lane for a $EVENT_NAME run reported a verdict: build=$LANE_BUILD selftest=$LANE_SELFTEST memory=$LANE_MEMORY"
           # The LLVM arm is not one of the required lanes and nothing here may fail on it:
-          # it measures, on the second backend, what `selftest` measures on the default one,
-          # and it moved off the default pull request on 14 Dec because it was 522 s of a
-          # pull request's 1,580 runner-seconds. What this job still owes a reader is its
-          # disposition: "the LLVM arm did not run" is a fact a merge decision should see,
-          # and only the lane's own conclusion may turn it red.
+          # it measures, on the second backend, what `selftest` measures on the default one.
+          # It runs on **every** pull request, because it is the only lane that compiles a
+          # new corpus case with the second encoder and `heavy` no longer travels with a
+          # case. What this job still owes a reader is its disposition: "the LLVM arm did
+          # not run" is a fact a merge decision should see — on a pull request it now means
+          # the arm was skipped by a gate rather than by its own `if` — and only the lane's
+          # own conclusion may turn it red.
           case "$LANE_INPROCESS" in
             success) echo "the LLVM arm measured this tree: in-process=success" ;;
             skipped)
-              echo "::notice::the LLVM arm did not run on this $EVENT_NAME run (in-process=skipped); the nightly measures it on master, and a \`heavy\` label asks for it before a merge"
+              echo "::notice::the LLVM arm did not run on this $EVENT_NAME run (in-process=skipped); it runs on every pull request, and the nightly measures it on master"
               {
                 echo "### the LLVM arm was not measured on this tree"
                 echo ""
-                echo "\`in-process\` reports \`skipped\`: it runs on the nightly and on a dispatch against master, and on a pull request that carries the \`heavy\` label. Add that label if this change can move the LLVM backend."
+                echo "\`in-process\` reports \`skipped\`: it runs on every pull request, and on the nightly and a dispatch against master. On a pull request a skip is not the shape of the gate — every pull request asks for this lane — so read its \`if\` and what it needed."
               } >> "$GITHUB_STEP_SUMMARY" ;;
             *) echo "::notice::the LLVM arm's own lane reported in-process=$LANE_INPROCESS" ;;
           esac
@@ -802,6 +816,15 @@ jobs:
     # on the default branch is readable by every branch, so master is the one place this
     # runs. On a push it hits (nothing to do) or warms a pin that moved; on the nightly it
     # also refreshes an entry the store has evicted.
+    #
+    # It is not a predecessor of `in-process` on a pull request, and it must not be made
+    # one now that the arm runs on every pull request: an entry saved on a pull request is
+    # scoped to that pull request and invisible to the next, so a warmer on the same run
+    # could only populate a cache it alone would read, one run too late to help. The order
+    # is across runs instead — every landing to master warms the entry, and the pull
+    # request that asks for the arm reads what master saved. A miss costs the ~48 s install,
+    # not a verdict: the arm's own `Ask the compiler which backend it selected` step is what
+    # proves the headers it linked are LLVM 23.
     if: github.event_name == 'push' || github.event_name == 'schedule'
     # Hosted, not the anchor: this job *is* the LLVM 23 install, and LLVM 23 is the one
     # thing the box is not for. It also only runs on a push or the nightly, where the
@@ -815,12 +838,13 @@ jobs:
 
   in-process:
     # The `llvm` feature assembles IR inside the compiler by linking LLVM, which
-    # needs LLVM 23's development headers. The two self-hosted workers have them
-    # (LLVM 23.1.3); the hosted `ubuntu-24.04` runner ships LLVM 18, which
-    # `llvm-sys 231` does not build against. This job therefore installs LLVM 23
-    # from LLVM's own apt repository on the hosted runner, and the version check
-    # below still refuses a build against any other LLVM: the install is what makes
-    # the check pass, not a relaxation of it.
+    # needs LLVM 23's development headers. The box carries the 23 *runtime* and not
+    # the headers (no `--features llvm` build there has been green); the hosted
+    # `ubuntu-24.04` runner ships LLVM 18, which `llvm-sys 231` does not build
+    # against. This job therefore installs LLVM 23 from LLVM's own apt repository on
+    # the hosted runner, and the version check below still refuses a build against
+    # any other LLVM: the install is what makes the check pass, not a relaxation of
+    # it.
     #
     # What it answers is the second backend's: the whole conformance corpus,
     # assembled by LLVM, held to rustc case by case — once with the assembler inside
@@ -835,37 +859,42 @@ jobs:
     # write one record each, because the verdict step refuses to read one arm's
     # numbers as the other's.
     #
-    # OFF the default pull-request path, and the measurement is why. On 14 Dec, over the 22
-    # pull-request runs that measured this lane, it cost 522 s a run at the median (85-793 s) —
-    # a third of a pull request's 1,580 runner-seconds and, more to the point, the *tail*: it
-    # outlived `build`+`selftest` in most runs, and it held a third slot at the same time
-    # as the required pair, so a run asked a five-job pool for three of them at once. Nothing
-    # needed it for a merge: branch protection wants `selftest` and `memory` by name, and
-    # #615 merged with this lane green and #589 merged through `memory` and `selftest`.
+    # ON every pull request, unlabelled ones included, and the correctness is why. It was
+    # off the default path from 14 Dec for a measurement: over the 22 pull-request runs
+    # that measured it, it cost 522 s a run at the median (85-793 s) — a third of a pull
+    # request's 1,580 runner-seconds, and the *tail*, holding a third slot beside the
+    # required pair. The reasoning that removed it was right about the wall and wrong about
+    # what it buys, which is not a number: it is the only lane where a *new corpus case* is
+    # compiled by the second encoder. `heavy` now means "this change can move the graded
+    # row" (see `on.pull_request`), so a case-carrying or diagnostic-carrying pull request
+    # no longer wears it — and with the arm behind that label, every unlabelled case would
+    # have landed read by one encoder and never by the other. #879's zero-byte layer was
+    # exactly that: invisible to the native arm, found only here. A case is worth adding
+    # only if both encoders have compiled it, so the arm runs on every pull request and
+    # `heavy` buys the ladder instead. The cost is stated rather than hidden: 8-12 minutes
+    # of a hosted runner per pull request, on a runner of its own rather than one the
+    # required pair waits behind.
     #
-    # So it moved rather than shrank — same two arms, same `llvm_arm_verdicts.py` bars,
-    # same artifacts, one lane. Where it runs now, and what each place catches:
+    # Where it runs, and what each place answers:
     #
+    #   every pull request  every case the branch carries, old and new, on the second
+    #                       encoder — the arm's own job, and the reason this lane exists;
     #   nightly + dispatch  master's LLVM backend, measured daily on a quiet fleet and on
-    #                       demand (`gh workflow run busty.yml`), beside `compat`, `codegen`,
-    #                       `benchmark` and `coverage`, which are already landing-shaped work
-    #                       that moved off the pull request for the same reason;
-    #   `heavy` label       a pull request that wants the LLVM arm before merging, which is
-    #                       where a reviewer asks for it (the same label that buys `memory`'s
-    #                       deep ladder and `distance`).
+    #                       demand (`gh workflow run busty.yml`), so a master no pull
+    #                       request measured is still read.
     #
     # NOT on push, and that is a measurement rather than a preference: a landing that
     # verifies costs `settle` 97 s + `build` 40 s + `selftest` 582 s today (~722 s), and the
-    # pool runs about five jobs at once and a landing already holds two of them. Adding
-    # 522 s to every verifying landing is the same starvation this change removes from pull
-    # requests, moved onto the trunk. A landing is caught by the nightly instead, and a
-    # landing that touches codegen is
-    # exactly the pull request that asks for `heavy`.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
+    # pool runs about five jobs at once and a landing already holds two of them. The nightly
+    # covers a landing whose pull request was red or never ran. NOT on a merge-queue entry:
+    # that entry re-checks a head whose pull request already read the arm, on a synthesized
+    # merge commit, and this lane is not a required check, so nothing in the queue waits on
+    # it — adding 8-12 minutes per batch would buy a second reading of the same corpus at
+    # the price of every queued pull request's gate.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     # `GRADED_RUNNER`, not the anchor: the `llvm` feature links LLVM 23's development
     # headers, which the box does not have, and no `--features llvm` build on it has been
-    # green. A `heavy` pull request is the one place this lane is asked for, and it asks a
-    # hosted runner.
+    # green. Every pull request asks for this lane, so it is hosted for every pull request.
     runs-on: *graded-runner
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
@@ -888,6 +917,27 @@ jobs:
           ir-assembler: false
           cache-targets: false
       - uses: ./.github/actions/llvm-23
+      - name: Name the LLVM prefix the next step links
+        # A runner whose LLVM install did not land fails in the *build* below: `llvm-sys`
+        # exits 101 looking for a prefix and every gate behind it is skipped, which reads
+        # exactly like a codegen bug in the pull request. So the prefix is asked for and
+        # printed here, and its development headers are required. A failure at this line
+        # is provisioning; a failure after it is this tree's, because the build step's
+        # message says which of the two it was.
+        shell: bash
+        run: |
+          set -uo pipefail
+          prefix="$(llvm-config --prefix)"
+          echo "llvm-config: $(command -v llvm-config) $(llvm-config --version), prefix $prefix"
+          missing=''
+          for h in llvm/IR/LLVMContext.h llvm-c/Core.h; do
+            [ -f "$prefix/include/$h" ] || missing="$missing $prefix/include/$h"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::this runner carries LLVM but not the development headers the feature build links, so the LLVM arm cannot run here and nothing about this pull request was measured: missing$missing. That is the runner's provisioning, not this tree."
+            exit 1
+          fi
+
       - name: Build the compiler and the assembler helper with the `llvm` feature
         shell: bash
         env:
@@ -895,8 +945,15 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           cd compiler
-          cargo build -p busty-driver --bin bustc --features llvm
-          cargo build -p busty-codegen --bin busty-asm --features llvm
+          # A build failure is annotated with what the prefix step found, so the two cases
+          # never read alike: `llvm-sys` refusing the installation it was handed is
+          # provisioning, and anything else is the tree.
+          for bin in busty-driver:bustc busty-codegen:busty-asm; do
+            if ! cargo build -p "${bin%%:*}" --bin "${bin##*:}" --features llvm; then
+              echo "::error::cargo failed building ${bin##*:} --features llvm with LLVM $(llvm-config --version) at $(llvm-config --prefix), whose headers the step above required. The installation was readable, so read this as the tree's build."
+              exit 1
+            fi
+          done
 
       - name: Ask the compiler which backend it selected
         # The arm's own claim, read back from the compiler rather than inferred from
