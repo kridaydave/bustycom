@@ -39,8 +39,13 @@ pub use pipeline::{Phase, Session, PHASE_ORDER};
 /// memory claim in this repository is priced in — reads the *transient*
 /// peak of the largest burst, not the live set. Trimming at the phase
 /// boundaries the stamps already mark (see `pipeline::PhaseStamps::stamp`)
-/// makes the resident set track live heap again. `malloc_trim` is glibc;
-/// on a libc without it this is a no-op.
+/// makes the resident set track live heap again. `malloc_trim` is glibc; a libc
+/// without the symbol (musl) fails the link rather than building a compiler whose
+/// trim is silently absent.
+// SAFETY: `malloc_trim` is glibc's, declared here with its exact C signature —
+// `int malloc_trim(size_t)` — and the declaration is gated on the same
+// `target_os = "linux"` as the only call, so the symbol resolves at link time to
+// that function or the build fails there rather than at run time.
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn malloc_trim(pad: usize) -> i32;
@@ -48,6 +53,10 @@ unsafe extern "C" {
 
 #[cfg(target_os = "linux")]
 pub fn trim_heap() {
+    // SAFETY: `malloc_trim` takes its per-arena locks, so it is callable from any
+    // thread and from a process that is allocating on another; `0` is the
+    // documented argument meaning "trim every arena as far as possible". The
+    // return value says how much was released and is deliberately ignored.
     unsafe {
         malloc_trim(0);
     }

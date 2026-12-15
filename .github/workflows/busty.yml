@@ -91,19 +91,44 @@ permissions:
   actions: read
 
 env:
-  # Where a pull-request lane runs. ONE place by design: tonight showed that a worker lane
-  # is a lane the whole repository depends on — when `poopmachine`'s runner went offline,
-  # nothing could merge, because `build`, `in-process` and the required `memory` were all
-  # there and the repair could not get its last lane. So the box has to be a bonus and not a
-  # dependency, and turning it back on is one edit here rather than a re-derivation in four
-  # jobs. The worker form, restored verbatim when the box is trustworthy:
+  # Where a pull-request lane runs. ONE place by design: a worker lane is a lane the whole
+  # repository depends on — on 14 Dec, when `poopmachine`'s runner went offline, everything
+  # that was there went with it and the repair could not get its last lane. The answer is
+  # not "hosted only" and not "everything on the box": it is two anchors, so a lane joins
+  # the box by taking this line and a lane that must not has one of its own.
   #
-  #   PR_LANE_RUNNER: &pr-lane-runner >-
-  #     ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+  # On the box: `build`, `selftest`, `refuse-freshness` — a release build and the corpus,
+  # which the box does all night, plus the `refuse`-row freshness check, whose only
+  # non-cargo need is valgrind and the box has valgrind 3.28.1 on the job PATH. They are
+  # the lanes three idle runners are registered for (`self-hosted,Linux,X64,poopmachine,fast`).
   #
-  # `memory` is not a candidate for the box at all: it grades the 10x block, and a ratio
-  # measured on a laptop is a different claim from one measured on the graded class.
-  PR_LANE_RUNNER: &pr-lane-runner ubuntu-24.04
+  # The guard is on the event, not on the lane: a **pull request** is the only event the box
+  # is asked about. A landing, a merge-queue entry and the nightly resolve to the hosted
+  # image below, because a laptop whose lid is shut must not be the reason the trunk has no
+  # verdict — `settle` makes a landing the one run whose answer is read, and that run cannot
+  # wait on a sleeping box.
+  # One label string, not `fromJSON('["self-hosted","poopmachine"]')`: GitHub's workflow
+  # reader rejects a bracketed sequence in an anchored value — both the folded `>-` form and
+  # this one failed every job that copied the anchor at *Set up job* with `(Line: 113, Col:
+  # 19): A sequence was not expected`. A single label needs no JSON, and the runners carry
+  # `poopmachine` uniquely: it is on all three of ours and on no hosted image.
+  PR_LANE_RUNNER: &pr-lane-runner ${{ github.event_name == 'pull_request' && 'poopmachine' || 'ubuntu-24.04' }}
+
+  # The lanes that never follow the box, whatever `PR_LANE_RUNNER` says. Both are on their
+  # own anchor rather than an inline `ubuntu-24.04` so that this file has exactly two places
+  # a host is decided, and this one is the host a measurement is taken on.
+  #
+  #   `in-process`  links LLVM 23's **development headers**. The box has the 23 runtime and
+  #                 not the headers, and a `--features llvm` build on it is not viable
+  #                 (several reports, none green); the hosted image installs LLVM 23 from
+  #                 LLVM's apt repository and the version check still refuses anything else.
+  #   `memory`      grades the 10x block. The graded row is judged on `cox.local`, and a
+  #                 laptop row is a different host class: the same binary read 9.82x on a
+  #                 busy box and 10.46x on a quiet one. A row from the box is never compared
+  #                 to the graded class, so moving this lane here does not make the gate
+  #                 cheaper, it makes it wrong. Its own comment carries the second reason:
+  #                 the box's cargo registry is not the tree `real_source.py` globs.
+  GRADED_RUNNER: &graded-runner ubuntu-24.04
 
 jobs:
   settle:
@@ -196,17 +221,21 @@ jobs:
     # App — so it is asked of this run's own lanes.
     #
     # What it can see: whether any lane the box owns has started. What it cannot see: the
-    # box's health directly. The box has one runner, so a lane waits behind the lane ahead
-    # of it for minutes at a time, and "still queued" on its own is not evidence of an
-    # offline worker. The first version asked the queue question instead of the start
-    # question and failed at 18:40Z while `memory` was 600 s into a step on the box — an
-    # alarm about a worker that was working. A watched lane that is running or finished
-    # is proof the label answered; only a run in which no watched lane has started is
+    # box's health directly. Three runners answer at most three lanes at once (one is
+    # usually busy with the required pair), so a lane waits behind the lane ahead of it for
+    # minutes at a time, and "still queued" on its own is not evidence of an offline
+    # worker. The first version asked the queue question instead of the start question and
+    # failed at 18:40Z while a lane was 600 s into a step on the box — an alarm about a
+    # worker that was working. A watched lane that is running or finished is proof the
+    # label answered; only a run in which no watched lane has started after `WATCH_S` is
     # evidence of an absent box.
     #
-    # It is a diagnostic and not a gate: it runs on hosted so it can speak while the
-    # worker is mute, it names the label and the lanes in its failure, and it is not a
-    # required check — the lanes it is about are.
+    # It is a diagnostic and not a gate, and it is **hosted on purpose**: it runs on hosted
+    # so it can speak while the worker is mute. A preflight on `poopmachine` would not be
+    # slow when the box is gone, it would be silent — a queued job never times out, so the
+    # one job whose whole subject is an absent runner would be the job stuck behind it. It
+    # names the label and the lanes in its failure, and it is not a required check — the
+    # lanes it is about are.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -215,7 +244,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WATCH_S: '240'
-          WATCHED: ''
+          # The lanes `PR_LANE_RUNNER` puts on the box for a pull request. A lane that
+          # moves onto the anchor must be added here, or an offline box has one fewer
+          # witness; a lane that leaves it must be removed, or this job fails a run for
+          # waiting on a hosted lane that no box was ever going to pick up.
+          WATCHED: 'build selftest refuse-freshness'
         shell: bash
         run: |
           set -uo pipefail
@@ -234,11 +267,11 @@ jobs:
                 2>/dev/null || echo "unreadable|"
           }
           if [ -z "$WATCHED" ]; then
-            echo "no pull-request lane runs on the worker: every lane is on \`ubuntu-24.04\`, so an offline box blocks nothing and there is nothing to watch"
+            echo "no lane is watched here: \`WATCHED\` is empty, so this job cannot say whether the box answered and does not claim to"
             {
               echo "### no worker lanes to watch"
               echo ""
-              echo "Every pull-request lane runs on \`ubuntu-24.04\`. An offline worker cannot block a merge until a lane moves back onto it, and \`PR_LANE_RUNNER\` is that one place."
+              echo "\`WATCHED\` is empty, so nothing on the box is this job's subject. Fill it with the lanes \`PR_LANE_RUNNER\` sends to the box, or this diagnostic reports nothing."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -647,7 +680,11 @@ jobs:
             echo "== $root"
             df -h "$root"
             du -sh "$root" || true
-            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            # `|| true`, because GitHub runs a `shell: bash` step with `-eo pipefail`: when
+            # `head` closes the pipe `find` dies of SIGPIPE and takes the step with it. That
+            # is a red lane on any scratch root holding more than twenty entries, which is
+            # every corpus lane's — measured on the box, run 49491198266.
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
             case "$root" in
               */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
               *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
@@ -766,7 +803,11 @@ jobs:
     # runs. On a push it hits (nothing to do) or warms a pin that moved; on the nightly it
     # also refreshes an entry the store has evicted.
     if: github.event_name == 'push' || github.event_name == 'schedule'
-    runs-on: *pr-lane-runner
+    # Hosted, not the anchor: this job *is* the LLVM 23 install, and LLVM 23 is the one
+    # thing the box is not for. It also only runs on a push or the nightly, where the
+    # anchor resolves to this image anyway — named so a later reader does not have to
+    # evaluate the anchor to see it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -821,7 +862,11 @@ jobs:
     # landing that touches codegen is
     # exactly the pull request that asks for `heavy`.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'heavy'))
-    runs-on: *pr-lane-runner
+    # `GRADED_RUNNER`, not the anchor: the `llvm` feature links LLVM 23's development
+    # headers, which the box does not have, and no `--features llvm` build on it has been
+    # green. A `heavy` pull request is the one place this lane is asked for, and it asks a
+    # hosted runner.
+    runs-on: *graded-runner
     # The cold `--features llvm` build links `libLLVM-23`, then one corpus run.
     timeout-minutes: 30
     # `direct` is the in-process assembler, no helper involved; `helper` is the same
@@ -1083,7 +1128,10 @@ jobs:
     # were three queues. The name is the required check; branch protection wants
     # exactly `selftest` and `memory`.
     # A pull request runs on `poopmachine`; master, a merge-queue entry and the
-    # nightly stay on hosted `ubuntu-24.04`.
+    # nightly stay on hosted `ubuntu-24.04`. The box was kept off this lane while it had
+    # no valgrind and no passwordless sudo to install one; it has valgrind 3.28.1 on the
+    # job PATH now, and `scripts/gate_lanes.sh` still probes for it and names it in one
+    # sentence rather than letting an `apt-get` fail on an auth prompt.
     # Runs on `labeled`/`unlabeled` too, and that is a repair rather than a widening of the
     # bar: the verdict job turns a skipped required lane into a red run, so with this guard
     # in place *any* label toggle on a pull request started a run in which this lane skipped
@@ -1103,7 +1151,7 @@ jobs:
     # `needs.build.result == 'success'` is what the condition was always meant to say: run
     # when the build built, never on a red or skipped one.
     if: always() && needs.build.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: *pr-lane-runner
     needs: build
     timeout-minutes: 30
     env:
@@ -1498,7 +1546,11 @@ jobs:
             echo "== $root"
             df -h "$root"
             du -sh "$root" || true
-            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            # `|| true`, because GitHub runs a `shell: bash` step with `-eo pipefail`: when
+            # `head` closes the pipe `find` dies of SIGPIPE and takes the step with it. That
+            # is a red lane on any scratch root holding more than twenty entries, which is
+            # every corpus lane's — measured on the box, run 49491198266.
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20 || true
             case "$root" in
               */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
               *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
@@ -1657,7 +1709,10 @@ jobs:
     # measurement, and the box is where it must not be debugged. The full four-rung
     # ladder on master needs a memory ceiling the box does not have either.
     needs: build
-    runs-on: *pr-lane-runner
+    # `GRADED_RUNNER`, never the anchor: this lane grades the 10x block, and the graded
+    # row is judged on `cox.local`. A laptop row is a different host class and must never
+    # be compared to it.
+    runs-on: *graded-runner
     permissions:
       contents: read
       # The link-path row is posted on the pull request from this job now.
@@ -1897,7 +1952,13 @@ jobs:
         # base pair did not run) are a *measurement that did not happen* -- a refusal, a
         # rung this check cannot enumerate, a missing build -- and they are reported as
         # skipped-not-passed with a warning, because a flake in this lane must not read
-        # as a 10x violation. Any other code is this job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
+        # as a 10x violation. 6 (the host was too busy for a ratio to be claimed) is a
+        # measurement that did not happen too, and it is red on purpose: a green check
+        # over a busy-host row is a merge block clearing on a number the crew rules
+        # forbid quoting, so the lane asks for a re-run instead. 7 (the binary is older
+        # than the tree) is red for the same reason: the row is about a compiler this
+        # checkout did not produce, so a re-run is the answer. Any other code is this
+        # job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
         # peaks'), so a red bar can be read without re-running anything.
         #
         # What a violation prints is the whole enforcement: the rung, the own ratio
@@ -1942,6 +2003,17 @@ jobs:
             0) echo "::notice::the 10x bar holds on every priced rung; see memory/bar/report.txt" ;;
             2) echo "::error::the 10x bar is violated; see memory/bar/report.txt" ; exit 2 ;;
             3|4|5) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
+            # The host was too busy for a ratio to be claimed (`noise.level` not quiet, or
+            # `can_claim_differences` false). That is neither a pass nor a violation of
+            # the bar, so it is its own red: re-running this lane on a quiet runner is the
+            # fix, and a green check over a busy-host row is the reading this code exists
+            # to stop.
+            6) echo "::error::the host was too busy for a bar reading, so nothing was judged -- re-run this lane; see memory/bar/report.txt" ; exit 6 ;;
+            # The binary is older than a source under `compiler/`, so this run describes a
+            # compiler this checkout did not produce. The step above already built it: a
+            # red here means that build handed back a stale binary, or that the build
+            # step was skipped, and either is a defect in the job rather than in the tree.
+            7) echo "::error::the compiler is older than this tree, so the row describes a different compiler -- rebuild and re-run; see memory/bar/report.txt" ; exit 7 ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 
