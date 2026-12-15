@@ -1676,6 +1676,88 @@ impl Resolution {
             .any(|(name, at, exported)| name == last && (*at == module || (*exported && module == CRATE_ROOT)))
     }
 
+    /// Whether `module` holds the macro name `last` through a `use` it writes:
+    /// `pub(crate) use mac as other;` is how a module renames a macro it has — or
+    /// one the crate root exports — and `use crate::other;` then imports it.
+    ///
+    /// A macro is a name in a namespace of its own, so this binds nothing, exactly
+    /// as [`macro_named`](Resolution::macro_named) binds nothing for a `use` that
+    /// names one directly. The target is followed one alias per hop, and the walk
+    /// is bounded so two aliases that name each other answer "no such name" rather
+    /// than recursing for ever.
+    pub fn macro_alias_named(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
+        self.alias_binds_macro(store, module, last, from, 0, true)
+    }
+
+    /// Whether `module` holds the macro name `last` through a `use` only the
+    /// module itself may see: a private alias is rustc's E0603, `macro import
+    /// `last` is private`, and naming it beats the "unresolved import" the walk
+    /// would reach without this.
+    pub fn macro_alias_hidden(&self, store: &Store, module: ModuleId, last: &str, from: ModuleId) -> bool {
+        self.alias_binds_macro(store, module, last, from, 0, false)
+    }
+
+    fn alias_binds_macro(
+        &self,
+        store: &Store,
+        module: ModuleId,
+        name: &str,
+        from: ModuleId,
+        depth: usize,
+        visible_only: bool,
+    ) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        for import in &self.module(module).imports {
+            let leaf = &import.leaf;
+            if leaf.glob || leaf.leading_colon {
+                continue;
+            }
+            if visible_only && !self.visible(&import.vis, module, from) {
+                continue;
+            }
+            let Some((bound_to, path)) = leaf.segments.split_last() else { continue };
+            if leaf.alias.as_deref().unwrap_or(bound_to) != name {
+                continue;
+            }
+            let Some(target) = self.module_at(store, module, path) else { continue };
+            if self.macro_named(target, bound_to)
+                || self.alias_binds_macro(store, target, bound_to, from, depth + 1, visible_only)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The module a `use` path's leading segments name, walked from the module the
+    /// import stands in: `crate` is the crate root, `self` this module, `super` its
+    /// parent, and any other segment a module below the one reached so far.
+    fn module_at(&self, store: &Store, from: ModuleId, path: &[String]) -> Option<ModuleId> {
+        let mut segments = path;
+        let mut at = match segments.first().map(String::as_str) {
+            None => return Some(from),
+            Some("crate") => {
+                segments = &segments[1..];
+                CRATE_ROOT
+            }
+            Some("self") => {
+                segments = &segments[1..];
+                from
+            }
+            Some(_) => from,
+        };
+        while let Some(segment) = segments.first() {
+            at = match segment.as_str() {
+                "super" => self.module(at).parent?,
+                name => self.child(store, at, name)?.module,
+            };
+            segments = &segments[1..];
+        }
+        Some(at)
+    }
+
     /// The trait a method call could be answered by when the trait is one a
     /// dependency declared, and the crate it came from. The impl such a call would
     /// run is in that crate, so the call is refused by name rather than left as
@@ -8566,6 +8648,19 @@ pub fn resolve_leaf(
     // under the bound name.
     if res.macro_named(module, last) {
         return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
+    }
+    // `use crate::m::mac;` and `use crate::m::other;` — a macro reached *through* a
+    // module: the `macro_rules!` that module writes, or the name it re-exported one
+    // under (`pub(crate) use mac as other;`). Same reading as the two rules above:
+    // the import binds no item, and expansion answers the invocation by the name.
+    if res.macro_alias_named(store, module, last, from) {
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
+    }
+    if res.macro_alias_hidden(store, module, last, from) {
+        return Err(PathError {
+            code: Code::PRIVATE_ITEM,
+            message: format!("macro import `{last}` is private"),
+        });
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
