@@ -49,8 +49,17 @@ builtin_kinds! {
     /// handle names.
     Mutex,
     /// The guard a `Mutex` hands out: one pointer to the value inside the lock's
-    /// block, and no storage of its own to give back.
+    /// block and one to the lock's own word, and no storage of its own to give back.
     MutexGuard,
+    /// `std::sync::RwLock`: one block holding the value, beside a word that says
+    /// whether a reader or a writer holds it — the top bit a writer's, the bits
+    /// below it a count of readers.
+    RwLock,
+    /// The guard `RwLock::read` hands out: the same two words, and its release is
+    /// one reader's count given back.
+    RwLockReadGuard,
+    /// The guard `RwLock::write` hands out, whose release clears the whole word.
+    RwLockWriteGuard,
     /// The shared borrow of a `RefCell` (`Ref`): the count it raised and the place
     /// it reads. Nothing of its own to free; its release takes one off the cell's
     /// count, and the backend emits that rather than a `Drop` body — a value's glue
@@ -115,6 +124,7 @@ impl BuiltinKind {
             | BuiltinKind::Rc
             | BuiltinKind::Weak
             | BuiltinKind::Mutex
+            | BuiltinKind::RwLock
             | BuiltinKind::OnceLock
             | BuiltinKind::HashMap
             | BuiltinKind::BTreeMap
@@ -124,6 +134,8 @@ impl BuiltinKind {
             | BuiltinKind::VecDeque => true,
             BuiltinKind::Ordering
             | BuiltinKind::MutexGuard
+            | BuiltinKind::RwLockReadGuard
+            | BuiltinKind::RwLockWriteGuard
             | BuiltinKind::PoisonError
             | BuiltinKind::Result
             | BuiltinKind::Option
@@ -135,6 +147,19 @@ impl BuiltinKind {
             // would call it inert" question, which is exactly the guard's shape.
             BuiltinKind::RefGuard | BuiltinKind::RefMutGuard => true,
         }
+    }
+
+    /// Whether the end of this kind's binding has a promise to keep that is not an
+    /// allocation: a lock guard gives its lock's word back. `owns_storage` answers
+    /// for the block a kind allocated; this answers for the exclusion a guard took,
+    /// and the two are separate promises that land in one release register — which
+    /// is why the register's own test asks both, and a kind that says yes here and
+    /// answers `Nothing` there is a build failure in `busty-codegen`.
+    pub const fn releases_lock(self) -> bool {
+        matches!(
+            self,
+            BuiltinKind::MutexGuard | BuiltinKind::RwLockReadGuard | BuiltinKind::RwLockWriteGuard
+        )
     }
 }
 

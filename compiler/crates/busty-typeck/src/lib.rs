@@ -25460,7 +25460,9 @@ self.is_place(base)
     /// with no `DerefMut` to modify it with.
     fn smart_pointer_writes(&self, ty: Ty) -> bool {
         let Some(template) = self.smart_pointer_template(ty) else { return false };
-        self.res.builtins.mutex_guard == Some(template) || self.res.builtins.ref_mut_guard == Some(template)
+        self.res.builtins.mutex_guard == Some(template)
+            || self.res.builtins.ref_mut_guard == Some(template)
+            || self.res.builtins.rwlock_write_guard == Some(template)
     }
 
     /// A smart pointer's own name for a diagnostic: `Arc`, `RefMut` — the
@@ -25499,7 +25501,9 @@ self.is_place(base)
         let word = match () {
             _ if self.res.builtins.arc == Some(template)
                 || self.res.builtins.rc == Some(template)
-                || self.res.builtins.mutex_guard == Some(template) => 0,
+                || self.res.builtins.mutex_guard == Some(template)
+                || self.res.builtins.rwlock_read_guard == Some(template)
+                || self.res.builtins.rwlock_write_guard == Some(template) => 0,
             _ if self.res.builtins.ref_guard == Some(template)
                 || self.res.builtins.ref_mut_guard == Some(template) => 1,
             _ => return None,
