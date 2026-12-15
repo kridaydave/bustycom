@@ -395,3 +395,47 @@ fn main() {
     );
     assert_eq!(out, "51 20 10\n41 10\n");
 }
+
+/// Two shapes `zmij`'s table generator needs that the first cut of the interpreter
+/// got wrong, each pinned by a value rustc produced:
+///
+/// - `u128 * u128` is `2**64 * 2**64 = 2**128` in the middle of a 128-bit
+///   multiply. The carrier is an `i128`, and folding the product as a *signed*
+///   checked multiply answered "its value overflows an `i128`" for a program rustc
+///   builds — so the bit-preserving operators are the unsigned operation at the
+///   operand width.
+/// - a field of a struct a `const fn` **returned** (`let p = make(); p.hi`) — the
+///   field list is the callee's return type's.
+#[test]
+fn a_128_bit_multiply_and_a_returned_structs_fields_fold() {
+    let out = same_as_rustc(
+        r#"
+struct Pair {
+    hi: u64,
+    lo: u64,
+}
+
+const fn mul(x: u128, y: u128) -> u128 {
+    x * y
+}
+
+const fn make() -> Pair {
+    Pair { hi: 3, lo: 4 }
+}
+
+const fn f() -> u128 {
+    let big = mul(0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff);
+    let p = make();
+    (big >> 64) + (p.hi * 10 + p.lo) as u128
+}
+
+static R: u128 = f();
+
+fn main() {
+    println!("{}", R);
+}
+"#,
+        "wide-mul",
+    );
+    assert_eq!(out, "18446744073709551648\n");
+}

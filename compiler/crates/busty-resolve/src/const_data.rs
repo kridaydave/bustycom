@@ -392,7 +392,14 @@ fn expr(
                 let right = expr(store, res, ctx, right, env, seen, depth)?;
                 binary(ctx, *op, &left, &right)
             })();
-            folded.or_else(|_| scalar(store, res, ctx, e))
+            // A failure of the fold is reported, not the failure of the scalar
+            // fallback: the fallback reads the whole expression as a constant, so a
+            // local in it answers "`x` is not a constant in scope" — a sentence
+            // about a different question than the one that failed.
+            match folded {
+                Ok(value) => Ok(value),
+                Err(primary) => scalar(store, res, ctx, e).map_err(|_| primary),
+            }
         }
         ExprKind::Unary(op @ (UnOp::Neg | UnOp::Not), inner) => {
             let folded = (|| {
@@ -408,7 +415,14 @@ fn expr(
                 };
                 typed(negated, ctx.hint)
             })();
-            folded.or_else(|_| scalar(store, res, ctx, e))
+            // A failure of the fold is reported, not the failure of the scalar
+            // fallback: the fallback reads the whole expression as a constant, so a
+            // local in it answers "`x` is not a constant in scope" — a sentence
+            // about a different question than the one that failed.
+            match folded {
+                Ok(value) => Ok(value),
+                Err(primary) => scalar(store, res, ctx, e).map_err(|_| primary),
+            }
         }
         ExprKind::Cast(cast) => {
             let folded = (|| {
@@ -417,7 +431,14 @@ fn expr(
                 let target = cast_int(&cast.ty).unwrap_or(ctx.hint);
                 crate::len_cast(value, &cast.ty).and_then(|value| typed(value, target))
             })();
-            folded.or_else(|_| scalar(store, res, ctx, e))
+            // A failure of the fold is reported, not the failure of the scalar
+            // fallback: the fallback reads the whole expression as a constant, so a
+            // local in it answers "`x` is not a constant in scope" — a sentence
+            // about a different question than the one that failed.
+            match folded {
+                Ok(value) => Ok(value),
+                Err(primary) => scalar(store, res, ctx, e).map_err(|_| primary),
+            }
         }
         // A branch is a block, and a block with no tail is `()`: `if x == 0 { y +=
         // 1; }` in a `const fn` body is the statement form, and folding it as a
@@ -575,6 +596,19 @@ fn struct_fields(store: &mut Store, res: &mut Resolution, ctx: Ctx, init: &ExprT
             .as_deref()
             .and_then(|then| struct_fields(store, res, ctx, then))
             .or_else(|| payload.otherwise.as_deref().and_then(|other| struct_fields(store, res, ctx, other)));
+    }
+    // A call names its own return type: `let result = Self::compute(i);` is a
+    // struct the callee declares, and its fields are that type's.
+    if let ExprKind::Call(call) = &init.kind {
+        let def = res
+            .item_path(store, ctx.module, &call.callee, false, Namespace::Value, call.callee_span)
+            .ok()
+            .or_else(|| associated_fn(store, res, ctx, &call.callee, call.callee_span));
+        if let Some(def) = def {
+            if let Some(Ty::Adt(element)) = res.sig(def).map(|sig| sig.ret) {
+                return fields_of(res, element);
+            }
+        }
     }
     // A literal names its own type.
     if let ExprKind::StructLit(literal) = &init.kind {
@@ -812,6 +846,12 @@ fn binary(ctx: Ctx, op: busty_syntax::BinOp, left: &ConstData, right: &ConstData
     };
     let (ua, ub) = (a as u128, b as u128);
     let answer = match op {
+        // The bit-preserving operators at the unsigned width: `u128 * u128` is
+        // `2**64 * 2**64` for a 128-bit multiply, which overflows the signed
+        // carrier and is exactly what `umul128` asks for.
+        BinOp::Add => ua.wrapping_add(ub) as i128,
+        BinOp::Sub => ua.wrapping_sub(ub) as i128,
+        BinOp::Mul => ua.wrapping_mul(ub) as i128,
         BinOp::Div => ua.checked_div(ub).map(|v| v as i128).ok_or_else(|| LenMiss::Refused("a division by zero".to_owned()))?,
         BinOp::Rem => ua.checked_rem(ub).map(|v| v as i128).ok_or_else(|| LenMiss::Refused("a remainder by zero".to_owned()))?,
         BinOp::Shr => match u32::try_from(ub) {
