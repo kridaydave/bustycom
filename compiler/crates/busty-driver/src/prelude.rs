@@ -2043,6 +2043,13 @@ impl Utf8Error {
 pub fn valid_up_to(&self) -> usize {
 loop {}
 }
+/// The value `from_utf8` answers with: the offset the text stopped at.
+/// `alloc::string::FromUtf8Error` carries that offset rather than the value — its
+/// type exists for every crate while this one is demand-gated — so the error is
+/// rebuilt from it where this type is spliced.
+pub fn from_offset(valid_up_to: usize) -> Utf8Error {
+Utf8Error { packed: valid_up_to }
+}
 pub fn error_len(&self) -> Option<usize> {
 let claimed = self.packed & 7;
 if claimed == 0 {
