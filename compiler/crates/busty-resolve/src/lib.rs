@@ -13598,6 +13598,30 @@ pub fn array_len_value(
     }
 }
 
+/// The same fold with the enclosing item's own type in hand.
+///
+/// A length written inside a body is read by [`len_path_value`] like any other, and
+/// its head is a *path*: `[0u8; if Self::ENABLE { … } else { 0 }]` in a `const fn`
+/// of an `impl` names `Self`, which no module holds. The declaration pass knows the
+/// type as `res.building`; a body being folded out of its own item does not, so the
+/// caller carries it — the same binding [`array_len_segments_of`] makes for a
+/// length that is a bare path.
+pub fn array_len_value_of(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    expr: &busty_syntax::ExprTree,
+    self_ty: Option<Ty>,
+) -> LenFold {
+    let saved = res.len_self_ty;
+    if self_ty.is_some() {
+        res.len_self_ty = self_ty;
+    }
+    let out = array_len_value(store, res, module, expr);
+    res.len_self_ty = saved;
+    out
+}
+
 /// How deep the length folder is inside an associated constant's initialiser.
 /// A cycle is a refusal at the bound, not a stack.
 thread_local! {
