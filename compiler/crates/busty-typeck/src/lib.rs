@@ -8991,14 +8991,14 @@ self.is_place(base)
         // `Cow::Owned(s)` prints `s`'s text; `{:?}` is that text's own debug, the
         // quoted form `Cow`'s derived `Debug` writes. The view is a `CowView`
         // value, shaped exactly like the `&str` it answers, so format that.
-        Ty::Adt(def) if builtins.cow.is_some_and(|cow| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
+        Ty::Adt(def) if builtins.cow.is_some_and(|cow| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == cow && args.len() == 1 && self.representative(args[0]).is_text())) => {
             let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
             match debug {
                 true => TFmtPart::StrDebug(Box::new(view)),
                 false => TFmtPart::Str(Box::new(view)),
             }
         }
-        Ty::App(app) if builtins.cow.is_some_and(|cow| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
+        Ty::App(app) if builtins.cow.is_some_and(|cow| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == cow && args.len() == 1 && self.representative(args[0]).is_text())) => {
             let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
             match debug {
                 true => TFmtPart::StrDebug(Box::new(view)),
@@ -27298,7 +27298,7 @@ self.is_place(base)
             let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
             if template != cow
                 || cargs.len() != 1
-                || !matches!(self.representative(cargs[0]), Ty::Str | Ty::StrPointee)
+                || !self.representative(cargs[0]).is_text()
             {
                 return None;
             }
@@ -27312,7 +27312,7 @@ self.is_place(base)
         // than expecting an `Adt` def.
         let cow = self.res.builtins.cow?;
         let (template, cargs) = self.res.decompose(self.representative(receiver_expr.ty))?;
-        if template != cow || cargs.len() != 1 || !matches!(self.representative(cargs[0]), Ty::Str | Ty::StrPointee) {
+        if template != cow || cargs.len() != 1 || !self.representative(cargs[0]).is_text() {
             return None;
         }
         Some(Ok(TExpr {
