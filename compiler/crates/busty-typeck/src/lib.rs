@@ -12350,7 +12350,7 @@ self.is_place(base)
                 // A constant is a value, not a body: rustc's E0015 refuses an
                 // initialiser that runs code, and this build names what it runs
                 // rather than calling it at every read.
-                if let Some(what) = not_constant(&checked) {
+                if let Some(what) = not_constant(self.store, &checked) {
                     self.diags.error(
                         Code::UNSUPPORTED,
                         span,
@@ -24100,7 +24100,7 @@ self.is_place(base)
         // A constant is a value folded at compile time. rustc's E0015 refuses an
         // initialiser that runs code, and this build refuses it by name rather
         // than running a call at the top of every body that reads the value.
-        if let Some(what) = not_constant(&checked) {
+        if let Some(what) = not_constant(self.store, &checked) {
             self.diags.error(
                 Code::UNSUPPORTED,
                 item_span,
@@ -33703,7 +33703,7 @@ pub fn byte_blob(expr: &TExpr) -> Option<Vec<u8>> {
     }
 }
 
-fn not_constant(expr: &TExpr) -> Option<&'static str> {
+fn not_constant(store: &busty_store::Store, expr: &TExpr) -> Option<&'static str> {
     match &expr.kind {
         TExprKind::Int(_)
         | TExprKind::Float(_)
@@ -33724,21 +33724,36 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         },
         // A `&mut` promises a place to write, and read-only data is not one.
         TExprKind::TempRef { mutable: true, .. } => Some("a mutable reference"),
-        TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(inner),
+        TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(store, inner),
         // `f64::MANTISSA_DIGITS as i32`: a conversion of a constant is a constant,
         // and rustc accepts it wherever a constant is allowed. Without this arm an
         // associated constant whose initialiser casts a primitive's own count — the
         // shape a table writes to state its width — was "an expression that is not
         // a constant" while the same cast in a `const` item was fine.
-        TExprKind::Cast { value, .. } => not_constant(value),
-        TExprKind::Binary(_, left, right) => not_constant(left).or_else(|| not_constant(right)),
-        TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter().find_map(not_constant),
-        TExprKind::Repeat { value, .. } => not_constant(value),
+        TExprKind::Cast { value, .. } => not_constant(store, value),
+        TExprKind::Binary(_, left, right) => not_constant(store, left).or_else(|| not_constant(store, right)),
+        TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter().find_map(|e| not_constant(store, e)),
+        TExprKind::Repeat { value, .. } => not_constant(store, value),
         // An index into a constant's array is a constant expression, and the
         // bound is checked when the value is built.
-        TExprKind::Index { index, .. } => not_constant(index),
-        TExprKind::Struct { fields, .. } => fields.iter().find_map(not_constant),
-        TExprKind::Call { .. } => Some("a call"),
+        TExprKind::Index { index, .. } => not_constant(store, index),
+        TExprKind::Struct { fields, .. } => fields.iter().find_map(|f| not_constant(store, f)),
+        // A call to a `const fn` of this crate is a constant expression: rustc
+        // evaluates the body where the constant is declared, and a `const fn` that
+        // rustc accepts holds no code with an effect, so building the same body
+        // where the constant is read is the same value. `zmij`'s `static` table is
+        // built from `const fn` splats — `Data::splat32(SIG)`, and through it
+        // `Self::splat64` — and every one of them is a call this refused.
+        TExprKind::Call { callee, args, .. } => {
+            let is_const_fn = store
+                .defs
+                .get(*callee as usize)
+                .is_some_and(|row| row.sig & busty_store::def_sig::CONST != 0);
+            if !is_const_fn {
+                return Some("a call");
+            }
+            args.iter().find_map(|arg| not_constant(store, arg))
+        }
         TExprKind::CallValue { .. } => Some("a call"),
         TExprKind::MethodCall { .. } => Some("a method call"),
         TExprKind::Fmt { .. } => Some("a format call"),
