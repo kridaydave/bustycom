@@ -620,13 +620,25 @@ def run(args):
 
     ref_peak = max(reference_peaks.values()) if reference_peaks else None
     got_peak = max(attempt_peaks.values()) if attempt_peaks else None
+    # `both` is the crates *both* arms compiled, so the reference side decides a
+    # row as well as the attempt: a crate the reference never built has no
+    # denominator, and pairing it with the attempt's peak would compare two
+    # different programs.
     both = [
         (r["rustc_peak_kb"], r["bustc_peak_kb"])
         for r in rows.values()
-        if r["status"] == "compiled" and r["rustc_peak_kb"] and r["bustc_peak_kb"]
+        if r["status"] == "compiled" and r["rustc_status"] == "compiled"
+        and r["rustc_peak_kb"] and r["bustc_peak_kb"]
     ]
+    # A whole-tree ratio needs both arms to have finished the tree, which is the
+    # module's own rule. `counted` is the attempt's count, so on its own it says
+    # only that bustc finished: a reference arm killed at its budget, or one that
+    # never built a crate the attempt did, would otherwise publish a tree ratio
+    # whose denominator is a partial build's peak.
+    finished = (not reference["timed_out"] and reference["exit"] == 0
+                and all(r["rustc_status"] == "compiled" for r in rows.values()))
     ratio = None
-    if counted["crates"] and counted["compiled"] == counted["crates"] and ref_peak and got_peak:
+    if counted["crates"] and counted["compiled"] == counted["crates"] and ref_peak and got_peak and finished:
         ratio = {
             "scope": "the whole tree",
             "crates": counted["crates"],
@@ -636,7 +648,7 @@ def run(args):
         }
     elif both:
         ratio = {
-            "scope": "%d crates both arms compiled" % len(both),
+            "scope": "%d crate%s both arms compiled" % (len(both), "" if len(both) == 1 else "s"),
             "crates": len(both),
             "rustc_peak_kb": max(p[0] for p in both),
             "bustc_peak_kb": max(p[1] for p in both),
@@ -685,7 +697,8 @@ def run(args):
             "wall_s": attempt["wall_s"],
             "crates_measured": len(attempt_rows),
         },
-        "reference": {"exit": reference["exit"], "wall_s": reference["wall_s"]},
+        "reference": {"exit": reference["exit"], "timed_out": reference["timed_out"],
+                      "wall_s": reference["wall_s"]},
     }
     if counted["attempted"] == 0:
         # A gate that passes an empty plan is a red result wearing green.

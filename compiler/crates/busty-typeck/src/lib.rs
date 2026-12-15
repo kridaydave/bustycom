@@ -1647,20 +1647,6 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // A range covers a span of an integer or a `char`, and neither range can
         // be enumerated: `_` is what makes such a match exhaustive.
         TPat::IntRange { .. } => {}
-        // A nested pattern covers `Some(_)` only as far as it covers the payload:
-        // `Some(Some(n))` covers one tag of the payload and `Some(_)` covers it
-        // all, and the two differ in whether `Some(None)` has an arm.
-        // `Some(Ok(v))`: the `Some` tag is covered by the inner pattern's own
-        // covers, unioned with every other arm naming `Some` — never by this arm
-        // alone unless the inner pattern is irrefutable.
-        TPat::OptionNested { covers_all, inner, .. } => match covers_all {
-            true => covered.push(Cover::Variant(0)),
-            false => {
-                let mut inner_covers = Vec::new();
-                note_cover(&mut inner_covers, inner);
-                covered.push(Cover::Nested { variant: 0, inner: inner_covers });
-            }
-        },
         TPat::Or(alternatives) => {
             for alternative in alternatives {
                 note_cover(covered, alternative);
@@ -2395,9 +2381,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::Float(_)
         | TExprKind::Bool(_)
         | TExprKind::Char(_)
-        | TExprKind::Str(_)
         | TExprKind::None { .. }
-        | TExprKind::Unit
         | TExprKind::FnItem(_)
         | TExprKind::Break
         | TExprKind::Continue => {}
@@ -3358,9 +3342,9 @@ pub fn check_item_const(
     diags: &mut Diags,
 ) -> bool {
     let Some(item) = res.value_item(def) else { return true };
-    let (name, module, ty, span) = (item.name.clone(), item.module, item.ty, item.span);
+    let (name, module, ty) = (item.name.clone(), item.module, item.ty);
     let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None, Vec::new());
-    checker.preset_const(&name, 0, span);
+    checker.preset_const(&name, 0);
     !checker.diags.has_errors()
 }
 
@@ -3368,10 +3352,7 @@ pub fn check_item_const(
 /// environment it reads captures through, the enclosing body's locals it may
 /// capture, and what the body has done to the captures so far.
 struct ClosureBody {
-    /// The row in [`Store::closures`].
-    id: u32,
-    /// The environment's def, and the local that holds its address.
-    env: DefId,
+    /// The local that holds the environment's address.
     env_local: LocalId,
     /// The enclosing body's locals, as the closure sees them: a name it does not
     /// declare is captured from here.
@@ -3409,7 +3390,6 @@ struct OuterLocal {
 struct PendingClosure {
     body: CheckedBody,
     vars: Vec<VarCell>,
-    generic: Vec<(Option<Ty>, Span)>,
 }
 
 /// Where one capture lives in the environment.
@@ -3602,7 +3582,7 @@ pub fn check_body(
                 let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
                 checker.preset_qualified_const(&segments, body_scope, item_span);
             }
-            None => checker.preset_const(&name, body_scope, item_span),
+            None => checker.preset_const(&name, body_scope),
         }
     }
     let block = match checker.check_block(ast, Some(sig.ret), item_span) {
@@ -3612,7 +3592,6 @@ pub fn check_body(
     if checker.diags.has_errors() {
         return None;
     }
-    let mut block = block;
     let mut report = None;
     if let Some(error) = reported {
         // What the body produced is what `main` reports: the instantiation is
@@ -4886,7 +4865,6 @@ impl<'a> Checker<'a> {
             (Ty::Closure(a), Ty::Closure(b)) if a == b => Some(Ty::Closure(a)),
             (Ty::FnPtr(a), Ty::FnPtr(b)) if a == b => Some(Ty::FnPtr(a)),
             (Ty::FnItem(a), Ty::FnItem(b)) if a == b => Some(Ty::FnItem(a)),
-            (Ty::Ptr(a), Ty::Ptr(b)) if a == b => Some(Ty::Ptr(a)),
             // A box agrees with a box when its pointee does, on the same rule as
             // the `RefTo` arm below: `fn take<T>(b: Box<T>)` called with a
             // `Box<i64>` meets `Box<{generic}>`, and the pointee position is where
@@ -6110,36 +6088,6 @@ impl<'a> Checker<'a> {
         Err(())
     }
 
-    /// The type a name in type position stands for: `Self` in a method body, a
-    /// parameter of the body's own item, or a type this crate declares.
-    fn type_path(&mut self, name: &str, span: Span) -> Result<Ty, ()> {
-        if name == "Self" {
-            return match self.self_ty {
-                Some(self_ty) => Ok(self_ty),
-                None => {
-                    self.diags.error(Code::SELF_OUTSIDE_IMPL, span, "can't use `Self` outside of an impl or trait");
-                    Err(())
-                }
-            };
-        }
-        if let Some(ty) = self.param_ty(name) {
-            return Ok(ty);
-        }
-        if self.lookup_type(name).is_none() && self.arch_missing(&[name.to_owned()]) {
-            self.refuse_arch_missing(&[name.to_owned()], span)?;
-            unreachable!("a refusal returns")
-        }
-        match self.lookup_type(name) {
-            Some(def) => Ok(Ty::Adt(def)),
-            None => {
-                if !self.ambiguous_name(name, Namespace::Type, span) {
-                    self.diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope"));
-                }
-                Err(())
-            }
-        }
-    }
-
     /// The template a type names and the arguments its fields are written in:
     /// `('Pair', [i32])` for `Pair<i32>`, and no arguments for a primitive.
     fn decompose(&self, ty: Ty) -> Option<(DefId, Vec<Ty>)> {
@@ -6579,7 +6527,6 @@ self.qualified_consts.iter().any(|(seen, _)| seen == segments)
                 let FieldExpr { base, .. } = &**payload;
 self.is_place(base)
             },
-            ExprKind::Unary(UnOp::Deref, inner) => self.is_place(inner),
             _ => false,
         }
     }
@@ -7667,16 +7614,6 @@ self.is_place(base)
                     }
                     return None;
                 };
-                self.app_of_def(def, name, args, span)
-            }
-            // A qualified name applied to arguments — clap_builder's
-            // `std::marker::PhantomData<E>` written in a body — is the path walk
-            // `TySrc::Path` does, with the arguments applied to what the walk
-            // finds. The item-signature parser keeps one reading of one type, so
-            // a signature and a body must not disagree about it.
-            TySrc::App { name, args } if name.contains("::") => {
-                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
-                let def = self.type_path_of(&segments, span)?;
                 self.app_of_def(def, name, args, span)
             }
             // A trait object behind `&` or `&mut`: two words, and the same shape
@@ -9359,11 +9296,6 @@ self.is_place(base)
         let mut stmts = Vec::new();
         let left_place = self.materialise_operand(left, left_ty, span, &mut stmts);
         let right_place = self.materialise_operand(right, right_ty, span, &mut stmts);
-        let combine = |left: TExpr, op: BinOp, right: TExpr| TExpr {
-            ty: Ty::Bool,
-            span,
-            kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
-        };
         // Each position answers whether the two are equal there and — when the
         // operator is an order — whether the left is below the right, and one
         // shared walk turns those into the answer a tuple and an array alike
@@ -12418,7 +12350,7 @@ self.is_place(base)
                 // A constant is a value, not a body: rustc's E0015 refuses an
                 // initialiser that runs code, and this build names what it runs
                 // rather than calling it at every read.
-                if let Some(what) = not_constant(&checked) {
+                if let Some(what) = not_constant(self.store, &checked) {
                     self.diags.error(
                         Code::UNSUPPORTED,
                         span,
@@ -13189,7 +13121,7 @@ self.is_place(base)
         // other's, and the written arguments settle them.
         if let Some(provided) = method.provided.as_deref() {
             let own = method.own_params().len();
-            let mut vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+            let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
             if !self.is_bare_template(self_ty) {
                 let expected = self.res.subst_shape(&mut *self.store, method.self_ty, &vars);
                 let expected = self.str_pointee_of(expected);
@@ -14687,7 +14619,7 @@ self.is_place(base)
                 // method that grows it would write one of the two and leave the
                 // other stale. Reading the words through the environment is fine;
                 // changing them is refused by name rather than emitted wrongly.
-                let mut writer = |checker: &mut Self| -> Result<(), ()> {
+                let writer = |checker: &mut Self| -> Result<(), ()> {
                     if captured {
                         refusal(
                             checker.diags,
@@ -15122,7 +15054,7 @@ self.is_place(base)
                     let _ = self.expect(span, sig.ret, None)?;
                     let body_answer = self.representative(sig.ret);
                     let out_ty = match self.representative(fresh) {
-                        open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) if !matches!(body_answer, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) => {
+                        Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) if !matches!(body_answer, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) => {
                             let _ = self.unify(fresh, body_answer);
                             body_answer
                         }
@@ -15910,7 +15842,7 @@ self.is_place(base)
                     let _ = self.expect(span, err.ty, None)?;
                     let fresh_rep = self.representative(fresh);
                     let err_ty = match fresh_rep {
-                        open @ (Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_)) => {
+                        Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) => {
                             // The argument left the generic open (its own width
                             // unsettled): bind it to the argument's type, which
                             // `expect` settled to a concrete width above.
@@ -18424,69 +18356,6 @@ self.is_place(base)
             ty: Ty::Tuple(tuple),
             span,
             kind: TExprKind::Tuple(vec![first, second]),
-        })
-    }
-
-    /// `&base[index]`, and the same borrow a *formatting* argument takes of an
-    /// element: an indexed place names its element through a runtime offset, so
-    /// no projection chain reaches it and the address is its own shape —
-    /// bounds-checked exactly as an index read is.
-    fn check_element_ref(
-        &mut self,
-        place: TPlace,
-        elem: ElemTy,
-        index: &ExprTree,
-        mutable: bool,
-        span: Span,
-        expected: Option<Ty>,
-    ) -> Result<TExpr, ()> {
-        if mutable {
-            self.check_place_can_write(&place, span, false)?;
-        }
-        let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
-        let elem_ty = self.representative(elem.ty(self.store));
-        let borrowed = match elem_ty {
-            // A zero-sized element is borrowed as a thin pointer to it: it occupies
-            // no bytes, so the reference is the element's own address and reads
-            // nothing — the same shape a borrow of a zero-sized local already is.
-            // A zero-sized element is borrowed as the same `&Z` a local's borrow is:
-            // it occupies no bytes, so the reference is the element's own address and
-            // reads nothing.
-            Ty::Adt(def) => Ty::Ref { def, mutable },
-            Ty::App(app) => Ty::AppRef { app, mutable },
-            // Every other element is the reference `referenced` names, recursing
-            // through the element type: `&v[0]` over a `Vec<&str>` is a pointer to
-            // the pair, not the pair.
-            other => match busty_resolve::referenced(self.store, other, mutable) {
-                Some(Ty::PrimRef { elem, mutable }) => {
-                    let settled = self.settle_elem(elem);
-                    let _ = self.unify(elem.ty(self.store), settled.ty(self.store));
-                    Ty::PrimRef { elem: settled, mutable }
-                }
-                Some(reference) if matches!(reference, Ty::Slice { .. } | Ty::Dyn { owned: false, .. }) => {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to `{}` (this build names a slice and a trait object only as their own reference)", self.shown(other)),
-                    );
-                    return Err(());
-                }
-                Some(reference) => reference,
-                None => {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", self.shown(other)),
-                    );
-                    return Err(());
-                }
-            },
-        };
-        let ty = self.expect(span, borrowed, expected)?;
-        Ok(TExpr {
-            ty,
-            span,
-            kind: TExprKind::IndexRef { base: place, index: Box::new(index), mutable },
         })
     }
 
@@ -21629,7 +21498,6 @@ self.is_place(base)
         if let Some(loop_expr) = self.for_over_enumerate_value(binding, second.as_ref(), iter, body, span)? {
             return Ok(loop_expr);
         }
-        let mut before = self.move_flags();
         let item_views_before = self.item_views.len();
         let mut destructure: Vec<TStmt> = Vec::new();
         // The statements a subslice walk needs in front of its loop: the view a
@@ -21831,7 +21699,7 @@ self.is_place(base)
             ExprKind::MethodCall(payload)
                 if payload.args.is_empty() && (payload.name == "chars" || payload.name == "bytes") =>
             {
-                let MethodCallExpr { receiver, name, args, .. } = &**payload;
+                let MethodCallExpr { receiver, name, .. } = &**payload;
                 // `a_string.chars()`: rustc reaches the `str` methods through
                 // `Deref`, and this build reads the same two words off the string.
                 // A `String` is read, never moved: the loop looks at its buffer, so
@@ -22025,7 +21893,6 @@ self.is_place(base)
                     // A directory is consumed by its loop, once: the iterator is
                     // moved before the first turn rather than borrowed, so what the
                     // back edge may not do is move something *after* that point.
-                    before = self.move_flags();
                     let var = self.open_loop_binding(binding, result, span, false);
                     let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
                     TExprKind::ForReadDir { var, iter: Box::new(slice), result, ok, err, body }
@@ -22822,8 +22689,6 @@ self.is_place(base)
                 .collect(),
             item_views: Vec::new(),
             closure: Some(ClosureBody {
-                id,
-                env,
                 env_local: 0,
                 outer: outer_snapshot,
                 captures: Vec::new(),
@@ -23157,11 +23022,7 @@ self.is_place(base)
                 }
             }
         }
-        self.inner_closures.push(PendingClosure {
-            body: checked,
-            vars: vars.clone(),
-            generic: generic.clone(),
-        });
+        self.inner_closures.push(PendingClosure { body: checked, vars: vars.clone() });
         self.created_closures.extend(sub_created);
         Ok(TExpr {
             ty: Ty::Closure(id),
@@ -24213,7 +24074,7 @@ self.is_place(base)
         inner.dedup();
         let outer_module = std::mem::replace(&mut self.module, module);
         for dependency in &inner {
-            self.preset_const(dependency, scope, item_span);
+            self.preset_const(dependency, scope);
         }
         let outer_self = self.self_ty.take();
         let outer_in_const = std::mem::replace(&mut self.in_const, true);
@@ -24239,7 +24100,7 @@ self.is_place(base)
         // A constant is a value folded at compile time. rustc's E0015 refuses an
         // initialiser that runs code, and this build refuses it by name rather
         // than running a call at the top of every body that reads the value.
-        if let Some(what) = not_constant(&checked) {
+        if let Some(what) = not_constant(self.store, &checked) {
             self.diags.error(
                 Code::UNSUPPORTED,
                 item_span,
@@ -24268,7 +24129,7 @@ self.is_place(base)
 
     /// Materialise one module-level constant the body names, its dependencies
     /// first, into a local of the body.
-    fn preset_const(&mut self, name: &str, scope: usize, span: Span) {
+    fn preset_const(&mut self, name: &str, scope: usize) {
         // A parameter or a local of the same name is the body's own; a constant
         // behind it is not read here.
         if self.lookup_local(name).is_some() {
@@ -25235,10 +25096,6 @@ self.is_place(base)
         })
     }
 
-    fn is_scalar(&self, ty: Ty) -> bool {
-        matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
-    }
-
     /// The type a pattern binding for one payload gets, and whether MIR fills it
     /// with the payload's address (`true`) rather than a copy of the payload.
     /// Through a reference (`deref`), a payload this build does not copy binds
@@ -25574,7 +25431,7 @@ self.is_place(base)
             // test is a pair of comparisons. Only the literal ends are read here —
             // a bound that names a constant is a pattern this build does not type.
             PatTree::Range { lo, hi, inclusive, span } => {
-                let end = |this: &Self, pat: &PatTree| -> Option<i128> {
+                let end = |_this: &Self, pat: &PatTree| -> Option<i128> {
                     match pat {
                         PatTree::Literal(ExprTree { kind: ExprKind::Int { value, .. }, .. }) => Some(value.get()),
                         PatTree::Literal(ExprTree { kind: ExprKind::Char(value), .. }) => Some(*value as i128),
@@ -25791,7 +25648,7 @@ self.is_place(base)
                                         PatTree::Wild => {
                                             self.some_payload_binding(*member_ty, element_deref, None, false, *tuple_span).ok_or(())?
                                         }
-                                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                                        PatTree::Binding { mutable, by_ref: written, span, .. } => {
                                             if written.is_some() {
                                                 refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
                                                 return Err(());
@@ -26218,7 +26075,7 @@ self.is_place(base)
                 let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
                 let layout = self.res.layout(def).ok_or(())?.clone();
                 let mut bindings = Vec::with_capacity(fields.len());
-                let mut nested: Vec<VariantField> = Vec::new();
+                let nested: Vec<VariantField> = Vec::new();
                 let mut seen = vec![false; declared.fields.len()];
                 for (written, subpattern) in fields {
                     let found =
@@ -26323,7 +26180,7 @@ self.is_place(base)
                     return Err(());
                 }
                 let mut bindings = Vec::with_capacity(elems.len());
-                let mut nested: Vec<VariantField> = Vec::new();
+                let nested: Vec<VariantField> = Vec::new();
                 for (index, (element, ty)) in elems.iter().zip(element_tys.iter().copied()).enumerate() {
                     match element {
                         PatTree::Wild => {}
@@ -26878,7 +26735,7 @@ self.is_place(base)
                 return Some(self.check_entry_or_insert(receiver_expr, key, value, name, args, span));
             }
         };
-        let (mut place, def) = match self.representative(base_ty) {
+        let (place, def) = match self.representative(base_ty) {
             // `Box<HashMap<…>>` reaches the map through the box, as rustc's
             // auto-deref does.
             Ty::Box(id) => {
@@ -28219,7 +28076,7 @@ self.is_place(base)
             checker.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()));
             false
         };
-        let mut writer = |checker: &mut Self| -> Result<(), ()> { checker.check_place_can_write(&place, span, false) };
+        let writer = |checker: &mut Self| -> Result<(), ()> { checker.check_place_can_write(&place, span, false) };
         // The deque read through the place the receiver names: a method on a
         // `&VecDeque` still answers with the value behind the borrow, which is
         // what the runtime takes.
@@ -33027,7 +32884,7 @@ impl Finalize<'_> {
             }
         }
         match &mut expr.kind {
-            TExprKind::Str(_) | TExprKind::Unit => {}
+            TExprKind::Str(_) | TExprKind::Unit | TExprKind::VecClear(_) | TExprKind::Char(_) => {}
             TExprKind::IndexTemporary { base, index, .. } => {
                 self.expr(base, false);
                 self.expr(index, false);
@@ -33090,7 +32947,6 @@ impl Finalize<'_> {
             TExprKind::Break => {}
             TExprKind::Continue => {}
             TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Move { .. } => {}
-            TExprKind::Str(_) | TExprKind::Unit => {}
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
@@ -33404,7 +33260,6 @@ impl Finalize<'_> {
                 self.expr(left, false);
                 self.expr(right, false);
             }
-            TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) => {}
             // A `None` written where nothing expected a type holds its payload by
             // an open variable, and MIR builds the value's type from it: the
             // variable settles here, or reports E0282.
@@ -33486,18 +33341,18 @@ impl Finalize<'_> {
             }
             TExprKind::CatchUnwind { f, .. } => self.expr(f, false),
             TExprKind::BTreeNew { .. } => {}
-            TExprKind::BTreeInsert { map, key, value, .. } => {
+            TExprKind::BTreeInsert { key, value, .. } => {
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
                 self.expr(value, false);
             }
-            TExprKind::BTreeGet { map, key, .. } | TExprKind::BTreeContains { map, key, .. } | TExprKind::BTreeRemove { map, key, .. } => {
+            TExprKind::BTreeGet { key, .. } | TExprKind::BTreeContains { key, .. } | TExprKind::BTreeRemove { key, .. } => {
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
             }
             TExprKind::BTreeLen(inner) => self.expr(inner, false),
             TExprKind::ListPop { .. } | TExprKind::ListClear { .. } => {}
-            TExprKind::BTreeEntryNew { map, key, .. } => {
+            TExprKind::BTreeEntryNew { key, .. } => {
                 // the map place itself carries no expression to finalize
                 self.expr(key, false);
             }
@@ -33564,14 +33419,6 @@ impl Finalize<'_> {
             TExprKind::ForList { list, body, .. } => {
                 self.expr(list, false);
                 self.block(body);
-            }
-            TExprKind::BTreeNew { key, value } => {
-                *key = self.resolve(*key);
-                *value = self.resolve(*value);
-            }
-            TExprKind::BTreeEntryNew { key, entry, .. } => {
-                self.expr(key, false);
-                *entry = self.resolve(*entry);
             }
             TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => self.expr(base, false),
             TExprKind::Struct { def, inst, fields, .. } => {
@@ -33856,7 +33703,7 @@ pub fn byte_blob(expr: &TExpr) -> Option<Vec<u8>> {
     }
 }
 
-fn not_constant(expr: &TExpr) -> Option<&'static str> {
+fn not_constant(store: &busty_store::Store, expr: &TExpr) -> Option<&'static str> {
     match &expr.kind {
         TExprKind::Int(_)
         | TExprKind::Float(_)
@@ -33877,21 +33724,36 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         },
         // A `&mut` promises a place to write, and read-only data is not one.
         TExprKind::TempRef { mutable: true, .. } => Some("a mutable reference"),
-        TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(inner),
+        TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(store, inner),
         // `f64::MANTISSA_DIGITS as i32`: a conversion of a constant is a constant,
         // and rustc accepts it wherever a constant is allowed. Without this arm an
         // associated constant whose initialiser casts a primitive's own count — the
         // shape a table writes to state its width — was "an expression that is not
         // a constant" while the same cast in a `const` item was fine.
-        TExprKind::Cast { value, .. } => not_constant(value),
-        TExprKind::Binary(_, left, right) => not_constant(left).or_else(|| not_constant(right)),
-        TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter().find_map(not_constant),
-        TExprKind::Repeat { value, .. } => not_constant(value),
+        TExprKind::Cast { value, .. } => not_constant(store, value),
+        TExprKind::Binary(_, left, right) => not_constant(store, left).or_else(|| not_constant(store, right)),
+        TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter().find_map(|e| not_constant(store, e)),
+        TExprKind::Repeat { value, .. } => not_constant(store, value),
         // An index into a constant's array is a constant expression, and the
         // bound is checked when the value is built.
-        TExprKind::Index { index, .. } => not_constant(index),
-        TExprKind::Struct { fields, .. } => fields.iter().find_map(not_constant),
-        TExprKind::Call { .. } => Some("a call"),
+        TExprKind::Index { index, .. } => not_constant(store, index),
+        TExprKind::Struct { fields, .. } => fields.iter().find_map(|f| not_constant(store, f)),
+        // A call to a `const fn` of this crate is a constant expression: rustc
+        // evaluates the body where the constant is declared, and a `const fn` that
+        // rustc accepts holds no code with an effect, so building the same body
+        // where the constant is read is the same value. `zmij`'s `static` table is
+        // built from `const fn` splats — `Data::splat32(SIG)`, and through it
+        // `Self::splat64` — and every one of them is a call this refused.
+        TExprKind::Call { callee, args, .. } => {
+            let is_const_fn = store
+                .defs
+                .get(*callee as usize)
+                .is_some_and(|row| row.sig & busty_store::def_sig::CONST != 0);
+            if !is_const_fn {
+                return Some("a call");
+            }
+            args.iter().find_map(|arg| not_constant(store, arg))
+        }
         TExprKind::CallValue { .. } => Some("a call"),
         TExprKind::MethodCall { .. } => Some("a method call"),
         TExprKind::Fmt { .. } => Some("a format call"),
@@ -33907,9 +33769,6 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         // name storage that outlives every frame, and this build has no read-only
         // array to name, so the refusal says which shape it is rather than calling
         // a byte string "not a constant".
-        TExprKind::TempRef { value, .. } if matches!(value.ty, Ty::Array { .. }) => {
-            Some("a reference to an array this build builds in the frame, which a constant cannot name")
-        }
         _ => Some("an expression that is not a constant"),
     }
 }
@@ -33989,7 +33848,6 @@ out.push(segments.join("::"))
             ExprKind::ByteStr(_) => {}
             ExprKind::Panic { .. }
             | ExprKind::QualifiedPath(_)
-            | ExprKind::Path(_)
             | ExprKind::Int { .. }
             | ExprKind::Float { .. }
             | ExprKind::Bool(_)
@@ -34068,7 +33926,7 @@ value.collect(out)
             }
             }
             ExprKind::MethodCall(payload) => {
-                let MethodCallExpr { receiver, name, args, .. } = &**payload;
+                let MethodCallExpr { receiver, args, .. } = &**payload;
 {
                 receiver.collect(out);
                 args.iter().for_each(|arg| arg.collect(out));
@@ -34136,13 +33994,6 @@ args.iter().for_each(|arg| arg.collect(out))
             }
             ExprKind::Unit => {}
         }
-    }
-}
-
-fn borrowed_pointee(ty: Ty) -> Option<DefId> {
-    match ty {
-        Ty::Ref { def, .. } => Some(def),
-        _ => None,
     }
 }
 
