@@ -1858,11 +1858,12 @@ def write_floor(floor, path):
 def rewrite_promoted_case(path, stdout, exit_code):
     """Flip a case's header from the `refuse` row it is to the `pass` row it now is.
 
-    Only the four keys that describe the demand move: `kind` becomes `pass`, `code` goes
-    (a pass row has none), and `stdout`/`exit` become what `rustc` actually printed and
-    returned in this run. Everything else -- the prose above the header and the source
-    below `// ---` -- is left byte for byte, because a promotion is a statement about the
-    compiler and not a licence to rewrite the case.
+    Only the keys that describe the demand move: `kind` becomes `pass`, `code` and
+    `phrase` go (a pass row has neither), and `stdout`/`exit` become what `rustc`
+    actually printed and returned in this run. Everything else -- the prose above
+    the header and the source below `// ---` -- is left byte for byte, because a
+    promotion is a statement about the compiler and not a licence to rewrite the
+    case.
     """
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -1878,7 +1879,10 @@ def rewrite_promoted_case(path, stdout, exit_code):
         stripped = line.strip()
         content = stripped[2:].strip() if stripped.startswith("//") else ""
         key = content.partition("=")[0].strip() if "=" in content else ""
-        if key == "code":
+        # `phrase` pins a refusal's sentence and a `pass` case may not carry one, so
+        # a promoted row that had one would fail to parse: the demand keys go with
+        # the kind that demanded them.
+        if key in ("code", "phrase"):
             continue
         if key in wanted:
             seen.add(key)

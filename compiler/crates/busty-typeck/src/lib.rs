@@ -8365,11 +8365,11 @@ self.is_place(base)
             }
             TySrc::App { name, args } => {
                 // A builtin written as a path (`std::vec::Vec<u8>`,
-                // `alloc::boxed::Box<u8>`) is the same name the `use` spelling
-                // binds: read it as the bare one and let every arm below answer
-                // it, which is the rewrite registration already does for a
-                // signature.
-                if let Some(bare) = busty_resolve::builtin_path_name(name) {
+                // `alloc::boxed::Box<u8>`, and the same under a crate's own
+                // `use alloc::vec;`) is the same name the `use` spelling binds:
+                // read it as the bare one and let every arm below answer it,
+                // which is the rewrite registration already does for a signature.
+                if let Some(bare) = busty_resolve::builtin_type_spelling(self.res, self.store, self.module, name) {
                     let rewritten = TySrc::App { name: bare.to_owned(), args: args.clone() };
                     return self.ty_of(&rewritten, span);
                 }
@@ -11637,6 +11637,19 @@ self.is_place(base)
     }
 
 
+    /// The call rewritten to the bare spelling of a builtin collection type, when
+    /// its qualifier wrote that type through the module which carries it:
+    /// `alloc::vec::Vec::new` and `vec::Vec::new` under `use alloc::vec;` are both
+    /// `Vec::new` here.
+    fn builtin_qualifier(&self, callee: &[String]) -> Option<Vec<String>> {
+        let (item, qualifier) = callee.split_last()?;
+        if qualifier.len() < 2 {
+            return None;
+        }
+        let bare = busty_resolve::builtin_type_path(self.res, self.store, self.module, qualifier)?;
+        Some(vec![bare.to_owned(), item.clone()])
+    }
+
     /// Whether a path's qualifier names the type a value has: the last segment is
     /// the type's own name, and for a builtin the name this build spells it by.
     fn qualifier_names(&self, qualifier: &[String], ty: Ty) -> bool {
@@ -11694,6 +11707,14 @@ self.is_place(base)
             );
             false
         };
+        // A callee whose qualifier reaches a builtin collection type through the
+        // module that carries it — `alloc::vec::Vec::new`, or `vec::Vec::new` under
+        // a `use alloc::vec;` — is read as the bare spelling. The type is a builtin
+        // of this compiler rather than an item a path walk can land on, so walking
+        // the qualifier as modules reports a name missing from a module that really
+        // carries it, and rustc resolves both spellings to the one type.
+        let bare_callee = self.builtin_qualifier(callee);
+        let callee: &[String] = bare_callee.as_deref().unwrap_or(callee);
         // A name bound to a value is called through that value: a closure, a
         // function pointer, or a function item held in a local. A name bound to no
         // local is resolved as an item path below, which is what keeps `f(…)` for a
@@ -31508,6 +31529,14 @@ self.is_place(base)
         }
         if let ExprKind::Call(payload) = &expr.kind {
             let CallExpr { callee, callee_span, type_args, args } = &**payload;
+            // A callee written through the module that carries a builtin collection
+            // type — `alloc::vec::Vec::new`, and `vec::Vec::new` under a
+            // `use alloc::vec;` — is read as the bare spelling (see
+            // [`Checker::builtin_qualifier`]): none of the arms below, and no path
+            // walk in `check_call`, would find an item there, because the type is
+            // built into this compiler rather than declared in the module.
+            let bare_callee = self.builtin_qualifier(callee);
+            let callee: &Vec<String> = bare_callee.as_ref().unwrap_or(callee);
             // A `core::arch` call this build's module does not carry: refused by
             // name before any path lookup, so the explicit spelling and the glob
             // one answer the same thing instead of `E0425`.
