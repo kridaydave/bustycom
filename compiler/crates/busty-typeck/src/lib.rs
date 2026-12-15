@@ -27073,6 +27073,32 @@ self.is_place(base)
                     );
                     return Err(());
                 }
+                // The other direction, which no case saw: a `&` pattern takes a
+                // *shared* borrow, so it does not match a `&mut` one — rustc's
+                // `match r { &x => .. }` over `r: &mut u8` is `E0308`. Reading the
+                // pointee through it would hand the program a value the writable
+                // borrow was not allowed to give away.
+                // The mutability can also be on the scrutinee's own type: the
+                // entry point peels a reference for the binding mode, so
+                // `scrutinee_ty` is already the pointee for `match r` and
+                // `whole_ty` is what still names `&mut`.
+                let writable = mutable_ref
+                    || matches!(
+                        self.representative(whole_ty),
+                        Ty::Ref { mutable: true, .. }
+                            | Ty::PrimRef { mutable: true, .. }
+                            | Ty::AppRef { mutable: true, .. }
+                            | Ty::RefTo { mutable: true, .. }
+                            | Ty::GenRef { mutable: true, .. }
+                    );
+                if !*written_mut && writable {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        "mismatched types: a `&` pattern takes a shared borrow, and the value matched here is a `&mut`",
+                    );
+                    return Err(());
+                }
                 if !self.res.is_copy(self.store, self.representative(pointee)) {
                     refusal(
                         self.diags,
@@ -28481,6 +28507,15 @@ self.is_place(base)
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+        // The covers are read against the type the *patterns* name: an arm written
+        // `&false` covers the `bool` behind the borrow, not the reference to it, so
+        // `match &t { &false, &true }` is exhaustive. This is the type question
+        // only — what an arm binds is decided where the arm is checked.
+        let scrutinee_ty = match self.representative(scrutinee_ty) {
+            Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(scrutinee_ty),
+            other => other,
+        };
         // The variants a value cannot have, read off the shape *with* its
         // arguments — `Result<T, Infallible>`'s `Err` is dead and the declaration's
         // own `E` is a parameter that could be anything. Reading them needs the
