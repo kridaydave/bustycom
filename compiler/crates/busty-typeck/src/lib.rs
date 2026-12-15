@@ -1729,10 +1729,7 @@ fn uncovered_value(
 fn option_payload_ty(store: &busty_store::Store, ty: Ty) -> Option<Ty> {
     match ty {
         Ty::Option { elem } => Some(elem.ty(store)),
-        Ty::OptRef { elem, mutable } => Some(match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-            other => Ty::PrimRef { elem: other, mutable },
-        }),
+        Ty::OptRef { elem, mutable, raw } => Some(Ty::optref_payload(elem, mutable, raw)),
         _ => None,
     }
 }
@@ -1915,7 +1912,7 @@ fn resolve_ty(
         Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
         Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, res, elem, vars, generic), len },
         Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
-        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
+        Ty::OptRef { elem, mutable, raw } => Ty::OptRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable, raw },
         Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
             Some(target) => {
                 let settled = resolve_ty(store, res, target, vars, generic);
@@ -5073,8 +5070,8 @@ impl<'a> Checker<'a> {
     fn option_assoc(&mut self, ty: Ty) -> Ty {
         let Ty::Option { elem: ElemTy::Assoc(id) } = ty else { return ty };
         match self.projection(Ty::Assoc(id)) {
-            Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-            Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
+            Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false },
+            Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable, raw: false },
             Ty::Assoc(_) => ty,
             other => ElemTy::of(self.store, other).map(|elem| Ty::Option { elem }).unwrap_or(ty),
         }
@@ -5332,8 +5329,8 @@ impl<'a> Checker<'a> {
             (Ty::PrimRef { elem: a, mutable: m }, Ty::PrimRef { elem: b, mutable: n }) if m == n => {
                 self.unify_elem(a, b).map(|elem| Ty::PrimRef { elem, mutable: m })
             }
-            (Ty::OptRef { elem: a, mutable: m }, Ty::OptRef { elem: b, mutable: n }) if m == n => {
-                self.unify_elem(a, b).map(|elem| Ty::OptRef { elem, mutable: m })
+            (Ty::OptRef { elem: a, mutable: m, raw: r }, Ty::OptRef { elem: b, mutable: n, raw: s }) if m == n && r == s => {
+                self.unify_elem(a, b).map(|elem| Ty::OptRef { elem, mutable: m, raw: r })
             }
             // `Option<T>` against `Option<u32>` settles `T`: that is what makes
             // `fn f() -> Option<u32> { …parse().ok() }` type, where the payload was
@@ -15896,7 +15893,7 @@ self.is_place(base)
             let index = self.check_expr(&args[0], Some(usize_ty))?;
             let index = self.coerce(span, usize_ty, index)?;
             let ty = match checked {
-                true => Ty::OptRef { elem, mutable },
+                true => Ty::OptRef { elem, mutable, raw: false },
                 false => Ty::PrimRef { elem, mutable },
             };
             return Ok(TExpr {
@@ -17623,7 +17620,7 @@ self.is_place(base)
                         return Err(());
                     };
                     return Ok(TExpr {
-                        ty: Ty::OptRef { elem, mutable: false },
+                        ty: Ty::OptRef { elem, mutable: false, raw: false },
                         span,
                         kind: TExprKind::OptionAsRef { place },
                     });
@@ -17643,7 +17640,7 @@ self.is_place(base)
                     };
                     self.check_place_can_write(&place, span, false)?;
                     return Ok(TExpr {
-                        ty: Ty::OptRef { elem, mutable: true },
+                        ty: Ty::OptRef { elem, mutable: true, raw: false },
                         span,
                         kind: TExprKind::OptionAsRef { place },
                     });
@@ -17768,8 +17765,9 @@ self.is_place(base)
                     // shape (`Option<&OsStr>` is a tag beside an address),
                     // as the `OptRef` receiver's own `map` already reads it.
                     let result_ty = match self.representative(out_ty) {
-                        Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable },
-                        Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable },
+                        Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
+                        Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
+                        Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
                         other => match ElemTy::of(self.store, other) {
                             Some(out_elem) => Ty::Option { elem: out_elem },
                             None => {
@@ -18021,7 +18019,7 @@ self.is_place(base)
             // `Option<&T>`: what `get` returns. `unwrap_or` reads the payload or
             // the default, and the two tags are the same question a `pop`'s
             // option asks.
-            Ty::OptRef { elem, mutable } => {
+            Ty::OptRef { elem, mutable, raw } => {
                 match (name, args.len()) {
                     ("is_some" | "is_none", 0) => {
                         return Ok(TExpr {
@@ -18034,10 +18032,7 @@ self.is_place(base)
                     // holds a reference, `d` where it holds none. The default and the
                     // function's answer are one type, settled from whichever names it.
                     ("map_or", 2) => {
-                        let elem_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let elem_ty = Ty::optref_payload(elem, mutable, raw);
                         let fresh = self.fresh_generic(span);
                         let default = self.check_expr_temp_ok(&args[0], Some(fresh))?;
                         let default = self.coerce(span, fresh, default)?;
@@ -18080,10 +18075,7 @@ self.is_place(base)
                     // below, with the reference as the closure's parameter and
                     // the answer's reference (if it is one) as an `OptRef`.
                     ("map", 1) => {
-                        let elem_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let elem_ty = Ty::optref_payload(elem, mutable, raw);
                         let fresh = self.fresh_generic(span);
                         let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                         let f = match &args[0].kind {
@@ -18110,8 +18102,9 @@ self.is_place(base)
                         }
                         let out_ty = self.expect(span, sig.ret, None)?;
                         let result_ty = match self.representative(out_ty) {
-                            Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable },
-                            Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable },
+                            Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
+                            Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
+                            Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
                             other => match ElemTy::of(self.store, other) {
                                 Some(out_elem) => Ty::Option { elem: out_elem },
                                 None => {
@@ -18130,10 +18123,7 @@ self.is_place(base)
                     // `None` unwinds to. The payload of an `{ i1, ptr }` is the
                     // pointer, so the answer is the reference the pointee names.
                     ("unwrap", 0) => {
-                        let payload_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let payload_ty = Ty::optref_payload(elem, mutable, raw);
                         return Ok(TExpr {
                             ty: payload_ty,
                             span,
@@ -18145,7 +18135,7 @@ self.is_place(base)
                     // The answer is whichever `Option<&T>` holds a payload, so the
                     // tag and the address pass through untouched.
                     ("or_else", 1) => {
-                        let opt_ty = Ty::OptRef { elem, mutable };
+                        let opt_ty = Ty::OptRef { elem, mutable, raw };
                         let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
                         let closure = match &args[0].kind {
                             ExprKind::Closure(payload) => {
@@ -18188,10 +18178,7 @@ self.is_place(base)
                         // and a `bool`'s is the primitive one. `Option<&Point>`'s
                         // default was read as `&{number}` before this, which no
                         // program could write.
-                        let default_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let default_ty = Ty::optref_payload(elem, mutable, raw);
                         let default = self.check_expr_temp_ok(&args[0], Some(default_ty))?;
                         let default = self.coerce(span, default_ty, default)?;
                         return Ok(TExpr {
@@ -20715,7 +20702,7 @@ self.is_place(base)
         }
         // `Option<&T>` through `?`: the same propagation, with the reference
         // itself as the payload — a `Split`'s `haystack?` is the shape.
-        if let Ty::OptRef { elem, mutable } = ty {
+        if let Ty::OptRef { elem, mutable, raw } = ty {
             let ret = self.representative(self.ret);
             if open_return(ret) {
                 self.open_try_slots.push((self.ret, span));
@@ -20727,10 +20714,7 @@ self.is_place(base)
                 );
                 return Err(());
             }
-            let payload_ty = match elem {
-                ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                other => Ty::PrimRef { elem: other, mutable },
-            };
+            let payload_ty = Ty::optref_payload(elem, mutable, raw);
             let payload = self.expect(span, payload_ty, None)?;
             return Ok(TExpr { ty: payload, span, kind: TExprKind::TryOption { operand: Box::new(operand) } });
         }
@@ -22472,7 +22456,7 @@ self.is_place(base)
             },
         };
         let answer = TExpr {
-            ty: Ty::OptRef { elem, mutable: false },
+            ty: Ty::OptRef { elem, mutable: false, raw: false },
             span,
             kind: TExprKind::SliceGet { base: place.clone(), index, elem, checked: true },
         };
@@ -22498,7 +22482,7 @@ self.is_place(base)
         };
         let zero = TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) };
         let cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(sub_len), Box::new(zero)) };
-        let option_ty = Ty::OptRef { elem, mutable: false };
+        let option_ty = Ty::OptRef { elem, mutable: false, raw: false };
         let then = TBlock {
             stmts: Vec::new(),
             tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem } })),
@@ -26249,8 +26233,8 @@ self.is_place(base)
     /// has no shape for answers `None`, and the caller refuses by name.
     fn option_of_payload(ty: Ty) -> Option<Ty> {
         match ty {
-            Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
-            Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+            Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false }),
+            Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
             other => ElemTy::inline_of(other).map(|elem| Ty::Option { elem }),
         }
     }
@@ -26309,11 +26293,8 @@ self.is_place(base)
         // An address the prelude spells `__ptr<T>` — `OnceLock::get` — is that
         // same word: it is read as the reference the pointee names, and only
         // when the pointee is the very type the option is over.
-        if let Some(Ty::OptRef { elem, mutable }) = expected.map(|ty| self.representative(ty)) {
-            let payload_ty = match elem {
-                ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                other => Ty::PrimRef { elem: other, mutable },
-            };
+        if let Some(Ty::OptRef { elem, mutable, raw }) = expected.map(|ty| self.representative(ty)) {
+            let payload_ty = Ty::optref_payload(elem, mutable, raw);
             let value = self.check_expr(&args[0], None)?;
             let value = match self.representative(value.ty) {
                 Ty::Ptr(pointee) | Ty::Box(pointee)
@@ -26323,7 +26304,7 @@ self.is_place(base)
                 }
                 _ => self.coerce(span, payload_ty, value)?,
             };
-            return Ok(TExpr { ty: Ty::OptRef { elem, mutable }, span, kind: TExprKind::Some(Box::new(value)) });
+            return Ok(TExpr { ty: Ty::OptRef { elem, mutable, raw }, span, kind: TExprKind::Some(Box::new(value)) });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
             match expected.map(|ty| self.representative(ty)) {
@@ -26408,8 +26389,8 @@ self.is_place(base)
             return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } });
         }
         // `None` where `Option<&T>` (the `OptRef` shape) is wanted.
-        if let Some(Ty::OptRef { elem, mutable }) = expected.map(|ty| self.representative(ty)) {
-            return Ok(TExpr { ty: Ty::OptRef { elem, mutable }, span, kind: TExprKind::None { elem } });
+        if let Some(Ty::OptRef { elem, mutable, raw }) = expected.map(|ty| self.representative(ty)) {
+            return Ok(TExpr { ty: Ty::OptRef { elem, mutable, raw }, span, kind: TExprKind::None { elem } });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
             // Nothing expects a type: rustc's rule is that the value is a fresh
@@ -28214,10 +28195,7 @@ self.is_place(base)
                             return Err(());
                         }
                         let payload = match self.representative(scrutinee_ty) {
-                            Ty::OptRef { mutable, .. } => match elem {
-                                ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                                other => Ty::PrimRef { elem: other, mutable },
-                            },
+                            Ty::OptRef { mutable, raw, .. } => Ty::optref_payload(elem, mutable, raw),
                             _ => elem.ty(self.store),
                         };
                         let (local, by_ref) = match &args[0] {
@@ -29745,12 +29723,12 @@ self.is_place(base)
                         let key_expr = Box::new(key_expr);
                         let made = match name {
                             "get" => TExpr {
-                                ty: Ty::OptRef { elem: value_elem, mutable: false },
+                                ty: Ty::OptRef { elem: value_elem, mutable: false, raw: false },
                                 span,
                                 kind: TExprKind::MapGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false },
                             },
                             "get_mut" => TExpr {
-                                ty: Ty::OptRef { elem: value_elem, mutable: true },
+                                ty: Ty::OptRef { elem: value_elem, mutable: true, raw: false },
                                 span,
                                 kind: TExprKind::MapGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true },
                             },
@@ -30396,8 +30374,8 @@ self.is_place(base)
                 };
                 let key_expr = Box::new(key_expr);
                 let made = match name {
-                    "get" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: false }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false } },
-                    "get_mut" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: true }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true } },
+                    "get" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: false, raw: false }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false } },
+                    "get_mut" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: true, raw: false }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true } },
                     "contains_key" => TExpr { ty: Ty::Bool, span, kind: TExprKind::BTreeContains { map: place, map_ty: Ty::Adt(def), key: key_expr } },
                     "remove" => TExpr { ty: Ty::Option { elem: value_elem }, span, kind: TExprKind::BTreeRemove { map: place, map_ty: Ty::Adt(def), key: key_expr } },
                     _ => unreachable!("guarded by the match above"),
@@ -35064,7 +35042,7 @@ impl Finalize<'_> {
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
-            Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.resolve_elem(elem), mutable },
+            Ty::OptRef { elem, mutable, raw } => Ty::OptRef { elem: self.resolve_elem(elem), mutable, raw },
             Ty::Option { elem } => Ty::Option { elem: self.resolve_elem(elem) },
             // An instance built while one of its arguments was still an inference
             // variable is not the instance the same application names once that
