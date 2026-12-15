@@ -10189,9 +10189,23 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
         // program is built and linked, not what it means: this build names and
         // places its own symbols and has one allocator.
         "no_mangle" | "export_name" | "link_section" | "link_name" | "global_allocator" | "panic_handler"
-        | "used" | "start" | "thread_local" | "target_feature" | "instruction_set" | "naked" => {
-            Verdict::Refused("a symbol, section, allocator or target feature: this build names its own symbols")
+        | "used" | "start" | "thread_local" | "instruction_set" | "naked" => {
+            Verdict::Refused("a symbol, section, allocator: this build names and places its own symbols")
         }
+        // `#[target_feature(enable = "avx2")]` says which instruction set a function's
+        // body may use. This build's backend emits baseline instructions and lowers
+        // the vector intrinsics those features gate to lane arithmetic over the
+        // value's halves, so the attribute enables nothing here — and it is said out
+        // loud rather than dropped silently, because the silence would let a reader
+        // read "the vector path ran" into the result.
+        "target_feature" => match shape {
+            Shape::Fn => Verdict::Ignored(
+                "this build's backend emits baseline instructions, so a function's `#[target_feature]` enables nothing: the vector intrinsics it gates are lowered to lane arithmetic on those instructions",
+            ),
+            _ => Verdict::Refused(
+                "a `#[target_feature]` on an item that is not a function, and only a function has instructions to enable",
+            ),
+        },
         // Internal plumbing a compiler reads about itself.
         "lang" | "fundamental" | "marker" | "may_dangle" | "rustc_layout_scalar_valid_range_start"
         | "rustc_layout_scalar_valid_range_end" | "prelude_import" | "automatically_derived_" => {

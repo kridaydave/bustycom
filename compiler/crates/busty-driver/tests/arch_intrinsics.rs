@@ -86,3 +86,54 @@ fn an_arch_intrinsic_called_without_unsafe_is_refused_tbe_421() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&licensed);
 }
+
+/// **A function's `#[target_feature]` is honoured, and said out loud.**
+///
+/// `memchr` gates its vector arms with `#[target_feature(enable = "sse2", enable =
+/// "avx2")]` on an `unsafe fn`, and the crate could not compile while the attribute
+/// was refused by name. This build's backend emits baseline instructions and lowers
+/// the intrinsics those features gate to lane arithmetic over the value's halves, so
+/// the attribute enables nothing — accepted with a warning that says exactly that,
+/// rather than silently dropped. The warning is asserted: silence here would let a
+/// reader read "the vector path ran" into the result.
+#[test]
+fn a_target_feature_on_a_function_is_accepted_and_named() {
+    let dir = scratch("target-feature-fn");
+    std::fs::write(
+        dir.join("lib.rs"),
+        "#[target_feature(enable = \"sse2\", enable = \"avx2\")]\n\
+         pub unsafe fn fast(n: u8) -> u8 {\n\
+         \x20   n.wrapping_add(1)\n\
+         }\n",
+    )
+    .expect("the crate");
+    let (code, stderr) = compile(&dir);
+    assert_eq!(code, Some(0), "#[target_feature] on a function must compile:\n{stderr}");
+    assert!(
+        // The diagnostic printer spaces an attribute's argument tokens, so the
+        // term is matched on its name and its parentheses rather than on a spelling.
+        stderr.contains("on a function `fast`") && stderr.contains("#[target_feature(") && stderr.contains("emits baseline instructions"),
+        "the acceptance says what it did not apply:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And on anything that is not a function it is still refused, by shape: a `static`
+/// has no instructions to enable, and rustc refuses one too.
+#[test]
+fn a_target_feature_on_a_static_is_refused_by_shape() {
+    let dir = scratch("target-feature-static");
+    std::fs::write(
+        dir.join("lib.rs"),
+        "#[target_feature(enable = \"avx2\")]\n\
+         pub static X: u8 = 1;\n",
+    )
+    .expect("the crate");
+    let (code, stderr) = compile(&dir);
+    assert_eq!(code, Some(1), "a `#[target_feature]` on a static must refuse:\n{stderr}");
+    assert!(
+        stderr.contains("BUSTY002") && stderr.contains("not a function"),
+        "the refusal names the shape it met:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
