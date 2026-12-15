@@ -27851,9 +27851,73 @@ self.is_place(base)
                     );
                     return Err(());
                 };
+                // `S(a, b)` / `S(a, ..)`: a tuple struct's pattern is its one
+                // variant's fields by index — the same tree a struct pattern builds
+                // from names, with the slot standing in for the name. A struct
+                // declared without parentheses has no fields to write here, and
+                // rustc's answer is `E0532`.
                 if self.res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct) {
-                    refusal(self.diags, *path_span, "a tuple struct pattern");
-                    return Err(());
+                    let declared = self.adt(def).and_then(|adt| adt.variants.first().cloned());
+                    let Some(declared) = declared else { return Err(()) };
+                    if !declared.tuple {
+                        self.diags.error(
+                            Code::STRUCT_VARIANT,
+                            *path_span,
+                            format!(
+                                "expected unit struct, unit variant or constant, found struct `{}`",
+                                self.res.adt_name(def).unwrap_or("this struct")
+                            ),
+                        );
+                        return Err(());
+                    }
+                    let name = declared.name.clone();
+                    let Some(field_tys) = self.variant_field_tys(def, &inst, 0) else { return Err(()) };
+                    if args.len() != field_tys.len() {
+                        self.diags.error(
+                            Code::PATTERN_FIELD_COUNT,
+                            *path_span,
+                            format!(
+                                "this pattern has {} elements, but the corresponding struct `{name}` has {}",
+                                args.len(),
+                                field_tys.len()
+                            ),
+                        );
+                        return Err(());
+                    }
+                    let mut bindings = Vec::with_capacity(args.len());
+                    let mut nested: Vec<VariantField> = Vec::new();
+                    for (index, (element, ty)) in args.iter().zip(field_tys.iter().copied()).enumerate() {
+                        match element {
+                            PatTree::Wild => {}
+                            PatTree::Binding { name, mutable, by_ref: held, span } => {
+                                let (bind_ty, mode) = self.pattern_binding_ty(ty, mode, *held, *mutable, *span).ok_or(())?;
+                                self.locals.push(LocalDecl {
+                                    name: name.clone(),
+                                    ty: bind_ty,
+                                    mutable: *mutable,
+                                    param: false,
+                                    span: *span,
+                                    scope: *self.scopes.last().unwrap_or(&0),
+                                    moved: false,
+                                    moved_paths: Vec::new(),
+                                    init: true,
+                                    assigned: true,
+                                    untyped: false,
+                                });
+                                let local = (self.locals.len() - 1) as LocalId;
+                                bindings.push((index as u32, local, mode != BindMode::Value));
+                            }
+                            other => {
+                                if let PatTree::Unsupported { what, span } = other {
+                                    refusal(self.diags, *span, what);
+                                    return Err(());
+                                }
+                                let field = self.nested_field(other, ty, mode, index as u32, *path_span)?;
+                                nested.push(field);
+                            }
+                        }
+                    }
+                    return Ok(TPat::Variant { variant: 0, bindings, nested, tagged: false });
                 }
                 // The pattern names the enum it is qualified with, and that name
                 // has to be the scrutinee's: `E2::A` against an `E1` is a mismatch,
