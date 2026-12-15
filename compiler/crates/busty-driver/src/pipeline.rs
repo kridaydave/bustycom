@@ -63,60 +63,55 @@ use crate::Status;
 /// different `DefId` — can never satisfy it and the reverse holds too. The two
 /// share a shape and not an identity, which is exactly the rule the acceptance has
 /// to keep.
-pub(crate) const CORE_PRELUDE: &str = r#"
-pub mod core {
-    /// `core::mem`: the leaves that read, write and forget a value's bytes.
-    ///
-    /// Three of these are source and two are not. `size_of` and
-    /// `size_of_val` answer a question only the instantiation knows — the size of
-    /// the `T` it was built with — and `swap`, `replace` and `take` move bytes
-    /// with no Rust expression for the move, so those are `loop {}` markers whose
-    /// names the backend matches, like every other intrinsic in the prelude.
-    /// `forget` is a marker too, and the marker is an empty emission on purpose:
-    /// the value left its scope by being passed here.
-
-    /// `core::any`: the one name in this module a crate reaches for, which is
-    /// `TypeId`.
-    ///
-    /// The type is a number, not a name: it answers "is this the same type" for
-    /// two instantiations that may sit in different crates, which is what
-    /// `anyhow`'s `downcast` family asks before it reads a payload through a raw
-    /// pointer. The identity the number carries is the mangled symbol the def
-    /// already has — `busty_<crate>_<def>` here, the dependency's own spelling
-    /// for a type read out of another crate's metadata — so two crates that name
-    /// one type compute one number for it. A unit struct, or one constant for
-    /// every `T`, would make `Error::is::<A>()` answer `true` for every `A`: a
-    /// silent wrong value in the one crate whose job is telling error types
-    /// apart, so the value is a real function of the type's identity.
-    ///
-    /// `of` is declared `T: 'static` as rustc's is. The bound is recorded and
-    /// nothing checks it — this build enforces no lifetime — so
-    /// `TypeId::of::<&'a str>()` is accepted where rustc refuses it; that is the
-    /// same lifetime divergence every reference in this build carries, stated
-    /// rather than hidden.
-    pub mod any {
-        /// `core::any::TypeId`: one type's identity, as a number.
-        ///
-        /// `PartialEq`/`Eq`/`Hash` are what a crate compares and keys one by; the
-        /// derived impls read the one field. `Debug` is rustc's field name and
-        /// shape; the number it prints is this build's hash and not rustc's, so a
-        /// program that prints one reads a different value here.
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        pub struct TypeId {
-            t: u64,
-        }
-
-        impl TypeId {
-            pub fn of<T: 'static>() -> TypeId {
-                TypeId { t: __busty_type_id::<T>() }
-            }
-        }
-
-        fn __busty_type_id<T>() -> u64 {
-            loop {}
-        }
-    }
-
+pub(crate) const CORE_PRELUDE: &str = r#"pub mod core {
+/// `core::mem`: the leaves that read, write and forget a value's bytes.
+///
+/// Three of these are source and two are not. `size_of` and
+/// `size_of_val` answer a question only the instantiation knows — the size of
+/// the `T` it was built with — and `swap`, `replace` and `take` move bytes
+/// with no Rust expression for the move, so those are `loop {}` markers whose
+/// names the backend matches, like every other intrinsic in the prelude.
+/// `forget` is a marker too, and the marker is an empty emission on purpose:
+/// the value left its scope by being passed here.
+/// `core::any`: the one name in this module a crate reaches for, which is
+/// `TypeId`.
+///
+/// The type is a number, not a name: it answers "is this the same type" for
+/// two instantiations that may sit in different crates, which is what
+/// `anyhow`'s `downcast` family asks before it reads a payload through a raw
+/// pointer. The identity the number carries is the mangled symbol the def
+/// already has — `busty_<crate>_<def>` here, the dependency's own spelling
+/// for a type read out of another crate's metadata — so two crates that name
+/// one type compute one number for it. A unit struct, or one constant for
+/// every `T`, would make `Error::is::<A>()` answer `true` for every `A`: a
+/// silent wrong value in the one crate whose job is telling error types
+/// apart, so the value is a real function of the type's identity.
+///
+/// `of` is declared `T: 'static` as rustc's is. The bound is recorded and
+/// nothing checks it — this build enforces no lifetime — so
+/// `TypeId::of::<&'a str>()` is accepted where rustc refuses it; that is the
+/// same lifetime divergence every reference in this build carries, stated
+/// rather than hidden.
+pub mod any {
+/// `core::any::TypeId`: one type's identity, as a number.
+///
+/// `PartialEq`/`Eq`/`Hash` are what a crate compares and keys one by; the
+/// derived impls read the one field. `Debug` is rustc's field name and
+/// shape; the number it prints is this build's hash and not rustc's, so a
+/// program that prints one reads a different value here.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TypeId {
+t: u64,
+}
+impl TypeId {
+pub fn of<T: 'static>() -> TypeId {
+TypeId { t: __busty_type_id::<T>() }
+}
+}
+fn __busty_type_id<T>() -> u64 {
+loop {}
+}
+}
 "#;
 
 /// `core::arch`: the target's intrinsics, one module per architecture — 266 lines of
@@ -125,546 +120,482 @@ pub mod core {
 /// standard surface re-exports as `std::arch`. Spliced, like `core::sync::atomic`, by
 /// the scan that decides whether the crate names it: the re-export and the module are
 /// one decision, or resolution walks an import no program wrote.
-const CORE_ARCH: &str = r#"    /// `core::arch`: the target's intrinsics, one module per architecture.
-    ///
-    /// The module and the vector types are here so an import of one resolves: a
-    /// crate that writes `use core::arch::x86_64::__m128i;` at the top of a
-    /// vector kernel can name the type in a signature, a field or an associated
-    /// type, and stops where it asks to *use* one instead of at its first line.
-    ///
-    /// The **integer** operations below are source, and they are exact. This
-    /// backend emits no SIMD, so each one is the lane arithmetic the instruction
-    /// performs written over the value's two 64-bit halves: a lane-wise add here
-    /// and a lane-wise `paddq` on the hardware answer the same 16 bytes for every
-    /// input, because an integer op has no rounding and no lane undefined. That
-    /// is the whole difference between these and the float ones, which are
-    /// **absent**: a float op's result at a rounding boundary is what the
-    /// instruction decides and this backend decides nothing there, so
-    /// `_mm_add_ps` and `_mm_mul_pd` have no spelling here and a crate that
-    /// imports one is refused at the import with the intrinsic's own name in the
-    /// message. The same holds for every integer op outside the set below, sse4.1
-    /// ones included (`_mm_shuffle_epi8`, `_mm_insert_epi64`, `_mm_mullo_epi32`,
-    /// `_mm_srli_epi32`, `_mm_storeu_si128`).
-    ///
-    /// The set is closed over what two vector kernels call when sse4.1 is not
-    /// advertised: the sixteen-op sse2 path `zmij` takes at its
-    /// `src/lib.rs:1042..1340`, and the eleven operations `memchr`'s `Vector` and
-    /// `CmpEq` traits name — `set1_epi8`, `cmpeq_epi8`, `and_si128` and
-    /// `loadu_si128` at sixteen bytes, and `set1_epi8`, `cmpeq_epi8`, `and_si256`,
-    /// `or_si256`, `loadu_si256`, `load_si256` and `movemask_epi8` at thirty-two.
-    /// Nothing more, so the subset can be read in one screen and checked lane by
-    /// lane. `#[target_feature(enable = "sse2")]` is still
-    /// refused by name: the attribute promises the *code generator* will use the
-    /// feature and this one does not, so a crate that owns an sse2 kernel gate is
-    /// a wall at the attribute until the backend does.
-    ///
-    /// Each type is what rustc's `#[repr(simd)]` version is: the same width and
-    /// the same alignment, from the same fields, so `size_of` and `align_of` answer
-    /// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
-    /// and aligned identically. `__m128i` and `__m256i` are `Copy`, as rustc's are,
-    /// because every operation below takes and returns one by value — and because a
-    /// wrapper over one is `Copy` only when its argument is: memchr derives `Copy`
-    /// on `struct One<V>` and on the sse2/avx2 pairs built from it, so a missing
-    /// marker here is `E0204` for a struct that holds the wrapper. Every operation is
-    /// declared `unsafe fn` as rustc's is. The signature is the faithful part: this
-    /// build's checker enforces `unsafe` at the operation — a raw read, a
-    /// `get_unchecked` — and not at the call, so a call written outside an
-    /// `unsafe` block is accepted here where rustc answers `E0133`. The corpus
-    /// cases wrap every call, which is the spelling both compilers accept.
-    pub mod arch {
-        pub mod x86_64 {
-            #[repr(C, align(16))]
-            #[derive(Clone, Copy)]
-            pub struct __m128i {
-                lo: i64,
-                hi: i64,
-            }
-
-            /// Four 64-bit quarters, `a` the lowest: `movemask_epi8` numbers its
-            /// thirty-two byte lanes from the same end, and so does `{:?}`.
-            #[repr(C, align(32))]
-            #[derive(Clone, Copy)]
-            pub struct __m256i {
-                a: i64,
-                b: i64,
-                c: i64,
-                d: i64,
-            }
-
-            #[repr(C, align(16))]
-            pub struct __m128 {
-                a: f32,
-                b: f32,
-                c: f32,
-                d: f32,
-            }
-
-            #[repr(C, align(16))]
-            pub struct __m128d {
-                a: f64,
-                b: f64,
-            }
-
-            // rustc's `Debug` for a vector writes the type's own name and then
-            // its 64-bit lanes, low first: `__m128i(1, 2)`. The same text here,
-            // because `Vector`'s supertrait is `core::fmt::Debug` and a crate that
-            // bounds a kernel on it (`memchr`'s `trait Vector: Copy + Debug`) is
-            // refused at the bound without an impl to satisfy it.
-            impl core::fmt::Debug for __m128i {
-                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                    write!(f, "__m128i({}, {})", self.lo, self.hi)
-                }
-            }
-
-            impl core::fmt::Debug for __m256i {
-                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                    write!(f, "__m256i({}, {}, {}, {})", self.a, self.b, self.c, self.d)
-                }
-            }
-
-            impl core::fmt::Debug for __m128 {
-                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                    write!(f, "__m128({:?}, {:?}, {:?}, {:?})", self.a, self.b, self.c, self.d)
-                }
-            }
-
-            impl core::fmt::Debug for __m128d {
-                fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                    write!(f, "__m128d({:?}, {:?})", self.a, self.b)
-                }
-            }
-
-            /// One 64-bit half of a value: `which` is 0 for the low half, which
-            /// holds lanes 0.. of every narrower width.
-            fn half(v: __m128i, which: i32) -> u64 {
-                if which == 0 {
-                    v.lo as u64
-                } else {
-                    v.hi as u64
-                }
-            }
-
-            fn with_half(v: __m128i, which: i32, bits: u64) -> __m128i {
-                if which == 0 {
-                    __m128i { lo: bits as i64, hi: v.hi }
-                } else {
-                    __m128i { lo: v.lo, hi: bits as i64 }
-                }
-            }
-
-            /// Lane `index` of `width` bits, zero extended, numbered from the
-            /// least significant end of the whole 128-bit value — SSE2's order,
-            /// where lane 0 of an `epi32` is the lowest 32 bits.
-            fn lane(v: __m128i, index: i32, width: i32) -> u64 {
-                let bit = width * index;
-                let which = bit / 64;
-                let off = (bit - which * 64) as u64;
-                let mask = (1u64 << (width as u64)) - 1;
-                (half(v, which) >> off) & mask
-            }
-
-            /// The same value with lane `index` replaced by the low `width` bits
-            /// of `x`; every other bit is left as it was.
-            fn with_lane(v: __m128i, index: i32, width: i32, x: u64) -> __m128i {
-                let bit = width * index;
-                let which = bit / 64;
-                let off = (bit - which * 64) as u64;
-                let mask = ((1u64 << (width as u64)) - 1) << off;
-                let word = (half(v, which) & !mask) | ((x << off) & mask);
-                with_half(v, which, word)
-            }
-
-            /// A shift count the way an `imm8` op reads it: `0` shifts by
-            /// nothing and anything at or past the lane's width zeroes the lane.
-            fn count(imm: i32, width: i32) -> u64 {
-                if imm <= 0 {
-                    0
-                } else if imm >= width {
-                    width as u64
-                } else {
-                    imm as u64
-                }
-            }
-
-            fn shift_lanes(a: __m128i, imm: i32, width: i32, left: bool) -> __m128i {
-                let by = count(imm, width);
-                let mut out = __m128i { lo: 0, hi: 0 };
-                let mut i = 0;
-                while i < 128 / width {
-                    let x = lane(a, i, width);
-                    let y = if by >= width as u64 {
-                        0
-                    } else if left {
-                        x << by
-                    } else {
-                        x >> by
-                    };
-                    out = with_lane(out, i, width, y);
-                    i += 1;
-                }
-                out
-            }
-
-            pub unsafe fn _mm_setzero_si128() -> __m128i {
-                __m128i { lo: 0, hi: 0 }
-            }
-
-            pub unsafe fn _mm_set_epi64x(e1: i64, e0: i64) -> __m128i {
-                __m128i { lo: e0, hi: e1 }
-            }
-
-            pub unsafe fn _mm_set1_epi64x(a: i64) -> __m128i {
-                __m128i { lo: a, hi: a }
-            }
-
-            pub unsafe fn _mm_cvtsi128_si64(a: __m128i) -> i64 {
-                a.lo
-            }
-
-            pub unsafe fn _mm_add_epi64(a: __m128i, b: __m128i) -> __m128i {
-                __m128i { lo: a.lo.wrapping_add(b.lo), hi: a.hi.wrapping_add(b.hi) }
-            }
-
-            pub unsafe fn _mm_or_si128(a: __m128i, b: __m128i) -> __m128i {
-                __m128i { lo: a.lo | b.lo, hi: a.hi | b.hi }
-            }
-
-            pub unsafe fn _mm_srli_epi64(a: __m128i, imm: i32) -> __m128i {
-                let by = count(imm, 64);
-                let l = if by >= 64 { 0 } else { (a.lo as u64) >> by };
-                let h = if by >= 64 { 0 } else { (a.hi as u64) >> by };
-                __m128i { lo: l as i64, hi: h as i64 }
-            }
-
-            pub unsafe fn _mm_sub_epi16(a: __m128i, b: __m128i) -> __m128i {
-                let mut out = __m128i { lo: 0, hi: 0 };
-                let mut i = 0;
-                while i < 8 {
-                    out = with_lane(out, i, 16, lane(a, i, 16).wrapping_sub(lane(b, i, 16)));
-                    i += 1;
-                }
-                out
-            }
-
-            pub unsafe fn _mm_mullo_epi16(a: __m128i, b: __m128i) -> __m128i {
-                let mut out = __m128i { lo: 0, hi: 0 };
-                let mut i = 0;
-                while i < 8 {
-                    out = with_lane(out, i, 16, lane(a, i, 16) * lane(b, i, 16));
-                    i += 1;
-                }
-                out
-            }
-
-            pub unsafe fn _mm_mulhi_epu16(a: __m128i, b: __m128i) -> __m128i {
-                let mut out = __m128i { lo: 0, hi: 0 };
-                let mut i = 0;
-                while i < 8 {
-                    out = with_lane(out, i, 16, (lane(a, i, 16) * lane(b, i, 16)) >> 16);
-                    i += 1;
-                }
-                out
-            }
-
-            /// The low 32 bits of lanes 0 and 2, multiplied as unsigned into the
-            /// full 64-bit lanes 0 and 2: lanes 1 and 3 are the high halves and
-            /// answer zero.
-            pub unsafe fn _mm_mul_epu32(a: __m128i, b: __m128i) -> __m128i {
-                __m128i {
-                    lo: (lane(a, 0, 32) * lane(b, 0, 32)) as i64,
-                    hi: (lane(a, 2, 32) * lane(b, 2, 32)) as i64,
-                }
-            }
-
-            pub unsafe fn _mm_cmpgt_epi8(a: __m128i, b: __m128i) -> __m128i {
-                let mut out = __m128i { lo: 0, hi: 0 };
-                let mut i = 0;
-                while i < 16 {
-                    if (lane(a, i, 8) as u8 as i8) > (lane(b, i, 8) as u8 as i8) {
-                        out = with_lane(out, i, 8, 255);
-                    }
-                    i += 1;
-                }
-                out
-            }
-
-            /// One bit per byte, bit `i` set when byte `i`'s top bit is.
-            pub unsafe fn _mm_movemask_epi8(a: __m128i) -> i32 {
-                let mut mask = 0;
-                let mut i = 0;
-                while i < 16 {
-                    mask = mask | (((lane(a, i, 8) >> 7) as i32) << i);
-                    i += 1;
-                }
-                mask
-            }
-
-            /// Result lane `j` is lane `(imm >> 2j) & 3` of `a`, for all four
-            /// 32-bit lanes.
-            pub unsafe fn _mm_shuffle_epi32(a: __m128i, imm: i32) -> __m128i {
-                let mut out = __m128i { lo: 0, hi: 0 };
-                let mut j = 0;
-                while j < 4 {
-                    let from = ((imm as u32) >> (2 * j as u32)) as i32 & 3;
-                    out = with_lane(out, j, 32, lane(a, from, 32));
-                    j += 1;
-                }
-                out
-            }
-
-            pub unsafe fn _mm_slli_epi16(a: __m128i, imm: i32) -> __m128i {
-                shift_lanes(a, imm, 16, true)
-            }
-
-            pub unsafe fn _mm_slli_epi32(a: __m128i, imm: i32) -> __m128i {
-                shift_lanes(a, imm, 32, true)
-            }
-
-            pub unsafe fn _mm_srli_epi16(a: __m128i, imm: i32) -> __m128i {
-                shift_lanes(a, imm, 16, false)
-            }
-
-            /// A 16-byte aligned load. The pointer is the caller's promise, as in
-            /// rustc: this build reads the two halves and checks no alignment.
-            pub unsafe fn _mm_load_si128(p: *const __m128i) -> __m128i {
-                *p
-            }
-
-            // ---- what a 256-bit value is made of -------------------------------
-
-            /// A byte repeated into all sixty-four bits of one 64-bit word.
-            fn splat_byte(byte: u8) -> u64 {
-                (byte as u64) * 0x0101010101010101
-            }
-
-            /// Each byte of one 64-bit word is `0xFF` where the two words' bytes
-            /// are equal and `0x00` where they differ: the eight byte lanes
-            /// `_mm_cmpeq_epi8` writes for one half of a value.
-            fn bytes_cmpeq(x: u64, y: u64) -> u64 {
-                let mut out = 0u64;
-                let mut k: u64 = 0;
-                while k < 8 {
-                    let shift = 8 * k;
-                    if ((x >> shift) & 255) == ((y >> shift) & 255) {
-                        out = out | (255u64 << shift);
-                    }
-                    k += 1;
-                }
-                out
-            }
-
-            /// One bit per byte of one 64-bit word, bit `k` set when byte `k`'s top
-            /// bit is: the eight bits one half contributes to `movemask_epi8`.
-            fn bytes_movemask(word: u64) -> i32 {
-                let mut mask = 0i32;
-                let mut k: u64 = 0;
-                while k < 8 {
-                    mask = mask | ((((word >> (8 * k + 7)) & 1) as i32) << k);
-                    k += 1;
-                }
-                mask
-            }
-
-            // ---- the eleven ops memchr's vector trait needs --------------------
-            //
-            // Each is the instruction's own lane arithmetic over the halves the
-            // value is declared with, so the answer is the sixteen or thirty-two
-            // bytes the hardware answers: an integer op has no rounding and no lane
-            // undefined.
-
-            /// `a`'s low byte repeated into all sixteen: msb of each lane is `a`'s
-            /// top bit, and the sign is the caller's — this is a byte, not an `i8`.
-            pub unsafe fn _mm_set1_epi8(a: i8) -> __m128i {
-                let word = splat_byte(a as u8);
-                __m128i { lo: word as i64, hi: word as i64 }
-            }
-
-            /// `0xFF` in a byte lane where the two values' bytes are equal.
-            pub unsafe fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
-                __m128i { lo: bytes_cmpeq(a.lo as u64, b.lo as u64) as i64, hi: bytes_cmpeq(a.hi as u64, b.hi as u64) as i64 }
-            }
-
-            pub unsafe fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
-                __m128i { lo: a.lo & b.lo, hi: a.hi & b.hi }
-            }
-
-            /// An unaligned load: the pointer's alignment is the caller's promise,
-            /// as in rustc, and a read of the pointee copies its two fields.
-            pub unsafe fn _mm_loadu_si128(p: *const __m128i) -> __m128i {
-                *p
-            }
-
-            pub unsafe fn _mm256_set1_epi8(a: i8) -> __m256i {
-                let word = splat_byte(a as u8) as i64;
-                __m256i { a: word, b: word, c: word, d: word }
-            }
-
-            pub unsafe fn _mm256_cmpeq_epi8(a: __m256i, b: __m256i) -> __m256i {
-                __m256i {
-                    a: bytes_cmpeq(a.a as u64, b.a as u64) as i64,
-                    b: bytes_cmpeq(a.b as u64, b.b as u64) as i64,
-                    c: bytes_cmpeq(a.c as u64, b.c as u64) as i64,
-                    d: bytes_cmpeq(a.d as u64, b.d as u64) as i64,
-                }
-            }
-
-            pub unsafe fn _mm256_and_si256(a: __m256i, b: __m256i) -> __m256i {
-                __m256i { a: a.a & b.a, b: a.b & b.b, c: a.c & b.c, d: a.d & b.d }
-            }
-
-            pub unsafe fn _mm256_or_si256(a: __m256i, b: __m256i) -> __m256i {
-                __m256i { a: a.a | b.a, b: a.b | b.b, c: a.c | b.c, d: a.d | b.d }
-            }
-
-            pub unsafe fn _mm256_loadu_si256(p: *const __m256i) -> __m256i {
-                *p
-            }
-
-            /// A 32-byte aligned load; the pointer is the caller's promise, as in
-            /// rustc, and this build reads the four quarters and checks nothing.
-            pub unsafe fn _mm256_load_si256(p: *const __m256i) -> __m256i {
-                *p
-            }
-
-            /// One bit per byte of all thirty-two, in lane order: bit `8 · q + k` is
-            /// the top bit of byte `k` of quarter `q`.
-            pub unsafe fn _mm256_movemask_epi8(a: __m256i) -> i32 {
-                let low = bytes_movemask(a.a as u64) | (bytes_movemask(a.b as u64) << 8);
-                low | (bytes_movemask(a.c as u64) << 16) | (bytes_movemask(a.d as u64) << 24)
-            }
-        }
-    }"#;
+const CORE_ARCH: &str = r#"/// `core::arch`: the target's intrinsics, one module per architecture.
+///
+/// The module and the vector types are here so an import of one resolves: a
+/// crate that writes `use core::arch::x86_64::__m128i;` at the top of a
+/// vector kernel can name the type in a signature, a field or an associated
+/// type, and stops where it asks to *use* one instead of at its first line.
+///
+/// The **integer** operations below are source, and they are exact. This
+/// backend emits no SIMD, so each one is the lane arithmetic the instruction
+/// performs written over the value's two 64-bit halves: a lane-wise add here
+/// and a lane-wise `paddq` on the hardware answer the same 16 bytes for every
+/// input, because an integer op has no rounding and no lane undefined. That
+/// is the whole difference between these and the float ones, which are
+/// **absent**: a float op's result at a rounding boundary is what the
+/// instruction decides and this backend decides nothing there, so
+/// `_mm_add_ps` and `_mm_mul_pd` have no spelling here and a crate that
+/// imports one is refused at the import with the intrinsic's own name in the
+/// message. The same holds for every integer op outside the set below, sse4.1
+/// ones included (`_mm_shuffle_epi8`, `_mm_insert_epi64`, `_mm_mullo_epi32`,
+/// `_mm_srli_epi32`, `_mm_storeu_si128`).
+///
+/// The set is closed over what two vector kernels call when sse4.1 is not
+/// advertised: the sixteen-op sse2 path `zmij` takes at its
+/// `src/lib.rs:1042..1340`, and the eleven operations `memchr`'s `Vector` and
+/// `CmpEq` traits name — `set1_epi8`, `cmpeq_epi8`, `and_si128` and
+/// `loadu_si128` at sixteen bytes, and `set1_epi8`, `cmpeq_epi8`, `and_si256`,
+/// `or_si256`, `loadu_si256`, `load_si256` and `movemask_epi8` at thirty-two.
+/// Nothing more, so the subset can be read in one screen and checked lane by
+/// lane. `#[target_feature(enable = "sse2")]` is still
+/// refused by name: the attribute promises the *code generator* will use the
+/// feature and this one does not, so a crate that owns an sse2 kernel gate is
+/// a wall at the attribute until the backend does.
+///
+/// Each type is what rustc's `#[repr(simd)]` version is: the same width and
+/// the same alignment, from the same fields, so `size_of` and `align_of` answer
+/// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
+/// and aligned identically. `__m128i` and `__m256i` are `Copy`, as rustc's are,
+/// because every operation below takes and returns one by value — and because a
+/// wrapper over one is `Copy` only when its argument is: memchr derives `Copy`
+/// on `struct One<V>` and on the sse2/avx2 pairs built from it, so a missing
+/// marker here is `E0204` for a struct that holds the wrapper. Every operation is
+/// declared `unsafe fn` as rustc's is. The signature is the faithful part: this
+/// build's checker enforces `unsafe` at the operation — a raw read, a
+/// `get_unchecked` — and not at the call, so a call written outside an
+/// `unsafe` block is accepted here where rustc answers `E0133`. The corpus
+/// cases wrap every call, which is the spelling both compilers accept.
+pub mod arch {
+pub mod x86_64 {
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct __m128i {
+lo: i64,
+hi: i64,
+}
+/// Four 64-bit quarters, `a` the lowest: `movemask_epi8` numbers its
+/// thirty-two byte lanes from the same end, and so does `{:?}`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct __m256i {
+a: i64,
+b: i64,
+c: i64,
+d: i64,
+}
+#[repr(C, align(16))]
+pub struct __m128 {
+a: f32,
+b: f32,
+c: f32,
+d: f32,
+}
+#[repr(C, align(16))]
+pub struct __m128d {
+a: f64,
+b: f64,
+}
+// rustc's `Debug` for a vector writes the type's own name and then
+// its 64-bit lanes, low first: `__m128i(1, 2)`. The same text here,
+// because `Vector`'s supertrait is `core::fmt::Debug` and a crate that
+// bounds a kernel on it (`memchr`'s `trait Vector: Copy + Debug`) is
+// refused at the bound without an impl to satisfy it.
+impl core::fmt::Debug for __m128i {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m128i({}, {})", self.lo, self.hi)
+}
+}
+impl core::fmt::Debug for __m256i {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m256i({}, {}, {}, {})", self.a, self.b, self.c, self.d)
+}
+}
+impl core::fmt::Debug for __m128 {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m128({:?}, {:?}, {:?}, {:?})", self.a, self.b, self.c, self.d)
+}
+}
+impl core::fmt::Debug for __m128d {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m128d({:?}, {:?})", self.a, self.b)
+}
+}
+/// One 64-bit half of a value: `which` is 0 for the low half, which
+/// holds lanes 0.. of every narrower width.
+fn half(v: __m128i, which: i32) -> u64 {
+if which == 0 {
+v.lo as u64
+} else {
+v.hi as u64
+}
+}
+fn with_half(v: __m128i, which: i32, bits: u64) -> __m128i {
+if which == 0 {
+__m128i { lo: bits as i64, hi: v.hi }
+} else {
+__m128i { lo: v.lo, hi: bits as i64 }
+}
+}
+/// Lane `index` of `width` bits, zero extended, numbered from the
+/// least significant end of the whole 128-bit value — SSE2's order,
+/// where lane 0 of an `epi32` is the lowest 32 bits.
+fn lane(v: __m128i, index: i32, width: i32) -> u64 {
+let bit = width * index;
+let which = bit / 64;
+let off = (bit - which * 64) as u64;
+let mask = (1u64 << (width as u64)) - 1;
+(half(v, which) >> off) & mask
+}
+/// The same value with lane `index` replaced by the low `width` bits
+/// of `x`; every other bit is left as it was.
+fn with_lane(v: __m128i, index: i32, width: i32, x: u64) -> __m128i {
+let bit = width * index;
+let which = bit / 64;
+let off = (bit - which * 64) as u64;
+let mask = ((1u64 << (width as u64)) - 1) << off;
+let word = (half(v, which) & !mask) | ((x << off) & mask);
+with_half(v, which, word)
+}
+/// A shift count the way an `imm8` op reads it: `0` shifts by
+/// nothing and anything at or past the lane's width zeroes the lane.
+fn count(imm: i32, width: i32) -> u64 {
+if imm <= 0 {
+0
+} else if imm >= width {
+width as u64
+} else {
+imm as u64
+}
+}
+fn shift_lanes(a: __m128i, imm: i32, width: i32, left: bool) -> __m128i {
+let by = count(imm, width);
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 128 / width {
+let x = lane(a, i, width);
+let y = if by >= width as u64 {
+0
+} else if left {
+x << by
+} else {
+x >> by
+};
+out = with_lane(out, i, width, y);
+i += 1;
+}
+out
+}
+pub unsafe fn _mm_setzero_si128() -> __m128i {
+__m128i { lo: 0, hi: 0 }
+}
+pub unsafe fn _mm_set_epi64x(e1: i64, e0: i64) -> __m128i {
+__m128i { lo: e0, hi: e1 }
+}
+pub unsafe fn _mm_set1_epi64x(a: i64) -> __m128i {
+__m128i { lo: a, hi: a }
+}
+pub unsafe fn _mm_cvtsi128_si64(a: __m128i) -> i64 {
+a.lo
+}
+pub unsafe fn _mm_add_epi64(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: a.lo.wrapping_add(b.lo), hi: a.hi.wrapping_add(b.hi) }
+}
+pub unsafe fn _mm_or_si128(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+pub unsafe fn _mm_srli_epi64(a: __m128i, imm: i32) -> __m128i {
+let by = count(imm, 64);
+let l = if by >= 64 { 0 } else { (a.lo as u64) >> by };
+let h = if by >= 64 { 0 } else { (a.hi as u64) >> by };
+__m128i { lo: l as i64, hi: h as i64 }
+}
+pub unsafe fn _mm_sub_epi16(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 8 {
+out = with_lane(out, i, 16, lane(a, i, 16).wrapping_sub(lane(b, i, 16)));
+i += 1;
+}
+out
+}
+pub unsafe fn _mm_mullo_epi16(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 8 {
+out = with_lane(out, i, 16, lane(a, i, 16) * lane(b, i, 16));
+i += 1;
+}
+out
+}
+pub unsafe fn _mm_mulhi_epu16(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 8 {
+out = with_lane(out, i, 16, (lane(a, i, 16) * lane(b, i, 16)) >> 16);
+i += 1;
+}
+out
+}
+/// The low 32 bits of lanes 0 and 2, multiplied as unsigned into the
+/// full 64-bit lanes 0 and 2: lanes 1 and 3 are the high halves and
+/// answer zero.
+pub unsafe fn _mm_mul_epu32(a: __m128i, b: __m128i) -> __m128i {
+__m128i {
+lo: (lane(a, 0, 32) * lane(b, 0, 32)) as i64,
+hi: (lane(a, 2, 32) * lane(b, 2, 32)) as i64,
+}
+}
+pub unsafe fn _mm_cmpgt_epi8(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 16 {
+if (lane(a, i, 8) as u8 as i8) > (lane(b, i, 8) as u8 as i8) {
+out = with_lane(out, i, 8, 255);
+}
+i += 1;
+}
+out
+}
+/// One bit per byte, bit `i` set when byte `i`'s top bit is.
+pub unsafe fn _mm_movemask_epi8(a: __m128i) -> i32 {
+let mut mask = 0;
+let mut i = 0;
+while i < 16 {
+mask = mask | (((lane(a, i, 8) >> 7) as i32) << i);
+i += 1;
+}
+mask
+}
+/// Result lane `j` is lane `(imm >> 2j) & 3` of `a`, for all four
+/// 32-bit lanes.
+pub unsafe fn _mm_shuffle_epi32(a: __m128i, imm: i32) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut j = 0;
+while j < 4 {
+let from = ((imm as u32) >> (2 * j as u32)) as i32 & 3;
+out = with_lane(out, j, 32, lane(a, from, 32));
+j += 1;
+}
+out
+}
+pub unsafe fn _mm_slli_epi16(a: __m128i, imm: i32) -> __m128i {
+shift_lanes(a, imm, 16, true)
+}
+pub unsafe fn _mm_slli_epi32(a: __m128i, imm: i32) -> __m128i {
+shift_lanes(a, imm, 32, true)
+}
+pub unsafe fn _mm_srli_epi16(a: __m128i, imm: i32) -> __m128i {
+shift_lanes(a, imm, 16, false)
+}
+/// A 16-byte aligned load. The pointer is the caller's promise, as in
+/// rustc: this build reads the two halves and checks no alignment.
+pub unsafe fn _mm_load_si128(p: *const __m128i) -> __m128i {
+*p
+}
+// ---- what a 256-bit value is made of -------------------------------
+/// A byte repeated into all sixty-four bits of one 64-bit word.
+fn splat_byte(byte: u8) -> u64 {
+(byte as u64) * 0x0101010101010101
+}
+/// Each byte of one 64-bit word is `0xFF` where the two words' bytes
+/// are equal and `0x00` where they differ: the eight byte lanes
+/// `_mm_cmpeq_epi8` writes for one half of a value.
+fn bytes_cmpeq(x: u64, y: u64) -> u64 {
+let mut out = 0u64;
+let mut k: u64 = 0;
+while k < 8 {
+let shift = 8 * k;
+if ((x >> shift) & 255) == ((y >> shift) & 255) {
+out = out | (255u64 << shift);
+}
+k += 1;
+}
+out
+}
+/// One bit per byte of one 64-bit word, bit `k` set when byte `k`'s top
+/// bit is: the eight bits one half contributes to `movemask_epi8`.
+fn bytes_movemask(word: u64) -> i32 {
+let mut mask = 0i32;
+let mut k: u64 = 0;
+while k < 8 {
+mask = mask | ((((word >> (8 * k + 7)) & 1) as i32) << k);
+k += 1;
+}
+mask
+}
+// ---- the eleven ops memchr's vector trait needs --------------------
+//
+// Each is the instruction's own lane arithmetic over the halves the
+// value is declared with, so the answer is the sixteen or thirty-two
+// bytes the hardware answers: an integer op has no rounding and no lane
+// undefined.
+/// `a`'s low byte repeated into all sixteen: msb of each lane is `a`'s
+/// top bit, and the sign is the caller's — this is a byte, not an `i8`.
+pub unsafe fn _mm_set1_epi8(a: i8) -> __m128i {
+let word = splat_byte(a as u8);
+__m128i { lo: word as i64, hi: word as i64 }
+}
+/// `0xFF` in a byte lane where the two values' bytes are equal.
+pub unsafe fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: bytes_cmpeq(a.lo as u64, b.lo as u64) as i64, hi: bytes_cmpeq(a.hi as u64, b.hi as u64) as i64 }
+}
+pub unsafe fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+/// An unaligned load: the pointer's alignment is the caller's promise,
+/// as in rustc, and a read of the pointee copies its two fields.
+pub unsafe fn _mm_loadu_si128(p: *const __m128i) -> __m128i {
+*p
+}
+pub unsafe fn _mm256_set1_epi8(a: i8) -> __m256i {
+let word = splat_byte(a as u8) as i64;
+__m256i { a: word, b: word, c: word, d: word }
+}
+pub unsafe fn _mm256_cmpeq_epi8(a: __m256i, b: __m256i) -> __m256i {
+__m256i {
+a: bytes_cmpeq(a.a as u64, b.a as u64) as i64,
+b: bytes_cmpeq(a.b as u64, b.b as u64) as i64,
+c: bytes_cmpeq(a.c as u64, b.c as u64) as i64,
+d: bytes_cmpeq(a.d as u64, b.d as u64) as i64,
+}
+}
+pub unsafe fn _mm256_and_si256(a: __m256i, b: __m256i) -> __m256i {
+__m256i { a: a.a & b.a, b: a.b & b.b, c: a.c & b.c, d: a.d & b.d }
+}
+pub unsafe fn _mm256_or_si256(a: __m256i, b: __m256i) -> __m256i {
+__m256i { a: a.a | b.a, b: a.b | b.b, c: a.c | b.c, d: a.d | b.d }
+}
+pub unsafe fn _mm256_loadu_si256(p: *const __m256i) -> __m256i {
+*p
+}
+/// A 32-byte aligned load; the pointer is the caller's promise, as in
+/// rustc, and this build reads the four quarters and checks nothing.
+pub unsafe fn _mm256_load_si256(p: *const __m256i) -> __m256i {
+*p
+}
+/// One bit per byte of all thirty-two, in lane order: bit `8 · q + k` is
+/// the top bit of byte `k` of quarter `q`.
+pub unsafe fn _mm256_movemask_epi8(a: __m256i) -> i32 {
+let low = bytes_movemask(a.a as u64) | (bytes_movemask(a.b as u64) << 8);
+low | (bytes_movemask(a.c as u64) << 16) | (bytes_movemask(a.d as u64) << 24)
+}
+}
+}"#;
 
 /// The floor, from the item after the demand-only `arch` module.
-const CORE_PRELUDE_AFTER_ARCH: &str = r#"
-
-    /// `core::ffi`: the C ABI's types.
-    ///
-    /// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
-    /// reads exactly as rustc's does. It is a name and not a value: rustc's is an
-    /// unsized slice of bytes behind a reference, and a struct whose last field is
-    /// an unsized slice is not a declaration this build can spell, so nothing in it
-    /// can hold a `CStr`'s body. Its operations
-    /// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
-    /// surface that could produce a value, the `c"…"` literal and the pointer
-    /// constructor, is absent too, so nothing can reach an operation on one.
-    ///
-    /// The scalar aliases rustc's `core::ffi` carries (`c_char`, `c_int`,
-    /// `c_long`, …) are **not** here: each one is a `pub type`, and this build
-    /// refuses a type alias by name ("a type alias is not implemented in this
+const CORE_PRELUDE_AFTER_ARCH: &str = r#"/// `core::ffi`: the C ABI's types.
+///
+/// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
+/// reads exactly as rustc's does. It is a name and not a value: rustc's is an
+/// unsized slice of bytes behind a reference, and a struct whose last field is
+/// an unsized slice is not a declaration this build can spell, so nothing in it
+/// can hold a `CStr`'s body. Its operations
+/// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
+/// surface that could produce a value, the `c"…"` literal and the pointer
+/// constructor, is absent too, so nothing can reach an operation on one.
+///
+/// The scalar aliases rustc's `core::ffi` carries (`c_char`, `c_int`,
+/// `c_long`, …) are **not** here: each one is a `pub type`, and this build
+/// refuses a type alias by name ("a type alias is not implemented in this
     /// build"). They are the C ABI's sizes on this target and cannot be spelled
-    /// any other way, so `core::ffi::c_int` stays refused until aliases exist.
-    pub mod ffi {
-        pub struct CStr {
-            _opaque: (),
-        }
-    }
-
-    pub mod fmt {
-        // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
-        // the generic `Result`, so a `std::io::Result` — a differently-declared
-        // type with a different `DefId` — can never satisfy it and the reverse
-        // holds. They share a shape and not an identity.
-        pub enum Result {
-            Ok(()),
-            Err(Error),
-        }
-
-        /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
-        /// carries and the one a program writes as `fmt::Error`. It was declared
-        /// here with a `code` field no program and no part of the runtime read,
-        /// which left `fmt::Error` unspellable as a value — serde's `custom` for it
-        /// returns exactly that.
-        pub struct Error;
-
-        pub struct Formatter {
-            pub handle: i64,
-        }
-
-        /// The formatter's own heap buffer, as `Formatter::take` hands it back: a
-        /// handle rustc has no type for. It is named `Buffer` rather than `String`
-        /// so that `String` inside `core::fmt` is the language's own type, which is
-        /// what `Arguments` holds.
-        pub struct Buffer {
-            pub handle: i64,
-        }
-
-        /// `core::fmt::Arguments`: what `format_args!` produced, already formatted.
-        ///
-        /// rustc's `Arguments` borrows the pieces of the call that built it and
-        /// cannot outlive it. This one owns its text, so a program that returns an
-        /// `Arguments` from a function compiles here where rustc's borrow checker
-        /// refuses it: the divergence is named in `compiler/corpus/README.md`.
-        pub struct Arguments<'a> {
-            pub text: String,
-        }
-
-        impl<'a> Clone for Arguments<'a> {
-            fn clone(&self) -> Arguments<'a> {
-                Arguments { text: String::from(self.text.as_str()) }
-            }
-        }
-
-        impl<'a> Arguments<'a> {
-            pub fn new(text: String) -> Arguments<'a> {
-                Arguments { text }
-            }
-        }
-
-        impl<'a> Display for Arguments<'a> {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str(self.text.as_str());
-                Result::Ok(())
-            }
-        }
-
-        pub trait Display {
-            fn fmt(&self, f: &mut Formatter) -> Result;
-        }
-
-        /// `impl Display for char`: one scalar, encoded as UTF-8 by the
-        /// formatter's own leaf.
-        impl Display for char {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_char(*self)
-            }
-        }
-
-        /// `impl Display for str`: rustc's own, and the one a `Display` body
-        /// reaches when it delegates to a `&str` — `anstyle`'s `Style` renders a
-        /// reset code by handing the formatter the `&str` the code is. A `&str`
-        /// receiver autoderefs to `str`, the same path `Hash for str` already
-        /// serves, so the method is found on the pointee and writes the text.
-        impl Display for str {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str(self)
-            }
-        }
-
-        // `fmt::Error` is an error type a program carries around: rustc derives
-        // `Debug`, writes `Display` and implements `std::error::Error` for it, so a
-        // trait whose supertrait is `Error` — every data format's own error trait is
-        // one — can be implemented for it. Its `Display` is rustc's sentence.
-        impl Debug for Error {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str("Error");
-                Result::Ok(())
-            }
-        }
-
-        impl Display for Error {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str("an error occurred when formatting an argument");
-                Result::Ok(())
-            }
-        }
-
-        impl crate::core::error::Error for Error {
-            fn description(&self) -> &str {
-                "an error occurred when formatting an argument"
-            }
-        }
-
+/// any other way, so `core::ffi::c_int` stays refused until aliases exist.
+pub mod ffi {
+pub struct CStr {
+_opaque: (),
+}
+}
+pub mod fmt {
+// `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
+// the generic `Result`, so a `std::io::Result` — a differently-declared
+// type with a different `DefId` — can never satisfy it and the reverse
+// holds. They share a shape and not an identity.
+pub enum Result {
+Ok(()),
+Err(Error),
+}
+/// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
+/// carries and the one a program writes as `fmt::Error`. It was declared
+/// here with a `code` field no program and no part of the runtime read,
+/// which left `fmt::Error` unspellable as a value — serde's `custom` for it
+/// returns exactly that.
+pub struct Error;
+pub struct Formatter {
+pub handle: i64,
+}
+/// The formatter's own heap buffer, as `Formatter::take` hands it back: a
+/// handle rustc has no type for. It is named `Buffer` rather than `String`
+/// so that `String` inside `core::fmt` is the language's own type, which is
+/// what `Arguments` holds.
+pub struct Buffer {
+pub handle: i64,
+}
+/// `core::fmt::Arguments`: what `format_args!` produced, already formatted.
+///
+/// rustc's `Arguments` borrows the pieces of the call that built it and
+/// cannot outlive it. This one owns its text, so a program that returns an
+/// `Arguments` from a function compiles here where rustc's borrow checker
+/// refuses it: the divergence is named in `compiler/corpus/README.md`.
+pub struct Arguments<'a> {
+pub text: String,
+}
+impl<'a> Clone for Arguments<'a> {
+fn clone(&self) -> Arguments<'a> {
+Arguments { text: String::from(self.text.as_str()) }
+}
+}
+impl<'a> Arguments<'a> {
+pub fn new(text: String) -> Arguments<'a> {
+Arguments { text }
+}
+}
+impl<'a> Display for Arguments<'a> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str(self.text.as_str());
+Result::Ok(())
+}
+}
+pub trait Display {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+/// `impl Display for char`: one scalar, encoded as UTF-8 by the
+/// formatter's own leaf.
+impl Display for char {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_char(*self)
+}
+}
+/// `impl Display for str`: rustc's own, and the one a `Display` body
+/// reaches when it delegates to a `&str` — `anstyle`'s `Style` renders a
+/// reset code by handing the formatter the `&str` the code is. A `&str`
+/// receiver autoderefs to `str`, the same path `Hash for str` already
+/// serves, so the method is found on the pointee and writes the text.
+impl Display for str {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str(self)
+}
+}
+// `fmt::Error` is an error type a program carries around: rustc derives
+// `Debug`, writes `Display` and implements `std::error::Error` for it, so a
+// trait whose supertrait is `Error` — every data format's own error trait is
+// one — can be implemented for it. Its `Display` is rustc's sentence.
+impl Debug for Error {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("Error");
+Result::Ok(())
+}
+}
+impl Display for Error {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("an error occurred when formatting an argument");
+Result::Ok(())
+}
+}
+impl crate::core::error::Error for Error {
+fn description(&self) -> &str {
+"an error occurred when formatting an argument"
+}
+}
 "#;
 
 /// Every scalar's full case mapping (`CaseMap` and the four tables it searches —
@@ -674,194 +605,183 @@ const CORE_PRELUDE_AFTER_ARCH: &str = r#"
 /// crate's parse, where `hello` paid ~350 kB of page peak for a table it never
 /// touches, and #722 took it out; the size of the table is then a cost only the
 /// crates that map text pay.
-const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rustc's `ToUppercase` and
-        /// `ToLowercase` iterators carry it: one, two or three scalars, in
-        /// order. `char::to_uppercase` and `char::to_lowercase` answer this
-        /// rather than a `char`, because 102 uppercase scalars and one
-        /// lowercase scalar map to a sequence — `ß` to `SS`, `İ` to `i` and a
-        /// combining dot — and a single-scalar answer drops the rest without
-        /// saying so.
-        ///
-        /// rustc keeps a type per direction (`core::char::ToUppercase`,
-        /// `ToLowercase`); this build keeps one, because the direction is
-        /// settled before the value exists and a program that names either of
-        /// rustc's types names a path this build does not have. `Display`
-        /// writes every scalar of the expansion, `next` walks them and `count`
-        /// says how many are left, so `println!("{}", 'ß'.to_uppercase())`
-        /// prints `SS` and `'ß'.to_uppercase().count()` is 2.
-        ///
-        /// Both directions answer out of a pair table and a row table of their
-        /// own — every scalar rustc maps to something other than itself, one
-        /// scalar in a pair and a sequence in a row — so a scalar in no table
-        /// is one rustc maps to itself. The single-scalar part used to be four
-        /// hand-written offset blocks, and every other scripts' letters (Latin
-        /// Extended-A and -B, Armenian, Georgian, Cherokee, the fullwidth forms
-        /// and 2,600 more) came back unchanged where rustc maps them.
-        pub struct CaseMap {
-            c0: char,
-            c1: char,
-            c2: char,
-            n: u8,
-            pos: u8,
-        }
-
-        impl CaseMap {
-            pub fn next(&mut self) -> Option<char> {
-                if self.pos >= self.n {
-                    return None;
-                }
-                let at = self.pos;
-                self.pos += 1;
-                match at {
-                    0 => Some(self.c0),
-                    1 => Some(self.c1),
-                    _ => Some(self.c2),
-                }
-            }
-
-            pub fn count(self) -> usize {
-                (self.n - self.pos) as usize
-            }
-
-            /// `char::to_uppercase`: the expansion the upper tables record for
-            /// this scalar, or the scalar itself.
-            pub fn upper(c: char) -> CaseMap {
-                case_map(UPPER_PAIRS, UPPER_ROWS, c)
-            }
-
-            /// `char::to_lowercase`, the same table rule.
-            pub fn lower(c: char) -> CaseMap {
-                case_map(LOWER_PAIRS, LOWER_ROWS, c)
-            }
-        }
-
-        impl Display for CaseMap {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_char(self.c0);
-                if self.n >= 2 {
-                    f.write_char(self.c1);
-                }
-                if self.n >= 3 {
-                    f.write_char(self.c2);
-                }
-                Result::Ok(())
-            }
-        }
-
-        /// One table scalar as a `char`. Every entry is a valid scalar, so the
-        /// `None` arm is unreachable; `U+FFFD` is the answer that cannot be
-        /// mistaken for a mapping if it ever is reached.
-        fn scalar(n: u32) -> char {
-            match char::from_u32(n) {
-                Some(c) => c,
-                None => '\u{fffd}',
-            }
-        }
-
-        /// The mapping a direction's two tables record for `c`: the pair table
-        /// when the expansion is one scalar, the row table when it is a sequence,
-        /// and `c` alone when neither has it — which is rustc's answer for the
-        /// same scan.
-        ///
-        /// The pair table is searched first because it holds the 2,934 scalars a
-        /// program meets in ordinary text; a row is one of the 103 whose expansion
-        /// is a sequence, and a scalar in neither is unmapped.
-        fn case_map(pairs: &str, rows: &str, c: char) -> CaseMap {
-            let n = c as u32;
-            if let Some(i) = case_index(pairs, 8, n) {
-                return CaseMap {
-                    c0: scalar(case_slot(pairs.as_bytes(), i * 8 + 4)),
-                    c1: c,
-                    c2: c,
-                    n: 1,
-                    pos: 0,
-                };
-            }
-            if let Some(i) = case_index(rows, 17, n) {
-                let at = i * 17;
-                let bytes = rows.as_bytes();
-                return CaseMap {
-                    c0: scalar(case_slot(bytes, at + 4)),
-                    c1: scalar(case_slot(bytes, at + 8)),
-                    c2: scalar(case_slot(bytes, at + 12)),
-                    n: case_digit(bytes[at + 16]) as u8,
-                    pos: 0,
-                };
-            }
-            CaseMap { c0: c, c1: c, c2: c, n: 1, pos: 0 }
-        }
-
-        /// Where `n`'s key sits in one sorted table of `width`-character rows, or
-        /// `None`. Binary search: a program that case maps a string searches once
-        /// per scalar, and the wider table is 1,478 rows.
-        fn case_index(table: &str, width: usize, n: u32) -> Option<usize> {
-            let bytes = table.as_bytes();
-            let mut lo = 0usize;
-            let mut hi = bytes.len() / width;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let key = case_slot(bytes, mid * width);
-                if key == n {
-                    return Some(mid);
-                }
-                if key < n {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            None
-        }
-
-        /// One six-bit digit of the alphabet the tables are written in.
-        fn case_digit(b: u8) -> u32 {
-            if b >= 65 && b <= 90 {
-                return (b - 65) as u32;
-            }
-            if b >= 97 && b <= 122 {
-                return (b - 71) as u32;
-            }
-            if b >= 48 && b <= 57 {
-                return (b + 4) as u32;
-            }
-            if b == 43 {
-                return 62;
-            }
-            63
-        }
-
-        /// A scalar out of four digits of a packed table row: 21 bits, six to a
-        /// digit, high digit first.
-        fn case_slot(bytes: &[u8], at: usize) -> u32 {
-            (case_digit(bytes[at]) << 18)
-                | (case_digit(bytes[at + 1]) << 12)
-                | (case_digit(bytes[at + 2]) << 6)
-                | case_digit(bytes[at + 3])
-        }
-
-        // The mapping, as data: every scalar rustc 1.99 maps to something other
-        // than itself. A *pair* is a one-scalar mapping, eight characters — the key
-        // and its target, 21 bits each in four base-64 characters — and a *row* is
-        // a sequence, seventeen: key, three slots, and how many are live. One entry
-        // per scalar rather than one rule per block, because a block is an
-        // arithmetic guess: Latin Extended-B has 44 holes in its offsets, Cherokee's
-        // letters map into a second block (U+13A0 to U+AB70) rather than by an
-        // offset, and `ẞ`'s lowercase is neither.
-        //
-        // Pairs and rows are separate tables because the text is what a compile
-        // pays for: the floor is parsed and checked on every compile, so 52 kB of
-        // table in one shape measured +450 kB of pages on the `hello` row, and this
-        // 25 kB in two shapes measures inside the instrument's floor. `.rodata` in a
-        // program that calls either method is the same either way (~25 kB), and
-        // nothing at all in one that does not, the tables being dead code with the
-        // method.
-        //
-        // Generated by `scripts/case_sweep.py --emit-table`, which reads them out of
-        // rustc's own iterators; `scripts/case_sweep.py` is also the differential
-        // that compares this floor against rustc over every scalar, so an entry that
-        // drifts from the generator is a difference it prints. Neither the tables
-        // nor the search may be edited by hand.
-        static UPPER_PAIRS: &str = "\
+const CORE_CASEMAP: &str = r#"/// One scalar's full case mapping, as rustc's `ToUppercase` and
+/// `ToLowercase` iterators carry it: one, two or three scalars, in
+/// order. `char::to_uppercase` and `char::to_lowercase` answer this
+/// rather than a `char`, because 102 uppercase scalars and one
+/// lowercase scalar map to a sequence — `ß` to `SS`, `İ` to `i` and a
+/// combining dot — and a single-scalar answer drops the rest without
+/// saying so.
+///
+/// rustc keeps a type per direction (`core::char::ToUppercase`,
+/// `ToLowercase`); this build keeps one, because the direction is
+/// settled before the value exists and a program that names either of
+/// rustc's types names a path this build does not have. `Display`
+/// writes every scalar of the expansion, `next` walks them and `count`
+/// says how many are left, so `println!("{}", 'ß'.to_uppercase())`
+/// prints `SS` and `'ß'.to_uppercase().count()` is 2.
+///
+/// Both directions answer out of a pair table and a row table of their
+/// own — every scalar rustc maps to something other than itself, one
+/// scalar in a pair and a sequence in a row — so a scalar in no table
+/// is one rustc maps to itself. The single-scalar part used to be four
+/// hand-written offset blocks, and every other scripts' letters (Latin
+/// Extended-A and -B, Armenian, Georgian, Cherokee, the fullwidth forms
+/// and 2,600 more) came back unchanged where rustc maps them.
+pub struct CaseMap {
+c0: char,
+c1: char,
+c2: char,
+n: u8,
+pos: u8,
+}
+impl CaseMap {
+pub fn next(&mut self) -> Option<char> {
+if self.pos >= self.n {
+return None;
+}
+let at = self.pos;
+self.pos += 1;
+match at {
+0 => Some(self.c0),
+1 => Some(self.c1),
+_ => Some(self.c2),
+}
+}
+pub fn count(self) -> usize {
+(self.n - self.pos) as usize
+}
+/// `char::to_uppercase`: the expansion the upper tables record for
+/// this scalar, or the scalar itself.
+pub fn upper(c: char) -> CaseMap {
+case_map(UPPER_PAIRS, UPPER_ROWS, c)
+}
+/// `char::to_lowercase`, the same table rule.
+pub fn lower(c: char) -> CaseMap {
+case_map(LOWER_PAIRS, LOWER_ROWS, c)
+}
+}
+impl Display for CaseMap {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_char(self.c0);
+if self.n >= 2 {
+f.write_char(self.c1);
+}
+if self.n >= 3 {
+f.write_char(self.c2);
+}
+Result::Ok(())
+}
+}
+/// One table scalar as a `char`. Every entry is a valid scalar, so the
+/// `None` arm is unreachable; `U+FFFD` is the answer that cannot be
+/// mistaken for a mapping if it ever is reached.
+fn scalar(n: u32) -> char {
+match char::from_u32(n) {
+Some(c) => c,
+None => '\u{fffd}',
+}
+}
+/// The mapping a direction's two tables record for `c`: the pair table
+/// when the expansion is one scalar, the row table when it is a sequence,
+/// and `c` alone when neither has it — which is rustc's answer for the
+/// same scan.
+///
+/// The pair table is searched first because it holds the 2,934 scalars a
+/// program meets in ordinary text; a row is one of the 103 whose expansion
+/// is a sequence, and a scalar in neither is unmapped.
+fn case_map(pairs: &str, rows: &str, c: char) -> CaseMap {
+let n = c as u32;
+if let Some(i) = case_index(pairs, 8, n) {
+return CaseMap {
+c0: scalar(case_slot(pairs.as_bytes(), i * 8 + 4)),
+c1: c,
+c2: c,
+n: 1,
+pos: 0,
+};
+}
+if let Some(i) = case_index(rows, 17, n) {
+let at = i * 17;
+let bytes = rows.as_bytes();
+return CaseMap {
+c0: scalar(case_slot(bytes, at + 4)),
+c1: scalar(case_slot(bytes, at + 8)),
+c2: scalar(case_slot(bytes, at + 12)),
+n: case_digit(bytes[at + 16]) as u8,
+pos: 0,
+};
+}
+CaseMap { c0: c, c1: c, c2: c, n: 1, pos: 0 }
+}
+/// Where `n`'s key sits in one sorted table of `width`-character rows, or
+/// `None`. Binary search: a program that case maps a string searches once
+/// per scalar, and the wider table is 1,478 rows.
+fn case_index(table: &str, width: usize, n: u32) -> Option<usize> {
+let bytes = table.as_bytes();
+let mut lo = 0usize;
+let mut hi = bytes.len() / width;
+while lo < hi {
+let mid = lo + (hi - lo) / 2;
+let key = case_slot(bytes, mid * width);
+if key == n {
+return Some(mid);
+}
+if key < n {
+lo = mid + 1;
+} else {
+hi = mid;
+}
+}
+None
+}
+/// One six-bit digit of the alphabet the tables are written in.
+fn case_digit(b: u8) -> u32 {
+if b >= 65 && b <= 90 {
+return (b - 65) as u32;
+}
+if b >= 97 && b <= 122 {
+return (b - 71) as u32;
+}
+if b >= 48 && b <= 57 {
+return (b + 4) as u32;
+}
+if b == 43 {
+return 62;
+}
+63
+}
+/// A scalar out of four digits of a packed table row: 21 bits, six to a
+/// digit, high digit first.
+fn case_slot(bytes: &[u8], at: usize) -> u32 {
+(case_digit(bytes[at]) << 18)
+| (case_digit(bytes[at + 1]) << 12)
+| (case_digit(bytes[at + 2]) << 6)
+| case_digit(bytes[at + 3])
+}
+// The mapping, as data: every scalar rustc 1.99 maps to something other
+// than itself. A *pair* is a one-scalar mapping, eight characters — the key
+// and its target, 21 bits each in four base-64 characters — and a *row* is
+// a sequence, seventeen: key, three slots, and how many are live. One entry
+// per scalar rather than one rule per block, because a block is an
+// arithmetic guess: Latin Extended-B has 44 holes in its offsets, Cherokee's
+// letters map into a second block (U+13A0 to U+AB70) rather than by an
+// offset, and `ẞ`'s lowercase is neither.
+//
+// Pairs and rows are separate tables because the text is what a compile
+// pays for: the floor is parsed and checked on every compile, so 52 kB of
+// table in one shape measured +450 kB of pages on the `hello` row, and this
+// 25 kB in two shapes measures inside the instrument's floor. `.rodata` in a
+// program that calls either method is the same either way (~25 kB), and
+// nothing at all in one that does not, the tables being dead code with the
+// method.
+//
+// Generated by `scripts/case_sweep.py --emit-table`, which reads them out of
+// rustc's own iterators; `scripts/case_sweep.py` is also the differential
+// that compares this floor against rustc over every scalar, so an entry that
+// drifts from the generator is a difference it prints. Neither the tables
+// nor the search may be edited by hand.
+static UPPER_PAIRS: &str = "\
             AABhAABBAABiAABCAABjAABDAABkAABEAABlAABFAABmAABGAABnAABHAABoAABIAABpAABJAABqAABKAABr\
             AABLAABsAABMAABtAABNAABuAABOAABvAABPAABwAABQAABxAABRAAByAABSAABzAABTAAB0AABUAAB1AABV\
             AAB2AABWAAB3AABXAAB4AABYAAB5AABZAAB6AABaAAC1AAOcAADgAADAAADhAADBAADiAADCAADjAADDAADk\
@@ -1003,7 +923,7 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
             AeknAekFAekoAekGAekpAekHAekqAekIAekrAekJAeksAekKAektAekLAekuAekMAekvAekNAekwAekOAekx\
             AekPAekyAekQAekzAekRAek0AekSAek1AekTAek2AekUAek3AekVAek4AekWAek5AekXAek6AekYAek7AekZ\
             Aek8AekaAek9AekbAek+AekcAek.AekdAelAAekeAelBAekfAelCAekgAelDAekh";
-        static UPPER_ROWS: &str = "\
+static UPPER_ROWS: &str = "\
             AADfAABTAABTAAAACAAFJAAK8AABOAAAACAAHwAABKAAMMAAAACAAOQAAOZAAMIAAMBDAAOwAAOlAAMIAAMB\
             DAAWHAAU1AAVSAAAACAB6WAABIAAMxAAAACAB6XAABUAAMIAAAACAB6YAABXAAMKAAAACAB6ZAABZAAMKAAA\
             ACAB6aAABBAAK+AAAACAB9QAAOlAAMTAAAACAB9SAAOlAAMTAAMADAB9UAAOlAAMTAAMBDAB9WAAOlAAMTAA\
@@ -1025,7 +945,7 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
             DAB.8AAOpAAOZAAAACAPsAAABGAABGAAAACAPsBAABGAABJAAAACAPsCAABGAABMAAAACAPsDAABGAABGAAB\
             JDAPsEAABGAABGAABMDAPsFAABTAABUAAAACAPsGAABTAABUAAAACAPsTAAVEAAVGAAAACAPsUAAVEAAU1AA\
             AACAPsVAAVEAAU7AAAACAPsWAAVOAAVGAAAACAPsXAAVEAAU9AAAAC";
-        static LOWER_PAIRS: &str = "\
+static LOWER_PAIRS: &str = "\
             AABBAABhAABCAABiAABDAABjAABEAABkAABFAABlAABGAABmAABHAABnAABIAABoAABJAABpAABKAABqAABL\
             AABrAABMAABsAABNAABtAABOAABuAABPAABvAABQAABwAABRAABxAABSAAByAABTAABzAABUAAB0AABVAAB1\
             AABWAAB2AABXAAB3AABYAAB4AABZAAB5AABaAAB6AADAAADgAADBAADhAADCAADiAADDAADjAADEAADkAADF\
@@ -1168,218 +1088,202 @@ const CORE_CASEMAP: &str = r#"        /// One scalar's full case mapping, as rus
             AekoAekHAekpAekIAekqAekJAekrAekKAeksAekLAektAekMAekuAekNAekvAekOAekwAekPAekxAekQAeky\
             AekRAekzAekSAek0AekTAek1AekUAek2AekVAek3AekWAek4AekXAek5AekYAek6AekZAek7AekaAek8Aekb\
             Aek9AekcAek+AekdAek.AekeAelAAekfAelBAekgAelCAekhAelD";
-        static LOWER_ROWS: &str = "\
+static LOWER_ROWS: &str = "\
             AAEwAABpAAMHAAAAC";
-
 "#;
 
 /// The rest of the floor, after the demand-only case-mapping block.
-const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `char::is_lowercase` / `is_uppercase` /
-        /// `is_alphanumeric` answer with here, over four blocks (ASCII, the
-        /// Latin-1 supplement, Greek, Cyrillic) plus `ı`/`ſ`, and ASCII digits
-        /// for alphanumeric. That list is narrower than `CaseMap`, which answers
-        /// what rustc answers for every scalar: a letter outside these blocks —
-        /// Armenian's, Georgian's, Cherokee's, a CJK ideograph, an Arabic letter
-        /// — reads as non-alphanumeric here where rustc counts it. Closing the
-        /// predicate wants rustc's property table, which is a second table
-        /// answering a second question; the mapping and the predicate are
-        /// separate units, and this one is the mapping.
-        pub fn is_lowercase_char(c: char) -> bool {
-            let n = c as u32;
-            (n >= 97 && n <= 122)
-                || (n >= 0xE0 && n <= 0xFE && n != 0xF7)
-                || (n >= 0x3B1 && n <= 0x3C1)
-                || (n >= 0x3C2 && n <= 0x3CB)
-                || (n >= 0x430 && n <= 0x44F)
-                || (n >= 0x450 && n <= 0x45F)
-                || n == 0x131
-                || n == 0x17F
-        }
-
-        pub fn is_uppercase_char(c: char) -> bool {
-            let n = c as u32;
-            (n >= 65 && n <= 90)
-                || (n >= 0xC0 && n <= 0xDE && n != 0xD7)
-                || (n >= 0x391 && n <= 0x3A1)
-                || (n >= 0x3A3 && n <= 0x3A9)
-                || (n >= 0x410 && n <= 0x42F)
-                || (n >= 0x400 && n <= 0x40F)
-        }
-
-        pub fn is_alphanumeric_char(c: char) -> bool {
-            let n = c as u32;
-            is_lowercase_char(c) || is_uppercase_char(c) || (n >= 48 && n <= 57)
-        }
-
-        pub trait Debug {
-            fn fmt(&self, f: &mut Formatter) -> Result;
-        }
-
-        /// `core::fmt::Alignment`: where a padded value sits in its field.
-        ///
-        /// Three unit variants, in rustc's order (`Left`, `Right`, `Center`), so a
-        /// `match` over one is a `match` over an ordinary enum. The real enum is
-        /// `#[non_exhaustive]`; nothing compiled here can see that marker, and the
-        /// corpus writes the `_` arm rustc requires from outside the crate.
-        pub enum Alignment {
-            Left,
-            Right,
-            Center,
-        }
-
-        /// `core::fmt::Write`: the sink a `Display` impl writes through.
-        ///
-        /// rustc's trait also has a provided `write_fmt`; this build's `write!`
-        /// lowers straight to `Formatter`'s own leaves rather than through this
-        /// trait, so a `write!(my_writer, …)` over a crate's own sink is the
-        /// `&mut Formatter` form the macro checks and is refused
-        /// (`compiler/corpus/README.md` names that divergence). A sink's own
-        /// methods are dispatch on that type, and `write_fmt` is the one method
-        /// rustc provides: an `Arguments` here already holds its formatted text,
-        /// so the body appends it as one string.
-        ///
-        /// The body is only reached through a *method* call. A fully-qualified
-        /// `Write::write_fmt(&mut w, args)` — serde_core's spelling in a trait
-        /// default body — type-checks and then fails to link, because a provided
-        /// body reached that way is never instantiated; that is the trait lane's
-        /// (BUST-313), not this one's.
-        pub trait Write {
-            fn write_str(&mut self, s: &str) -> Result;
-
-            /// rustc's provided `write_char`: one scalar, encoded as UTF-8 by
-            /// appending it to a string, then handed to `write_str`. A sink that
-            /// writes only `write_str` — which is every sink in rustc's own tree —
-            /// omits this method, and a call to it on such a sink runs this body
-            /// instantiated at that type (`anyhow`'s `Indented` is one). The
-            /// declaration has to carry the body for that to hold: an impl owes
-            /// only what the declaration did not provide.
-            fn write_char(&mut self, c: char) -> Result {
-                let mut text = String::new();
-                text.push(c);
-                self.write_str(text.as_str())
-            }
-
-            fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
-                self.write_str(args.text.as_str())
-            }
-        }
-
-        /// `impl Write for String`: rustc's sink for text built up in memory, and
-        /// the receiver a crate renders into before it hands the bytes on. Both
-        /// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
-        /// after the call propagates. `write_char` is provided by the declaration
-        /// above, but this impl writes it anyway: `push` appends a scalar without
-        /// the intermediate string the provided body builds.
-        impl Write for String {
-            fn write_str(&mut self, s: &str) -> Result {
-                self.push_str(s);
-                Result::Ok(())
-            }
-
-            fn write_char(&mut self, c: char) -> Result {
-                self.push(c);
-                Result::Ok(())
-            }
-        }
-
-        impl Formatter {
-            pub fn open(kind: i64) -> Formatter {
-                loop {}
-            }
-            pub fn append(&mut self, s: &[u8]) {
-                loop {}
-            }
-            pub fn flush(&mut self) {
-                loop {}
-            }
-            /// rustc's `Formatter::write_str` answers `fmt::Result`, and every
-            /// `Display`/`Debug` body in the ecosystem ends with it. It is source
-            /// rather than a leaf for that reason: the append is the leaf, and the
-            /// `Ok` is what a body hands back.
-            pub fn write_str(&mut self, s: &str) -> Result {
-                self.append(s.as_bytes());
-                Result::Ok(())
-            }
-            pub fn write_int(&mut self, v: i64) {
-                loop {}
-            }
-            pub fn write_uint(&mut self, v: u64) {
-                loop {}
-            }
-            pub fn write_bool(&mut self, v: bool) {
-                loop {}
-            }
-            pub fn write_str_debug(&mut self, s: &[u8]) {
-                loop {}
-            }
-            pub fn write_float(&mut self, v: f64) {
-                loop {}
-            }
-            pub fn write_float_debug(&mut self, v: f64) {
-                loop {}
-            }
-            pub fn take(&mut self) -> Buffer {
-                loop {}
-            }
-
-            /// The minimum field width the format string asked for, as a `fmt`
-            /// body reads it. A placeholder's width reaches the leaf that prints
-            /// the value — the runtime pads at it — but it does not reach the sink,
-            /// which is why a spec on a value whose own `fmt` writes the bytes is
-            /// refused rather than printed unpadded: an impl that asks here would
-            /// get `None` where rustc hands it the width.
-            pub fn width(&self) -> Option<usize> {
-                None
-            }
-
-            /// The alignment a width would use, or `None` when none was written.
-            pub fn align(&self) -> Option<Alignment> {
-                None
-            }
-
-            /// The fill character a width would pad with: rustc's default is a
-            /// space.
-            pub fn fill(&self) -> char {
-                ' '
-            }
-
-            /// Whether the `#` flag was written, as a `Display`/`Debug` body reads
-            /// it: `anstyle`'s `Style` picks its reset form under `{:#}`. Like
-            /// `width`, `align` and `fill` above, this build does not carry a
-            /// placeholder's flags down to the sink, so the flag an impl asks about
-            /// here always reads `false` — the same named divergence, where a value's
-            /// own `fmt` cannot see the spec it was written under.
-            pub fn alternate(&self) -> bool {
-                false
-            }
-
-            /// Append one Unicode scalar, encoded as UTF-8.
-            pub fn write_char(&mut self, c: char) -> Result {
-                let mut code: u32 = c as u32;
-                let mut buf: [u8; 4] = [0; 4];
-                let mut len: usize = 1;
-                if code < 128 {
-                    buf[0] = code as u8;
-                } else if code < 2048 {
-                    buf[0] = (192 | (code >> 6)) as u8;
-                    buf[1] = (128 | (code & 63)) as u8;
-                    len = 2;
-                } else if code < 65536 {
-                    buf[0] = (224 | (code >> 12)) as u8;
-                    buf[1] = (128 | ((code >> 6) & 63)) as u8;
-                    buf[2] = (128 | (code & 63)) as u8;
-                    len = 3;
-                } else {
-                    buf[0] = (240 | (code >> 18)) as u8;
-                    buf[1] = (128 | ((code >> 12) & 63)) as u8;
-                    buf[2] = (128 | ((code >> 6) & 63)) as u8;
-                    buf[3] = (128 | (code & 63)) as u8;
-                    len = 4;
-                }
-                self.append(&buf[0..len]);
-                Result::Ok(())
-            }
-        }
+const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"/// The case predicates `char::is_lowercase` / `is_uppercase` /
+/// `is_alphanumeric` answer with here, over four blocks (ASCII, the
+/// Latin-1 supplement, Greek, Cyrillic) plus `ı`/`ſ`, and ASCII digits
+/// for alphanumeric. That list is narrower than `CaseMap`, which answers
+/// what rustc answers for every scalar: a letter outside these blocks —
+/// Armenian's, Georgian's, Cherokee's, a CJK ideograph, an Arabic letter
+/// — reads as non-alphanumeric here where rustc counts it. Closing the
+/// predicate wants rustc's property table, which is a second table
+/// answering a second question; the mapping and the predicate are
+/// separate units, and this one is the mapping.
+pub fn is_lowercase_char(c: char) -> bool {
+let n = c as u32;
+(n >= 97 && n <= 122)
+|| (n >= 0xE0 && n <= 0xFE && n != 0xF7)
+|| (n >= 0x3B1 && n <= 0x3C1)
+|| (n >= 0x3C2 && n <= 0x3CB)
+|| (n >= 0x430 && n <= 0x44F)
+|| (n >= 0x450 && n <= 0x45F)
+|| n == 0x131
+|| n == 0x17F
+}
+pub fn is_uppercase_char(c: char) -> bool {
+let n = c as u32;
+(n >= 65 && n <= 90)
+|| (n >= 0xC0 && n <= 0xDE && n != 0xD7)
+|| (n >= 0x391 && n <= 0x3A1)
+|| (n >= 0x3A3 && n <= 0x3A9)
+|| (n >= 0x410 && n <= 0x42F)
+|| (n >= 0x400 && n <= 0x40F)
+}
+pub fn is_alphanumeric_char(c: char) -> bool {
+let n = c as u32;
+is_lowercase_char(c) || is_uppercase_char(c) || (n >= 48 && n <= 57)
+}
+pub trait Debug {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+/// `core::fmt::Alignment`: where a padded value sits in its field.
+///
+/// Three unit variants, in rustc's order (`Left`, `Right`, `Center`), so a
+/// `match` over one is a `match` over an ordinary enum. The real enum is
+/// `#[non_exhaustive]`; nothing compiled here can see that marker, and the
+/// corpus writes the `_` arm rustc requires from outside the crate.
+pub enum Alignment {
+Left,
+Right,
+Center,
+}
+/// `core::fmt::Write`: the sink a `Display` impl writes through.
+///
+/// rustc's trait also has a provided `write_fmt`; this build's `write!`
+/// lowers straight to `Formatter`'s own leaves rather than through this
+/// trait, so a `write!(my_writer, …)` over a crate's own sink is the
+/// `&mut Formatter` form the macro checks and is refused
+/// (`compiler/corpus/README.md` names that divergence). A sink's own
+/// methods are dispatch on that type, and `write_fmt` is the one method
+/// rustc provides: an `Arguments` here already holds its formatted text,
+/// so the body appends it as one string.
+///
+/// The body is only reached through a *method* call. A fully-qualified
+/// `Write::write_fmt(&mut w, args)` — serde_core's spelling in a trait
+/// default body — type-checks and then fails to link, because a provided
+/// body reached that way is never instantiated; that is the trait lane's
+/// (BUST-313), not this one's.
+pub trait Write {
+fn write_str(&mut self, s: &str) -> Result;
+/// rustc's provided `write_char`: one scalar, encoded as UTF-8 by
+/// appending it to a string, then handed to `write_str`. A sink that
+/// writes only `write_str` — which is every sink in rustc's own tree —
+/// omits this method, and a call to it on such a sink runs this body
+/// instantiated at that type (`anyhow`'s `Indented` is one). The
+/// declaration has to carry the body for that to hold: an impl owes
+/// only what the declaration did not provide.
+fn write_char(&mut self, c: char) -> Result {
+let mut text = String::new();
+text.push(c);
+self.write_str(text.as_str())
+}
+fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
+self.write_str(args.text.as_str())
+}
+}
+/// `impl Write for String`: rustc's sink for text built up in memory, and
+/// the receiver a crate renders into before it hands the bytes on. Both
+/// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
+/// after the call propagates. `write_char` is provided by the declaration
+/// above, but this impl writes it anyway: `push` appends a scalar without
+/// the intermediate string the provided body builds.
+impl Write for String {
+fn write_str(&mut self, s: &str) -> Result {
+self.push_str(s);
+Result::Ok(())
+}
+fn write_char(&mut self, c: char) -> Result {
+self.push(c);
+Result::Ok(())
+}
+}
+impl Formatter {
+pub fn open(kind: i64) -> Formatter {
+loop {}
+}
+pub fn append(&mut self, s: &[u8]) {
+loop {}
+}
+pub fn flush(&mut self) {
+loop {}
+}
+/// rustc's `Formatter::write_str` answers `fmt::Result`, and every
+/// `Display`/`Debug` body in the ecosystem ends with it. It is source
+/// rather than a leaf for that reason: the append is the leaf, and the
+/// `Ok` is what a body hands back.
+pub fn write_str(&mut self, s: &str) -> Result {
+self.append(s.as_bytes());
+Result::Ok(())
+}
+pub fn write_int(&mut self, v: i64) {
+loop {}
+}
+pub fn write_uint(&mut self, v: u64) {
+loop {}
+}
+pub fn write_bool(&mut self, v: bool) {
+loop {}
+}
+pub fn write_str_debug(&mut self, s: &[u8]) {
+loop {}
+}
+pub fn write_float(&mut self, v: f64) {
+loop {}
+}
+pub fn write_float_debug(&mut self, v: f64) {
+loop {}
+}
+pub fn take(&mut self) -> Buffer {
+loop {}
+}
+/// The minimum field width the format string asked for, as a `fmt`
+/// body reads it. A placeholder's width reaches the leaf that prints
+/// the value — the runtime pads at it — but it does not reach the sink,
+/// which is why a spec on a value whose own `fmt` writes the bytes is
+/// refused rather than printed unpadded: an impl that asks here would
+/// get `None` where rustc hands it the width.
+pub fn width(&self) -> Option<usize> {
+None
+}
+/// The alignment a width would use, or `None` when none was written.
+pub fn align(&self) -> Option<Alignment> {
+None
+}
+/// The fill character a width would pad with: rustc's default is a
+/// space.
+pub fn fill(&self) -> char {
+' '
+}
+/// Whether the `#` flag was written, as a `Display`/`Debug` body reads
+/// it: `anstyle`'s `Style` picks its reset form under `{:#}`. Like
+/// `width`, `align` and `fill` above, this build does not carry a
+/// placeholder's flags down to the sink, so the flag an impl asks about
+/// here always reads `false` — the same named divergence, where a value's
+/// own `fmt` cannot see the spec it was written under.
+pub fn alternate(&self) -> bool {
+false
+}
+/// Append one Unicode scalar, encoded as UTF-8.
+pub fn write_char(&mut self, c: char) -> Result {
+let mut code: u32 = c as u32;
+let mut buf: [u8; 4] = [0; 4];
+let mut len: usize = 1;
+if code < 128 {
+buf[0] = code as u8;
+} else if code < 2048 {
+buf[0] = (192 | (code >> 6)) as u8;
+buf[1] = (128 | (code & 63)) as u8;
+len = 2;
+} else if code < 65536 {
+buf[0] = (224 | (code >> 12)) as u8;
+buf[1] = (128 | ((code >> 6) & 63)) as u8;
+buf[2] = (128 | (code & 63)) as u8;
+len = 3;
+} else {
+buf[0] = (240 | (code >> 18)) as u8;
+buf[1] = (128 | ((code >> 12) & 63)) as u8;
+buf[2] = (128 | ((code >> 6) & 63)) as u8;
+buf[3] = (128 | (code & 63)) as u8;
+len = 4;
+}
+self.append(&buf[0..len]);
+Result::Ok(())
+}
+}
 "#;
 
 /// `core::fmt`'s `Debug` builders and `Formatter::pad`, spliced only for a crate
@@ -1399,160 +1303,145 @@ const CORE_PRELUDE_AFTER_CASEMAP: &str = r#"        /// The case predicates `cha
 /// and this opens it again. Without the pair the assembled floor in the dropped
 /// state is an unclosed impl, and every crate that drops the block refuses with
 /// `cannot parse token stream` at `<core>`.
-const CORE_FMT_BUILDERS: &str = r#"
-        impl Formatter {
-            /// rustc's `Formatter::pad`: a value's own text, laid out at the
-            /// placeholder's width. This build does not carry a placeholder's
-            /// spec down to a sink (see `width`, `align`, `fill` and `alternate`
-            /// above), so there is no width to lay text out at, and a width on a
-            /// value whose own `fmt` runs is refused by the checker rather than
-            /// printed unpadded. What is left of `pad` is the leaf `Display` and
-            /// `Debug` bodies reach when they write a value's text through it.
-            pub fn pad(&mut self, s: &str) -> Result {
-                self.write_str(s)
-            }
-
-            /// rustc's `Formatter::debug_struct`: the builder a `Debug` body
-            /// fills with named fields. The builder holds the sink and writes
-            /// through it as fields arrive, so `Name { a: 1, b: 2 }` is emitted
-            /// in rustc's order — the name once, on the first field.
-            pub fn debug_struct(&mut self, name: &str) -> DebugStruct<'_> {
-                DebugStruct { f: self, name, has_fields: false }
-            }
-
-            /// rustc's `Formatter::debug_tuple`: `Name(a, b)`, and the bare name
-            /// when no field is written.
-            pub fn debug_tuple(&mut self, name: &str) -> DebugTuple<'_> {
-                DebugTuple { f: self, name, fields: 0 }
-            }
-
-            /// rustc's `Formatter::debug_list`: `[a, b]`, and `[]` when empty.
-            pub fn debug_list(&mut self) -> DebugList<'_> {
-                DebugList { f: self, has_fields: false }
-            }
-        }
-
-        /// `core::fmt::DebugStruct`: what `Formatter::debug_struct` answers.
-        ///
-        /// rustc's builder is `{ fmt, result, has_fields, empty_non_exhaustive }`
-        /// and takes its values as `&dyn Debug`. This build cannot make a trait
-        /// object out of a `&T` (there is no coercion from a reference to a
-        /// concrete type), so `field` is generic over `T: Debug` instead: every
-        /// call site in the ecosystem writes `field("name", &value)`, which
-        /// settles `T` the same way. The divergence is the erased object, not the
-        /// bytes printed, and it names one wall — a value whose own type is a
-        /// reference cannot be a generic argument here (see the report).
-        pub struct DebugStruct<'a> {
-            f: &'a mut Formatter,
-            name: &'a str,
-            has_fields: bool,
-        }
-
-        impl<'a> DebugStruct<'a> {
-            /// One `name: value` pair. The first writes the struct's name and
-            /// the opening brace; every later one writes the separator.
-            pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
-                if !self.has_fields {
-                    self.has_fields = true;
-                    self.f.write_str(self.name);
-                    self.f.write_str(" { ");
-                } else {
-                    self.f.write_str(", ");
-                }
-                self.f.write_str(name);
-                self.f.write_str(": ");
-                write!(self.f, "{:?}", value);
-                self
-            }
-
-            /// Close the struct: a ` }` after the last field, and the bare name
-            /// for a struct with no fields, which is rustc's shape for a unit
-            /// struct's derived `Debug`.
-            pub fn finish(&mut self) -> Result {
-                if self.has_fields {
-                    self.f.write_str(" }");
-                } else {
-                    self.f.write_str(self.name);
-                }
-                Result::Ok(())
-            }
-        }
-
-        /// `core::fmt::DebugTuple`: what `Formatter::debug_tuple` answers.
-        pub struct DebugTuple<'a> {
-            f: &'a mut Formatter,
-            name: &'a str,
-            fields: usize,
-        }
-
-        impl<'a> DebugTuple<'a> {
-            pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
-                if self.fields == 0 {
-                    self.f.write_str(self.name);
-                    self.f.write_str("(");
-                } else {
-                    self.f.write_str(", ");
-                }
-                self.fields = self.fields + 1;
-                write!(self.f, "{:?}", value);
-                self
-            }
-
-            pub fn finish(&mut self) -> Result {
-                if self.fields == 0 {
-                    self.f.write_str(self.name);
-                } else {
-                    self.f.write_str(")");
-                }
-                Result::Ok(())
-            }
-        }
-
-        /// `core::fmt::DebugList`: what `Formatter::debug_list` answers.
-        pub struct DebugList<'a> {
-            f: &'a mut Formatter,
-            has_fields: bool,
-        }
-
-        impl<'a> DebugList<'a> {
-            pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
-                if !self.has_fields {
-                    self.has_fields = true;
-                    self.f.write_str("[");
-                } else {
-                    self.f.write_str(", ");
-                }
-                write!(self.f, "{:?}", value);
-                self
-            }
-
-            /// rustc's `DebugList::entries`: one entry per item of an iterator.
-            /// It is written as a `loop`/`match` here rather than a `for`,
-            /// because a `for` over an `Iterator` bound is refused by this build
-            /// ("use of moved value"), the same way `Iterator::fold` had to be.
-            pub fn entries<I: IntoIterator<Item = T>, T: Debug>(&mut self, iterable: I) -> &mut DebugList<'a> {
-                let mut it = iterable.into_iter();
-                loop {
-                    match it.next() {
-                        Some(value) => {
-                            self.entry(&value);
-                        }
-                        None => break,
-                    }
-                }
-                self
-            }
-
-            pub fn finish(&mut self) -> Result {
-                if self.has_fields {
-                    self.f.write_str("]");
-                } else {
-                    self.f.write_str("[]");
-                }
-                Result::Ok(())
-            }
-        }
-
+const CORE_FMT_BUILDERS: &str = r#"impl Formatter {
+/// rustc's `Formatter::pad`: a value's own text, laid out at the
+/// placeholder's width. This build does not carry a placeholder's
+/// spec down to a sink (see `width`, `align`, `fill` and `alternate`
+/// above), so there is no width to lay text out at, and a width on a
+/// value whose own `fmt` runs is refused by the checker rather than
+/// printed unpadded. What is left of `pad` is the leaf `Display` and
+/// `Debug` bodies reach when they write a value's text through it.
+pub fn pad(&mut self, s: &str) -> Result {
+self.write_str(s)
+}
+/// rustc's `Formatter::debug_struct`: the builder a `Debug` body
+/// fills with named fields. The builder holds the sink and writes
+/// through it as fields arrive, so `Name { a: 1, b: 2 }` is emitted
+/// in rustc's order — the name once, on the first field.
+pub fn debug_struct(&mut self, name: &str) -> DebugStruct<'_> {
+DebugStruct { f: self, name, has_fields: false }
+}
+/// rustc's `Formatter::debug_tuple`: `Name(a, b)`, and the bare name
+/// when no field is written.
+pub fn debug_tuple(&mut self, name: &str) -> DebugTuple<'_> {
+DebugTuple { f: self, name, fields: 0 }
+}
+/// rustc's `Formatter::debug_list`: `[a, b]`, and `[]` when empty.
+pub fn debug_list(&mut self) -> DebugList<'_> {
+DebugList { f: self, has_fields: false }
+}
+}
+/// `core::fmt::DebugStruct`: what `Formatter::debug_struct` answers.
+///
+/// rustc's builder is `{ fmt, result, has_fields, empty_non_exhaustive }`
+/// and takes its values as `&dyn Debug`. This build cannot make a trait
+/// object out of a `&T` (there is no coercion from a reference to a
+/// concrete type), so `field` is generic over `T: Debug` instead: every
+/// call site in the ecosystem writes `field("name", &value)`, which
+/// settles `T` the same way. The divergence is the erased object, not the
+/// bytes printed, and it names one wall — a value whose own type is a
+/// reference cannot be a generic argument here (see the report).
+pub struct DebugStruct<'a> {
+f: &'a mut Formatter,
+name: &'a str,
+has_fields: bool,
+}
+impl<'a> DebugStruct<'a> {
+/// One `name: value` pair. The first writes the struct's name and
+/// the opening brace; every later one writes the separator.
+pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
+if !self.has_fields {
+self.has_fields = true;
+self.f.write_str(self.name);
+self.f.write_str(" { ");
+} else {
+self.f.write_str(", ");
+}
+self.f.write_str(name);
+self.f.write_str(": ");
+write!(self.f, "{:?}", value);
+self
+}
+/// Close the struct: a ` }` after the last field, and the bare name
+/// for a struct with no fields, which is rustc's shape for a unit
+/// struct's derived `Debug`.
+pub fn finish(&mut self) -> Result {
+if self.has_fields {
+self.f.write_str(" }");
+} else {
+self.f.write_str(self.name);
+}
+Result::Ok(())
+}
+}
+/// `core::fmt::DebugTuple`: what `Formatter::debug_tuple` answers.
+pub struct DebugTuple<'a> {
+f: &'a mut Formatter,
+name: &'a str,
+fields: usize,
+}
+impl<'a> DebugTuple<'a> {
+pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
+if self.fields == 0 {
+self.f.write_str(self.name);
+self.f.write_str("(");
+} else {
+self.f.write_str(", ");
+}
+self.fields = self.fields + 1;
+write!(self.f, "{:?}", value);
+self
+}
+pub fn finish(&mut self) -> Result {
+if self.fields == 0 {
+self.f.write_str(self.name);
+} else {
+self.f.write_str(")");
+}
+Result::Ok(())
+}
+}
+/// `core::fmt::DebugList`: what `Formatter::debug_list` answers.
+pub struct DebugList<'a> {
+f: &'a mut Formatter,
+has_fields: bool,
+}
+impl<'a> DebugList<'a> {
+pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
+if !self.has_fields {
+self.has_fields = true;
+self.f.write_str("[");
+} else {
+self.f.write_str(", ");
+}
+write!(self.f, "{:?}", value);
+self
+}
+/// rustc's `DebugList::entries`: one entry per item of an iterator.
+/// It is written as a `loop`/`match` here rather than a `for`,
+/// because a `for` over an `Iterator` bound is refused by this build
+/// ("use of moved value"), the same way `Iterator::fold` had to be.
+pub fn entries<I: IntoIterator<Item = T>, T: Debug>(&mut self, iterable: I) -> &mut DebugList<'a> {
+let mut it = iterable.into_iter();
+loop {
+match it.next() {
+Some(value) => {
+self.entry(&value);
+}
+None => break,
+}
+}
+self
+}
+pub fn finish(&mut self) -> Result {
+if self.has_fields {
+self.f.write_str("]");
+} else {
+self.f.write_str("[]");
+}
+Result::Ok(())
+}
+}
 "#;
 
 /// The rest of what the `Debug` builders were cut out of: the scalar `Debug`
@@ -1567,80 +1456,74 @@ const CORE_FMT_BUILDERS: &str = r#"
 /// the builders' decision — a `#[derive(Debug)]` formats its fields through them — plus
 /// a scan of the crate's literals for a `?` placeholder and of its text for the macros
 /// that format their arguments with one.
-const CORE_DEBUG_IMPLS: &str = r#"        /// `impl Debug for` the scalars and the two text types, which are what a
-        /// builder's `field` takes most often.
-        ///
-        /// rustc reaches these through a leaf the placeholder itself selects
-        /// (`{:?}` of an integer never calls a `Debug` impl), so they exist here
-        /// for the one path that needs them: a value handed to a generic
-        /// `T: Debug` parameter. Each body is the leaf that prints it, so the
-        /// bytes a builder writes are the bytes `{:?}` writes.
-        ///
-        /// A `char` and a `&str` are **not** among them: `{:?}` of either is a
-        /// leaf that writes its own quotes and escapes (rustc's
-        /// `Debug for char`/`str`), and an impl here would have to choose
-        /// between the quoted form the leaf already prints and the bare one
-        /// `Display` writes. `Debug for String` is `Debug for str`'s text without
-        /// a borrow, so it is spelled through the same leaf.
-        macro_rules! debug_int {
-            ($($ty:ident),*) => {
-                $(
-                    impl Debug for $ty {
-                        fn fmt(&self, f: &mut Formatter) -> Result {
-                            f.write_int(*self as i64);
-                            Result::Ok(())
-                        }
-                    }
-                )*
-            };
-        }
-
-        macro_rules! debug_uint {
-            ($($ty:ident),*) => {
-                $(
-                    impl Debug for $ty {
-                        fn fmt(&self, f: &mut Formatter) -> Result {
-                            f.write_uint(*self as u64);
-                            Result::Ok(())
-                        }
-                    }
-                )*
-            };
-        }
-
-        debug_int!(i8, i16, i32, i64, isize);
-        debug_uint!(u8, u16, u32, u64, usize);
-
-        impl Debug for bool {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_bool(*self);
-                Result::Ok(())
-            }
-        }
-
-        impl Debug for f32 {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_float_debug(*self as f64);
-                Result::Ok(())
-            }
-        }
-
-        impl Debug for f64 {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_float_debug(*self);
-                Result::Ok(())
-            }
-        }
-
-        impl Debug for String {
-            fn fmt(&self, f: &mut Formatter) -> Result {
-                f.write_str_debug(self.as_bytes());
-                Result::Ok(())
-            }
-        }"#;
+const CORE_DEBUG_IMPLS: &str = r#"/// `impl Debug for` the scalars and the two text types, which are what a
+/// builder's `field` takes most often.
+///
+/// rustc reaches these through a leaf the placeholder itself selects
+/// (`{:?}` of an integer never calls a `Debug` impl), so they exist here
+/// for the one path that needs them: a value handed to a generic
+/// `T: Debug` parameter. Each body is the leaf that prints it, so the
+/// bytes a builder writes are the bytes `{:?}` writes.
+///
+/// A `char` and a `&str` are **not** among them: `{:?}` of either is a
+/// leaf that writes its own quotes and escapes (rustc's
+/// `Debug for char`/`str`), and an impl here would have to choose
+/// between the quoted form the leaf already prints and the bare one
+/// `Display` writes. `Debug for String` is `Debug for str`'s text without
+/// a borrow, so it is spelled through the same leaf.
+macro_rules! debug_int {
+($($ty:ident),*) => {
+$(
+impl Debug for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_int(*self as i64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+macro_rules! debug_uint {
+($($ty:ident),*) => {
+$(
+impl Debug for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_uint(*self as u64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+debug_int!(i8, i16, i32, i64, isize);
+debug_uint!(u8, u16, u32, u64, usize);
+impl Debug for bool {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_bool(*self);
+Result::Ok(())
+}
+}
+impl Debug for f32 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float_debug(*self as f64);
+Result::Ok(())
+}
+}
+impl Debug for f64 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float_debug(*self);
+Result::Ok(())
+}
+}
+impl Debug for String {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str_debug(self.as_bytes());
+Result::Ok(())
+}
+}"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the scalar `Debug` impls: the close of `core::fmt`.
-const CORE_PRELUDE_AFTER_FMT: &str = r#"    }
+const CORE_PRELUDE_AFTER_FMT: &str = r#"}
 "#;
 
 /// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
@@ -1648,624 +1531,560 @@ const CORE_PRELUDE_AFTER_FMT: &str = r#"    }
 /// Split out of [`CORE_PRELUDE_AFTER_FMT`] the way [`CORE_ARCH`] and the case map were,
 /// so the text stays where it was inside `pub mod core`. Twelve of its bodies exist so a
 /// crate can `parse`; a crate that spells none of them pays for none of it.
-const CORE_STR: &str = r#"
-    /// `core::str`: the from-string trait every parser implements.
-    ///
-    /// rustc's `FromStr` names its error as an associated type (`type Err`), and so
-    /// does this one: the integer and `String` impls bind it to the nominal
-    /// `ParseError` below. A parser in a crate answers it with its own error type,
-    /// which is how `semver`'s `Version` implements it.
-    pub mod str {
-        use crate::std::result::Result;
-
-        pub struct ParseError {
-            pub code: i64,
-        }
-
-        /// The unchecked sibling of `std::str::from_utf8`: the caller has
-        /// vouched for the text, so the bytes are handed back as `&str`
-        /// with no validation.
-        pub unsafe fn from_utf8_unchecked(bytes: &[u8]) -> &str {
-            loop {}
-        }
-
-        pub trait FromStr {
-            type Err;
-            fn from_str(s: &str) -> Result<Self, Self::Err>;
-        }
-
-        impl FromStr for String {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<String, ParseError> {
-                Result::Ok(String::from(s))
-            }
-        }
-
-        impl FromStr for u8 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<u8, ParseError> {
-                let parsed: Result<u8, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for u16 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<u16, ParseError> {
-                let parsed: Result<u16, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for u32 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<u32, ParseError> {
-                let parsed: Result<u32, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for u64 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<u64, ParseError> {
-                let parsed: Result<u64, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for usize {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<usize, ParseError> {
-                let parsed: Result<usize, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for i8 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<i8, ParseError> {
-                let parsed: Result<i8, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for i16 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<i16, ParseError> {
-                let parsed: Result<i16, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for i32 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<i32, ParseError> {
-                let parsed: Result<i32, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for i64 {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<i64, ParseError> {
-                let parsed: Result<i64, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        impl FromStr for isize {
-            type Err = ParseError;
-            fn from_str(s: &str) -> Result<isize, ParseError> {
-                let parsed: Result<isize, crate::std::str::ParseIntError> = s.parse();
-                match parsed {
-                    Result::Ok(value) => Result::Ok(value),
-                    Result::Err(_) => Result::Err(ParseError { code: 1 }),
-                }
-            }
-        }
-
-        /// One UTF-8 scalar at `at` in `text`, and its byte length: the lead
-        /// byte's range gives the length, the continuation bytes the low six
-        /// bits each. Text here is valid UTF-8 by construction (it arrived as
-        /// a `&str`), so a sequence that does not decode reads as the
-        /// replacement character one byte at a time rather than being
-        /// re-validated.
-        fn decode_at(text: &str, at: usize) -> (char, usize) {
-            let bytes = text.as_bytes();
-            let b0 = bytes[at] as u32;
-            let (len, first) = if b0 < 0x80 {
-                (1usize, b0)
-            } else if b0 < 0xE0 {
-                (2usize, b0 & 0x1F)
-            } else if b0 < 0xF0 {
-                (3usize, b0 & 0x0F)
-            } else {
-                (4usize, b0 & 0x07)
-            };
-            let mut cp = first;
-            let mut i = 1usize;
-            while i < len {
-                cp = (cp << 6) | (bytes[at + i] as u32 & 0x3F);
-                i += 1;
-            }
-            match char::from_u32(cp) {
-                Some(c) => (c, len),
-                None => ('\u{fffd}', 1),
-            }
-        }
-
-        /// Where the scalar ending at `end` begins: a UTF-8 continuation byte
-        /// (`0b10xxxxxx`) carries no lead, so walking back from `end - 1` stops
-        /// on the byte that heads the scalar. Text here is valid UTF-8 by
-        /// construction, so the walk always stops, and a four-byte scalar costs
-        /// three steps. A backward step needs this because a scalar's length is
-        /// written on its first byte, which is the byte a walk from the front
-        /// reads and a walk from the end does not.
-        fn scalar_start(text: &str, end: usize) -> usize {
-            let bytes = text.as_bytes();
-            let mut at = end - 1;
-            while at > 0 && (bytes[at] & 0xC0) == 0x80 {
-                at -= 1;
-            }
-            at
-        }
-
-        /// `core::str::CharIndices`: the byte index and scalar at each step of
-        /// a text, with the unconsumed remainder under `as_str`. A struct of
-        /// the text and the two ends of what is left, an `Iterator` over the pair
-        /// below — the walk a `for` loop and a bound both reach — and the step is
-        /// the scalar's own **byte** length, so the index counts bytes: in `"éa"`
-        /// the `a` sits at 2, and not at 1. The window
-        /// has two bounds rather than one because a step from either end must
-        /// leave the other alone: `next` moves `index` up, `next_back` moves
-        /// `end` down, and `index >= end` is what "spent" means to both.
-        #[derive(Clone, Debug)]
-        pub struct CharIndices<'a> {
-            text: &'a str,
-            index: usize,
-            end: usize,
-        }
-
-        impl<'a> CharIndices<'a> {
-            pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..self.end]
-            }
-
-            /// The one step, written once: this inherent spelling and the
-            /// `Iterator` impl below are the same walk, so the method every
-            /// existing caller names forwards to the impl rather than repeating
-            /// its body.
-            pub fn next(&mut self) -> Option<(usize, char)> {
-                super::iter::Iterator::next(self)
-            }
-
-            /// rustc's `DoubleEndedIterator::next_back`: the scalar whose bytes
-            /// end at `end`, answered with the byte offset a walk from the front
-            /// would have reported for it, so the two directions agree on the
-            /// index and not only on the scalar.
-            pub fn next_back(&mut self) -> Option<(usize, char)> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let start = scalar_start(self.text, self.end);
-                let (c, _len) = decode_at(self.text, start);
-                self.end = start;
-                Some((start, c))
-            }
-
-            pub fn peekable(self) -> PeekableCharIndices<'a> {
-                PeekableCharIndices { inner: self, peeked: None }
-            }
-
-            /// `Iterator::count` and the other consumers below are rustc's
-            /// *provided* methods, reached there through the trait. This build's
-            /// `Iterator` declares no provided method and refuses a trait method
-            /// with a body, so each is written as an inherent method of the type —
-            /// the same shape `Bytes::len` takes, and the same call a program
-            /// writes, since an inherent method shadows the trait's.
-            pub fn count(self) -> usize {
-                let mut n = 0usize;
-                let mut it = self;
-                while it.next().is_some() {
-                    n += 1;
-                }
-                n
-            }
-
-            pub fn last(self) -> Option<(usize, char)> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let start = scalar_start(self.text, self.end);
-                let (c, _len) = decode_at(self.text, start);
-                Some((start, c))
-            }
-
-            pub fn nth(&mut self, n: usize) -> Option<(usize, char)> {
-                let mut left = n;
-                while left > 0 && self.next().is_some() {
-                    left -= 1;
-                }
-                self.next()
-            }
-
-            pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
-                let mut left = n;
-                while left > 0 && self.next_back().is_some() {
-                    left -= 1;
-                }
-                self.next_back()
-            }
-
-            /// rustc's bounds for this type: every scalar takes at least one byte
-            /// and at most four, so the remaining byte count is the most steps
-            /// left and a quarter of it, rounded up, is the fewest.
-            pub fn size_hint(&self) -> (usize, Option<usize>) {
-                let len = self.end - self.index;
-                ((len + 3) / 4, Some(len))
-            }
-        }
-
-        /// `CharIndices` is an `Iterator` whose item is the **byte** index of each
-        /// scalar and the scalar itself — the index a lexer records when it reports
-        /// where a token began, so it counts bytes and not `char`s. The inherent
-        /// `next` above takes the same step; this impl is what a generic consumer
-        /// bounded by `Iterator` asks for, and rustc spells the walk this way.
-        impl<'a> Iterator for CharIndices<'a> {
-            type Item = (usize, char);
-
-            fn next(&mut self) -> Option<(usize, char)> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let start = self.index;
-                let (c, len) = decode_at(self.text, start);
-                self.index += len;
-                Some((start, c))
-            }
-        }
-
-        /// `core::str::Chars`: the scalars of a text, one per step, in the same
-        /// window `CharIndices` keeps.
-        #[derive(Clone, Debug)]
-        pub struct Chars<'a> {
-            text: &'a str,
-            index: usize,
-            end: usize,
-        }
-
-        impl<'a> Chars<'a> {
-            pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..self.end]
-            }
-
-            /// The one step, written once, forwarded to the `Iterator` impl below.
-            pub fn next(&mut self) -> Option<char> {
-                super::iter::Iterator::next(self)
-            }
-
-            /// rustc's `DoubleEndedIterator::next_back`: the scalar ending at
-            /// `end`, decoded from its own first byte rather than from a count,
-            /// so a two-byte scalar steps the window down by two.
-            pub fn next_back(&mut self) -> Option<char> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let start = scalar_start(self.text, self.end);
-                let (c, _len) = decode_at(self.text, start);
-                self.end = start;
-                Some(c)
-            }
-
-            pub fn peekable(self) -> PeekableChars<'a> {
-                PeekableChars { inner: self, peeked: None }
-            }
-
-            pub fn count(self) -> usize {
-                let mut n = 0usize;
-                let mut it = self;
-                while it.next().is_some() {
-                    n += 1;
-                }
-                n
-            }
-
-            pub fn last(self) -> Option<char> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let start = scalar_start(self.text, self.end);
-                let (c, _len) = decode_at(self.text, start);
-                Some(c)
-            }
-
-            pub fn nth(&mut self, n: usize) -> Option<char> {
-                let mut left = n;
-                while left > 0 && self.next().is_some() {
-                    left -= 1;
-                }
-                self.next()
-            }
-
-            pub fn nth_back(&mut self, n: usize) -> Option<char> {
-                let mut left = n;
-                while left > 0 && self.next_back().is_some() {
-                    left -= 1;
-                }
-                self.next_back()
-            }
-
-            pub fn size_hint(&self) -> (usize, Option<usize>) {
-                let len = self.end - self.index;
-                ((len + 3) / 4, Some(len))
-            }
-        }
-
-        /// `Chars` is an `Iterator` over the text's scalars, one per step: the same
-        /// step the inherent `next` takes, written as the impl a bound on
-        /// `Iterator` with `Item` of `char` resolves to.
-        impl<'a> Iterator for Chars<'a> {
-            type Item = char;
-
-            fn next(&mut self) -> Option<char> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let (c, len) = decode_at(self.text, self.index);
-                self.index += len;
-                Some(c)
-            }
-        }
-
-        /// `core::str::Bytes`: the UTF-8 bytes of a text, one per step — rustc's
-        /// return type for `str::bytes`, which `proc-macro2`'s parser names
-        /// (`src/parse.rs: use core::str::{Bytes, CharIndices, Chars};`) and builds
-        /// as a value rather than a `for` head. One byte per step is the whole
-        /// contract: a byte reader never decodes, so a text's bytes are its bytes.
-        #[derive(Clone, Debug)]
-        pub struct Bytes<'a> {
-            text: &'a str,
-            index: usize,
-            end: usize,
-        }
-
-        impl<'a> Bytes<'a> {
-            pub fn as_str(&self) -> &'a str {
-                &self.text[self.index..self.end]
-            }
-
-            pub fn next(&mut self) -> Option<u8> {
-                if self.index >= self.end {
-                    return None;
-                }
-                let byte = self.text.as_bytes()[self.index];
-                self.index += 1;
-                Some(byte)
-            }
-
-            /// How many bytes are left, which is rustc's `ExactSizeIterator::len`
-            /// for this type: a byte step consumes exactly one, so the count is the
-            /// text's remaining length and needs no walk. It is written here as an
-            /// inherent method as well as the trait's, because `core::str` is
-            /// spliced for every crate that names text while the trait is spliced
-            /// only for a crate that names `ExactSizeIterator` — and `proc-macro2`
-            /// asks `s.bytes().len()` without ever writing that name.
-            pub fn len(&self) -> usize {
-                self.end - self.index
-            }
-
-            /// `Iterator::count`, `last`, `nth` and `size_hint`: rustc provides
-            /// these on the trait and this build's `Iterator` declares no provided
-            /// method, so each is an inherent method here, as `len` is.
-            pub fn count(self) -> usize {
-                self.end - self.index
-            }
-
-            pub fn last(self) -> Option<u8> {
-                if self.index >= self.end {
-                    return None;
-                }
-                Some(self.text.as_bytes()[self.end - 1])
-            }
-
-            pub fn nth(&mut self, n: usize) -> Option<u8> {
-                let mut left = n;
-                while left > 0 && self.index < self.end {
-                    self.index += 1;
-                    left -= 1;
-                }
-                self.next()
-            }
-
-            pub fn nth_back(&mut self, n: usize) -> Option<u8> {
-                let mut left = n;
-                while left > 0 && self.index < self.end {
-                    self.end -= 1;
-                    left -= 1;
-                }
-                self.next_back()
-            }
-
-            pub fn size_hint(&self) -> (usize, Option<usize>) {
-                let left = self.end - self.index;
-                (left, Some(left))
-            }
-        }
-
-        /// `Bytes` is an `Iterator` over `u8`, which is what `collect`, `map` and
-        /// a generic consumer ask of it; the inherent `next` above is the step. A
-        /// `for` loop over one already walked the inherent method, and rustc spells
-        /// the same walk through this impl, so the item type is the only thing the
-        /// two spellings do not share.
-        impl<'a> Iterator for Bytes<'a> {
-            type Item = u8;
-
-            fn next(&mut self) -> Option<u8> {
-                if self.index >= self.text.len() {
-                    return None;
-                }
-                let byte = self.text.as_bytes()[self.index];
-                self.index += 1;
-                Some(byte)
-            }
-        }
-
-        /// `Bytes` also walks from the end: a byte step is one byte whichever end
-        /// it comes from, so the backward step is the only thing this impl adds and
-        /// `.rev()` is the checker building a `Rev<Bytes>` and asking for it (rustc
-        /// spells the same walk through `DoubleEndedIterator`'s provided `nth_back`,
-        /// which is the inherent method above).
-        impl<'a> DoubleEndedIterator for Bytes<'a> {
-            fn next_back(&mut self) -> Option<u8> {
-                if self.index >= self.end {
-                    return None;
-                }
-                self.end -= 1;
-                Some(self.text.as_bytes()[self.end])
-            }
-        }
-
-        /// A one-step lookahead over char indices: `peek` caches the next
-        /// item and hands it out as a borrow of the cache, `next` hands the
-        /// cache back first.
-        pub struct PeekableCharIndices<'a> {
-            inner: CharIndices<'a>,
-            peeked: Option<(usize, char)>,
-        }
-
-        impl<'a> PeekableCharIndices<'a> {
-            pub fn peek(&mut self) -> Option<&(usize, char)> {
-                if self.peeked.is_none() {
-                    self.peeked = self.inner.next();
-                }
-                match &self.peeked {
-                    Some(ref pair) => Some(pair),
-                    None => None,
-                }
-            }
-
-            pub fn next(&mut self) -> Option<(usize, char)> {
-                match self.peeked {
-                    Some(v) => {
-                        self.peeked = None;
-                        Some(v)
-                    }
-                    None => self.inner.next(),
-                }
-            }
-        }
-
-        /// A one-step lookahead over chars, as above.
-        pub struct PeekableChars<'a> {
-            inner: Chars<'a>,
-            peeked: Option<char>,
-        }
-
-        impl<'a> PeekableChars<'a> {
-            pub fn peek(&mut self) -> Option<&char> {
-                if self.peeked.is_none() {
-                    self.peeked = self.inner.next();
-                }
-                match &self.peeked {
-                    Some(ref c) => Some(c),
-                    None => None,
-                }
-            }
-
-            pub fn next(&mut self) -> Option<char> {
-                match self.peeked {
-                    Some(v) => {
-                        self.peeked = None;
-                        Some(v)
-                    }
-                    None => self.inner.next(),
-                }
-            }
-        }
-
-        // No inherent `impl str` here: registration refuses an inherent impl
-        // for the unsized `str`, so `char_indices()`/`chars()` on a text are
-        // the checker's calls into these constructors, by name.
-        impl<'a> CharIndices<'a> {
-            pub fn from_text(text: &'a str) -> CharIndices<'a> {
-                CharIndices { text, index: 0, end: text.len() }
-            }
-        }
-
-        impl<'a> Chars<'a> {
-            pub fn from_text(text: &'a str) -> Chars<'a> {
-                Chars { text, index: 0, end: text.len() }
-            }
-        }
-
-        /// The constructor a `&str`'s own `bytes()` reads, spelled by the checker
-        /// the way `chars()` reads `Chars::from_text` (an inherent `impl str` is not
-        /// a shape registration accepts).
-        impl<'a> Bytes<'a> {
-            pub fn from_text(text: &'a str) -> Bytes<'a> {
-                Bytes { text, index: 0, end: text.len() }
-            }
-        }
-
-        /// `str::is_char_boundary`'s rule: a byte offset is a boundary when it is
-        /// zero, when it is the length — the one past the end — or when the byte
-        /// there is not a continuation. Any further offset is no boundary and not a
-        /// panic, which is rustc's own answer (`index >= self.len()` is asked
-        /// before the read). The checker lowers `text.is_char_boundary(i)` to this
-        /// call: an inherent `impl str` is not a shape registration accepts.
-        pub fn is_char_boundary(text: &str, index: usize) -> bool {
-            if index == 0 {
-                return true;
-            }
-            if index >= text.len() {
-                return index == text.len();
-            }
-            (text.as_bytes()[index] & 0xC0) != 0x80
-        }
-
-        /// `char::len_utf8`: how many bytes the scalar's own encoding takes, which
-        /// is the width the ranges pick out — rustc's table as four comparisons.
-        /// The checker lowers `c.len_utf8()` to this call, `chars()`'s shape.
-        pub fn char_len_utf8(c: char) -> usize {
-            let value = c as u32;
-            if value < 0x80 {
-                1
-            } else if value < 0x800 {
-                2
-            } else if value < 0x10000 {
-                3
-            } else {
-                4
-            }
-        }
-    }"#;
+const CORE_STR: &str = r#"/// `core::str`: the from-string trait every parser implements.
+///
+/// rustc's `FromStr` names its error as an associated type (`type Err`), and so
+/// does this one: the integer and `String` impls bind it to the nominal
+/// `ParseError` below. A parser in a crate answers it with its own error type,
+/// which is how `semver`'s `Version` implements it.
+pub mod str {
+use crate::std::result::Result;
+pub struct ParseError {
+pub code: i64,
+}
+/// The unchecked sibling of `std::str::from_utf8`: the caller has
+/// vouched for the text, so the bytes are handed back as `&str`
+/// with no validation.
+pub unsafe fn from_utf8_unchecked(bytes: &[u8]) -> &str {
+loop {}
+}
+pub trait FromStr {
+type Err;
+fn from_str(s: &str) -> Result<Self, Self::Err>;
+}
+impl FromStr for String {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<String, ParseError> {
+Result::Ok(String::from(s))
+}
+}
+impl FromStr for u8 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<u8, ParseError> {
+let parsed: Result<u8, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for u16 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<u16, ParseError> {
+let parsed: Result<u16, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for u32 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<u32, ParseError> {
+let parsed: Result<u32, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for u64 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<u64, ParseError> {
+let parsed: Result<u64, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for usize {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<usize, ParseError> {
+let parsed: Result<usize, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for i8 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<i8, ParseError> {
+let parsed: Result<i8, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for i16 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<i16, ParseError> {
+let parsed: Result<i16, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for i32 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<i32, ParseError> {
+let parsed: Result<i32, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for i64 {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<i64, ParseError> {
+let parsed: Result<i64, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+impl FromStr for isize {
+type Err = ParseError;
+fn from_str(s: &str) -> Result<isize, ParseError> {
+let parsed: Result<isize, crate::std::str::ParseIntError> = s.parse();
+match parsed {
+Result::Ok(value) => Result::Ok(value),
+Result::Err(_) => Result::Err(ParseError { code: 1 }),
+}
+}
+}
+/// One UTF-8 scalar at `at` in `text`, and its byte length: the lead
+/// byte's range gives the length, the continuation bytes the low six
+/// bits each. Text here is valid UTF-8 by construction (it arrived as
+/// a `&str`), so a sequence that does not decode reads as the
+/// replacement character one byte at a time rather than being
+/// re-validated.
+fn decode_at(text: &str, at: usize) -> (char, usize) {
+let bytes = text.as_bytes();
+let b0 = bytes[at] as u32;
+let (len, first) = if b0 < 0x80 {
+(1usize, b0)
+} else if b0 < 0xE0 {
+(2usize, b0 & 0x1F)
+} else if b0 < 0xF0 {
+(3usize, b0 & 0x0F)
+} else {
+(4usize, b0 & 0x07)
+};
+let mut cp = first;
+let mut i = 1usize;
+while i < len {
+cp = (cp << 6) | (bytes[at + i] as u32 & 0x3F);
+i += 1;
+}
+match char::from_u32(cp) {
+Some(c) => (c, len),
+None => ('\u{fffd}', 1),
+}
+}
+/// Where the scalar ending at `end` begins: a UTF-8 continuation byte
+/// (`0b10xxxxxx`) carries no lead, so walking back from `end - 1` stops
+/// on the byte that heads the scalar. Text here is valid UTF-8 by
+/// construction, so the walk always stops, and a four-byte scalar costs
+/// three steps. A backward step needs this because a scalar's length is
+/// written on its first byte, which is the byte a walk from the front
+/// reads and a walk from the end does not.
+fn scalar_start(text: &str, end: usize) -> usize {
+let bytes = text.as_bytes();
+let mut at = end - 1;
+while at > 0 && (bytes[at] & 0xC0) == 0x80 {
+at -= 1;
+}
+at
+}
+/// `core::str::CharIndices`: the byte index and scalar at each step of
+/// a text, with the unconsumed remainder under `as_str`. A struct of
+/// the text and the two ends of what is left, an `Iterator` over the pair
+/// below — the walk a `for` loop and a bound both reach — and the step is
+/// the scalar's own **byte** length, so the index counts bytes: in `"éa"`
+/// the `a` sits at 2, and not at 1. The window
+/// has two bounds rather than one because a step from either end must
+/// leave the other alone: `next` moves `index` up, `next_back` moves
+/// `end` down, and `index >= end` is what "spent" means to both.
+#[derive(Clone, Debug)]
+pub struct CharIndices<'a> {
+text: &'a str,
+index: usize,
+end: usize,
+}
+impl<'a> CharIndices<'a> {
+pub fn as_str(&self) -> &'a str {
+&self.text[self.index..self.end]
+}
+/// The one step, written once: this inherent spelling and the
+/// `Iterator` impl below are the same walk, so the method every
+/// existing caller names forwards to the impl rather than repeating
+/// its body.
+pub fn next(&mut self) -> Option<(usize, char)> {
+super::iter::Iterator::next(self)
+}
+/// rustc's `DoubleEndedIterator::next_back`: the scalar whose bytes
+/// end at `end`, answered with the byte offset a walk from the front
+/// would have reported for it, so the two directions agree on the
+/// index and not only on the scalar.
+pub fn next_back(&mut self) -> Option<(usize, char)> {
+if self.index >= self.end {
+return None;
+}
+let start = scalar_start(self.text, self.end);
+let (c, _len) = decode_at(self.text, start);
+self.end = start;
+Some((start, c))
+}
+pub fn peekable(self) -> PeekableCharIndices<'a> {
+PeekableCharIndices { inner: self, peeked: None }
+}
+/// `Iterator::count` and the other consumers below are rustc's
+/// *provided* methods, reached there through the trait. This build's
+/// `Iterator` declares no provided method and refuses a trait method
+/// with a body, so each is written as an inherent method of the type —
+/// the same shape `Bytes::len` takes, and the same call a program
+/// writes, since an inherent method shadows the trait's.
+pub fn count(self) -> usize {
+let mut n = 0usize;
+let mut it = self;
+while it.next().is_some() {
+n += 1;
+}
+n
+}
+pub fn last(self) -> Option<(usize, char)> {
+if self.index >= self.end {
+return None;
+}
+let start = scalar_start(self.text, self.end);
+let (c, _len) = decode_at(self.text, start);
+Some((start, c))
+}
+pub fn nth(&mut self, n: usize) -> Option<(usize, char)> {
+let mut left = n;
+while left > 0 && self.next().is_some() {
+left -= 1;
+}
+self.next()
+}
+pub fn nth_back(&mut self, n: usize) -> Option<(usize, char)> {
+let mut left = n;
+while left > 0 && self.next_back().is_some() {
+left -= 1;
+}
+self.next_back()
+}
+/// rustc's bounds for this type: every scalar takes at least one byte
+/// and at most four, so the remaining byte count is the most steps
+/// left and a quarter of it, rounded up, is the fewest.
+pub fn size_hint(&self) -> (usize, Option<usize>) {
+let len = self.end - self.index;
+((len + 3) / 4, Some(len))
+}
+}
+/// `CharIndices` is an `Iterator` whose item is the **byte** index of each
+/// scalar and the scalar itself — the index a lexer records when it reports
+/// where a token began, so it counts bytes and not `char`s. The inherent
+/// `next` above takes the same step; this impl is what a generic consumer
+/// bounded by `Iterator` asks for, and rustc spells the walk this way.
+impl<'a> Iterator for CharIndices<'a> {
+type Item = (usize, char);
+fn next(&mut self) -> Option<(usize, char)> {
+if self.index >= self.end {
+return None;
+}
+let start = self.index;
+let (c, len) = decode_at(self.text, start);
+self.index += len;
+Some((start, c))
+}
+}
+/// `core::str::Chars`: the scalars of a text, one per step, in the same
+/// window `CharIndices` keeps.
+#[derive(Clone, Debug)]
+pub struct Chars<'a> {
+text: &'a str,
+index: usize,
+end: usize,
+}
+impl<'a> Chars<'a> {
+pub fn as_str(&self) -> &'a str {
+&self.text[self.index..self.end]
+}
+/// The one step, written once, forwarded to the `Iterator` impl below.
+pub fn next(&mut self) -> Option<char> {
+super::iter::Iterator::next(self)
+}
+/// rustc's `DoubleEndedIterator::next_back`: the scalar ending at
+/// `end`, decoded from its own first byte rather than from a count,
+/// so a two-byte scalar steps the window down by two.
+pub fn next_back(&mut self) -> Option<char> {
+if self.index >= self.end {
+return None;
+}
+let start = scalar_start(self.text, self.end);
+let (c, _len) = decode_at(self.text, start);
+self.end = start;
+Some(c)
+}
+pub fn peekable(self) -> PeekableChars<'a> {
+PeekableChars { inner: self, peeked: None }
+}
+pub fn count(self) -> usize {
+let mut n = 0usize;
+let mut it = self;
+while it.next().is_some() {
+n += 1;
+}
+n
+}
+pub fn last(self) -> Option<char> {
+if self.index >= self.end {
+return None;
+}
+let start = scalar_start(self.text, self.end);
+let (c, _len) = decode_at(self.text, start);
+Some(c)
+}
+pub fn nth(&mut self, n: usize) -> Option<char> {
+let mut left = n;
+while left > 0 && self.next().is_some() {
+left -= 1;
+}
+self.next()
+}
+pub fn nth_back(&mut self, n: usize) -> Option<char> {
+let mut left = n;
+while left > 0 && self.next_back().is_some() {
+left -= 1;
+}
+self.next_back()
+}
+pub fn size_hint(&self) -> (usize, Option<usize>) {
+let len = self.end - self.index;
+((len + 3) / 4, Some(len))
+}
+}
+/// `Chars` is an `Iterator` over the text's scalars, one per step: the same
+/// step the inherent `next` takes, written as the impl a bound on
+/// `Iterator` with `Item` of `char` resolves to.
+impl<'a> Iterator for Chars<'a> {
+type Item = char;
+fn next(&mut self) -> Option<char> {
+if self.index >= self.end {
+return None;
+}
+let (c, len) = decode_at(self.text, self.index);
+self.index += len;
+Some(c)
+}
+}
+/// `core::str::Bytes`: the UTF-8 bytes of a text, one per step — rustc's
+/// return type for `str::bytes`, which `proc-macro2`'s parser names
+/// (`src/parse.rs: use core::str::{Bytes, CharIndices, Chars};`) and builds
+/// as a value rather than a `for` head. One byte per step is the whole
+/// contract: a byte reader never decodes, so a text's bytes are its bytes.
+#[derive(Clone, Debug)]
+pub struct Bytes<'a> {
+text: &'a str,
+index: usize,
+end: usize,
+}
+impl<'a> Bytes<'a> {
+pub fn as_str(&self) -> &'a str {
+&self.text[self.index..self.end]
+}
+pub fn next(&mut self) -> Option<u8> {
+if self.index >= self.end {
+return None;
+}
+let byte = self.text.as_bytes()[self.index];
+self.index += 1;
+Some(byte)
+}
+/// How many bytes are left, which is rustc's `ExactSizeIterator::len`
+/// for this type: a byte step consumes exactly one, so the count is the
+/// text's remaining length and needs no walk. It is written here as an
+/// inherent method as well as the trait's, because `core::str` is
+/// spliced for every crate that names text while the trait is spliced
+/// only for a crate that names `ExactSizeIterator` — and `proc-macro2`
+/// asks `s.bytes().len()` without ever writing that name.
+pub fn len(&self) -> usize {
+self.end - self.index
+}
+/// `Iterator::count`, `last`, `nth` and `size_hint`: rustc provides
+/// these on the trait and this build's `Iterator` declares no provided
+/// method, so each is an inherent method here, as `len` is.
+pub fn count(self) -> usize {
+self.end - self.index
+}
+pub fn last(self) -> Option<u8> {
+if self.index >= self.end {
+return None;
+}
+Some(self.text.as_bytes()[self.end - 1])
+}
+pub fn nth(&mut self, n: usize) -> Option<u8> {
+let mut left = n;
+while left > 0 && self.index < self.end {
+self.index += 1;
+left -= 1;
+}
+self.next()
+}
+pub fn nth_back(&mut self, n: usize) -> Option<u8> {
+let mut left = n;
+while left > 0 && self.index < self.end {
+self.end -= 1;
+left -= 1;
+}
+self.next_back()
+}
+pub fn size_hint(&self) -> (usize, Option<usize>) {
+let left = self.end - self.index;
+(left, Some(left))
+}
+}
+/// `Bytes` is an `Iterator` over `u8`, which is what `collect`, `map` and
+/// a generic consumer ask of it; the inherent `next` above is the step. A
+/// `for` loop over one already walked the inherent method, and rustc spells
+/// the same walk through this impl, so the item type is the only thing the
+/// two spellings do not share.
+impl<'a> Iterator for Bytes<'a> {
+type Item = u8;
+fn next(&mut self) -> Option<u8> {
+if self.index >= self.text.len() {
+return None;
+}
+let byte = self.text.as_bytes()[self.index];
+self.index += 1;
+Some(byte)
+}
+}
+/// `Bytes` also walks from the end: a byte step is one byte whichever end
+/// it comes from, so the backward step is the only thing this impl adds and
+/// `.rev()` is the checker building a `Rev<Bytes>` and asking for it (rustc
+/// spells the same walk through `DoubleEndedIterator`'s provided `nth_back`,
+/// which is the inherent method above).
+impl<'a> DoubleEndedIterator for Bytes<'a> {
+fn next_back(&mut self) -> Option<u8> {
+if self.index >= self.end {
+return None;
+}
+self.end -= 1;
+Some(self.text.as_bytes()[self.end])
+}
+}
+/// A one-step lookahead over char indices: `peek` caches the next
+/// item and hands it out as a borrow of the cache, `next` hands the
+/// cache back first.
+pub struct PeekableCharIndices<'a> {
+inner: CharIndices<'a>,
+peeked: Option<(usize, char)>,
+}
+impl<'a> PeekableCharIndices<'a> {
+pub fn peek(&mut self) -> Option<&(usize, char)> {
+if self.peeked.is_none() {
+self.peeked = self.inner.next();
+}
+match &self.peeked {
+Some(ref pair) => Some(pair),
+None => None,
+}
+}
+pub fn next(&mut self) -> Option<(usize, char)> {
+match self.peeked {
+Some(v) => {
+self.peeked = None;
+Some(v)
+}
+None => self.inner.next(),
+}
+}
+}
+/// A one-step lookahead over chars, as above.
+pub struct PeekableChars<'a> {
+inner: Chars<'a>,
+peeked: Option<char>,
+}
+impl<'a> PeekableChars<'a> {
+pub fn peek(&mut self) -> Option<&char> {
+if self.peeked.is_none() {
+self.peeked = self.inner.next();
+}
+match &self.peeked {
+Some(ref c) => Some(c),
+None => None,
+}
+}
+pub fn next(&mut self) -> Option<char> {
+match self.peeked {
+Some(v) => {
+self.peeked = None;
+Some(v)
+}
+None => self.inner.next(),
+}
+}
+}
+// No inherent `impl str` here: registration refuses an inherent impl
+// for the unsized `str`, so `char_indices()`/`chars()` on a text are
+// the checker's calls into these constructors, by name.
+impl<'a> CharIndices<'a> {
+pub fn from_text(text: &'a str) -> CharIndices<'a> {
+CharIndices { text, index: 0, end: text.len() }
+}
+}
+impl<'a> Chars<'a> {
+pub fn from_text(text: &'a str) -> Chars<'a> {
+Chars { text, index: 0, end: text.len() }
+}
+}
+/// The constructor a `&str`'s own `bytes()` reads, spelled by the checker
+/// the way `chars()` reads `Chars::from_text` (an inherent `impl str` is not
+/// a shape registration accepts).
+impl<'a> Bytes<'a> {
+pub fn from_text(text: &'a str) -> Bytes<'a> {
+Bytes { text, index: 0, end: text.len() }
+}
+}
+/// `str::is_char_boundary`'s rule: a byte offset is a boundary when it is
+/// zero, when it is the length — the one past the end — or when the byte
+/// there is not a continuation. Any further offset is no boundary and not a
+/// panic, which is rustc's own answer (`index >= self.len()` is asked
+/// before the read). The checker lowers `text.is_char_boundary(i)` to this
+/// call: an inherent `impl str` is not a shape registration accepts.
+pub fn is_char_boundary(text: &str, index: usize) -> bool {
+if index == 0 {
+return true;
+}
+if index >= text.len() {
+return index == text.len();
+}
+(text.as_bytes()[index] & 0xC0) != 0x80
+}
+/// `char::len_utf8`: how many bytes the scalar's own encoding takes, which
+/// is the width the ranges pick out — rustc's table as four comparisons.
+/// The checker lowers `c.len_utf8()` to this call, `chars()`'s shape.
+pub fn char_len_utf8(c: char) -> usize {
+let value = c as u32;
+if value < 0x80 {
+1
+} else if value < 0x800 {
+2
+} else if value < 0x10000 {
+3
+} else {
+4
+}
+}
+}"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
 /// `core::num`: the integer wrappers, the float kinds and the conversion error.
@@ -2274,656 +2093,596 @@ const CORE_STR: &str = r#"
 /// part also carries `core`'s closing braces: pushed after the whole of it, `pub mod
 /// num` sits at the crate root and every `core::num` name refuses while the floor's
 /// bytes look right.
-pub(crate) const CORE_NUM: &str = r#"    /// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
-    /// the float kinds.
-    ///
-    /// `NonZero*` is one shape written twelve times: a private field of the
-    /// integer, `new_unchecked`, `new` answering `None` for zero, `get`, and the
-    /// bit reads the crates call on a wrapper as they call them on the integer.
-    /// rustc's versions carry a niche optimisation this build's layouts do not;
-    /// `compiler/corpus/README.md` names that. `serde_core` names all twelve
-    /// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
-    /// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), and
-    /// `proc-macro2`'s literal escaper keeps the byte half of an escape in a
-    /// `NonZeroU8` (`src/rustc_literal_escaper.rs`), so a member declared with a
-    /// method another lacks is a wall for the crate that reads it.
-    ///
-    /// `Wrapping` and `Saturating` are rustc's tuple structs over the integer —
-    /// `Wrapping(v)`, `Saturating(v)`, and `self.0` — and their operators are
-    /// **not** the same answer as each other, which is why both are here: a crate
-    /// that writes `Saturating(250u8) + Saturating(10u8)` means `255` and one that
-    /// writes `Wrapping(250u8) + Wrapping(10u8)` means `4`. Each operator is the
-    /// integer's own method of that meaning (`saturating_add`, `wrapping_add`), so
-    /// neither wrapper can answer with the other's arithmetic and the two cannot
-    /// drift apart. The operators are written once per width rather than once over
-    /// `T: Add`, because `wrapping_add` and `saturating_add` are on the widths and a
-    /// bound cannot name them; the width is the transcription's only parameter.
-    ///
-    /// The twelve `radix_*` functions are what `<int>::from_str_radix` is rewritten
-    /// into: one digit loop over a `u128` magnitude, and one judgement per width of
-    /// what that width can hold — `csv`'s `deserialize_int` is the demander, at
-    /// `<$inttype>::from_str_radix(digits, 16)`. They are declared here rather than
-    /// lowered as an intrinsic because a parse is a loop over digits and the
-    /// front end reads Rust.
-    pub mod num {
-
-        /// `core::num::Wrapping<T>`: rustc's tuple struct over its integer. A
-        /// crate writes `Wrapping(v)` and reads the value back through `.0`
-        /// (`serde_core`'s `Serialize for Wrapping<T>` is `self.0.serialize(..)`),
-        /// and `clap_builder` writes the type as `std::num::Wrapping<T>` in an
-        /// impl header.
-        #[derive(Copy, Clone)]
-        pub struct Wrapping<T>(pub T);
-
-        /// `core::num::Saturating<T>`: rustc's tuple struct over its integer.
-        /// `serde_core` builds one from a visit (`Ok(Saturating(v))`) and reads
-        /// `self.0` back, and `clap_builder` writes the type in an impl header.
-        #[derive(Copy, Clone)]
-        pub struct Saturating<T>(pub T);
-
-        /// `core::num::FpCategory`: the five kinds `f32`/`f64` values fall into,
-        /// in rustc's declaration order because the tag `classify` answers is an
-        /// index into it. A program only ever matches one of these variants; the
-        /// discriminant is written by the backend rather than by a `discriminant`
-        /// attribute this build does not read.
-        pub enum FpCategory {
-            Nan,
-            Infinite,
-            Zero,
-            Subnormal,
-            Normal,
-        }
-
-        /// The wrapper operators — `Add`, `Sub`, `Mul`, `Div`, `Rem` and a signed
-        /// `Neg` for `Wrapping` and `Saturating`, per width — live in the
-        /// `core_num_ops` fragment (`prelude.rs`) rather than here: an impl set is
-        /// 84 rows and ~90 methods, and the always-spliced floor is paid for by
-        /// every program, `fn main() {}` included. The fragment is kept when a crate
-        /// names `Wrapping` or `Saturating`, which is the only way to reach one.
-
-        /// The twelve members of the `NonZero*` family, one transcription: the
-        /// members are one shape, and hand-copying the block is how `NonZeroU16`
-        /// and `NonZeroI16` drift a width or a zero check apart. The body builds
-        /// `Self { value }` rather than `$name { value }`, so no struct literal in
-        /// the transcription has a metavariable for its head — a brace after one is
-        /// read by position (`compiler/corpus/README.md`, the macro section) rather
-        /// than by grammar.
-        macro_rules! nonzero_integers {
-            ($($name:ident($int:ty)),* $(,)?) => {
-                $(
-                    #[derive(Copy, Clone)]
-                    pub struct $name {
-                        value: $int,
-                    }
-
-                    impl $name {
-                        /// The value is promised non-zero by the caller; there is
-                        /// no check in rustc's version either.
-                        pub fn new_unchecked(value: $int) -> $name {
-                            $name::build(value)
-                        }
-
-                        pub fn new(value: $int) -> Option<$name> {
-                            if value == 0 {
-                                None
-                            } else {
-                                Some($name::build(value))
-                            }
-                        }
-
-                        pub fn get(&self) -> $int {
-                            self.value
-                        }
-
-                        pub fn leading_zeros(&self) -> u32 {
-                            self.value.leading_zeros()
-                        }
-
-                        pub fn trailing_zeros(&self) -> u32 {
-                            self.value.trailing_zeros()
-                        }
-
-                        pub fn count_ones(&self) -> u32 {
-                            self.value.count_ones()
-                        }
-
-                        fn build(value: $int) -> $name {
-                            Self { value }
-                        }
-                    }
-                )*
-            };
-        }
-
-        nonzero_integers! {
-            NonZeroU8(u8),
-            NonZeroU16(u16),
-            NonZeroU32(u32),
-            NonZeroU64(u64),
-            NonZeroU128(u128),
-            NonZeroUsize(usize),
-            NonZeroI8(i8),
-            NonZeroI16(i16),
-            NonZeroI32(i32),
-            NonZeroI64(i64),
-            NonZeroI128(i128),
-            NonZeroIsize(isize),
-        }
-
-        /// The twelve `from_str_radix` bodies live in the `core_num_ops`
-        /// fragment: a crate that never writes `from_str_radix` should not pay for
-        /// a digit loop per width, and the checker looks the body up there by the
-        /// width the receiver names.
-        /// `core::num::TryFromIntError`: the `Err` payload of every integer
-        /// conversion that can lose a value, so `u8::try_from(300i32)` answers
-        /// `Result<u8, TryFromIntError>` and a crate may name that type in an
-        /// annotation or bind the `Err` arm to it. rustc's is a struct with one
-        /// private field and is one byte, not zero, so `size_of` and `align_of`
-        /// answer 1 here as they do for `std::num::TryFromIntError`; nothing reads
-        /// the field and no method is declared on the type.
-        pub struct TryFromIntError {
-            _private: u8,
-        }
-    }"#;
+pub(crate) const CORE_NUM: &str = r#"/// `core::num`: the non-zero integer wrappers, `Wrapping`, `Saturating` and
+/// the float kinds.
+///
+/// `NonZero*` is one shape written twelve times: a private field of the
+/// integer, `new_unchecked`, `new` answering `None` for zero, `get`, and the
+/// bit reads the crates call on a wrapper as they call them on the integer.
+/// rustc's versions carry a niche optimisation this build's layouts do not;
+/// `compiler/corpus/README.md` names that. `serde_core` names all twelve
+/// (`src/ser/impls.rs`: `nonzero_integers! { NonZeroI8, … }`, and
+/// `src/de/impls.rs`: `impl<'de> Deserialize<'de> for num::NonZeroI8`), and
+/// `proc-macro2`'s literal escaper keeps the byte half of an escape in a
+/// `NonZeroU8` (`src/rustc_literal_escaper.rs`), so a member declared with a
+/// method another lacks is a wall for the crate that reads it.
+///
+/// `Wrapping` and `Saturating` are rustc's tuple structs over the integer —
+/// `Wrapping(v)`, `Saturating(v)`, and `self.0` — and their operators are
+/// **not** the same answer as each other, which is why both are here: a crate
+/// that writes `Saturating(250u8) + Saturating(10u8)` means `255` and one that
+/// writes `Wrapping(250u8) + Wrapping(10u8)` means `4`. Each operator is the
+/// integer's own method of that meaning (`saturating_add`, `wrapping_add`), so
+/// neither wrapper can answer with the other's arithmetic and the two cannot
+/// drift apart. The operators are written once per width rather than once over
+/// `T: Add`, because `wrapping_add` and `saturating_add` are on the widths and a
+/// bound cannot name them; the width is the transcription's only parameter.
+///
+/// The twelve `radix_*` functions are what `<int>::from_str_radix` is rewritten
+/// into: one digit loop over a `u128` magnitude, and one judgement per width of
+/// what that width can hold — `csv`'s `deserialize_int` is the demander, at
+/// `<$inttype>::from_str_radix(digits, 16)`. They are declared here rather than
+/// lowered as an intrinsic because a parse is a loop over digits and the
+/// front end reads Rust.
+pub mod num {
+/// `core::num::Wrapping<T>`: rustc's tuple struct over its integer. A
+/// crate writes `Wrapping(v)` and reads the value back through `.0`
+/// (`serde_core`'s `Serialize for Wrapping<T>` is `self.0.serialize(..)`),
+/// and `clap_builder` writes the type as `std::num::Wrapping<T>` in an
+/// impl header.
+#[derive(Copy, Clone)]
+pub struct Wrapping<T>(pub T);
+/// `core::num::Saturating<T>`: rustc's tuple struct over its integer.
+/// `serde_core` builds one from a visit (`Ok(Saturating(v))`) and reads
+/// `self.0` back, and `clap_builder` writes the type in an impl header.
+#[derive(Copy, Clone)]
+pub struct Saturating<T>(pub T);
+/// `core::num::FpCategory`: the five kinds `f32`/`f64` values fall into,
+/// in rustc's declaration order because the tag `classify` answers is an
+/// index into it. A program only ever matches one of these variants; the
+/// discriminant is written by the backend rather than by a `discriminant`
+/// attribute this build does not read.
+pub enum FpCategory {
+Nan,
+Infinite,
+Zero,
+Subnormal,
+Normal,
+}
+/// The wrapper operators — `Add`, `Sub`, `Mul`, `Div`, `Rem` and a signed
+/// `Neg` for `Wrapping` and `Saturating`, per width — live in the
+/// `core_num_ops` fragment (`prelude.rs`) rather than here: an impl set is
+/// 84 rows and ~90 methods, and the always-spliced floor is paid for by
+/// every program, `fn main() {}` included. The fragment is kept when a crate
+/// names `Wrapping` or `Saturating`, which is the only way to reach one.
+/// The twelve members of the `NonZero*` family, one transcription: the
+/// members are one shape, and hand-copying the block is how `NonZeroU16`
+/// and `NonZeroI16` drift a width or a zero check apart. The body builds
+/// `Self { value }` rather than `$name { value }`, so no struct literal in
+/// the transcription has a metavariable for its head — a brace after one is
+/// read by position (`compiler/corpus/README.md`, the macro section) rather
+/// than by grammar.
+macro_rules! nonzero_integers {
+($($name:ident($int:ty)),* $(,)?) => {
+$(
+#[derive(Copy, Clone)]
+pub struct $name {
+value: $int,
+}
+impl $name {
+/// The value is promised non-zero by the caller; there is
+/// no check in rustc's version either.
+pub fn new_unchecked(value: $int) -> $name {
+$name::build(value)
+}
+pub fn new(value: $int) -> Option<$name> {
+if value == 0 {
+None
+} else {
+Some($name::build(value))
+}
+}
+pub fn get(&self) -> $int {
+self.value
+}
+pub fn leading_zeros(&self) -> u32 {
+self.value.leading_zeros()
+}
+pub fn trailing_zeros(&self) -> u32 {
+self.value.trailing_zeros()
+}
+pub fn count_ones(&self) -> u32 {
+self.value.count_ones()
+}
+fn build(value: $int) -> $name {
+Self { value }
+}
+}
+)*
+};
+}
+nonzero_integers! {
+NonZeroU8(u8),
+NonZeroU16(u16),
+NonZeroU32(u32),
+NonZeroU64(u64),
+NonZeroU128(u128),
+NonZeroUsize(usize),
+NonZeroI8(i8),
+NonZeroI16(i16),
+NonZeroI32(i32),
+NonZeroI64(i64),
+NonZeroI128(i128),
+NonZeroIsize(isize),
+}
+/// The twelve `from_str_radix` bodies live in the `core_num_ops`
+/// fragment: a crate that never writes `from_str_radix` should not pay for
+/// a digit loop per width, and the checker looks the body up there by the
+/// width the receiver names.
+/// `core::num::TryFromIntError`: the `Err` payload of every integer
+/// conversion that can lose a value, so `u8::try_from(300i32)` answers
+/// `Result<u8, TryFromIntError>` and a crate may name that type in an
+/// annotation or bind the `Err` arm to it. rustc's is a struct with one
+/// private field and is one byte, not zero, so `size_of` and `align_of`
+/// answer 1 here as they do for `std::num::TryFromIntError`; nothing reads
+/// the field and no method is declared on the type.
+pub struct TryFromIntError {
+_private: u8,
+}
+}"#;
 
 /// [`CORE_PRELUDE_AFTER_FMT`] after the `core::str` module.
 /// `core::ptr`: the non-null wrapper and the module's free functions, spliced for a
 /// crate that names `ptr` or `NonNull` (see `names_ptr`).
 ///
 const CORE_PTR: &str = r#"pub mod ptr {
-        pub struct NonNull<T> {
-            pointer: *mut T,
-        }
-
-        // Copy and Clone by hand rather than by derive: the derive adds `T: Copy`
-        // to the impl, and the pointer is the only field — a `NonNull<NotCopy>` is
-        // still one word that copies.
-        impl<T> Copy for NonNull<T> {}
-
-        impl<T> Clone for NonNull<T> {
-            fn clone(&self) -> NonNull<T> {
-                NonNull { pointer: self.pointer }
-            }
-        }
-
-        // `NonNull::from(&x)` / `from(&mut x)`: rustc's two `From` impls, which is
-        // how anyhow builds every pointer it holds (`NonNull::from(Box::leak(p))`).
-        impl<T> From<&T> for NonNull<T> {
-            fn from(reference: &T) -> NonNull<T> {
-                NonNull { pointer: reference as *const T as *mut T }
-            }
-        }
-
-        impl<T> From<&mut T> for NonNull<T> {
-            fn from(reference: &mut T) -> NonNull<T> {
-                NonNull { pointer: reference as *mut T }
-            }
-        }
-
-        impl<T> NonNull<T> {
-            /// The aligned address of a pointer that is never dereferenced: rustc
-            /// uses the pointee's alignment as the witness that the pointer is
-            /// non-null, and this build keeps that witness the same address.
-            pub fn dangling() -> NonNull<T> {
-                NonNull { pointer: core::mem::align_of::<T>() as *mut T }
-            }
-
-            pub fn new_unchecked(pointer: *mut T) -> NonNull<T> {
-                NonNull { pointer }
-            }
-
-            pub fn new(pointer: *mut T) -> Option<NonNull<T>> {
-                if pointer as usize == 0 {
-                    None
-                } else {
-                    Some(NonNull { pointer })
-                }
-            }
-
-            pub fn as_ptr(&self) -> *mut T {
-                self.pointer
-            }
-
-            pub fn as_mut_ptr(&self) -> *mut T {
-                self.pointer
-            }
-
-            /// The address, as rustc's `NonZero<usize>`: the wrapper is
-            /// non-null by construction, so the answer is the value that says so
-            /// rather than a `usize` the caller would have to re-check.
-            pub fn addr(&self) -> core::num::NonZeroUsize {
-                core::num::NonZeroUsize::new_unchecked(self.pointer.addr())
-            }
-
-            /// The pointee, borrowed for as long as the wrapper is: the caller
-            /// promises the pointer outlives the borrow and points at a live `T`.
-            pub unsafe fn as_ref(&self) -> &T {
-                unsafe { &*self.pointer }
-            }
-
-            pub unsafe fn as_mut(&mut self) -> &mut T {
-                unsafe { &mut *self.pointer }
-            }
-
-            /// The same address pointing at a `U`. A pointer here is one word and
-            /// carries no pointee type, so the rename moves nothing.
-            pub fn cast<U>(self) -> NonNull<U> {
-                let address = self.pointer as usize;
-                NonNull { pointer: address as *mut U }
-            }
-
-            pub unsafe fn add(self, count: usize) -> NonNull<T> {
-                unsafe { NonNull { pointer: self.pointer.add(count) } }
-            }
-
-            pub unsafe fn sub(self, count: usize) -> NonNull<T> {
-                unsafe { NonNull { pointer: self.pointer.sub(count) } }
-            }
-
-            pub unsafe fn offset(self, count: isize) -> NonNull<T> {
-                unsafe { NonNull { pointer: self.pointer.offset(count) } }
-            }
-        }
-
-        /// The zero address, as a `*const T`: nothing is stored at it, and the
-        /// only thing a caller may do with it here is compare it.
-        pub fn null<T>() -> *const T {
-            0 as *const T
-        }
-
-        pub fn null_mut<T>() -> *mut T {
-            0 as *mut T
-        }
-
-        /// Two raw pointers for the same address. On a sized `T` that is the whole
-        /// of rustc's comparison, which is what a crate means when it asks whether
-        /// two of its own pointers name the same place.
-        pub fn eq<T>(a: *const T, b: *const T) -> bool {
-            a as usize == b as usize
-        }
-    }
+pub struct NonNull<T> {
+pointer: *mut T,
+}
+// Copy and Clone by hand rather than by derive: the derive adds `T: Copy`
+// to the impl, and the pointer is the only field — a `NonNull<NotCopy>` is
+// still one word that copies.
+impl<T> Copy for NonNull<T> {}
+impl<T> Clone for NonNull<T> {
+fn clone(&self) -> NonNull<T> {
+NonNull { pointer: self.pointer }
+}
+}
+// `NonNull::from(&x)` / `from(&mut x)`: rustc's two `From` impls, which is
+// how anyhow builds every pointer it holds (`NonNull::from(Box::leak(p))`).
+impl<T> From<&T> for NonNull<T> {
+fn from(reference: &T) -> NonNull<T> {
+NonNull { pointer: reference as *const T as *mut T }
+}
+}
+impl<T> From<&mut T> for NonNull<T> {
+fn from(reference: &mut T) -> NonNull<T> {
+NonNull { pointer: reference as *mut T }
+}
+}
+impl<T> NonNull<T> {
+/// The aligned address of a pointer that is never dereferenced: rustc
+/// uses the pointee's alignment as the witness that the pointer is
+/// non-null, and this build keeps that witness the same address.
+pub fn dangling() -> NonNull<T> {
+NonNull { pointer: core::mem::align_of::<T>() as *mut T }
+}
+pub fn new_unchecked(pointer: *mut T) -> NonNull<T> {
+NonNull { pointer }
+}
+pub fn new(pointer: *mut T) -> Option<NonNull<T>> {
+if pointer as usize == 0 {
+None
+} else {
+Some(NonNull { pointer })
+}
+}
+pub fn as_ptr(&self) -> *mut T {
+self.pointer
+}
+pub fn as_mut_ptr(&self) -> *mut T {
+self.pointer
+}
+/// The address, as rustc's `NonZero<usize>`: the wrapper is
+/// non-null by construction, so the answer is the value that says so
+/// rather than a `usize` the caller would have to re-check.
+pub fn addr(&self) -> core::num::NonZeroUsize {
+core::num::NonZeroUsize::new_unchecked(self.pointer.addr())
+}
+/// The pointee, borrowed for as long as the wrapper is: the caller
+/// promises the pointer outlives the borrow and points at a live `T`.
+pub unsafe fn as_ref(&self) -> &T {
+unsafe { &*self.pointer }
+}
+pub unsafe fn as_mut(&mut self) -> &mut T {
+unsafe { &mut *self.pointer }
+}
+/// The same address pointing at a `U`. A pointer here is one word and
+/// carries no pointee type, so the rename moves nothing.
+pub fn cast<U>(self) -> NonNull<U> {
+let address = self.pointer as usize;
+NonNull { pointer: address as *mut U }
+}
+pub unsafe fn add(self, count: usize) -> NonNull<T> {
+unsafe { NonNull { pointer: self.pointer.add(count) } }
+}
+pub unsafe fn sub(self, count: usize) -> NonNull<T> {
+unsafe { NonNull { pointer: self.pointer.sub(count) } }
+}
+pub unsafe fn offset(self, count: isize) -> NonNull<T> {
+unsafe { NonNull { pointer: self.pointer.offset(count) } }
+}
+}
+/// The zero address, as a `*const T`: nothing is stored at it, and the
+/// only thing a caller may do with it here is compare it.
+pub fn null<T>() -> *const T {
+0 as *const T
+}
+pub fn null_mut<T>() -> *mut T {
+0 as *mut T
+}
+/// Two raw pointers for the same address. On a sized `T` that is the whole
+/// of rustc's comparison, which is what a crate means when it asks whether
+/// two of its own pointers name the same place.
+pub fn eq<T>(a: *const T, b: *const T) -> bool {
+a as usize == b as usize
+}
+}
 "#;
 
 /// The floor, from `core::usize` on.
 /// `core::usize` and `core::isize`.
-const CORE_PRELUDE_AFTER_PTR: &str = r#"
-    /// `core::usize` and `core::isize`: the modules rustc re-exports the
-    /// primitives' constants under, so `use core::usize;` names one.
-    pub mod usize {}
-
-    pub mod isize {}
+const CORE_PRELUDE_AFTER_PTR: &str = r#"/// `core::usize` and `core::isize`: the modules rustc re-exports the
+/// primitives' constants under, so `use core::usize;` names one.
+pub mod usize {}
+pub mod isize {}
 "#;
 
 /// `core::hint`: the two functions whose bodies are promises rather than work.
-const CORE_HINT: &str = r#"    /// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
-    /// which is a promise this build cannot keep — the branch that calls it
-    /// diverges here rather than falling through, so a program that reaches
-    /// it stops instead of continuing on invented values.
-    ///
-    /// `black_box` is rustc's identity the optimiser may not see through: rustc
-    /// compiles it to an empty `asm!` barrier, so the value crosses unchanged and
-    /// the optimiser may not assume where it came from or that it is unused. This
-    /// build folds no expression across a call and hoists nothing out of a loop, so
-    /// the barrier has nothing to stop and the honest body is the value itself —
-    /// the observable semantics rustc gives (the argument returned, no side
-    /// effects, any `T` including a reference or an `Option`) are what it must
-    /// match, and an optimiser that could see through it is not one this build has.
-    /// Generic in `T` for the same reason: a caller black-boxes a scalar, a
-    /// reference and an `Option` alike, and a concrete signature would refuse two
-    /// of the three.
-    pub mod hint {
-        pub unsafe fn unreachable_unchecked() -> ! {
-            loop {}
-        }
-
-        pub fn black_box<T>(dummy: T) -> T {
-            dummy
-        }
-    }
-
-    // `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
-    // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
-    // declares them — so a `match` over one is a `match` over an ordinary enum.
-
-    // `core::ops`: the range types and the bound that describes them.
-    //
-    // The operator traits are not written here — this build materialises one row
-    // per operator on demand (`Add`, `Sub`, …) rather than declaring them — so
-    // this module holds the range surface, which is ordinary Rust: a range is a
-    // struct of two endpoints, and `RangeBounds` is the trait whose two methods
-    // answer them as `Bound<&T>`.
-    //
-    // `Bound` is the enum rustc declares, in rustc's variant order, so a program
-    // that matches on `start_bound()` reads the same three answers. `Unbounded`
-    // is what `..`, `a..` and `..b` answer on the side they leave open.
-    //
-    // `RangeInclusive` keeps rustc's third field (`exhausted`) and its private
-    // fields: a `for` loop over one toggles that flag in rustc, and this build
-    // never iterates a range *value*, so the field is declared to make the layout
-    // and the constructor's shape the same and is never read.
+const CORE_HINT: &str = r#"/// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
+/// which is a promise this build cannot keep — the branch that calls it
+/// diverges here rather than falling through, so a program that reaches
+/// it stops instead of continuing on invented values.
+///
+/// `black_box` is rustc's identity the optimiser may not see through: rustc
+/// compiles it to an empty `asm!` barrier, so the value crosses unchanged and
+/// the optimiser may not assume where it came from or that it is unused. This
+/// build folds no expression across a call and hoists nothing out of a loop, so
+/// the barrier has nothing to stop and the honest body is the value itself —
+/// the observable semantics rustc gives (the argument returned, no side
+/// effects, any `T` including a reference or an `Option`) are what it must
+/// match, and an optimiser that could see through it is not one this build has.
+/// Generic in `T` for the same reason: a caller black-boxes a scalar, a
+/// reference and an `Option` alike, and a concrete signature would refuse two
+/// of the three.
+pub mod hint {
+pub unsafe fn unreachable_unchecked() -> ! {
+loop {}
+}
+pub fn black_box<T>(dummy: T) -> T {
+dummy
+}
+}
+// `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
+// nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
+// declares them — so a `match` over one is a `match` over an ordinary enum.
+// `core::ops`: the range types and the bound that describes them.
+//
+// The operator traits are not written here — this build materialises one row
+// per operator on demand (`Add`, `Sub`, …) rather than declaring them — so
+// this module holds the range surface, which is ordinary Rust: a range is a
+// struct of two endpoints, and `RangeBounds` is the trait whose two methods
+// answer them as `Bound<&T>`.
+//
+// `Bound` is the enum rustc declares, in rustc's variant order, so a program
+// that matches on `start_bound()` reads the same three answers. `Unbounded`
+// is what `..`, `a..` and `..b` answer on the side they leave open.
+//
+// `RangeInclusive` keeps rustc's third field (`exhausted`) and its private
+// fields: a `for` loop over one toggles that flag in rustc, and this build
+// never iterates a range *value*, so the field is declared to make the layout
+// and the constructor's shape the same and is never read.
 "#;
 
 /// `core::marker`: the two auto traits and `PhantomData`.
 ///
 /// Spliced for a crate that names one of them, or whose demand keeps `thread`/`sync` —
 /// those fragments bound a parameter with `Send`/`Sync` in their own text.
-const CORE_MARKER: &str = r#"    // `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
-    // derives both for every type whose fields are likewise, so an `unsafe impl`
-    // exists to *remove* that implicit promise rather than add one; this build has
-    // no threads, so the promise cannot be broken here and cannot be checked here.
-    // The traits are declared, an `unsafe impl` of one binds, and a `T: Send` bound
-    // admits any type — the honest reading of a single thread of control.
-    pub mod marker {
-        pub trait Send {}
-
-        pub trait Sync {}
-
-        /// `core::marker::PhantomData<T>`: the name a struct gives a type or a
-        /// lifetime it holds no value of. It is a unit struct here as in rustc —
-        /// `PhantomData` is a value and `PhantomData<X>` a type — so a field of it
-        /// occupies no bytes and is laid out the way `()` is (resolve's
-        /// `zero_sized_uses_are_plain` admits it for exactly this reason).
-        ///
-        /// The declaration carries no `?Sized` bound, because this build has no
-        /// sizedness bound to write; `PhantomData<[u8]>` is the one shape a caller
-        /// writes without a reference, and nothing here holds a value of it.
-        pub struct PhantomData<T>;
-
-        // rustc's marker is `Copy` and `Clone` for every `T`, and a struct that
-        // derives either over a `PhantomData` field needs the bound to hold
-        // (`memchr`'s `Iter` derives `Clone`).
-        impl<T> Copy for PhantomData<T> {}
-
-        impl<T> Clone for PhantomData<T> {
-            fn clone(&self) -> PhantomData<T> {
-                PhantomData
-            }
-        }
-    }
+const CORE_MARKER: &str = r#"// `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
+// derives both for every type whose fields are likewise, so an `unsafe impl`
+// exists to *remove* that implicit promise rather than add one; this build has
+// no threads, so the promise cannot be broken here and cannot be checked here.
+// The traits are declared, an `unsafe impl` of one binds, and a `T: Send` bound
+// admits any type — the honest reading of a single thread of control.
+pub mod marker {
+pub trait Send {}
+pub trait Sync {}
+/// `core::marker::PhantomData<T>`: the name a struct gives a type or a
+/// lifetime it holds no value of. It is a unit struct here as in rustc —
+/// `PhantomData` is a value and `PhantomData<X>` a type — so a field of it
+/// occupies no bytes and is laid out the way `()` is (resolve's
+/// `zero_sized_uses_are_plain` admits it for exactly this reason).
+///
+/// The declaration carries no `?Sized` bound, because this build has no
+/// sizedness bound to write; `PhantomData<[u8]>` is the one shape a caller
+/// writes without a reference, and nothing here holds a value of it.
+pub struct PhantomData<T>;
+// rustc's marker is `Copy` and `Clone` for every `T`, and a struct that
+// derives either over a `PhantomData` field needs the bound to hold
+// (`memchr`'s `Iter` derives `Clone`).
+impl<T> Copy for PhantomData<T> {}
+impl<T> Clone for PhantomData<T> {
+fn clone(&self) -> PhantomData<T> {
+PhantomData
+}
+}
+}
 "#;
 
 /// [`CORE_PRELUDE_AFTER_PTR`] after the `core::marker` module: `core::iter`.
-const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
-    // `IntoIterator` has an item and an iterator type; this build declares both so a
-    // bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding
-    // on it can be checked, and answers the impls from the shapes its `for` lowering
-    // already walks (`Vec<T>`, `[T; N]`) rather than from `impl` blocks — a `for`
-    // loop here is the lowering, not a call through the trait. A `&[T]`'s item is a
-    // `&T`, which is not what this build's slice iteration binds, so that impl is
-    // not claimed.
-    pub mod iter {
-        /// `core::iter::Iterator`: the trait `next` walks by. Its return type
-        /// is `Option<Self::Item>` — the shape `ElemTy::Assoc` exists for, so
-        /// the declaration registers without a `<core>` diagnostic (the
-        /// BUST-166 lesson: check the type shapes a declaration mentions
-        /// before writing the trait).
-        pub trait Iterator {
-            type Item;
-
-            fn next(&mut self) -> Option<Self::Item>;
-
-            /// rustc's provided default: a walk that does not override it estimates
-            /// nothing.
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                (0, None)
-            }
-
-            /// rustc's provided `count`: the walk, counted. rustc writes it as
-            /// `self.fold(0, |count, _| count + 1)`, and this body is that loop with
-            /// `fold` written out — a `fold` here would be the same walk through a
-            /// closure bound, and the loop is the whole of both.
-            fn count(mut self) -> usize
-            where
-                Self: Sized,
-            {
-                let mut n: usize = 0;
-                loop {
-                    match self.next() {
-                        Some(_) => n = n + 1,
-                        None => return n,
-                    }
-                }
-            }
-
-            /// rustc's provided `last`: every item, keeping the final one.
-            fn last(mut self) -> Option<Self::Item>
-            where
-                Self: Sized,
-            {
-                let mut last = None;
-                loop {
-                    match self.next() {
-                        Some(x) => last = Some(x),
-                        None => return last,
-                    }
-                }
-            }
-
-            /// rustc's provided `nth`: skip `n` items and answer the one after
-            /// them. `nth(0)` is `next()`.
-            fn nth(&mut self, n: usize) -> Option<Self::Item> {
-                let mut left = n;
-                loop {
-                    if left == 0 {
-                        return self.next();
-                    }
-                    match self.next() {
-                        Some(_) => left = left - 1,
-                        None => return None,
-                    }
-                }
-            }
-
-            /// rustc's provided `fold`: every item, into an accumulator. rustc
-            /// writes it as a `try_fold`, and the loop is what `try_fold` reduces
-            /// to for an iterator whose `next` cannot fail.
-            fn fold<B, F>(mut self, init: B, mut f: F) -> B
-            where
-                Self: Sized,
-                F: FnMut(B, Self::Item) -> B,
-            {
-                let mut acc = init;
-                loop {
-                    match self.next() {
-                        Some(x) => acc = f(acc, x),
-                        None => return acc,
-                    }
-                }
-            }
-
-            /// rustc's provided `reduce`: `fold` over the first item, answering
-            /// `None` for an empty walk.
-            fn reduce<F>(mut self, mut f: F) -> Option<Self::Item>
-            where
-                Self: Sized,
-                F: FnMut(Self::Item, Self::Item) -> Self::Item,
-            {
-                let first = match self.next() {
-                    Some(x) => x,
-                    None => return None,
-                };
-                let mut acc = first;
-                loop {
-                    match self.next() {
-                        Some(x) => acc = f(acc, x),
-                        None => return Some(acc),
-                    }
-                }
-            }
-
-            fn for_each<F>(mut self, mut f: F)
-            where
-                Self: Sized,
-                F: FnMut(Self::Item),
-            {
-                loop {
-                    match self.next() {
-                        Some(x) => f(x),
-                        None => return,
-                    }
-                }
-            }
-
-            fn any<F>(&mut self, mut f: F) -> bool
-            where
-                Self: Sized,
-                F: FnMut(Self::Item) -> bool,
-            {
-                loop {
-                    match self.next() {
-                        Some(x) => {
-                            if f(x) {
-                                return true;
-                            }
-                        }
-                        None => return false,
-                    }
-                }
-            }
-
-            fn all<F>(&mut self, mut f: F) -> bool
-            where
-                Self: Sized,
-                F: FnMut(Self::Item) -> bool,
-            {
-                loop {
-                    match self.next() {
-                        Some(x) => {
-                            if !f(x) {
-                                return false;
-                            }
-                        }
-                        None => return true,
-                    }
-                }
-            }
-
-            fn find<P>(&mut self, mut predicate: P) -> Option<Self::Item>
-            where
-                Self: Sized,
-                P: FnMut(&Self::Item) -> bool,
-            {
-                loop {
-                    match self.next() {
-                        Some(x) => {
-                            if predicate(&x) {
-                                return Some(x);
-                            }
-                        }
-                        None => return None,
-                    }
-                }
-            }
-
-            fn position<P>(&mut self, mut predicate: P) -> Option<usize>
-            where
-                Self: Sized,
-                P: FnMut(Self::Item) -> bool,
-            {
-                let mut n: usize = 0;
-                loop {
-                    match self.next() {
-                        Some(x) => {
-                            if predicate(x) {
-                                return Some(n);
-                            }
-                            n = n + 1;
-                        }
-                        None => return None,
-                    }
-                }
-            }
-
-            /// rustc's provided `max`: the last of the equally greatest items.
-            fn max(mut self) -> Option<Self::Item>
-            where
-                Self: Sized,
-                Self::Item: PartialOrd,
-            {
-                let mut best = None;
-                loop {
-                    match self.next() {
-                        Some(x) => {
-                            best = match best {
-                                Some(b) => {
-                                    if b > x {
-                                        Some(b)
-                                    } else {
-                                        Some(x)
-                                    }
-                                }
-                                None => Some(x),
-                            }
-                        }
-                        None => return best,
-                    }
-                }
-            }
-
-            /// rustc's provided `min`: the first of the equally least items, which
-            /// is why it keeps the earlier one where `max` keeps the later.
-            fn min(mut self) -> Option<Self::Item>
-            where
-                Self: Sized,
-                Self::Item: PartialOrd,
-            {
-                let mut best = None;
-                loop {
-                    match self.next() {
-                        Some(x) => {
-                            best = match best {
-                                Some(b) => {
-                                    if x < b {
-                                        Some(x)
-                                    } else {
-                                        Some(b)
-                                    }
-                                }
-                                None => Some(x),
-                            }
-                        }
-                        None => return best,
-                    }
-                }
-            }
-        }
-
-        /// rustc's declaration carries a bound on `IntoIter`, and the bound is
-        /// what makes a *projection* an iterator: `<Vec<T> as
-        /// IntoIterator>::IntoIter: Iterator` has no impl row of this build's to
-        /// be found in — the iterator types a `for` loop walks are the lowering's
-        /// — so the declaration's promise is the only answer there is.
-        pub trait IntoIterator {
-            type Item;
-            type IntoIter: Iterator<Item = Self::Item>;
-            fn into_iter(self) -> Self::IntoIter;
-        }
-
-        /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
-        /// is the item and the method is generic over the source iterator, which
-        /// is rustc's own shape — so an `impl FromIterator<T> for Local` written
-        /// against rustc is the impl this build checks, and the required set is
-        /// the single `from_iter`.
-        pub trait FromIterator<A> {
-            fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
-        }
-
-        /// `core::iter::Extend`: how a collection absorbs a walk in place — the
-        /// same generic-over-the-source shape and the single required `extend`.
-        /// `proc-macro2` writes six of these on `TokenStream`, one per member
-        /// type, and each hands its walk to the container's own `extend`.
-        pub trait Extend<A> {
-            fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
-        }
-
-        /// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
-        /// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
-        /// as rustc declares it, so `Self::Item` is the iterator's own item and an
-        /// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
-        /// bound failure rustc reports.
-        pub trait DoubleEndedIterator: Iterator {
-            fn next_back(&mut self) -> Option<Self::Item>;
-        }
+const CORE_PRELUDE_AFTER_MARKER: &str = r#"// `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
+// `IntoIterator` has an item and an iterator type; this build declares both so a
+// bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding
+// on it can be checked, and answers the impls from the shapes its `for` lowering
+// already walks (`Vec<T>`, `[T; N]`) rather than from `impl` blocks — a `for`
+// loop here is the lowering, not a call through the trait. A `&[T]`'s item is a
+// `&T`, which is not what this build's slice iteration binds, so that impl is
+// not claimed.
+pub mod iter {
+/// `core::iter::Iterator`: the trait `next` walks by. Its return type
+/// is `Option<Self::Item>` — the shape `ElemTy::Assoc` exists for, so
+/// the declaration registers without a `<core>` diagnostic (the
+/// BUST-166 lesson: check the type shapes a declaration mentions
+/// before writing the trait).
+pub trait Iterator {
+type Item;
+fn next(&mut self) -> Option<Self::Item>;
+/// rustc's provided default: a walk that does not override it estimates
+/// nothing.
+fn size_hint(&self) -> (usize, Option<usize>) {
+(0, None)
+}
+/// rustc's provided `count`: the walk, counted. rustc writes it as
+/// `self.fold(0, |count, _| count + 1)`, and this body is that loop with
+/// `fold` written out — a `fold` here would be the same walk through a
+/// closure bound, and the loop is the whole of both.
+fn count(mut self) -> usize
+where
+Self: Sized,
+{
+let mut n: usize = 0;
+loop {
+match self.next() {
+Some(_) => n = n + 1,
+None => return n,
+}
+}
+}
+/// rustc's provided `last`: every item, keeping the final one.
+fn last(mut self) -> Option<Self::Item>
+where
+Self: Sized,
+{
+let mut last = None;
+loop {
+match self.next() {
+Some(x) => last = Some(x),
+None => return last,
+}
+}
+}
+/// rustc's provided `nth`: skip `n` items and answer the one after
+/// them. `nth(0)` is `next()`.
+fn nth(&mut self, n: usize) -> Option<Self::Item> {
+let mut left = n;
+loop {
+if left == 0 {
+return self.next();
+}
+match self.next() {
+Some(_) => left = left - 1,
+None => return None,
+}
+}
+}
+/// rustc's provided `fold`: every item, into an accumulator. rustc
+/// writes it as a `try_fold`, and the loop is what `try_fold` reduces
+/// to for an iterator whose `next` cannot fail.
+fn fold<B, F>(mut self, init: B, mut f: F) -> B
+where
+Self: Sized,
+F: FnMut(B, Self::Item) -> B,
+{
+let mut acc = init;
+loop {
+match self.next() {
+Some(x) => acc = f(acc, x),
+None => return acc,
+}
+}
+}
+/// rustc's provided `reduce`: `fold` over the first item, answering
+/// `None` for an empty walk.
+fn reduce<F>(mut self, mut f: F) -> Option<Self::Item>
+where
+Self: Sized,
+F: FnMut(Self::Item, Self::Item) -> Self::Item,
+{
+let first = match self.next() {
+Some(x) => x,
+None => return None,
+};
+let mut acc = first;
+loop {
+match self.next() {
+Some(x) => acc = f(acc, x),
+None => return Some(acc),
+}
+}
+}
+fn for_each<F>(mut self, mut f: F)
+where
+Self: Sized,
+F: FnMut(Self::Item),
+{
+loop {
+match self.next() {
+Some(x) => f(x),
+None => return,
+}
+}
+}
+fn any<F>(&mut self, mut f: F) -> bool
+where
+Self: Sized,
+F: FnMut(Self::Item) -> bool,
+{
+loop {
+match self.next() {
+Some(x) => {
+if f(x) {
+return true;
+}
+}
+None => return false,
+}
+}
+}
+fn all<F>(&mut self, mut f: F) -> bool
+where
+Self: Sized,
+F: FnMut(Self::Item) -> bool,
+{
+loop {
+match self.next() {
+Some(x) => {
+if !f(x) {
+return false;
+}
+}
+None => return true,
+}
+}
+}
+fn find<P>(&mut self, mut predicate: P) -> Option<Self::Item>
+where
+Self: Sized,
+P: FnMut(&Self::Item) -> bool,
+{
+loop {
+match self.next() {
+Some(x) => {
+if predicate(&x) {
+return Some(x);
+}
+}
+None => return None,
+}
+}
+}
+fn position<P>(&mut self, mut predicate: P) -> Option<usize>
+where
+Self: Sized,
+P: FnMut(Self::Item) -> bool,
+{
+let mut n: usize = 0;
+loop {
+match self.next() {
+Some(x) => {
+if predicate(x) {
+return Some(n);
+}
+n = n + 1;
+}
+None => return None,
+}
+}
+}
+/// rustc's provided `max`: the last of the equally greatest items.
+fn max(mut self) -> Option<Self::Item>
+where
+Self: Sized,
+Self::Item: PartialOrd,
+{
+let mut best = None;
+loop {
+match self.next() {
+Some(x) => {
+best = match best {
+Some(b) => {
+if b > x {
+Some(b)
+} else {
+Some(x)
+}
+}
+None => Some(x),
+}
+}
+None => return best,
+}
+}
+}
+/// rustc's provided `min`: the first of the equally least items, which
+/// is why it keeps the earlier one where `max` keeps the later.
+fn min(mut self) -> Option<Self::Item>
+where
+Self: Sized,
+Self::Item: PartialOrd,
+{
+let mut best = None;
+loop {
+match self.next() {
+Some(x) => {
+best = match best {
+Some(b) => {
+if x < b {
+Some(x)
+} else {
+Some(b)
+}
+}
+None => Some(x),
+}
+}
+None => return best,
+}
+}
+}
+}
+/// rustc's declaration carries a bound on `IntoIter`, and the bound is
+/// what makes a *projection* an iterator: `<Vec<T> as
+/// IntoIterator>::IntoIter: Iterator` has no impl row of this build's to
+/// be found in — the iterator types a `for` loop walks are the lowering's
+/// — so the declaration's promise is the only answer there is.
+pub trait IntoIterator {
+type Item;
+type IntoIter: Iterator<Item = Self::Item>;
+fn into_iter(self) -> Self::IntoIter;
+}
+/// `core::iter::FromIterator`: how a collection is built from a walk. `A`
+/// is the item and the method is generic over the source iterator, which
+/// is rustc's own shape — so an `impl FromIterator<T> for Local` written
+/// against rustc is the impl this build checks, and the required set is
+/// the single `from_iter`.
+pub trait FromIterator<A> {
+fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+}
+/// `core::iter::Extend`: how a collection absorbs a walk in place — the
+/// same generic-over-the-source shape and the single required `extend`.
+/// `proc-macro2` writes six of these on `TokenStream`, one per member
+/// type, and each hands its walk to the container's own `extend`.
+pub trait Extend<A> {
+fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+}
+/// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
+/// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
+/// as rustc declares it, so `Self::Item` is the iterator's own item and an
+/// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
+/// bound failure rustc reports.
+pub trait DoubleEndedIterator: Iterator {
+fn next_back(&mut self) -> Option<Self::Item>;
+}
 "#;
 
 /// `core::iter::ExactSizeIterator`, spliced only for a crate that names it.
@@ -2935,509 +2694,451 @@ const CORE_PRELUDE_AFTER_MARKER: &str = r#"    // `core::iter`: the trait a `for
 /// type below, and always-spliced the pair cost it **+38 kB** of page peak over 40
 /// paired reps (8/40 negative) plus two rows in `prelude_rows` — which is most of
 /// the margin this row has.
-const CORE_EXACT_SIZE_ITER: &str = r#"
-        /// `core::iter::ExactSizeIterator`: the iterator that knows its remaining
-        /// length, with `len` as the required method and `Iterator` as rustc's
-        /// supertrait — an `impl ExactSizeIterator for T` with no `impl Iterator for
-        /// T` beside it is the bound failure rustc reports. `anyhow`'s `Chain`
-        /// answers `len` by counting its linked chain or handing it to the buffered
-        /// vector's own, which is what makes it the crate that names this trait.
-        ///
-        /// rustc provides `len`'s body (`self.size_hint().0`); this build refuses a
-        /// trait method with a body, so an impl writes it — which is what anyhow
-        /// writes, so both compilers accept the same source.
-        pub trait ExactSizeIterator: Iterator {
-            fn len(&self) -> usize;
-        }
+const CORE_EXACT_SIZE_ITER: &str = r#"/// `core::iter::ExactSizeIterator`: the iterator that knows its remaining
+/// length, with `len` as the required method and `Iterator` as rustc's
+/// supertrait — an `impl ExactSizeIterator for T` with no `impl Iterator for
+/// T` beside it is the bound failure rustc reports. `anyhow`'s `Chain`
+/// answers `len` by counting its linked chain or handing it to the buffered
+/// vector's own, which is what makes it the crate that names this trait.
+///
+/// rustc provides `len`'s body (`self.size_hint().0`); this build refuses a
+/// trait method with a body, so an impl writes it — which is what anyhow
+/// writes, so both compilers accept the same source.
+pub trait ExactSizeIterator: Iterator {
+fn len(&self) -> usize;
+}
 "#;
-const CORE_PRELUDE_AFTER_EXACT_SIZE_ITER: &str = r#"
-        /// `core::iter::FusedIterator`: a marker, and only a marker. It promises
-        /// that a spent iterator keeps answering `None`; this build makes no use of
-        /// the promise, and a bound on it is satisfied by an `impl` that writes
-        /// nothing — which is exactly what rustc's own `impl`s write.
-        pub trait FusedIterator: Iterator {}
-
-        /// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
-        /// iterator it reverses. It is a declaration and not a lowering of its own —
-        /// `Rev<I>` is walked from the end by calling `I::next_back`, which the
-        /// checker does when a `for` loop's iterable is one, and `.rev()` over a type
-        /// with its own `impl DoubleEndedIterator` is the checker building this value.
-        ///
-        /// `into_inner` is public because the checker's desugaring names it: a `for`
-        /// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
-        /// place through `Rev`'s own `impl Iterator`, whose body this build cannot
-        /// write — a generic impl's signature may not mention `I::Item` (see the
-        /// refusal for a projection over a type the instantiation does not settle).
-        pub struct Rev<I> {
-            iter: I,
-        }
-
-        impl<I> Rev<I> {
-            pub fn into_inner(self) -> I {
-                self.iter
-            }
-        }
-
-        /// `core::iter::Fuse`: the adapter a walk names when it must keep answering
-        /// `None` once it is spent, holding the iterator it fuses. Like `Rev`, it is
-        /// a declaration and not a lowering of its own: a chain in this build is a
-        /// sequence walked once, so it already stops at the first `None` and the
-        /// adapter adds no instruction — `.fuse()` is the checker's step, and the
-        /// value it builds is the chain's own vector.
-        ///
-        /// The struct is here because `serde_core` names it as a *type*: a field of
-        /// `SeqDeserializer` and one of `MapDeserializer` are `iter::Fuse<I>`, and a
-        /// path to a type nothing declares is refused before the constructor that
-        /// builds one is ever reached.
-        ///
-        /// `new` is private because `core`'s own is `pub(crate)`: `.fuse()` is the
-        /// only constructor a crate outside `core` can name, and a program that
-        /// writes `Fuse::new(..)` is refused here with the same `E0624` rustc gives
-        /// it. `into_inner` is public in `core` and is here.
-        pub struct Fuse<I> {
-            iter: I,
-        }
-
-        impl<I> Fuse<I> {
-            fn new(iter: I) -> Self {
-                Fuse { iter }
-            }
-
-            pub fn into_inner(self) -> I {
-                self.iter
-            }
-        }
-
-        /// One value, as a vector of one — rustc's `iter::once` in the materialised
-        /// model this build's adapters use: a build script chains it with the
-        /// `Vec`s it already has rather than over an iterator protocol.
-        ///
-        /// The declared return type is the argument's own and the body hands it back
-        /// untouched, because every call is rewritten by the checker into the
-        /// one-element vector it builds, so neither is ever reached. They cannot be
-        /// written honestly: a `Vec` of a bare type parameter is not a type this
-        /// build has.
-        pub fn once<T>(value: T) -> T {
-            value
-        }
-    }
-
-    // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
-    // trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
-    // over it; both are declarations here, and the sink shipped under
-    // `DefaultHasher`'s name is `SipHasher13` — rustc's own: SipHash-1-3 keyed with
-    // nothing, so `DefaultHasher::new().finish()` is a number both compilers print
-    // and a corpus case can pin. `Fnv`, 64-bit FNV-1a, stays because the table
-    // runtime's hash and the earlier cases are written against it.
-    //
-    // A hash value is not observable across a program boundary — only a program
-    // that mixes and prints one sees it — so what has to agree with rustc is the
-    // *bytes* each `Hash` impl feeds: `write_u8` mixes one byte and `write_u64`
-    // eight, `str` mixes its bytes and then `0xff`, and a 16-byte integer is two
-    // little-endian words. That is why the scalar impls below call the writer of
-    // their own width instead of spilling every value through `write_u64`.
-    //
-    // Every method is required rather than defaulted: this build refuses a trait
-    // method with a body, so a crate implementing `Hasher` writes each of them.
-    // The set is rustc's — `write`, `finish` and the narrower writers — because an
-    // impl has to compile under both compilers for a corpus case to exist, and a
-    // member rustc's `Hasher` does not declare (`write_bool`, `write_str`, which
-    // `Fnv` keeps as its own) made every user-written hasher fail there.
-    pub mod hash {
-        pub trait Hasher {
-            fn write(&mut self, bytes: &[u8]);
-            fn write_u8(&mut self, value: u8);
-            fn write_u16(&mut self, value: u16);
-            fn write_u32(&mut self, value: u32);
-            fn write_u64(&mut self, value: u64);
-            fn write_usize(&mut self, value: usize);
-            fn write_i8(&mut self, value: i8);
-            fn write_i16(&mut self, value: i16);
-            fn write_i32(&mut self, value: i32);
-            fn write_i64(&mut self, value: i64);
-            fn write_isize(&mut self, value: isize);
-            fn finish(&self) -> u64;
-        }
-
+const CORE_PRELUDE_AFTER_EXACT_SIZE_ITER: &str = r#"/// `core::iter::FusedIterator`: a marker, and only a marker. It promises
+/// that a spent iterator keeps answering `None`; this build makes no use of
+/// the promise, and a bound on it is satisfied by an `impl` that writes
+/// nothing — which is exactly what rustc's own `impl`s write.
+pub trait FusedIterator: Iterator {}
+/// `core::iter::Rev`: the adapter a reversed walk is named by, holding the
+/// iterator it reverses. It is a declaration and not a lowering of its own —
+/// `Rev<I>` is walked from the end by calling `I::next_back`, which the
+/// checker does when a `for` loop's iterable is one, and `.rev()` over a type
+/// with its own `impl DoubleEndedIterator` is the checker building this value.
+///
+/// `into_inner` is public because the checker's desugaring names it: a `for`
+/// loop over a `Rev<I>` binds the inner iterator, and rustc reaches the same
+/// place through `Rev`'s own `impl Iterator`, whose body this build cannot
+/// write — a generic impl's signature may not mention `I::Item` (see the
+/// refusal for a projection over a type the instantiation does not settle).
+pub struct Rev<I> {
+iter: I,
+}
+impl<I> Rev<I> {
+pub fn into_inner(self) -> I {
+self.iter
+}
+}
+/// `core::iter::Fuse`: the adapter a walk names when it must keep answering
+/// `None` once it is spent, holding the iterator it fuses. Like `Rev`, it is
+/// a declaration and not a lowering of its own: a chain in this build is a
+/// sequence walked once, so it already stops at the first `None` and the
+/// adapter adds no instruction — `.fuse()` is the checker's step, and the
+/// value it builds is the chain's own vector.
+///
+/// The struct is here because `serde_core` names it as a *type*: a field of
+/// `SeqDeserializer` and one of `MapDeserializer` are `iter::Fuse<I>`, and a
+/// path to a type nothing declares is refused before the constructor that
+/// builds one is ever reached.
+///
+/// `new` is private because `core`'s own is `pub(crate)`: `.fuse()` is the
+/// only constructor a crate outside `core` can name, and a program that
+/// writes `Fuse::new(..)` is refused here with the same `E0624` rustc gives
+/// it. `into_inner` is public in `core` and is here.
+pub struct Fuse<I> {
+iter: I,
+}
+impl<I> Fuse<I> {
+fn new(iter: I) -> Self {
+Fuse { iter }
+}
+pub fn into_inner(self) -> I {
+self.iter
+}
+}
+/// One value, as a vector of one — rustc's `iter::once` in the materialised
+/// model this build's adapters use: a build script chains it with the
+/// `Vec`s it already has rather than over an iterator protocol.
+///
+/// The declared return type is the argument's own and the body hands it back
+/// untouched, because every call is rewritten by the checker into the
+/// one-element vector it builds, so neither is ever reached. They cannot be
+/// written honestly: a `Vec` of a bare type parameter is not a type this
+/// build has.
+pub fn once<T>(value: T) -> T {
+value
+}
+}
+// `core::hash`: the sink a `Hash` implementation mixes a value into, and the
+// trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
+// over it; both are declarations here, and the sink shipped under
+// `DefaultHasher`'s name is `SipHasher13` — rustc's own: SipHash-1-3 keyed with
+// nothing, so `DefaultHasher::new().finish()` is a number both compilers print
+// and a corpus case can pin. `Fnv`, 64-bit FNV-1a, stays because the table
+// runtime's hash and the earlier cases are written against it.
+//
+// A hash value is not observable across a program boundary — only a program
+// that mixes and prints one sees it — so what has to agree with rustc is the
+// *bytes* each `Hash` impl feeds: `write_u8` mixes one byte and `write_u64`
+// eight, `str` mixes its bytes and then `0xff`, and a 16-byte integer is two
+// little-endian words. That is why the scalar impls below call the writer of
+// their own width instead of spilling every value through `write_u64`.
+//
+// Every method is required rather than defaulted: this build refuses a trait
+// method with a body, so a crate implementing `Hasher` writes each of them.
+// The set is rustc's — `write`, `finish` and the narrower writers — because an
+// impl has to compile under both compilers for a corpus case to exist, and a
+// member rustc's `Hasher` does not declare (`write_bool`, `write_str`, which
+// `Fnv` keeps as its own) made every user-written hasher fail there.
+pub mod hash {
+pub trait Hasher {
+fn write(&mut self, bytes: &[u8]);
+fn write_u8(&mut self, value: u8);
+fn write_u16(&mut self, value: u16);
+fn write_u32(&mut self, value: u32);
+fn write_u64(&mut self, value: u64);
+fn write_usize(&mut self, value: usize);
+fn write_i8(&mut self, value: i8);
+fn write_i16(&mut self, value: i16);
+fn write_i32(&mut self, value: i32);
+fn write_i64(&mut self, value: i64);
+fn write_isize(&mut self, value: isize);
+fn finish(&self) -> u64;
+}
 "#;
 
 /// The concrete hashers `core::hash` carries — `SipHasher13` (rustc's
 /// `DefaultHasher`), `Fnv`, their `BuildHasher`s and the `DefaultHasher` alias —
 /// spliced only for a crate that names one, or that keeps the `collections`
 /// surface, whose `HashMap`/`HashSet` default `S = RandomState`.
-const CORE_HASHERS: &str = r#"
-        /// `core::hash::SipHasher13`: SipHash-1-3, the function `DefaultHasher`
-        /// runs. The state is core's: four words keyed from the two 64-bit keys
-        /// (zero for `new`), an eight-byte tail, and the byte count `finish` folds
-        /// into the last block. `write` streams into it a byte at a time so any
-        /// prefix length works, which is what makes `write_u8` and `write_u64`
-        /// agree with rustc's `write(&value.to_ne_bytes())`.
-        pub struct SipHasher13 {
-            v0: u64,
-            v1: u64,
-            v2: u64,
-            v3: u64,
-            tail: u64,
-            ntail: usize,
-            length: usize,
-        }
-
-        impl SipHasher13 {
-            /// rustc's `DefaultHasher::new`: the zero-keyed SipHash-1-3, the one
-            /// hasher whose value a program can print and two compilers compare.
-            pub fn new() -> SipHasher13 {
-                SipHasher13::new_with_keys(0, 0)
-            }
-
-            pub fn new_with_keys(k0: u64, k1: u64) -> SipHasher13 {
-                SipHasher13 {
-                    v0: k0 ^ 0x736f6d6570736575,
-                    v1: k1 ^ 0x646f72616e646f6d,
-                    v2: k0 ^ 0x6c7967656e657261,
-                    v3: k1 ^ 0x7465646279746573,
-                    tail: 0,
-                    ntail: 0,
-                    length: 0,
-                }
-            }
-
-            fn round(&mut self) {
-                self.v0 = self.v0.wrapping_add(self.v1);
-                self.v1 = (self.v1 << 13) | (self.v1 >> 51);
-                self.v1 = self.v1 ^ self.v0;
-                self.v0 = (self.v0 << 32) | (self.v0 >> 32);
-                self.v2 = self.v2.wrapping_add(self.v3);
-                self.v3 = (self.v3 << 16) | (self.v3 >> 48);
-                self.v3 = self.v3 ^ self.v2;
-                self.v0 = self.v0.wrapping_add(self.v3);
-                self.v3 = (self.v3 << 21) | (self.v3 >> 43);
-                self.v3 = self.v3 ^ self.v0;
-                self.v2 = self.v2.wrapping_add(self.v1);
-                self.v1 = (self.v1 << 17) | (self.v1 >> 47);
-                self.v1 = self.v1 ^ self.v2;
-                self.v2 = (self.v2 << 32) | (self.v2 >> 32);
-            }
-
-            fn compress(&mut self, m: u64) {
-                self.v3 = self.v3 ^ m;
-                self.round();
-                self.v0 = self.v0 ^ m;
-            }
-
-            pub fn write_bytes(&mut self, bytes: &[u8]) {
-                self.length = self.length + bytes.len();
-                let mut i: usize = 0;
-                if self.ntail != 0 {
-                    while self.ntail < 8 && i < bytes.len() {
-                        self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
-                        self.ntail = self.ntail + 1;
-                        i = i + 1;
-                    }
-                    if self.ntail == 8 {
-                        let m = self.tail;
-                        self.compress(m);
-                        self.tail = 0;
-                        self.ntail = 0;
-                    }
-                }
-                while i + 8 <= bytes.len() {
-                    let mut j: usize = 0;
-                    let mut m: u64 = 0;
-                    while j < 8 {
-                        m = m | ((bytes[i + j] as u64) << (8 * j));
-                        j = j + 1;
-                    }
-                    self.compress(m);
-                    i = i + 8;
-                }
-                while i < bytes.len() {
-                    self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
-                    self.ntail = self.ntail + 1;
-                    i = i + 1;
-                }
-            }
-
-            /// One word of `value`'s little-endian bytes: the shape
-            /// `to_ne_bytes` names on a 64-bit host, written without it because
-            /// the writer is what a `Hasher` impl has to answer.
-            fn fold_word(&mut self, value: u64) {
-                let mut i: usize = 0;
-                while i < 8 {
-                    let byte = ((value >> (8 * i)) & 255) as u8;
-                    self.write_bytes(&[byte]);
-                    i = i + 1;
-                }
-            }
-
-            fn fold_bytes(&mut self, value: u64, count: usize) {
-                let mut i: usize = 0;
-                while i < count {
-                    let byte = ((value >> (8 * i)) & 255) as u8;
-                    self.write_bytes(&[byte]);
-                    i = i + 1;
-                }
-            }
-        }
-
-        impl Hasher for SipHasher13 {
-            fn write(&mut self, bytes: &[u8]) {
-                self.write_bytes(bytes);
-            }
-
-            fn write_u8(&mut self, value: u8) {
-                self.fold_bytes(value as u64, 1);
-            }
-
-            fn write_u16(&mut self, value: u16) {
-                self.fold_bytes(value as u64, 2);
-            }
-
-            fn write_u32(&mut self, value: u32) {
-                self.fold_bytes(value as u64, 4);
-            }
-
-            fn write_u64(&mut self, value: u64) {
-                self.fold_word(value);
-            }
-
-            fn write_usize(&mut self, value: usize) {
-                self.fold_word(value as u64);
-            }
-
-            fn write_i8(&mut self, value: i8) {
-                self.fold_bytes(value as u64, 1);
-            }
-
-            fn write_i16(&mut self, value: i16) {
-                self.fold_bytes(value as u64, 2);
-            }
-
-            fn write_i32(&mut self, value: i32) {
-                self.fold_bytes(value as u64, 4);
-            }
-
-            fn write_i64(&mut self, value: i64) {
-                self.fold_word(value as u64);
-            }
-
-            fn write_isize(&mut self, value: isize) {
-                self.fold_word(value as u64);
-            }
-
-            fn finish(&self) -> u64 {
-                let mut v0 = self.v0;
-                let mut v1 = self.v1;
-                let mut v2 = self.v2;
-                let mut v3 = self.v3;
-                let mut b: u64 = ((self.length as u64) & 255) << 56;
-                b = b | self.tail;
-                v3 = v3 ^ b;
-                v0 = v0.wrapping_add(v1);
-                v1 = (v1 << 13) | (v1 >> 51);
-                v1 = v1 ^ v0;
-                v0 = (v0 << 32) | (v0 >> 32);
-                v2 = v2.wrapping_add(v3);
-                v3 = (v3 << 16) | (v3 >> 48);
-                v3 = v3 ^ v2;
-                v0 = v0.wrapping_add(v3);
-                v3 = (v3 << 21) | (v3 >> 43);
-                v3 = v3 ^ v0;
-                v2 = v2.wrapping_add(v1);
-                v1 = (v1 << 17) | (v1 >> 47);
-                v1 = v1 ^ v2;
-                v2 = (v2 << 32) | (v2 >> 32);
-                v0 = v0 ^ b;
-                v2 = v2 ^ 255;
-                let mut n: usize = 0;
-                while n < 3 {
-                    v0 = v0.wrapping_add(v1);
-                    v1 = (v1 << 13) | (v1 >> 51);
-                    v1 = v1 ^ v0;
-                    v0 = (v0 << 32) | (v0 >> 32);
-                    v2 = v2.wrapping_add(v3);
-                    v3 = (v3 << 16) | (v3 >> 48);
-                    v3 = v3 ^ v2;
-                    v0 = v0.wrapping_add(v3);
-                    v3 = (v3 << 21) | (v3 >> 43);
-                    v3 = v3 ^ v0;
-                    v2 = v2.wrapping_add(v1);
-                    v1 = (v1 << 17) | (v1 >> 47);
-                    v1 = v1 ^ v2;
-                    v2 = (v2 << 32) | (v2 >> 32);
-                    n = n + 1;
-                }
-                v0 ^ v1 ^ v2 ^ v3
-            }
-        }
-
-        pub struct Fnv {
-            state: u64,
-        }
-
-        impl Fnv {
-            pub fn new() -> Fnv {
-                Fnv { state: 14695981039346656037 }
-            }
-
-            /// `Fnv`'s own bool and text folds. rustc's `Hasher` declares neither
-            /// method — a hasher written for this build used to have to implement
-            /// them, which no crate could do and still compile under rustc — so they
-            /// live here, where a caller holding an `Fnv` can still reach them.
-            pub fn write_bool(&mut self, value: bool) {
-                if value {
-                    self.write_u64(1);
-                } else {
-                    self.write_u64(0);
-                }
-            }
-
-            pub fn write_str(&mut self, text: &str) {
-                let mut count: u64 = 0;
-                for byte in text.bytes() {
-                    self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
-                    count = count + 1;
-                }
-                self.state = (self.state ^ count).wrapping_mul(1099511628211);
-            }
-        }
-
-        /// `core::hash::BuildHasher`: what a table is generic over when the caller
-        /// supplies the hash. rustc declares two methods and provides `hash_one`
-        /// from `build_hasher`; this build refuses a trait method with a body, so
-        /// `hash_one` is absent and a crate that wants one hashes through
-        /// `build_hasher` itself.
-        pub trait BuildHasher {
-            type Hasher: Hasher;
-
-            fn build_hasher(&self) -> Self::Hasher;
-        }
-
-        impl BuildHasher for Fnv {
-            type Hasher = Fnv;
-
-            fn build_hasher(&self) -> Fnv {
-                Fnv::new()
-            }
-        }
-
-        /// `core::hash::RandomState`: the state rustc's `HashMap` and `HashSet`
-        /// give their hasher parameter by default. Every table in this build
-        /// hashes with FNV-1a and keeps no state of its own, so this carries
-        /// nothing; it exists because rustc's tables declare that third
-        /// parameter, and a crate writing `HashMap<K, V, S>` or spelling the
-        /// default has to find a type there.
-        pub struct RandomState;
-
-        impl BuildHasher for RandomState {
-            type Hasher = SipHasher13;
-
-            fn build_hasher(&self) -> SipHasher13 {
-                SipHasher13::new()
-            }
-        }
-
-        impl Hasher for Fnv {
-            fn write(&mut self, bytes: &[u8]) {
-                let mut i: usize = 0;
-                while i < bytes.len() {
-                    self.state = (self.state ^ (bytes[i] as u64)).wrapping_mul(1099511628211);
-                    i = i + 1;
-                }
-            }
-
-            /// Eight little-endian bytes of the value, one at a time: the width is
-            /// rustc's for `write_u64`, and the narrower writers spill through this
-            /// one so an `u8` and its `u64` spelling mix the same bytes.
-            fn write_u64(&mut self, value: u64) {
-                let mut i: u64 = 0;
-                while i < 8 {
-                    let byte = (value >> (i * 8)) & 255;
-                    self.state = (self.state ^ byte).wrapping_mul(1099511628211);
-                    i = i + 1;
-                }
-            }
-
-            fn write_u8(&mut self, value: u8) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_u16(&mut self, value: u16) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_u32(&mut self, value: u32) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_usize(&mut self, value: usize) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_i8(&mut self, value: i8) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_i16(&mut self, value: i16) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_i32(&mut self, value: i32) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_i64(&mut self, value: i64) {
-                self.write_u64(value as u64);
-            }
-
-            fn write_isize(&mut self, value: isize) {
-                self.write_u64(value as u64);
-            }
-
-            fn finish(&self) -> u64 {
-                self.state
-            }
-        }
-
-        /// `std::hash::DefaultHasher`: rustc's name for the zero-keyed SipHash-1-3
-        /// that `std::collections::hash_map::DefaultHasher` also is. `RandomState`
-        /// above is already a `core::hash` type here, so `std::hash::RandomState`
-        /// resolves through the module re-export without a second declaration.
-        pub use crate::core::hash::SipHasher13 as DefaultHasher;
+const CORE_HASHERS: &str = r#"/// `core::hash::SipHasher13`: SipHash-1-3, the function `DefaultHasher`
+/// runs. The state is core's: four words keyed from the two 64-bit keys
+/// (zero for `new`), an eight-byte tail, and the byte count `finish` folds
+/// into the last block. `write` streams into it a byte at a time so any
+/// prefix length works, which is what makes `write_u8` and `write_u64`
+/// agree with rustc's `write(&value.to_ne_bytes())`.
+pub struct SipHasher13 {
+v0: u64,
+v1: u64,
+v2: u64,
+v3: u64,
+tail: u64,
+ntail: usize,
+length: usize,
+}
+impl SipHasher13 {
+/// rustc's `DefaultHasher::new`: the zero-keyed SipHash-1-3, the one
+/// hasher whose value a program can print and two compilers compare.
+pub fn new() -> SipHasher13 {
+SipHasher13::new_with_keys(0, 0)
+}
+pub fn new_with_keys(k0: u64, k1: u64) -> SipHasher13 {
+SipHasher13 {
+v0: k0 ^ 0x736f6d6570736575,
+v1: k1 ^ 0x646f72616e646f6d,
+v2: k0 ^ 0x6c7967656e657261,
+v3: k1 ^ 0x7465646279746573,
+tail: 0,
+ntail: 0,
+length: 0,
+}
+}
+fn round(&mut self) {
+self.v0 = self.v0.wrapping_add(self.v1);
+self.v1 = (self.v1 << 13) | (self.v1 >> 51);
+self.v1 = self.v1 ^ self.v0;
+self.v0 = (self.v0 << 32) | (self.v0 >> 32);
+self.v2 = self.v2.wrapping_add(self.v3);
+self.v3 = (self.v3 << 16) | (self.v3 >> 48);
+self.v3 = self.v3 ^ self.v2;
+self.v0 = self.v0.wrapping_add(self.v3);
+self.v3 = (self.v3 << 21) | (self.v3 >> 43);
+self.v3 = self.v3 ^ self.v0;
+self.v2 = self.v2.wrapping_add(self.v1);
+self.v1 = (self.v1 << 17) | (self.v1 >> 47);
+self.v1 = self.v1 ^ self.v2;
+self.v2 = (self.v2 << 32) | (self.v2 >> 32);
+}
+fn compress(&mut self, m: u64) {
+self.v3 = self.v3 ^ m;
+self.round();
+self.v0 = self.v0 ^ m;
+}
+pub fn write_bytes(&mut self, bytes: &[u8]) {
+self.length = self.length + bytes.len();
+let mut i: usize = 0;
+if self.ntail != 0 {
+while self.ntail < 8 && i < bytes.len() {
+self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
+self.ntail = self.ntail + 1;
+i = i + 1;
+}
+if self.ntail == 8 {
+let m = self.tail;
+self.compress(m);
+self.tail = 0;
+self.ntail = 0;
+}
+}
+while i + 8 <= bytes.len() {
+let mut j: usize = 0;
+let mut m: u64 = 0;
+while j < 8 {
+m = m | ((bytes[i + j] as u64) << (8 * j));
+j = j + 1;
+}
+self.compress(m);
+i = i + 8;
+}
+while i < bytes.len() {
+self.tail = self.tail | ((bytes[i] as u64) << (8 * self.ntail));
+self.ntail = self.ntail + 1;
+i = i + 1;
+}
+}
+/// One word of `value`'s little-endian bytes: the shape
+/// `to_ne_bytes` names on a 64-bit host, written without it because
+/// the writer is what a `Hasher` impl has to answer.
+fn fold_word(&mut self, value: u64) {
+let mut i: usize = 0;
+while i < 8 {
+let byte = ((value >> (8 * i)) & 255) as u8;
+self.write_bytes(&[byte]);
+i = i + 1;
+}
+}
+fn fold_bytes(&mut self, value: u64, count: usize) {
+let mut i: usize = 0;
+while i < count {
+let byte = ((value >> (8 * i)) & 255) as u8;
+self.write_bytes(&[byte]);
+i = i + 1;
+}
+}
+}
+impl Hasher for SipHasher13 {
+fn write(&mut self, bytes: &[u8]) {
+self.write_bytes(bytes);
+}
+fn write_u8(&mut self, value: u8) {
+self.fold_bytes(value as u64, 1);
+}
+fn write_u16(&mut self, value: u16) {
+self.fold_bytes(value as u64, 2);
+}
+fn write_u32(&mut self, value: u32) {
+self.fold_bytes(value as u64, 4);
+}
+fn write_u64(&mut self, value: u64) {
+self.fold_word(value);
+}
+fn write_usize(&mut self, value: usize) {
+self.fold_word(value as u64);
+}
+fn write_i8(&mut self, value: i8) {
+self.fold_bytes(value as u64, 1);
+}
+fn write_i16(&mut self, value: i16) {
+self.fold_bytes(value as u64, 2);
+}
+fn write_i32(&mut self, value: i32) {
+self.fold_bytes(value as u64, 4);
+}
+fn write_i64(&mut self, value: i64) {
+self.fold_word(value as u64);
+}
+fn write_isize(&mut self, value: isize) {
+self.fold_word(value as u64);
+}
+fn finish(&self) -> u64 {
+let mut v0 = self.v0;
+let mut v1 = self.v1;
+let mut v2 = self.v2;
+let mut v3 = self.v3;
+let mut b: u64 = ((self.length as u64) & 255) << 56;
+b = b | self.tail;
+v3 = v3 ^ b;
+v0 = v0.wrapping_add(v1);
+v1 = (v1 << 13) | (v1 >> 51);
+v1 = v1 ^ v0;
+v0 = (v0 << 32) | (v0 >> 32);
+v2 = v2.wrapping_add(v3);
+v3 = (v3 << 16) | (v3 >> 48);
+v3 = v3 ^ v2;
+v0 = v0.wrapping_add(v3);
+v3 = (v3 << 21) | (v3 >> 43);
+v3 = v3 ^ v0;
+v2 = v2.wrapping_add(v1);
+v1 = (v1 << 17) | (v1 >> 47);
+v1 = v1 ^ v2;
+v2 = (v2 << 32) | (v2 >> 32);
+v0 = v0 ^ b;
+v2 = v2 ^ 255;
+let mut n: usize = 0;
+while n < 3 {
+v0 = v0.wrapping_add(v1);
+v1 = (v1 << 13) | (v1 >> 51);
+v1 = v1 ^ v0;
+v0 = (v0 << 32) | (v0 >> 32);
+v2 = v2.wrapping_add(v3);
+v3 = (v3 << 16) | (v3 >> 48);
+v3 = v3 ^ v2;
+v0 = v0.wrapping_add(v3);
+v3 = (v3 << 21) | (v3 >> 43);
+v3 = v3 ^ v0;
+v2 = v2.wrapping_add(v1);
+v1 = (v1 << 17) | (v1 >> 47);
+v1 = v1 ^ v2;
+v2 = (v2 << 32) | (v2 >> 32);
+n = n + 1;
+}
+v0 ^ v1 ^ v2 ^ v3
+}
+}
+pub struct Fnv {
+state: u64,
+}
+impl Fnv {
+pub fn new() -> Fnv {
+Fnv { state: 14695981039346656037 }
+}
+/// `Fnv`'s own bool and text folds. rustc's `Hasher` declares neither
+/// method — a hasher written for this build used to have to implement
+/// them, which no crate could do and still compile under rustc — so they
+/// live here, where a caller holding an `Fnv` can still reach them.
+pub fn write_bool(&mut self, value: bool) {
+if value {
+self.write_u64(1);
+} else {
+self.write_u64(0);
+}
+}
+pub fn write_str(&mut self, text: &str) {
+let mut count: u64 = 0;
+for byte in text.bytes() {
+self.state = (self.state ^ (byte as u64)).wrapping_mul(1099511628211);
+count = count + 1;
+}
+self.state = (self.state ^ count).wrapping_mul(1099511628211);
+}
+}
+/// `core::hash::BuildHasher`: what a table is generic over when the caller
+/// supplies the hash. rustc declares two methods and provides `hash_one`
+/// from `build_hasher`; this build refuses a trait method with a body, so
+/// `hash_one` is absent and a crate that wants one hashes through
+/// `build_hasher` itself.
+pub trait BuildHasher {
+type Hasher: Hasher;
+fn build_hasher(&self) -> Self::Hasher;
+}
+impl BuildHasher for Fnv {
+type Hasher = Fnv;
+fn build_hasher(&self) -> Fnv {
+Fnv::new()
+}
+}
+/// `core::hash::RandomState`: the state rustc's `HashMap` and `HashSet`
+/// give their hasher parameter by default. Every table in this build
+/// hashes with FNV-1a and keeps no state of its own, so this carries
+/// nothing; it exists because rustc's tables declare that third
+/// parameter, and a crate writing `HashMap<K, V, S>` or spelling the
+/// default has to find a type there.
+pub struct RandomState;
+impl BuildHasher for RandomState {
+type Hasher = SipHasher13;
+fn build_hasher(&self) -> SipHasher13 {
+SipHasher13::new()
+}
+}
+impl Hasher for Fnv {
+fn write(&mut self, bytes: &[u8]) {
+let mut i: usize = 0;
+while i < bytes.len() {
+self.state = (self.state ^ (bytes[i] as u64)).wrapping_mul(1099511628211);
+i = i + 1;
+}
+}
+/// Eight little-endian bytes of the value, one at a time: the width is
+/// rustc's for `write_u64`, and the narrower writers spill through this
+/// one so an `u8` and its `u64` spelling mix the same bytes.
+fn write_u64(&mut self, value: u64) {
+let mut i: u64 = 0;
+while i < 8 {
+let byte = (value >> (i * 8)) & 255;
+self.state = (self.state ^ byte).wrapping_mul(1099511628211);
+i = i + 1;
+}
+}
+fn write_u8(&mut self, value: u8) {
+self.write_u64(value as u64);
+}
+fn write_u16(&mut self, value: u16) {
+self.write_u64(value as u64);
+}
+fn write_u32(&mut self, value: u32) {
+self.write_u64(value as u64);
+}
+fn write_usize(&mut self, value: usize) {
+self.write_u64(value as u64);
+}
+fn write_i8(&mut self, value: i8) {
+self.write_u64(value as u64);
+}
+fn write_i16(&mut self, value: i16) {
+self.write_u64(value as u64);
+}
+fn write_i32(&mut self, value: i32) {
+self.write_u64(value as u64);
+}
+fn write_i64(&mut self, value: i64) {
+self.write_u64(value as u64);
+}
+fn write_isize(&mut self, value: isize) {
+self.write_u64(value as u64);
+}
+fn finish(&self) -> u64 {
+self.state
+}
+}
+/// `std::hash::DefaultHasher`: rustc's name for the zero-keyed SipHash-1-3
+/// that `std::collections::hash_map::DefaultHasher` also is. `RandomState`
+/// above is already a `core::hash` type here, so `std::hash::RandomState`
+/// resolves through the module re-export without a second declaration.
+pub use crate::core::hash::SipHasher13 as DefaultHasher;
 "#;
 
 /// The floor after the hashers: the `Hash` trait and the impls a derive reaches.
-const CORE_PRELUDE_AFTER_HASHES: &str = r#"
-        pub trait Hash {
-            fn hash<H: Hasher>(&self, state: &mut H);
-        }
-
-        /// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
-        /// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
-        /// here is the `&str` view this build spells as one value, so this impl is
-        /// also the `&str` one; declaring both would be one type twice. The bytes
-        /// are rustc's `Hasher::write_str` expansion: the text, then `0xff`, which
-        /// is what keeps `"a"` and `"a\0"` apart without a length prefix.
-        impl Hash for str {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                state.write(self.as_bytes());
-                state.write_u8(0xff);
-            }
-        }
-
-        /// `impl Hash for String`: rustc's own, which hashes the text through the
-        /// `str` impl. It is a row and not a rule in the checker for one reason
-        /// beyond the bytes: a *bound* asks the question — serde's
-        /// `HashMap<K: Eq + Hash, V, S>` and every `where K: Hash` beside it — and
-        /// a coarse `String: Hash` is answered by an impl or not at all. A
-        /// type-checked call and a bound must agree about the same fact, so both
-        /// read this one row.
-        impl Hash for String {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.as_str().hash(state);
-            }
-        }
-    }
-
+const CORE_PRELUDE_AFTER_HASHES: &str = r#"pub trait Hash {
+fn hash<H: Hasher>(&self, state: &mut H);
+}
+/// `impl Hash for str`: rustc's own impl, and the one a crate reaches when
+/// it hashes a string it only borrows — `self.as_str().hash(state)`. `str`
+/// here is the `&str` view this build spells as one value, so this impl is
+/// also the `&str` one; declaring both would be one type twice. The bytes
+/// are rustc's `Hasher::write_str` expansion: the text, then `0xff`, which
+/// is what keeps `"a"` and `"a\0"` apart without a length prefix.
+impl Hash for str {
+fn hash<H: Hasher>(&self, state: &mut H) {
+state.write(self.as_bytes());
+state.write_u8(0xff);
+}
+}
+/// `impl Hash for String`: rustc's own, which hashes the text through the
+/// `str` impl. It is a row and not a rule in the checker for one reason
+/// beyond the bytes: a *bound* asks the question — serde's
+/// `HashMap<K: Eq + Hash, V, S>` and every `where K: Hash` beside it — and
+/// a coarse `String: Hash` is answered by an impl or not at all. A
+/// type-checked call and a bound must agree about the same fact, so both
+/// read this one row.
+impl Hash for String {
+fn hash<H: Hasher>(&self, state: &mut H) {
+self.as_str().hash(state);
+}
+}
+}
 "#;
 
 /// The scalar leaves' own `Clone`, `Default` and `Hash` rows, spliced only for a crate
@@ -3451,147 +3152,136 @@ const CORE_PRELUDE_AFTER_HASHES: &str = r#"
 /// crate. The keys are the names this text declares
 /// ([`crate::prelude::declared_row_names`]), read out of it rather than written
 /// down, so a row added here cannot go unlisted.
-pub(crate) const CORE_SCALAR_ROWS: &str = r#"
-    // The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
-    // core writes one by one. They are what a generic body dispatches to when
-    // its parameter settles on a number — a derived `Clone` over `T` clones
-    // through `T`'s impl at the instantiation, and without these rows there is
-    // no method there to call. Each `Hash` mixes its own width — one byte for
-    // `u8`, two for `u16` — and a 128-bit integer mixes both of its words, the
-    // bytes rustc's `write_u128` writes; the value is not observable outside the
-    // program that mixes it, but the *bytes* are what a printed hash compares.
-    impl Clone for i8 { fn clone(&self) -> i8 { *self } }
-    impl Clone for i16 { fn clone(&self) -> i16 { *self } }
-    impl Clone for i32 { fn clone(&self) -> i32 { *self } }
-    impl Clone for i64 { fn clone(&self) -> i64 { *self } }
-    impl Clone for i128 { fn clone(&self) -> i128 { *self } }
-    impl Clone for isize { fn clone(&self) -> isize { *self } }
-    impl Clone for u8 { fn clone(&self) -> u8 { *self } }
-    impl Clone for u16 { fn clone(&self) -> u16 { *self } }
-    impl Clone for u32 { fn clone(&self) -> u32 { *self } }
-    impl Clone for u64 { fn clone(&self) -> u64 { *self } }
-    impl Clone for u128 { fn clone(&self) -> u128 { *self } }
-    impl Clone for usize { fn clone(&self) -> usize { *self } }
-    impl Clone for f32 { fn clone(&self) -> f32 { *self } }
-    impl Clone for f64 { fn clone(&self) -> f64 { *self } }
-    impl Clone for bool { fn clone(&self) -> bool { *self } }
-    impl Clone for char { fn clone(&self) -> char { *self } }
-    // No `Clone`/`Hash` for `String` here: a `&self` receiver on `String` is
-    // not a reference this build spells, so both are dispatched by the
-    // checker at the call (`clone` through `as_str`, `hash` through
-    // `write_str`) rather than through an impl row.
-
-    impl Default for i8 { fn default() -> i8 { 0 } }
-    impl Default for i16 { fn default() -> i16 { 0 } }
-    impl Default for i32 { fn default() -> i32 { 0 } }
-    impl Default for i64 { fn default() -> i64 { 0 } }
-    impl Default for i128 { fn default() -> i128 { 0 } }
-    impl Default for isize { fn default() -> isize { 0 } }
-    impl Default for u8 { fn default() -> u8 { 0 } }
-    impl Default for u16 { fn default() -> u16 { 0 } }
-    impl Default for u32 { fn default() -> u32 { 0 } }
-    impl Default for u64 { fn default() -> u64 { 0 } }
-    impl Default for u128 { fn default() -> u128 { 0 } }
-    impl Default for usize { fn default() -> usize { 0 } }
-    impl Default for f32 { fn default() -> f32 { 0.0 } }
-    impl Default for f64 { fn default() -> f64 { 0.0 } }
-    impl Default for bool { fn default() -> bool { false } }
-    impl Default for char { fn default() -> char { '\0' } }
-    impl Default for String { fn default() -> String { String::new() } }
-
-    impl crate::core::hash::Hash for i8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i8(*self); } }
-    impl crate::core::hash::Hash for i16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i16(*self); } }
-    impl crate::core::hash::Hash for i32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i32(*self); } }
-    impl crate::core::hash::Hash for i64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self); } }
-    impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); state.write_i64((*self >> 64) as i64); } }
-    impl crate::core::hash::Hash for isize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_isize(*self); } }
-    impl crate::core::hash::Hash for u8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self); } }
-    impl crate::core::hash::Hash for u16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u16(*self); } }
-    impl crate::core::hash::Hash for u32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self); } }
-    impl crate::core::hash::Hash for u64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self); } }
-    impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); state.write_u64((*self >> 64) as u64); } }
-    impl crate::core::hash::Hash for usize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_usize(*self); } }
-    impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
-    impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
-
+pub(crate) const CORE_SCALAR_ROWS: &str = r#"// The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
+// core writes one by one. They are what a generic body dispatches to when
+// its parameter settles on a number — a derived `Clone` over `T` clones
+// through `T`'s impl at the instantiation, and without these rows there is
+// no method there to call. Each `Hash` mixes its own width — one byte for
+// `u8`, two for `u16` — and a 128-bit integer mixes both of its words, the
+// bytes rustc's `write_u128` writes; the value is not observable outside the
+// program that mixes it, but the *bytes* are what a printed hash compares.
+impl Clone for i8 { fn clone(&self) -> i8 { *self } }
+impl Clone for i16 { fn clone(&self) -> i16 { *self } }
+impl Clone for i32 { fn clone(&self) -> i32 { *self } }
+impl Clone for i64 { fn clone(&self) -> i64 { *self } }
+impl Clone for i128 { fn clone(&self) -> i128 { *self } }
+impl Clone for isize { fn clone(&self) -> isize { *self } }
+impl Clone for u8 { fn clone(&self) -> u8 { *self } }
+impl Clone for u16 { fn clone(&self) -> u16 { *self } }
+impl Clone for u32 { fn clone(&self) -> u32 { *self } }
+impl Clone for u64 { fn clone(&self) -> u64 { *self } }
+impl Clone for u128 { fn clone(&self) -> u128 { *self } }
+impl Clone for usize { fn clone(&self) -> usize { *self } }
+impl Clone for f32 { fn clone(&self) -> f32 { *self } }
+impl Clone for f64 { fn clone(&self) -> f64 { *self } }
+impl Clone for bool { fn clone(&self) -> bool { *self } }
+impl Clone for char { fn clone(&self) -> char { *self } }
+// No `Clone`/`Hash` for `String` here: a `&self` receiver on `String` is
+// not a reference this build spells, so both are dispatched by the
+// checker at the call (`clone` through `as_str`, `hash` through
+// `write_str`) rather than through an impl row.
+impl Default for i8 { fn default() -> i8 { 0 } }
+impl Default for i16 { fn default() -> i16 { 0 } }
+impl Default for i32 { fn default() -> i32 { 0 } }
+impl Default for i64 { fn default() -> i64 { 0 } }
+impl Default for i128 { fn default() -> i128 { 0 } }
+impl Default for isize { fn default() -> isize { 0 } }
+impl Default for u8 { fn default() -> u8 { 0 } }
+impl Default for u16 { fn default() -> u16 { 0 } }
+impl Default for u32 { fn default() -> u32 { 0 } }
+impl Default for u64 { fn default() -> u64 { 0 } }
+impl Default for u128 { fn default() -> u128 { 0 } }
+impl Default for usize { fn default() -> usize { 0 } }
+impl Default for f32 { fn default() -> f32 { 0.0 } }
+impl Default for f64 { fn default() -> f64 { 0.0 } }
+impl Default for bool { fn default() -> bool { false } }
+impl Default for char { fn default() -> char { '\0' } }
+impl Default for String { fn default() -> String { String::new() } }
+impl crate::core::hash::Hash for i8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i8(*self); } }
+impl crate::core::hash::Hash for i16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i16(*self); } }
+impl crate::core::hash::Hash for i32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i32(*self); } }
+impl crate::core::hash::Hash for i64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self); } }
+impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); state.write_i64((*self >> 64) as i64); } }
+impl crate::core::hash::Hash for isize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_isize(*self); } }
+impl crate::core::hash::Hash for u8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self); } }
+impl crate::core::hash::Hash for u16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u16(*self); } }
+impl crate::core::hash::Hash for u32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self); } }
+impl crate::core::hash::Hash for u64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self); } }
+impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); state.write_u64((*self >> 64) as u64); } }
+impl crate::core::hash::Hash for usize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_usize(*self); } }
+impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
+impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }
 "#;
 
-const CORE_PRELUDE_AFTER_SCALARS: &str = r#"
-    // `core::error::Error`: the trait an error type is, and the one a program
-    // names when it returns `Box<dyn Error>`. Its `description` is rustc's own
-    // pre-1.42 method — the superseded spelling of `source` — kept because it is
-    // the trait's one method that is not a supertrait's, which is what lets a
-    // `dyn Error` demonstrate dispatch through both its own vtable slots and a
-    // flattened supertrait's.
-    pub mod error {
-        pub trait Error: Debug + Display {
-            /// Provided, as rustc's is: an `impl Error` that writes nothing still
-            /// has a `description` for its vtable, which is what makes
-            /// `impl StdError for Wrap {}` coercible to a `&dyn Error`. Declared
-            /// here as a body rather than a requirement because the requirement
-            /// refused a program rustc builds.
-            fn description(&self) -> &str {
-                "description() is deprecated; use Display"
-            }
-
-            fn source(&self) -> Option<&dyn Error> {
-                None
-            }
-        }
-    }
-
-    // `core::panic`'s two unwind markers, and what they are here: names, not a
-    // model of unwinding. proc-macro2 gives its own zero-sized marker the
-    // auto-traits rustc's `proc_macro` types have (`impl UnwindSafe for …`), and
-    // an import or an empty impl is all this crate asks of them.
-    //
-    // There are no blanket impls. rustc's `UnwindSafe` is an auto trait satisfied
-    // by everything but `&mut T` and `UnsafeCell`, so `f::<&u8>` compiles there and
-    // is `E0277` here — a refusal by name where a program is legal, which is the
-    // direction to be wrong in. The opposite (a blanket `impl<T> UnwindSafe for T`)
-    // would compile `catch_unwind(&mut x)`, which rustc refuses; a bound this build
-    // cannot prove is refused rather than answered.
-    pub mod panic {
-        pub trait UnwindSafe {}
-
-        pub trait RefUnwindSafe {}
-    }
-
-    // `core::convert::Infallible`: the error type of an operation that cannot
-    // fail. A crate names it as a trait's argument to pick a success-only impl
-    // (`impl<T> Context<T, Infallible> for Option<T>`, anyhow's `context` on an
-    // `Option`) and as the `E` of a `Result<T, E>` that is never `Err`. rustc
-    // declares it as an empty enum — a value of it cannot exist — so nothing
-    // constructs one and the layout is the zero-sized uninhabited one every
-    // empty enum already has.
-    pub mod convert {
-        pub enum Infallible {}
-    }
-
-    // The names a crate reaches through `core` that this build declares elsewhere.
-    //
-    // rustc's `core` is where `Result` is *declared* and `std` is the re-export;
-    // this build declares it once, in the `std` source beside this one. The two
-    // spellings must still be one item, so it is a `pub use` and not a second
-    // declaration: a re-export names the same `DefId`, and a copy would be a
-    // different type under a different path — `use core::result::Result;` would
-    // then bind something the prelude's `Ok(..)` does not answer, which is a
-    // wrong-value defect no case can see. `core::result::Result` is also *not*
-    // `core::fmt::Result`: that one is a nominal enum of its own, declared above.
-    pub mod result {
-        pub use crate::std::result::Result;
-    }
-
-    // `core::option::Option`: the same one-line re-export `result` above is. It
-    // needed `Option` to be *one* type first — this build carried the prelude's
-    // declared enum and the builtin tag-and-payload `Ty::Option` side by side, so
-    // importing the name bound a type a `Some(..)` value did not answer (TBE-414,
-    // closed by kridaydave/bustycom#336). With that seam gone the two spellings are
-    // the same type in both directions, which `conformance/corpus/crate/
-    // option_same_type.rs` holds.
-    pub mod option {
-        pub use crate::std::option::Option;
-    }
+const CORE_PRELUDE_AFTER_SCALARS: &str = r#"// `core::error::Error`: the trait an error type is, and the one a program
+// names when it returns `Box<dyn Error>`. Its `description` is rustc's own
+// pre-1.42 method — the superseded spelling of `source` — kept because it is
+// the trait's one method that is not a supertrait's, which is what lets a
+// `dyn Error` demonstrate dispatch through both its own vtable slots and a
+// flattened supertrait's.
+pub mod error {
+pub trait Error: Debug + Display {
+/// Provided, as rustc's is: an `impl Error` that writes nothing still
+/// has a `description` for its vtable, which is what makes
+/// `impl StdError for Wrap {}` coercible to a `&dyn Error`. Declared
+/// here as a body rather than a requirement because the requirement
+/// refused a program rustc builds.
+fn description(&self) -> &str {
+"description() is deprecated; use Display"
+}
+fn source(&self) -> Option<&dyn Error> {
+None
+}
+}
+}
+// `core::panic`'s two unwind markers, and what they are here: names, not a
+// model of unwinding. proc-macro2 gives its own zero-sized marker the
+// auto-traits rustc's `proc_macro` types have (`impl UnwindSafe for …`), and
+// an import or an empty impl is all this crate asks of them.
+//
+// There are no blanket impls. rustc's `UnwindSafe` is an auto trait satisfied
+// by everything but `&mut T` and `UnsafeCell`, so `f::<&u8>` compiles there and
+// is `E0277` here — a refusal by name where a program is legal, which is the
+// direction to be wrong in. The opposite (a blanket `impl<T> UnwindSafe for T`)
+// would compile `catch_unwind(&mut x)`, which rustc refuses; a bound this build
+// cannot prove is refused rather than answered.
+pub mod panic {
+pub trait UnwindSafe {}
+pub trait RefUnwindSafe {}
+}
+// `core::convert::Infallible`: the error type of an operation that cannot
+// fail. A crate names it as a trait's argument to pick a success-only impl
+// (`impl<T> Context<T, Infallible> for Option<T>`, anyhow's `context` on an
+// `Option`) and as the `E` of a `Result<T, E>` that is never `Err`. rustc
+// declares it as an empty enum — a value of it cannot exist — so nothing
+// constructs one and the layout is the zero-sized uninhabited one every
+// empty enum already has.
+pub mod convert {
+pub enum Infallible {}
+}
+// The names a crate reaches through `core` that this build declares elsewhere.
+//
+// rustc's `core` is where `Result` is *declared* and `std` is the re-export;
+// this build declares it once, in the `std` source beside this one. The two
+// spellings must still be one item, so it is a `pub use` and not a second
+// declaration: a re-export names the same `DefId`, and a copy would be a
+// different type under a different path — `use core::result::Result;` would
+// then bind something the prelude's `Ok(..)` does not answer, which is a
+// wrong-value defect no case can see. `core::result::Result` is also *not*
+// `core::fmt::Result`: that one is a nominal enum of its own, declared above.
+pub mod result {
+pub use crate::std::result::Result;
+}
+// `core::option::Option`: the same one-line re-export `result` above is. It
+// needed `Option` to be *one* type first — this build carried the prelude's
+// declared enum and the builtin tag-and-payload `Ty::Option` side by side, so
+// importing the name bound a type a `Some(..)` value did not answer (TBE-414,
+// closed by kridaydave/bustycom#336). With that seam gone the two spellings are
+// the same type in both directions, which `conformance/corpus/crate/
+// option_same_type.rs` holds.
+pub mod option {
+pub use crate::std::option::Option;
+}
 "#;
 
 /// The rest of `core`, from the item after the demand-only `sync` re-export.
@@ -3610,31 +3300,27 @@ const CORE_PRELUDE_AFTER_SYNC: &str = r#"}
 /// rustc declares `Layout` in `core::alloc` and `Borrow` in `core::borrow`, and
 /// this build declares both once beside the allocator — so each re-export has to be
 /// spliced with the alloc crate's text or not at all.
-const CORE_ALLOC_REEXPORTS: &str = r#"
-    /// `core::alloc::Layout`: a size and an alignment, declared beside the
-    /// allocator that allocates with it so one item serves `core::alloc`,
-    /// `alloc::alloc` and `std::alloc`.
-    pub mod alloc {
-        pub use crate::__busty_alloc_crate::alloc::Layout;
-    }
-
-    /// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
-    /// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
-    /// paths. This build declares the trait once in the `alloc` crate's `borrow`
-    /// module; this is the `core` spelling of that one trait, added because
-    /// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
-    pub mod borrow {
-        pub use crate::__busty_alloc_crate::borrow::Borrow;
-    }
+const CORE_ALLOC_REEXPORTS: &str = r#"/// `core::alloc::Layout`: a size and an alignment, declared beside the
+/// allocator that allocates with it so one item serves `core::alloc`,
+/// `alloc::alloc` and `std::alloc`.
+pub mod alloc {
+pub use crate::__busty_alloc_crate::alloc::Layout;
+}
+/// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
+/// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
+/// paths. This build declares the trait once in the `alloc` crate's `borrow`
+/// module; this is the `core` spelling of that one trait, added because
+/// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
+pub mod borrow {
+pub use crate::__busty_alloc_crate::borrow::Borrow;
+}
 "#;
 
 /// What a crate that does not reach the `alloc` crate's surface gets in its place:
 /// a module with the name and nothing in it, so `extern crate alloc;` still binds
 /// something and a name inside it is refused by the shipped-module sentence rather
 /// than reported unresolved.
-const ALLOC_CRATE_EMPTY: &str = r#"
-pub mod __busty_alloc_crate {}
-
+const ALLOC_CRATE_EMPTY: &str = r#"pub mod __busty_alloc_crate {}
 "#;
 
 /// The `alloc` crate's surface, opened. Its members are [`ALLOC_CRATE_MEMBERS`] and
@@ -3646,48 +3332,44 @@ const ALLOC_CRATE_BASE: &str = r#"/// The `alloc` crate's surface, bound by an `
 /// the item cannot reach it — rustc's rule for a sysroot crate that is not in the
 /// extern prelude.
 pub mod __busty_alloc_crate {
-    /// `alloc::vec`, `alloc::string` and `alloc::boxed`: the modules `Vec`,
-    /// `String` and `Box` are imported from. The three types are builtins of this
-    /// compiler rather than declarations here, so a `use` of one binds the name the
-    /// prelude already provides.
+/// `alloc::vec`, `alloc::string` and `alloc::boxed`: the modules `Vec`,
+/// `String` and `Box` are imported from. The three types are builtins of this
+/// compiler rather than declarations here, so a `use` of one binds the name the
+/// prelude already provides.
 "#;
 
 /// `alloc::vec::IntoIter`, the owned walk of a vector, spliced only for a crate
 /// that names the type: `hello` names no iterator type and must not parse the
 /// alias. The empty module is what a crate that names only `Vec` reaches, and it
 /// is the module `use alloc::vec::Vec;` needs to exist.
-const ALLOC_VEC_MODULE: &str = r#"    pub mod vec {}
+const ALLOC_VEC_MODULE: &str = r#"pub mod vec {}
 "#;
 
-const ALLOC_VEC_INTO_ITER: &str = r#"    pub mod vec {
-        /// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
-        /// iterator *is* the sequence it materialised — a chain carries a `Vec`,
-        /// not a cursor — so the name is an alias to that vector rather than a
-        /// second representation of it: `Vec::into_iter()` already answers a
-        /// `Vec`, and `next`/`next_back`/`len` on the value are the vector's own
-        /// takes from the front and the back and its own length. `anyhow` writes
-        /// the type in a field (`ChainState::Buffered`), which is why the name has
-        /// to resolve rather than only the methods.
-        pub type IntoIter<T> = Vec<T>;
-    }
+const ALLOC_VEC_INTO_ITER: &str = r#"pub mod vec {
+/// `alloc::vec::IntoIter`: rustc's owned walk over a vector. This build's
+/// iterator *is* the sequence it materialised — a chain carries a `Vec`,
+/// not a cursor — so the name is an alias to that vector rather than a
+/// second representation of it: `Vec::into_iter()` already answers a
+/// `Vec`, and `next`/`next_back`/`len` on the value are the vector's own
+/// takes from the front and the back and its own length. `anyhow` writes
+/// the type in a field (`ChainState::Buffered`), which is why the name has
+/// to resolve rather than only the methods.
+pub type IntoIter<T> = Vec<T>;
+}
 "#;
 
-const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
-    pub mod string {
-        use crate::std::result::Result;
-
-        /// `alloc::string::ToString`: declared so the import resolves; the
-        /// blanket `Display` impl rustc gives it is not written here, because
-        /// a `&self` receiver on a type parameter is refused at resolve in
-        /// this build — a `.to_string()` call on a `Display` value is the
-        /// remaining gap (heck's wrappers convert through it).
-        pub trait ToString {
-            fn to_string(&self) -> String;
-        }
-
-    }
-
-    pub mod boxed {}
+const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"pub mod string {
+use crate::std::result::Result;
+/// `alloc::string::ToString`: declared so the import resolves; the
+/// blanket `Display` impl rustc gives it is not written here, because
+/// a `&self` receiver on a type parameter is refused at resolve in
+/// this build — a `.to_string()` call on a `Display` value is the
+/// remaining gap (heck's wrappers convert through it).
+pub trait ToString {
+fn to_string(&self) -> String;
+}
+}
+pub mod boxed {}
 "#;
 
 /// The `alloc::string` constructors that take a byte buffer, and the failure they
@@ -3695,68 +3377,60 @@ const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"
 /// names `std::str::Utf8Error`, and `std::str` is demand-gated (#703), so this
 /// block and `wants.text` are one decision — a crate that calls
 /// `String::from_utf8` writes `from_utf8`, which is in `TEXT_NAMES`.
-const ALLOC_STRING_BYTES: &str = r#"    pub mod string_bytes {
-        use crate::std::result::Result;
-
-        /// `alloc::string::FromUtf8Error`: the buffer that was not text, and
-        /// where its text ran out. rustc moves the buffer out of the failed
-        /// `String` and hands it back here, which is how a caller retries with a
-        /// lossy read.
-        pub struct FromUtf8Error {
-            bytes: Vec<u8>,
-            error: crate::std::str::Utf8Error,
-        }
-
-        impl FromUtf8Error {
-            /// The bytes the conversion was given, back in the caller's hands.
-            pub fn into_bytes(self) -> Vec<u8> {
-                self.bytes
-            }
-
-            /// The same bytes, borrowed.
-            pub fn as_bytes(&self) -> &[u8] {
-                &self.bytes
-            }
-
-            /// Where inside them the text stopped being UTF-8.
-            pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
-                self.error
-            }
-        }
-
-        /// `String::from_utf8`: the buffer's text, checked. rustc moves the
-        /// allocation into the answer and this build copies its bytes into a
-        /// `String` of its own — the same value and the same failure for every
-        /// program that does not read the allocation by address.
-        pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
-            match crate::std::str::from_utf8(&bytes) {
-                Result::Ok(text) => Result::Ok(String::from(text)),
-                Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
-            }
-        }
-
-        /// `String::from_utf8_unchecked`: the caller has vouched that the bytes
-        /// are text. rustc reuses the allocation; this build copies the bytes,
-        /// for the reason `from_utf8` above does.
-        pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
-            let text = crate::std::str::from_utf8_unchecked(&bytes);
-            String::from(text)
-        }
-    }
+const ALLOC_STRING_BYTES: &str = r#"pub mod string_bytes {
+use crate::std::result::Result;
+/// `alloc::string::FromUtf8Error`: the buffer that was not text, and
+/// where its text ran out. rustc moves the buffer out of the failed
+/// `String` and hands it back here, which is how a caller retries with a
+/// lossy read.
+pub struct FromUtf8Error {
+bytes: Vec<u8>,
+error: crate::std::str::Utf8Error,
+}
+impl FromUtf8Error {
+/// The bytes the conversion was given, back in the caller's hands.
+pub fn into_bytes(self) -> Vec<u8> {
+self.bytes
+}
+/// The same bytes, borrowed.
+pub fn as_bytes(&self) -> &[u8] {
+&self.bytes
+}
+/// Where inside them the text stopped being UTF-8.
+pub fn utf8_error(&self) -> crate::std::str::Utf8Error {
+self.error
+}
+}
+/// `String::from_utf8`: the buffer's text, checked. rustc moves the
+/// allocation into the answer and this build copies its bytes into a
+/// `String` of its own — the same value and the same failure for every
+/// program that does not read the allocation by address.
+pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+match crate::std::str::from_utf8(&bytes) {
+Result::Ok(text) => Result::Ok(String::from(text)),
+Result::Err(error) => Result::Err(FromUtf8Error { bytes: bytes, error: error }),
+}
+}
+/// `String::from_utf8_unchecked`: the caller has vouched that the bytes
+/// are text. rustc reuses the allocation; this build copies the bytes,
+/// for the reason `from_utf8` above does.
+pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
+let text = crate::std::str::from_utf8_unchecked(&bytes);
+String::from(text)
+}
+}
 "#;
 
 /// The `alloc` crate's `rc` module, spliced only when `std::rc` is.
-const ALLOC_CRATE_RC: &str = r#"
-    /// `alloc::rc`: the `Rc` and `Weak` the `std` splice declares, reached
-    /// through the `alloc` crate a crate binds with `extern crate alloc;`. The
-    /// two names are re-exports, not a second model: one `Rc` in this build, and
-    /// both spellings resolve to it. proc-macro2 writes `use alloc::rc::Rc;` at
-    /// `src/marker.rs:1`, which is the import this path exists for.
-    pub mod rc {
-        pub use crate::std::rc::Rc;
-        pub use crate::std::rc::Weak;
-    }
-
+const ALLOC_CRATE_RC: &str = r#"/// `alloc::rc`: the `Rc` and `Weak` the `std` splice declares, reached
+/// through the `alloc` crate a crate binds with `extern crate alloc;`. The
+/// two names are re-exports, not a second model: one `Rc` in this build, and
+/// both spellings resolve to it. proc-macro2 writes `use alloc::rc::Rc;` at
+/// `src/marker.rs:1`, which is the import this path exists for.
+pub mod rc {
+pub use crate::std::rc::Rc;
+pub use crate::std::rc::Weak;
+}
 "#;
 
 /// The `alloc` crate's `sync`, `collections` and `ffi` modules: each re-exports the
@@ -3767,39 +3441,32 @@ const ALLOC_CRATE_RC: &str = r#"
 ///
 /// Spliced only when the crate names something in them, and only together with the
 /// `std` fragment they name — see `crate::prelude::alloc_modules`.
-const ALLOC_CRATE_SYNC: &str = r#"
-    pub mod sync {
-        pub use crate::std::sync::Arc;
-        pub use crate::std::sync::Weak;
-    }
-
+const ALLOC_CRATE_SYNC: &str = r#"pub mod sync {
+pub use crate::std::sync::Arc;
+pub use crate::std::sync::Weak;
+}
 "#;
 
-const ALLOC_CRATE_COLLECTIONS: &str = r#"
-    pub mod collections {
-        pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};
-
-        /// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
-        /// serde_json imports the path itself — `use alloc::collections::{btree_map,
-        /// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
-        /// the module reachable. `Entry` and its two payloads are the std module's
-        /// declarations, re-exported rather than declared again: one enum is the
-        /// tag `busty-codegen` writes for `.entry()` however the program spells the
-        /// path, and serde_json spells it here (`Entry as EntryImpl`, `src/map.rs:289`).
-        /// The iterators are still not built, so a program naming one is refused by
-        /// name rather than answered with a type that is not the one it asked for.
-        pub mod btree_map {
-            pub use crate::std::collections::btree_map::{BTreeEntry, Entry, OccupiedEntry, VacantEntry};
-        }
-    }
-
+const ALLOC_CRATE_COLLECTIONS: &str = r#"pub mod collections {
+pub use crate::std::collections::{BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque};
+/// `alloc::collections::btree_map`: the submodule `BTreeMap`'s entry lives in.
+/// serde_json imports the path itself — `use alloc::collections::{btree_map,
+/// BTreeMap};`, `src/map.rs:29` — and the four re-exports above do not make
+/// the module reachable. `Entry` and its two payloads are the std module's
+/// declarations, re-exported rather than declared again: one enum is the
+/// tag `busty-codegen` writes for `.entry()` however the program spells the
+/// path, and serde_json spells it here (`Entry as EntryImpl`, `src/map.rs:289`).
+/// The iterators are still not built, so a program naming one is refused by
+/// name rather than answered with a type that is not the one it asked for.
+pub mod btree_map {
+pub use crate::std::collections::btree_map::{BTreeEntry, Entry, OccupiedEntry, VacantEntry};
+}
+}
 "#;
 
-const ALLOC_CRATE_FFI: &str = r#"
-    pub mod ffi {
-        pub use crate::std::ffi::CString;
-    }
-
+const ALLOC_CRATE_FFI: &str = r#"pub mod ffi {
+pub use crate::std::ffi::CString;
+}
 "#;
 
 /// `core::sync::atomic`: rustc's defining module for the atomics, which this build
@@ -3814,16 +3481,14 @@ const ALLOC_CRATE_FFI: &str = r#"
 /// `crate::std::sync::atomic`: an always-spliced floor that carried it kept 963 lines
 /// of atomics, `Mutex`, `RwLock` and their kernel stubs in every crate's parse,
 /// which a `fn main()` that names none of them paid for on every compile.
-const CORE_ATOMIC: &str = r#"
-    pub mod sync {
-        pub mod atomic {
-            pub use crate::std::sync::atomic::{
-                AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
-                AtomicU8, AtomicUsize, Ordering,
-            };
-        }
-    }
-
+const CORE_ATOMIC: &str = r#"pub mod sync {
+pub mod atomic {
+pub use crate::std::sync::atomic::{
+AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
+AtomicU8, AtomicUsize, Ordering,
+};
+}
+}
 "#;
 
 /// What a crate reaches that the floor has to carry for it.
@@ -3835,423 +3500,363 @@ const CORE_ATOMIC: &str = r#"
 /// `core::mem`, spliced only when the crate reaches it: 5067 bytes of floor that a
 /// program naming none of it should not parse. Cut out of the floor by the demand
 /// split; the text is unchanged.
-pub(crate) const CORE_MEM: &str = r#"    pub mod mem {
-        pub fn size_of<T>() -> usize {
-            __busty_size_of::<T>()
-        }
-
-        pub fn size_of_val<T>(value: &T) -> usize {
-            __busty_size_of_val(value)
-        }
-
-        pub fn align_of<T>() -> usize {
-            __busty_align_of::<T>()
-        }
-
-        /// `mem::transmute`: a value's bytes read back as a type of the same
-        /// width. It converts nothing — the bit pattern is the answer's — which
-        /// is why it is the one way a crate reaches a register type this build
-        /// declares opaquely: `zmij` builds its sse2 vectors as
-        /// `transmute([e0, e1])` and `transmute([e0, e1, e2, e3])`, in a
-        /// `const fn`, from an array of the same sixteen bytes.
-        ///
-        /// The two types must be the same width. The refusal for the ones that
-        /// are not names both and their sizes, because a transmute that
-        /// truncated would be a wrong answer where rustc's is an error.
-        pub const fn transmute<T, U>(value: T) -> U {
-            __busty_transmute(value)
-        }
-
-        pub fn swap<T>(a: &mut T, b: &mut T) {
-            __busty_swap(a, b)
-        }
-
-        pub fn replace<T>(dest: &mut T, src: T) -> T {
-            __busty_replace(dest, src)
-        }
-
-        pub fn take<T>(dest: &mut T) -> T {
-            __busty_take(dest)
-        }
-
-        pub fn forget<T>(value: T) {
-            __busty_forget(value)
-        }
-
-        /// `mem::drop` runs the destructor a scope's end would have run. The value
-        /// moves into `__busty_release`, which is where this build emits it: an
-        /// empty body would drop it as a live local of *this* frame, one call too
-        /// late for the caller to have given it up.
-        pub fn drop<T>(value: T) {
-            __busty_release(value)
-        }
-
-        /// A slot a value is written into after the slot itself exists, which is
-        /// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
-        /// program owns and has not written yet.
-        ///
-        /// The field is a plain `T` because this build has no union and no
-        /// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
-        /// field out. Nothing here suppresses a drop that rustc would too — this
-        /// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
-        /// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
-        /// does not. `compiler/corpus/README.md` names that divergence; no case
-        /// depends on it.
-        pub struct MaybeUninit<T> {
-            value: T,
-        }
-
-        // `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
-        // the bound rustc's own impl carries: itoa's `Buffer` holds
-        // `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
-        // the field is not copyable and the impl is `E0204`.
-        impl<T: Copy> Copy for MaybeUninit<T> {}
-
-        impl<T: Copy> Clone for MaybeUninit<T> {
-            fn clone(&self) -> MaybeUninit<T> {
-                MaybeUninit { value: self.value }
-            }
-        }
-
-        impl<T> MaybeUninit<T> {
-            pub fn uninit() -> Self {
-                __busty_uninit()
-            }
-
-            pub fn write(&mut self, value: T) {
-                self.value = value;
-            }
-
-            pub fn assume_init(self) -> T {
-                self.value
-            }
-        }
-
-        /// `core::mem::ManuallyDrop`: a `T` that is never dropped.
-        ///
-        /// The type is one field and its size and alignment are the payload's, which
-        /// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
-        /// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
-        /// the payload leaves by a move out of `into_inner` or by being read through
-        /// a pointer, and the owner releases it itself, so the end of a scope must
-        /// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
-        /// the payload owns, which is the one rule the field's own type cannot state.
-        pub struct ManuallyDrop<T> {
-            value: T,
-        }
-
-        impl<T> ManuallyDrop<T> {
-            pub fn new(value: T) -> Self {
-                ManuallyDrop { value }
-            }
-
-            /// Declared with rustc's own signature — the payload by value and not
-            /// `self`, which is why `m.into_inner()` is a miss in rustc too — and
-            /// not built: handing the field out by value is the one move this build
-            /// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
-            /// read and is here; a non-`Copy` one is refused the same way). The
-            /// registrar names the call in its table, so a program that makes it
-            /// hears `ManuallyDrop::into_inner` and not a move it cannot make.
-            pub fn into_inner(slot: ManuallyDrop<T>) -> T {
-                __busty_manually_drop_into_inner_not_built()
-            }
-        }
-
-        // rustc's own two impls: the wrapper reads and writes through to the value
-        // it is keeping alive without taking ownership of it, which is the only way
-        // a program touches the payload short of a move out. The dereference is the
-        // field itself, so nothing here runs the payload's release — the wrapper
-        // still declines the end of scope, and `&*m`/`&mut *m` see exactly the value
-        // a `T` at that address is.
-        impl<T> core::ops::Deref for ManuallyDrop<T> {
-            type Target = T;
-
-            fn deref(&self) -> &T {
-                &self.value
-            }
-        }
-
-        impl<T> core::ops::DerefMut for ManuallyDrop<T> {
-            fn deref_mut(&mut self) -> &mut T {
-                &mut self.value
-            }
-        }
-
-        fn __busty_manually_drop_into_inner_not_built<T>() -> T {
-            loop {}
-        }
-
-        fn __busty_size_of<T>() -> usize {
-            loop {}
-        }
-
-        fn __busty_size_of_val<T>(value: &T) -> usize {
-            loop {}
-        }
-
-        fn __busty_align_of<T>() -> usize {
-            loop {}
-        }
-
-        fn __busty_transmute<T, U>(value: T) -> U {
-            loop {}
-        }
-
-        fn __busty_swap<T>(a: &mut T, b: &mut T) {
-            loop {}
-        }
-
-        fn __busty_replace<T>(dest: &mut T, src: T) -> T {
-            loop {}
-        }
-
-        fn __busty_take<T>(dest: &mut T) -> T {
-            loop {}
-        }
-
-        fn __busty_forget<T>(value: T) {
-            loop {}
-        }
-
-        fn __busty_release<T>(value: T) {
-            loop {}
-        }
-
-        fn __busty_uninit<T>() -> T {
-            loop {}
-        }
-    }
+pub(crate) const CORE_MEM: &str = r#"pub mod mem {
+pub fn size_of<T>() -> usize {
+__busty_size_of::<T>()
+}
+pub fn size_of_val<T>(value: &T) -> usize {
+__busty_size_of_val(value)
+}
+pub fn align_of<T>() -> usize {
+__busty_align_of::<T>()
+}
+/// `mem::transmute`: a value's bytes read back as a type of the same
+/// width. It converts nothing — the bit pattern is the answer's — which
+/// is why it is the one way a crate reaches a register type this build
+/// declares opaquely: `zmij` builds its sse2 vectors as
+/// `transmute([e0, e1])` and `transmute([e0, e1, e2, e3])`, in a
+/// `const fn`, from an array of the same sixteen bytes.
+///
+/// The two types must be the same width. The refusal for the ones that
+/// are not names both and their sizes, because a transmute that
+/// truncated would be a wrong answer where rustc's is an error.
+pub const fn transmute<T, U>(value: T) -> U {
+__busty_transmute(value)
+}
+pub fn swap<T>(a: &mut T, b: &mut T) {
+__busty_swap(a, b)
+}
+pub fn replace<T>(dest: &mut T, src: T) -> T {
+__busty_replace(dest, src)
+}
+pub fn take<T>(dest: &mut T) -> T {
+__busty_take(dest)
+}
+pub fn forget<T>(value: T) {
+__busty_forget(value)
+}
+/// `mem::drop` runs the destructor a scope's end would have run. The value
+/// moves into `__busty_release`, which is where this build emits it: an
+/// empty body would drop it as a live local of *this* frame, one call too
+/// late for the caller to have given it up.
+pub fn drop<T>(value: T) {
+__busty_release(value)
+}
+/// A slot a value is written into after the slot itself exists, which is
+/// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
+/// program owns and has not written yet.
+///
+/// The field is a plain `T` because this build has no union and no
+/// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
+/// field out. Nothing here suppresses a drop that rustc would too — this
+/// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
+/// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
+/// does not. `compiler/corpus/README.md` names that divergence; no case
+/// depends on it.
+pub struct MaybeUninit<T> {
+value: T,
+}
+// `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
+// the bound rustc's own impl carries: itoa's `Buffer` holds
+// `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
+// the field is not copyable and the impl is `E0204`.
+impl<T: Copy> Copy for MaybeUninit<T> {}
+impl<T: Copy> Clone for MaybeUninit<T> {
+fn clone(&self) -> MaybeUninit<T> {
+MaybeUninit { value: self.value }
+}
+}
+impl<T> MaybeUninit<T> {
+pub fn uninit() -> Self {
+__busty_uninit()
+}
+pub fn write(&mut self, value: T) {
+self.value = value;
+}
+pub fn assume_init(self) -> T {
+self.value
+}
+}
+/// `core::mem::ManuallyDrop`: a `T` that is never dropped.
+///
+/// The type is one field and its size and alignment are the payload's, which
+/// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
+/// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
+/// the payload leaves by a move out of `into_inner` or by being read through
+/// a pointer, and the owner releases it itself, so the end of a scope must
+/// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
+/// the payload owns, which is the one rule the field's own type cannot state.
+pub struct ManuallyDrop<T> {
+value: T,
+}
+impl<T> ManuallyDrop<T> {
+pub fn new(value: T) -> Self {
+ManuallyDrop { value }
+}
+/// Declared with rustc's own signature — the payload by value and not
+/// `self`, which is why `m.into_inner()` is a miss in rustc too — and
+/// not built: handing the field out by value is the one move this build
+/// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
+/// read and is here; a non-`Copy` one is refused the same way). The
+/// registrar names the call in its table, so a program that makes it
+/// hears `ManuallyDrop::into_inner` and not a move it cannot make.
+pub fn into_inner(slot: ManuallyDrop<T>) -> T {
+__busty_manually_drop_into_inner_not_built()
+}
+}
+// rustc's own two impls: the wrapper reads and writes through to the value
+// it is keeping alive without taking ownership of it, which is the only way
+// a program touches the payload short of a move out. The dereference is the
+// field itself, so nothing here runs the payload's release — the wrapper
+// still declines the end of scope, and `&*m`/`&mut *m` see exactly the value
+// a `T` at that address is.
+impl<T> core::ops::Deref for ManuallyDrop<T> {
+type Target = T;
+fn deref(&self) -> &T {
+&self.value
+}
+}
+impl<T> core::ops::DerefMut for ManuallyDrop<T> {
+fn deref_mut(&mut self) -> &mut T {
+&mut self.value
+}
+}
+fn __busty_manually_drop_into_inner_not_built<T>() -> T {
+loop {}
+}
+fn __busty_size_of<T>() -> usize {
+loop {}
+}
+fn __busty_size_of_val<T>(value: &T) -> usize {
+loop {}
+}
+fn __busty_align_of<T>() -> usize {
+loop {}
+}
+fn __busty_transmute<T, U>(value: T) -> U {
+loop {}
+}
+fn __busty_swap<T>(a: &mut T, b: &mut T) {
+loop {}
+}
+fn __busty_replace<T>(dest: &mut T, src: T) -> T {
+loop {}
+}
+fn __busty_take<T>(dest: &mut T) -> T {
+loop {}
+}
+fn __busty_forget<T>(value: T) {
+loop {}
+}
+fn __busty_release<T>(value: T) {
+loop {}
+}
+fn __busty_uninit<T>() -> T {
+loop {}
+}
+}
 "#;
 
 /// `core::cmp`, spliced only when the crate reaches it: 3351 bytes of floor that a
 /// program naming none of it should not parse. Cut out of the floor by the demand
 /// split; the text is unchanged.
-pub(crate) const CORE_CMP: &str = r#"    pub mod cmp {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum Ordering {
-            Less,
-            Equal,
-            Greater,
-        }
-
-        /// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
-        /// **opposite** of its payload's, which is the whole of what it is for —
-        /// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
-        /// written out rather than derived on purpose: a derived `PartialOrd`
-        /// would compile and compare forwards, which is a silent wrong answer
-        /// where a missing type is a refusal. The four comparisons are what this
-        /// build's `PartialOrd` requires of an impl (`partial_cmp`'s
-        /// `Option<Ordering>` is not the shape a trait here asks for).
-        #[repr(transparent)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct Reverse<T>(pub T);
-
-        impl<T: PartialOrd> PartialOrd for Reverse<T> {
-            fn lt(&self, other: &Reverse<T>) -> bool {
-                other.0 < self.0
-            }
-            fn le(&self, other: &Reverse<T>) -> bool {
-                other.0 <= self.0
-            }
-            fn gt(&self, other: &Reverse<T>) -> bool {
-                other.0 > self.0
-            }
-            fn ge(&self, other: &Reverse<T>) -> bool {
-                other.0 >= self.0
-            }
-        }
-
-        impl<T: Ord> Ord for Reverse<T> {
-            // The three answers from the two comparisons rather than from
-            // `T::cmp`: a builtin `Ord` here is materialised per type and the
-            // method is not callable on a parameter (`no method named `cmp` found
-            // for u8` was the first shape tried), while `<` and `>` are.
-            fn cmp(&self, other: &Reverse<T>) -> Ordering {
-                if other.0 < self.0 {
-                    Ordering::Less
-                } else if other.0 > self.0 {
-                    Ordering::Greater
-                } else {
-                    Ordering::Equal
-                }
-            }
-        }
-
-    /// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
-    /// is rustc's own — the second one is answered when it is strictly less
-    /// than the first, so two equal values give back the *first* — because a
-    /// caller can observe which of two equal-but-not-identical values it got
-    /// (`min(&a, &b)` on two equal strings hands back `a`).
-    ///
-    /// The comparison is a borrow, which is what makes this body expressible
-    /// at all: both parameters are read and one of them is returned, and `T`
-    /// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
-    /// not here — each takes a closure through a `FnMut` bound whose shape
-    /// this build has no row for, and a name it cannot answer is refused
-    /// rather than approximated.
-    pub fn min<T: Ord>(v1: T, v2: T) -> T {
-        if v2 < v1 {
-            v2
-        } else {
-            v1
-        }
-    }
-
-    /// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
-    /// is answered unless it is strictly less than the second, so two equal
-    /// values give back the *first* here too.
-    pub fn max<T: Ord>(v1: T, v2: T) -> T {
-        if v1 < v2 {
-            v2
-        } else {
-            v1
-        }
-    }
+pub(crate) const CORE_CMP: &str = r#"pub mod cmp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Ordering {
+Less,
+Equal,
+Greater,
+}
+/// rustc's `Reverse<T>`: a transparent newtype whose ordering is the
+/// **opposite** of its payload's, which is the whole of what it is for —
+/// `max_by_key(|x| Reverse(x.n))` is a minimum. Its comparisons are
+/// written out rather than derived on purpose: a derived `PartialOrd`
+/// would compile and compare forwards, which is a silent wrong answer
+/// where a missing type is a refusal. The four comparisons are what this
+/// build's `PartialOrd` requires of an impl (`partial_cmp`'s
+/// `Option<Ordering>` is not the shape a trait here asks for).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reverse<T>(pub T);
+impl<T: PartialOrd> PartialOrd for Reverse<T> {
+fn lt(&self, other: &Reverse<T>) -> bool {
+other.0 < self.0
+}
+fn le(&self, other: &Reverse<T>) -> bool {
+other.0 <= self.0
+}
+fn gt(&self, other: &Reverse<T>) -> bool {
+other.0 > self.0
+}
+fn ge(&self, other: &Reverse<T>) -> bool {
+other.0 >= self.0
+}
+}
+impl<T: Ord> Ord for Reverse<T> {
+// The three answers from the two comparisons rather than from
+// `T::cmp`: a builtin `Ord` here is materialised per type and the
+// method is not callable on a parameter (`no method named `cmp` found
+// for u8` was the first shape tried), while `<` and `>` are.
+fn cmp(&self, other: &Reverse<T>) -> Ordering {
+if other.0 < self.0 {
+Ordering::Less
+} else if other.0 > self.0 {
+Ordering::Greater
+} else {
+Ordering::Equal
+}
+}
+}
+/// rustc's `core::cmp::min`: the lesser of two values, by `Ord`. Its body
+/// is rustc's own — the second one is answered when it is strictly less
+/// than the first, so two equal values give back the *first* — because a
+/// caller can observe which of two equal-but-not-identical values it got
+/// (`min(&a, &b)` on two equal strings hands back `a`).
+///
+/// The comparison is a borrow, which is what makes this body expressible
+/// at all: both parameters are read and one of them is returned, and `T`
+/// is not `Copy`. `min_by`, `min_by_key` and their `max` counterparts are
+/// not here — each takes a closure through a `FnMut` bound whose shape
+/// this build has no row for, and a name it cannot answer is refused
+/// rather than approximated.
+pub fn min<T: Ord>(v1: T, v2: T) -> T {
+if v2 < v1 {
+v2
+} else {
+v1
+}
+}
+/// rustc's `core::cmp::max`: the greater of two values, by `Ord`. The first
+/// is answered unless it is strictly less than the second, so two equal
+/// values give back the *first* here too.
+pub fn max<T: Ord>(v1: T, v2: T) -> T {
+if v1 < v2 {
+v2
+} else {
+v1
+}
+}
 }
 "#;
 
 /// `core::ops`, spliced only when the crate reaches it: 4288 bytes of floor that a
 /// program naming none of it should not parse. Cut out of the floor by the demand
 /// split; the text is unchanged.
-pub(crate) const CORE_OPS: &str = r#"    pub mod ops {
-        pub enum Bound<T> {
-            Included(T),
-            Excluded(T),
-            Unbounded,
-        }
-
-        pub trait RangeBounds<T> {
-            fn start_bound(&self) -> Bound<&T>;
-            fn end_bound(&self) -> Bound<&T>;
-        }
-
-        pub struct Range<T> {
-            pub start: T,
-            pub end: T,
-        }
-
-        pub struct RangeFrom<T> {
-            pub start: T,
-        }
-
-        pub struct RangeTo<T> {
-            pub end: T,
-        }
-
-        pub struct RangeToInclusive<T> {
-            pub end: T,
-        }
-
-        pub struct RangeInclusive<T> {
-            start: T,
-            end: T,
-            exhausted: bool,
-        }
-
-        // The value half of `RangeInclusive`: rustc's own methods, over rustc's
-        // own three fields. `start`/`end` answer the endpoints the literal was
-        // written with, `is_empty` is rustc's `!(start <= end)` (not `start >
-        // end`, because the two differ for a `NaN` and rustc's is the first), and
-        // `contains` is the range check a kernel writes against a const bound —
-        // `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
-        //
-        // The bound is `PartialOrd + Copy` where rustc's `contains` is generic
-        // over the item's type too: this build has no generic comparison across
-        // two different types, so `contains` takes `&T` and a range over a type
-        // that is not `Copy` refuses at the bound rather than answering.
-        //
-        // `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
-        // generic parameter comes back from an inherent method unsubstituted in
-        // this build (`a` prints as `{type parameter}`), so declaring it would be
-        // a method that type-checks and answers the wrong type. It stays absent
-        // and is refused by its own name, which is the honest half of a
-        // `RangeInclusive`.
-        impl<T: PartialOrd + Copy> RangeInclusive<T> {
-            pub fn start(&self) -> &T {
-                &self.start
-            }
-
-            pub fn end(&self) -> &T {
-                &self.end
-            }
-
-            pub fn is_empty(&self) -> bool {
-                !(self.start <= self.end)
-            }
-
-            pub fn contains(&self, item: &T) -> bool {
-                !self.is_empty() && self.start <= *item && *item <= self.end
-            }
-        }
-
-        impl<T: Clone> Clone for RangeInclusive<T> {
-            fn clone(&self) -> RangeInclusive<T> {
-                RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
-            }
-        }
-
-        pub struct RangeFull {}
-
-        impl<T> RangeBounds<T> for Range<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Excluded(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeFrom<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeTo<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Excluded(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeToInclusive<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeInclusive<T> {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.start)
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Included(&self.end)
-            }
-        }
-
-        impl<T> RangeBounds<T> for RangeFull {
-            fn start_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-
-            fn end_bound(&self) -> Bound<&T> {
-                Bound::Unbounded
-            }
-        }
-    }
+pub(crate) const CORE_OPS: &str = r#"pub mod ops {
+pub enum Bound<T> {
+Included(T),
+Excluded(T),
+Unbounded,
+}
+pub trait RangeBounds<T> {
+fn start_bound(&self) -> Bound<&T>;
+fn end_bound(&self) -> Bound<&T>;
+}
+pub struct Range<T> {
+pub start: T,
+pub end: T,
+}
+pub struct RangeFrom<T> {
+pub start: T,
+}
+pub struct RangeTo<T> {
+pub end: T,
+}
+pub struct RangeToInclusive<T> {
+pub end: T,
+}
+pub struct RangeInclusive<T> {
+start: T,
+end: T,
+exhausted: bool,
+}
+// The value half of `RangeInclusive`: rustc's own methods, over rustc's
+// own three fields. `start`/`end` answer the endpoints the literal was
+// written with, `is_empty` is rustc's `!(start <= end)` (not `start >
+// end`, because the two differ for a `NaN` and rustc's is the first), and
+// `contains` is the range check a kernel writes against a const bound —
+// `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
+//
+// The bound is `PartialOrd + Copy` where rustc's `contains` is generic
+// over the item's type too: this build has no generic comparison across
+// two different types, so `contains` takes `&T` and a range over a type
+// that is not `Copy` refuses at the bound rather than answering.
+//
+// `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
+// generic parameter comes back from an inherent method unsubstituted in
+// this build (`a` prints as `{type parameter}`), so declaring it would be
+// a method that type-checks and answers the wrong type. It stays absent
+// and is refused by its own name, which is the honest half of a
+// `RangeInclusive`.
+impl<T: PartialOrd + Copy> RangeInclusive<T> {
+pub fn start(&self) -> &T {
+&self.start
+}
+pub fn end(&self) -> &T {
+&self.end
+}
+pub fn is_empty(&self) -> bool {
+!(self.start <= self.end)
+}
+pub fn contains(&self, item: &T) -> bool {
+!self.is_empty() && self.start <= *item && *item <= self.end
+}
+}
+impl<T: Clone> Clone for RangeInclusive<T> {
+fn clone(&self) -> RangeInclusive<T> {
+RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
+}
+}
+pub struct RangeFull {}
+impl<T> RangeBounds<T> for Range<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(&self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Excluded(&self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeFrom<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(&self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+}
+impl<T> RangeBounds<T> for RangeTo<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Excluded(&self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeToInclusive<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Included(&self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeInclusive<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(&self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Included(&self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeFull {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+}
+}
 "#;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4570,163 +4175,142 @@ fn splice_floor(wants: Floor) -> String {
 /// The `alloc` crate's own modules: `fmt`, `borrow` (`ToOwned` and `Borrow` with
 /// their impls) and `alloc` itself (`Layout`, `alloc`, `dealloc`,
 /// `handle_alloc_error`, and the three raw leaves the emitter calls).
-const ALLOC_CRATE_MEMBERS: &str = r#"
-    /// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
-    /// is where this build declares it. heck's wrappers write through it.
-    pub mod fmt {
-        pub use crate::core::fmt::{Display, Formatter, Result};
-    }
-
-    /// `alloc::borrow`: what heck's case traits are bounded by. `ToOwned`'s
-    /// one owned answer this surface needs is text: a `str` owns a `String`,
-    /// and a `String` owns itself by copy.
-    pub mod borrow {
-        /// `alloc::borrow::Cow`: rustc declares it here and re-exports it in `std`,
-        /// and this build declares it in `std`, so the spelling in a crate's
-        /// `use alloc::borrow::Cow;` binds the one `Cow` there is.
-        pub use crate::std::borrow::Cow;
-
-        pub trait ToOwned {
-            type Owned;
-            fn to_owned(&self) -> Self::Owned;
-            /// rustc's provided body is an assignment into the target through a
-            /// `&mut` of an associated type, a shape this build does not lower as a
-            /// default, so the two impls below answer it and the trait declares the
-            /// name. `shipped/borrow.rs` has listed it in the `ToOwned` row since the
-            /// tables were split, and a row that names a method the trait does not
-            /// carry is a name that resolves and cannot run.
-            fn clone_into(&self, target: &mut Self::Owned);
-        }
-
-        impl ToOwned for str {
-            type Owned = String;
-            fn to_owned(&self) -> String {
-                String::from(self)
-            }
-            fn clone_into(&self, target: &mut String) {
-                *target = String::from(self);
-            }
-        }
-
-        /// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
-        /// writes is this build's `String` copy — which is what a `String` already
-        /// is, one owned buffer. It stays in this module rather than in a block of
-        /// its own: the demand closure reads calls, and `self.clone()` is a method
-        /// call on a named receiver, so this body no longer turns the scalar rows on
-        /// for a crate that cannot reach it.
-        impl ToOwned for String {
-            type Owned = String;
-            fn to_owned(&self) -> String {
-                self.clone()
-            }
-            fn clone_into(&self, target: &mut String) {
-                *target = self.clone();
-            }
-        }
-
-        /// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
-        /// re-exports it here and at `std::borrow`, so all three spellings are one
-        /// trait. Its parameter is `Borrowed: ?Sized` there, which is what makes
-        /// the `str` impl below legal; the mirror of the declaration is in
-        /// `core::borrow`, and this module is where the impls live so that one
-        /// `Borrow` exists rather than three.
-        pub trait Borrow<Borrowed: ?Sized> {
-            fn borrow(&self) -> &Borrowed;
-        }
-
-        /// rustc's blanket `impl<T> Borrow<T> for T`: every value borrows as
-        /// itself. This is what a crate reaches when it calls `.borrow()` through
-        /// a `Borrow` bound and instantiates it at the value's own type.
-        impl<T> Borrow<T> for T {
-            fn borrow(&self) -> &T {
-                self
-            }
-        }
-
-        /// `impl Borrow<str> for String`, the pair serde_json's `Map::get<Q>` bound
-        /// `String: Borrow<Q>` names at `Q = str`. `as_str` is the same buffer view
-        /// the `[u8]` impl below takes.
-        impl Borrow<str> for String {
-            fn borrow(&self) -> &str {
-                self.as_str()
-            }
-        }
-
-        /// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
-        /// the byte vector: `&self[..]` is the buffer's own view, which is the
-        /// source `fn borrow(&self) -> &[u8]` needs and now has. The general
-        /// `impl<T>` form is not spellable here because an `impl` header cannot
-        /// name a generic element's slice.
-        impl Borrow<[u8]> for Vec<u8> {
-            fn borrow(&self) -> &[u8] {
-                &self[..]
-            }
-        }
-    }
-
-    /// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
-    /// rustc's module also carries `Global`, `Layout`'s error type and more; what is
-    /// here is `Layout` and the three entry points a container's own representation
-    /// uses.
-    pub mod alloc {
-        /// A size and an alignment: the two words an allocation is requested with.
-        #[derive(Copy, Clone)]
-        pub struct Layout {
-            size: usize,
-            align: usize,
-        }
-
-        impl Layout {
-            /// The caller promises `align` is a power of two; rustc does not check it
-            /// here either.
-            pub fn from_size_align_unchecked(size: usize, align: usize) -> Layout {
-                Layout { size, align }
-            }
-
-            pub fn size(&self) -> usize {
-                self.size
-            }
-
-            pub fn align(&self) -> usize {
-                self.align
-            }
-        }
-
-        /// One allocation of `layout.size()` bytes. A null return means the
-        /// allocator refused; `handle_alloc_error` is what a caller does next.
-        pub fn alloc(layout: Layout) -> *mut u8 {
-            __busty_raw_alloc(layout.size())
-        }
-
-        /// Release a block `alloc` answered for the same layout.
-        pub fn dealloc(ptr: *mut u8, layout: Layout) {
-            __busty_raw_dealloc(ptr)
-        }
-
-        /// End the process because an allocation failed: rustc aborts; this ends
-        /// with the same status a panic leaves (101) and names nothing, which is
-        /// what its handler prints to stderr and no rig compares.
-        pub fn handle_alloc_error(layout: Layout) {
-            __busty_raw_alloc_error(layout.size())
-        }
-
-        fn __busty_raw_alloc(size: usize) -> *mut u8 {
-            loop {}
-        }
-
-        fn __busty_raw_dealloc(ptr: *mut u8) {
-            loop {}
-        }
-
-        fn __busty_raw_alloc_error(size: usize) {
-            loop {}
-        }"#;
+const ALLOC_CRATE_MEMBERS: &str = r#"/// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
+/// is where this build declares it. heck's wrappers write through it.
+pub mod fmt {
+pub use crate::core::fmt::{Display, Formatter, Result};
+}
+/// `alloc::borrow`: what heck's case traits are bounded by. `ToOwned`'s
+/// one owned answer this surface needs is text: a `str` owns a `String`,
+/// and a `String` owns itself by copy.
+pub mod borrow {
+/// `alloc::borrow::Cow`: rustc declares it here and re-exports it in `std`,
+/// and this build declares it in `std`, so the spelling in a crate's
+/// `use alloc::borrow::Cow;` binds the one `Cow` there is.
+pub use crate::std::borrow::Cow;
+pub trait ToOwned {
+type Owned;
+fn to_owned(&self) -> Self::Owned;
+/// rustc's provided body is an assignment into the target through a
+/// `&mut` of an associated type, a shape this build does not lower as a
+/// default, so the two impls below answer it and the trait declares the
+/// name. `shipped/borrow.rs` has listed it in the `ToOwned` row since the
+/// tables were split, and a row that names a method the trait does not
+/// carry is a name that resolves and cannot run.
+fn clone_into(&self, target: &mut Self::Owned);
+}
+impl ToOwned for str {
+type Owned = String;
+fn to_owned(&self) -> String {
+String::from(self)
+}
+fn clone_into(&self, target: &mut String) {
+*target = String::from(self);
+}
+}
+/// `impl ToOwned for String`: rustc's answer is `Self`, and the value it
+/// writes is this build's `String` copy — which is what a `String` already
+/// is, one owned buffer. It stays in this module rather than in a block of
+/// its own: the demand closure reads calls, and `self.clone()` is a method
+/// call on a named receiver, so this body no longer turns the scalar rows on
+/// for a crate that cannot reach it.
+impl ToOwned for String {
+type Owned = String;
+fn to_owned(&self) -> String {
+self.clone()
+}
+fn clone_into(&self, target: &mut String) {
+*target = self.clone();
+}
+}
+/// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
+/// re-exports it here and at `std::borrow`, so all three spellings are one
+/// trait. Its parameter is `Borrowed: ?Sized` there, which is what makes
+/// the `str` impl below legal; the mirror of the declaration is in
+/// `core::borrow`, and this module is where the impls live so that one
+/// `Borrow` exists rather than three.
+pub trait Borrow<Borrowed: ?Sized> {
+fn borrow(&self) -> &Borrowed;
+}
+/// rustc's blanket `impl<T> Borrow<T> for T`: every value borrows as
+/// itself. This is what a crate reaches when it calls `.borrow()` through
+/// a `Borrow` bound and instantiates it at the value's own type.
+impl<T> Borrow<T> for T {
+fn borrow(&self) -> &T {
+self
+}
+}
+/// `impl Borrow<str> for String`, the pair serde_json's `Map::get<Q>` bound
+/// `String: Borrow<Q>` names at `Q = str`. `as_str` is the same buffer view
+/// the `[u8]` impl below takes.
+impl Borrow<str> for String {
+fn borrow(&self) -> &str {
+self.as_str()
+}
+}
+/// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
+/// the byte vector: `&self[..]` is the buffer's own view, which is the
+/// source `fn borrow(&self) -> &[u8]` needs and now has. The general
+/// `impl<T>` form is not spellable here because an `impl` header cannot
+/// name a generic element's slice.
+impl Borrow<[u8]> for Vec<u8> {
+fn borrow(&self) -> &[u8] {
+&self[..]
+}
+}
+}
+/// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
+/// rustc's module also carries `Global`, `Layout`'s error type and more; what is
+/// here is `Layout` and the three entry points a container's own representation
+/// uses.
+pub mod alloc {
+/// A size and an alignment: the two words an allocation is requested with.
+#[derive(Copy, Clone)]
+pub struct Layout {
+size: usize,
+align: usize,
+}
+impl Layout {
+/// The caller promises `align` is a power of two; rustc does not check it
+/// here either.
+pub fn from_size_align_unchecked(size: usize, align: usize) -> Layout {
+Layout { size, align }
+}
+pub fn size(&self) -> usize {
+self.size
+}
+pub fn align(&self) -> usize {
+self.align
+}
+}
+/// One allocation of `layout.size()` bytes. A null return means the
+/// allocator refused; `handle_alloc_error` is what a caller does next.
+pub fn alloc(layout: Layout) -> *mut u8 {
+__busty_raw_alloc(layout.size())
+}
+/// Release a block `alloc` answered for the same layout.
+pub fn dealloc(ptr: *mut u8, layout: Layout) {
+__busty_raw_dealloc(ptr)
+}
+/// End the process because an allocation failed: rustc aborts; this ends
+/// with the same status a panic leaves (101) and names nothing, which is
+/// what its handler prints to stderr and no rig compares.
+pub fn handle_alloc_error(layout: Layout) {
+__busty_raw_alloc_error(layout.size())
+}
+fn __busty_raw_alloc(size: usize) -> *mut u8 {
+loop {}
+}
+fn __busty_raw_dealloc(ptr: *mut u8) {
+loop {}
+}
+fn __busty_raw_alloc_error(size: usize) {
+loop {}
+}"#;
 
 /// The two braces that close `alloc::alloc` and the alloc crate's module.
-const ALLOC_CRATE_CLOSE: &str = r#"
-    }
+const ALLOC_CRATE_CLOSE: &str = r#"}
 }
-
 "#;
 
 /// The phases, in the order they run. A test asserts the session's trace is this
