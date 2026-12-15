@@ -1292,6 +1292,14 @@ pub enum ElemTy {
     /// `OptRef`: that element is one word with a tag beside it, and an object is
     /// two even when it is borrowed.
     Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    /// A function pointer as an element: `[fn(i32) -> i32; 2]`, `Vec<fn(..)>`,
+    /// `Option<fn(..)>`, by the row in [`Store::fn_ptrs`] that holds its
+    /// [`FnSig`]. One word, exactly as [`Ty::FnPtr`] is, and `Copy` with no
+    /// release — so a sequence of them is a sequence of addresses and the
+    /// signature travels beside the element rather than inside the slot. A
+    /// *function item* is never one: it is zero-sized and coerces to a pointer
+    /// where a pointer is expected.
+    FnPtr(u32),
 }
 
 impl ElemTy {
@@ -1327,6 +1335,9 @@ impl ElemTy {
             Ty::Tuple(index) => Some(ElemTy::Tuple(index)),
             Ty::Str => Some(ElemTy::Str),
             Ty::String => Some(ElemTy::String),
+            // A function pointer is one word with no owner: `[fn(i32) -> i32; 2]`
+            // is two addresses and `v[0](3)` is a call through the one read out.
+            Ty::FnPtr(id) => Some(ElemTy::FnPtr(id)),
             // `&mut str` has no element row: `Vec<&mut str>` is not a shape the
             // corpus reaches, and an element list is a value list.
             Ty::StrMut | Ty::StrPointee => None,
@@ -1381,6 +1392,7 @@ impl ElemTy {
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
             ElemTy::Dyn { def, mutable, owned, markers } => Ty::Dyn { def, mutable, owned, markers },
+            ElemTy::FnPtr(index) => Ty::FnPtr(index),
         })
     }
 
