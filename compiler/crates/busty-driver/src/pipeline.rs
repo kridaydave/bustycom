@@ -10787,43 +10787,61 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     // expanded by any pass — the item pass never sees them as stripped — so each
     // round expands what the last one hoisted and looks again, until nothing new
     // is written.
-    let mut seen: Option<HashSet<(FileId, u32)>> = None;
-    // Only the items the last round hoisted can hold a body no earlier round
-    // expanded, so each round reads the list past the last one's end: the first
-    // round is the whole crate, and every round after it is what it just added.
-    let mut scanned = 0usize;
-    for _ in 0..EXPANSION_HOIST_ROUNDS {
-        let mut found: Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> = Vec::new();
-        for item in items[scanned..].iter() {
-            found.extend(of_item(s, item, seen.as_ref()));
+    //
+    // One list at a time, and a module's own list where it lives: an item an
+    // expansion declared in a body a module wrote is an item of *that* module, so
+    // it has to be written into the list registration will walk with that module —
+    // hoisting it to the crate root put `static FN` in the root's namespaces, and
+    // the body that declared it, in `mod inner`, then could not name it.
+    fn hoist_list(s: &mut Session, items: &mut Vec<ItemTree>) {
+        // A module first, because a body in it declares items beside the module's
+        // own and the module's list is where both belong.
+        for item in items.iter_mut() {
+            if let ItemData::Mod(tree) = &mut item.data {
+                if let Some(nested) = &mut tree.items {
+                    hoist_list(s, nested);
+                }
+            }
         }
-        scanned = items.len();
-        if found.is_empty() {
-            return;
+        let mut seen: Option<HashSet<(FileId, u32)>> = None;
+        // Only the items the last round hoisted can hold a body no earlier round
+        // expanded, so each round reads the list past the last one's end: the first
+        // round is the whole list, and every round after it is what it just added.
+        let mut scanned = 0usize;
+        for _ in 0..EXPANSION_HOIST_ROUNDS {
+            let mut found: Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> = Vec::new();
+            for item in items[scanned..].iter() {
+                found.extend(of_item(s, item, seen.as_ref()));
+            }
+            scanned = items.len();
+            if found.is_empty() {
+                return;
+            }
+            // The first item found is what makes the list worth reading: everything
+            // already in it was hoisted by the pass above, and the statement it was
+            // written in is still in the body this walk just read.
+            // Read against the list, never against itself: two items one body declares
+            // are two items, and only one already in the list is a second hoist.
+            let seen = seen.get_or_insert_with(|| known(items));
+            found.retain(|(item, _, _)| !seen.contains(&(item.span.file, item.span.lo)));
+            for (item, _, _) in &found {
+                seen.insert((item.span.file, item.span.lo));
+            }
+            if found.is_empty() {
+                return;
+            }
+            let mut fresh = Vec::with_capacity(found.len());
+            for (item, owner, block) in found {
+                s.hoisted.push((item.span, owner, block));
+                fresh.push(item);
+            }
+            if !expand_bodies(&mut fresh, &mut *s.expansion, &mut s.diags) {
+                return;
+            }
+            items.extend(fresh);
         }
-        // The first item found is what makes the list worth reading: everything
-        // already in it was hoisted by the pass above, and the statement it was
-        // written in is still in the body this walk just read.
-        // Read against the list, never against itself: two items one body declares
-        // are two items, and only one already in the list is a second hoist.
-        let seen = seen.get_or_insert_with(|| known(items));
-        found.retain(|(item, _, _)| !seen.contains(&(item.span.file, item.span.lo)));
-        for (item, _, _) in &found {
-            seen.insert((item.span.file, item.span.lo));
-        }
-        if found.is_empty() {
-            return;
-        }
-        let mut fresh = Vec::with_capacity(found.len());
-        for (item, owner, block) in found {
-            s.hoisted.push((item.span, owner, block));
-            fresh.push(item);
-        }
-        if !expand_bodies(&mut fresh, &mut *s.expansion, &mut s.diags) {
-            return;
-        }
-        items.extend(fresh);
     }
+    hoist_list(s, items);
 }
 
 /// Re-read every stripped `const fn` body in the tree, in place, and expand it.
