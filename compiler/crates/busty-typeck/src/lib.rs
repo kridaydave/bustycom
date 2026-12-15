@@ -2361,6 +2361,17 @@ pub fn is_place_read(expr: &TExpr) -> bool {
 /// checker's half of MIR's `place_of_expr`: a bound local, a read, and the field
 /// and deref walks that lead to one — so a borrow taken of the answer names the
 /// bytes that already hold it rather than a copy of them.
+/// The type a reference hands on: an owning trait object demoted to a borrowed one.
+/// A `&Box<dyn Trait>` is `Ty::Dyn { owned: true }` behind a `RefTo`, and the pair a
+/// formatter, a comparison or any other `&self` callee receives must not be the owner
+/// — the caller still is, and its drop frees the block.
+fn borrowed_object(ty: Ty) -> Ty {
+    match ty {
+        Ty::Dyn { def, mutable, owned: true, markers } => Ty::Dyn { def, mutable, owned: false, markers },
+        other => other,
+    }
+}
+
 fn option_ref_place(expr: &TExpr) -> Option<TPlace> {
     match &expr.kind {
         TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
@@ -8733,7 +8744,14 @@ self.is_place(base)
         Ty::AppRef { app, .. } => Some((Ty::App(app), false)),
         Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|t| (t, false)),
         _ => None,
-    };
+    }
+    // A reference to an **owning** trait object — `&Box<dyn Error>`, which this build
+    // holds as `Ty::Dyn { owned: true }` under a `RefTo` — is formatted as the object
+    // it borrows. Handing the owning pair to the formatter made the statement's drop
+    // run the object's `vtdrop`, which frees the box the holder still owns:
+    // `println!("{}", &b)` for a `Box<dyn Error>` printed the error and then aborted
+    // with a double free. Nothing behind a reference owns.
+    .map(|(pointee, via)| (borrowed_object(pointee), via));
     if let Some((pointee_ty, _)) = derefed {
         // A borrow of a text value formats as the view it derefs to. Reading the
         // pointee as the owned string instead formatted a value the reference does
