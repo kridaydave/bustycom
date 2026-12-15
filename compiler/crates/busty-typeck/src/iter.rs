@@ -1626,6 +1626,27 @@ match name.as_str() {
                         }
                     }
                 }
+                // rustc builds a collection only out of the items it accepts, and
+                // a chain whose item is not the collection's element is
+                // `FromIterator`'s bound failing — never a plain type mismatch:
+                // `Vec<i64>` from `&&i64` items says "a value of type `Vec<i64>`
+                // cannot be built from an iterator over elements of type `&&i64`".
+                if let Some(Ty::Vec { elem }) = expected.map(|ty| self.representative(ty)) {
+                    let wanted = self.representative(elem.ty(self.store));
+                    let item_now = self.representative(item.ty(self.store));
+                    if wanted != item_now {
+                        self.diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            span,
+                            format!(
+                                "a value of type `{}` cannot be built from an iterator over elements of type `{}`",
+                                self.shown(Ty::Vec { elem }),
+                                self.shown(item_now)
+                            ),
+                        );
+                        return Err(());
+                    }
+                }
                 let out = self.mint(Ty::Vec { elem: item }, true, span);
                 block.push(TStmt::Let { local: out, init: Some(vec_new(item, span)) });
                 // The block's tail is this local, so its buffer leaves the block with
