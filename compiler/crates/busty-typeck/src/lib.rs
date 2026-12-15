@@ -481,6 +481,11 @@ pub enum TExprKind {
     /// from `src` to `dst`. `overlapping` is the `copy` spelling, whose regions
     /// may overlap (a `memmove`); the other promises they do not (a `memcpy`).
     PtrCopy { src: Box<TExpr>, dst: Box<TExpr>, count: Box<TExpr>, overlapping: bool },
+    /// `ptr::write_bytes(dst, val, count)`: `count` elements of `dst`'s pointee
+    /// replaced by the byte `val`. The count is in **elements**, so the memory
+    /// written is `count * size_of::<T>()` bytes — a `write_bytes::<u32>(.., n)`
+    /// fills `n` words, which is a `memset` whose length is not `n`.
+    PtrWriteBytes { dst: Box<TExpr>, value: Box<TExpr>, count: Box<TExpr> },
     /// `[a, b, c]`: every element, in source order.
     Array(Vec<TExpr>),
     /// `[value; len]`: one value, repeated a length the checker folded.
@@ -2229,6 +2234,11 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(dst);
             shift_expr(count);
         }
+        TExprKind::PtrWriteBytes { dst, value, count } => {
+            shift_expr(dst);
+            shift_expr(value);
+            shift_expr(count);
+        }
         TExprKind::Index { base, index } => {
             shift_place(base);
             shift_expr(index);
@@ -2832,6 +2842,12 @@ fn castable(from: Ty, to: Ty) -> bool {
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
         (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
+        // A function's address is a value rustc converts like any other pointer's:
+        // an item or a pointer casts to a thin raw pointer and to every integer,
+        // because the address is one word either way. The call through the result
+        // is the one that has to reach the function the address names.
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => true,
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => true,
         // A reference is an address, but rustc still asks for the pointer to be
         // named first: `&v as usize` is E0606 and `&v as *const T` is not.
         (Ty::PrimRef { .. }, Ty::RawPtr { .. }) => true,
@@ -3466,6 +3482,14 @@ struct Checker<'a> {
     /// item, or — for a closure body — the item the closure was written in. A shim
     /// has no parameters of its own, and `let y: T = t;` inside a closure written in
     /// `fn go<T>(t: T)` names `T` one scope out.
+    ///
+    /// A body being checked at an instantiation names its **template** here. The
+    /// instantiation's own row has no parameter list — the rows the template
+    /// declared were the promise about the arguments, and the arguments are the
+    /// `subst` beside them — so reading it made every name a generic body writes
+    /// for its own parameter a name the module tree had to find, and
+    /// `F::Sig::from(0)` in `fn write<F: FloatTraits>` was `E0433 could not find
+    /// `F` in the crate root` the moment the body was checked at `F = S`.
     param_owner: DefId,
     /// A closure's parameter types as its source wrote them, `Ty::Param` and all,
     /// where the checked signature has the instantiation substituted in. A call
@@ -3634,6 +3658,10 @@ struct Checker<'a> {
     /// block last. rustc hoists a block's `use` to the whole block, so they are
     /// resolved when the block opens and consulted before the module's names.
     use_scopes: Vec<BlockUse>,
+    /// The span identity of every open block, innermost last: the block a name an
+    /// expansion declared is scoped to. `check_block` pushes one per block, beside
+    /// `use_scopes`, and a name from another invocation's block is not one of them.
+    block_scopes: Vec<(busty_span::FileId, u32)>,
     /// The loop bindings a pair-destructured `for` declared as the *element* of a
     /// sequence: `for (i, b) in s.as_bytes().iter().enumerate()` binds `b` to what
     /// rustc hands it as a reference, and this build carries the item by value —
@@ -3943,7 +3971,13 @@ pub fn check_body(
             .is_some_and(|method| method.sized_self),
         None => false,
     };
+    // A body an expansion declared inside a block is written in that block, and
+    // the names the block declares — a `struct` beside the `fn`, the constant
+    // beside them both — are the block's. The checker opens the body's own scope,
+    // so the block is the first one in the stack rather than a later one.
+    let declared_in = res.block_of(row.owner);
     let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
+    checker.block_scopes.extend(declared_in);
     checker.self_unsized = self_unsized;
     // An `unsafe fn`'s body is an unsafe context of its own, as rustc reads
     // it: the operations an `unsafe` block admits need no block inside.
@@ -4240,6 +4274,9 @@ impl<'a> Checker<'a> {
         prelude: Vec<busty_span::FileId>,
     ) -> Self {
         let owner_trait = res.methods.iter().find(|method| method.def == owner).and_then(|method| method.trait_def);
+        // A body checked at an instantiation reads its parameter names off the
+        // template: the instance row carries the arguments, not the names.
+        let param_owner = res.instantiation_of(owner).unwrap_or(owner);
         Checker {
             store,
             res,
@@ -4256,7 +4293,7 @@ impl<'a> Checker<'a> {
             owner,
             scope_owner: owner,
             owner_trait,
-            param_owner: owner,
+            param_owner,
             prelude,
             written_params: Vec::new(),
             generic: Vec::new(),
@@ -4297,6 +4334,7 @@ impl<'a> Checker<'a> {
             in_const: false,
             qualified_consts: Vec::new(),
             use_scopes: Vec::new(),
+            block_scopes: Vec::new(),
             item_views: Vec::new(),
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
@@ -4311,7 +4349,7 @@ impl<'a> Checker<'a> {
             // Then the names this body declares: rustc gives a block's items the
             // block's scope, so `fn helper` beside the code that calls it answers
             // here and nowhere else in the crate.
-            None => match self.res.nested_name(self.store, self.module, name, Namespace::Value, self.scope_owner) {
+            None => match self.res.nested_name(self.store, self.module, name, Namespace::Value, self.scope_owner, &self.block_scopes) {
                 Some(def) => Some(def),
                 None => self.res.lookup_value(self.store, self.module, name),
             },
@@ -4323,7 +4361,7 @@ impl<'a> Checker<'a> {
     fn lookup_type(&self, name: &str) -> Option<DefId> {
         match self.block_type(name) {
             Some(def) => def,
-            None => match self.res.nested_name(self.store, self.module, name, Namespace::Type, self.scope_owner) {
+            None => match self.res.nested_name(self.store, self.module, name, Namespace::Type, self.scope_owner, &self.block_scopes) {
                 Some(def) => Some(def),
                 None => self.res.lookup_type(self.store, self.module, name),
             },
@@ -7133,6 +7171,188 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The types an associated type's **declared bounds** promise as a
+    /// conversion's source: `type SigType: UInt` with `UInt: From<u8> + From<bool>`
+    /// promises `u8` and `bool`, and each is a source the bound names and the
+    /// program did not have to write a `where` clause for.
+    ///
+    /// The walk starts at the traits the base parameter's bounds reach, takes the
+    /// bounds each *declares* on this associated type (`assoc_decl_bounds`), and
+    /// follows those bounds' own supertraits — which is how `UInt: From<u8>` puts
+    /// `u8` in the list. The count bounds a cycle of supertraits rather than a
+    /// budget: `traits::UInt` writes nineteen of them, and a walk that stopped at
+    /// sixteen missed `From<u8>`. A row with unresolvable arguments contributes
+    /// nothing, because a bound this build cannot read names no source.
+    fn assoc_bound_from_sources(&mut self, base: &str, assoc: &str) -> Vec<Ty> {
+        let mut declaring: Vec<DefId> = Vec::new();
+        if base == "Self" {
+            if let Some(owner) = self.owner_trait {
+                if let Some(def) = self.res.assoc_declaring(owner, assoc) {
+                    declaring.push(def);
+                }
+            }
+        } else if let Some(index) = self.res.param_index(self.param_owner, base) {
+            let bounds: Vec<DefId> =
+                self.res.params(self.param_owner).get(index as usize).map(|param| param.bounds.clone()).unwrap_or_default();
+            for bound in bounds {
+                if let Some(def) = self.res.assoc_declaring(bound, assoc) {
+                    if !declaring.contains(&def) {
+                        declaring.push(def);
+                    }
+                }
+            }
+        }
+        let Some(carrier) = (match base {
+            "Self" => self.self_ty,
+            other => self.param_ty(other),
+        }) else {
+            return Vec::new();
+        };
+        let Some(from) = self.res.prelude_trait_def(self.store, "From") else { return Vec::new() };
+        let name = self.store.intern_str(assoc);
+        let mut frontier: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        for def in declaring {
+            let Some((_, bounds)) =
+                self.res.assoc_decl_bounds.iter().find(|((owner, id), _)| *owner == def && *id == name)
+            else {
+                continue;
+            };
+            for bound in bounds {
+                let args = bound.args.clone().unwrap_or_default();
+                frontier.push((bound.def, args));
+            }
+        }
+        let mut sources: Vec<Ty> = Vec::new();
+        // Keyed by the bound *and its arguments*: `From<u8>` and `From<bool>` are
+        // two promises of one trait, and visiting the second must not read as
+        // having visited the first.
+        let mut seen: Vec<(DefId, Vec<Ty>)> = Vec::new();
+        while let Some((trait_def, args)) = frontier.pop() {
+            let visit = (trait_def, args.clone());
+            if seen.contains(&visit) || seen.len() > 64 {
+                continue;
+            }
+            seen.push(visit);
+            if trait_def == from {
+                // The source is the bound's own argument, with the carrier where
+                // the declaration wrote `Self`.
+                if let Some(written) = args.first().copied() {
+                    let source = self.res.subst_shape(self.store, written, &[carrier]);
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+                continue;
+            }
+            let supers: Vec<(DefId, Vec<Ty>)> = self
+                .res
+                .trait_of(trait_def)
+                .map(|decl| decl.supertraits.iter().map(|bound| (bound.def, bound.args.clone().unwrap_or_default())).collect())
+                .unwrap_or_default();
+            frontier.extend(supers);
+        }
+        sources
+    }
+
+    /// `T::Assoc::from(x)` where the conversion comes from the **bound** rather
+    /// than from an impl row: `zmij` writes `Float::SigType::from(0)` inside
+    /// `fn write<Float: FloatTraits>`, with `type SigType: traits::UInt` and
+    /// `traits::UInt: From<u8>`. This build's widening conversions are the table
+    /// `u32::from` reads and not `impl From<u8> for u32`, so no impl row answers
+    /// the call and the value it builds is the cast that conversion is — the same
+    /// expression `u32::from(flag)` lowers to.
+    ///
+    /// The written argument is what picks among the sources the bound names: an
+    /// integer literal fits one `From<u8>` and not `From<bool>`, exactly as
+    /// rustc's method resolution picks. Two sources that both fit are not this
+    /// function's to choose between, so it answers nothing and the ordinary
+    /// lookup reports the call — a program rustc refuses is never compiled by a
+    /// guess made here.
+    #[allow(clippy::too_many_arguments)]
+    fn assoc_bound_conversion(
+        &mut self,
+        base: &str,
+        assoc: &str,
+        carrier: Ty,
+        item: &str,
+        args: &[ExprTree],
+        hint: Option<Ty>,
+        span: Span,
+        callee_span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        if item != "from" || args.len() != 1 {
+            return Ok(None);
+        }
+        let Ty::Int(dst) = self.representative(carrier) else { return Ok(None) };
+        // What the argument is, before any expected type can move it: a written
+        // `true` is a flag and only a `From<bool>` bound promises it, and an
+        // integer literal is a number this build's own `from` table would widen
+        // from any integer source. Probing with the expected type instead read
+        // `from(true)` as fitting `From<u8>` — a program rustc refuses — because
+        // the argument check coerces a flag to a number.
+        let Ok(written) = self.probe_rolled_back(|c| {
+            c.check_expr(&args[0], None).map(|value| c.representative(value.ty))
+        }) else {
+            return Ok(None);
+        };
+        let flag = written == Ty::Bool;
+        let numeric = matches!(written, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_));
+        if !flag && !numeric {
+            return Ok(None);
+        }
+        let sources = self.assoc_bound_from_sources(base, assoc);
+        // The bound is the whole authority for a conversion reached through an
+        // associated type: rustc resolves `from` among the bounds the declaration
+        // wrote, so `SigType::from(true)` is refused even where the type the impl
+        // bound happens to have its own `From<bool>`. Answering it from the
+        // concrete type's table instead would compile a program rustc refuses.
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let mut fitting: Option<Ty> = None;
+        for source in sources.iter().copied() {
+            let offers_flag = self.representative(source) == Ty::Bool;
+            let offers_number = matches!(self.representative(source), Ty::Int(_));
+            if (flag && !offers_flag) || (!flag && !offers_number) {
+                continue;
+            }
+            let fits = self.probe_rolled_back(|c| c.check_expr(&args[0], Some(source)).is_ok());
+            if fits && fitting.replace(source).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(source) = fitting else {
+            let offered: Vec<String> =
+                sources.iter().map(|source| format!("`{}`", self.shown(self.representative(*source)))).collect();
+            let found = self.shown(written);
+            match sources.as_slice() {
+                [only] => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        callee_span,
+                        format!("mismatched types: expected `{}`, found {found}", self.shown(self.representative(*only))),
+                    );
+                }
+                _ => {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        callee_span,
+                        format!(
+                            "the trait bound `{}: From<{found}>` is not satisfied: the bound on `{assoc}` promises a conversion from {} and nothing else",
+                            self.shown(carrier),
+                            offered.join(", ")
+                        ),
+                    );
+                }
+            }
+            return Err(());
+        };
+        let value = self.check_expr(&args[0], Some(source))?;
+        let value = self.coerce(callee_span, source, value)?;
+        let ty = self.expect(span, Ty::Int(dst), hint)?;
+        Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) } }))
+    }
+
     /// The binding a trait gives `name` for `self_ty`, read from the impl that
     /// answers. The one place a projection becomes a real type in a body.
     fn assoc_binding_in(&mut self, self_ty: Ty, trait_def: DefId, name: &str, span: Span) -> Option<Ty> {
@@ -7549,6 +7769,7 @@ self.is_place(base)
         let scope = self.next_scope;
         self.next_scope += 1;
         self.scopes.push(scope);
+        self.block_scopes.push((span.file, span.lo));
         // A block's `use` declarations are hoisted to the whole block, exactly as
         // rustc resolves them: their names are in scope above the statements that
         // write them, and out of scope below the block.
@@ -7566,6 +7787,7 @@ self.is_place(base)
                 Err(()) => {
                     self.use_scopes.pop();
                     self.scopes.pop();
+                    self.block_scopes.pop();
                     return Err(());
                 }
             };
@@ -7582,6 +7804,7 @@ self.is_place(base)
                     Err(()) => {
                         self.use_scopes.pop();
                         self.scopes.pop();
+                        self.block_scopes.pop();
                         return Err(());
                     }
                 };
@@ -7593,6 +7816,7 @@ self.is_place(base)
                         Err(()) => {
                             self.use_scopes.pop();
                             self.scopes.pop();
+                            self.block_scopes.pop();
                             return Err(());
                         }
                     },
@@ -7603,6 +7827,7 @@ self.is_place(base)
         };
         self.use_scopes.pop();
         self.scopes.pop();
+        self.block_scopes.pop();
         // A `let x;` this block declared and nothing ever assigned has no type,
         // and rustc reports that where the binding was declared rather than where
         // a later use failed (E0282).
@@ -8555,11 +8780,11 @@ self.is_place(base)
             }
             TySrc::App { name, args } => {
                 // A builtin written as a path (`std::vec::Vec<u8>`,
-                // `alloc::boxed::Box<u8>`) is the same name the `use` spelling
-                // binds: read it as the bare one and let every arm below answer
-                // it, which is the rewrite registration already does for a
-                // signature.
-                if let Some(bare) = busty_resolve::builtin_path_name(name) {
+                // `alloc::boxed::Box<u8>`, and the same under a crate's own
+                // `use alloc::vec;`) is the same name the `use` spelling binds:
+                // read it as the bare one and let every arm below answer it,
+                // which is the rewrite registration already does for a signature.
+                if let Some(bare) = busty_resolve::builtin_type_spelling(self.res, self.store, self.module, name) {
                     let rewritten = TySrc::App { name: bare.to_owned(), args: args.clone() };
                     return self.ty_of(&rewritten, span);
                 }
@@ -8710,6 +8935,12 @@ self.is_place(base)
                 // A pointer to an array is thin and its pointee is the array:
                 // the pointee-carried pointer a reference to the array is.
                 Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(self.store.intern_pointee(array))),
+                // A pointer to `()`: one word whose pointee has no byte to read.
+                // It is the type a function's address is stored in (memchr's
+                // `type Fn = *mut ();`), and every operation this build has on a
+                // raw pointer — a cast, a transmute, a load or store of the word
+                // — is the operation a pointer to a number's is.
+                Some(Ty::Unit) => Some(Ty::RawPtr { elem: busty_store::ElemTy::Unit, mutable: *mutable }),
                 Some(other) => match ElemTy::of(self.store, other) {
                     // A `String` behind a raw pointer is the shape this build has
                     // no rule for; the refusal below names it.
@@ -11834,6 +12065,19 @@ self.is_place(base)
     }
 
 
+    /// The call rewritten to the bare spelling of a builtin collection type, when
+    /// its qualifier wrote that type through the module which carries it:
+    /// `alloc::vec::Vec::new` and `vec::Vec::new` under `use alloc::vec;` are both
+    /// `Vec::new` here.
+    fn builtin_qualifier(&self, callee: &[String]) -> Option<Vec<String>> {
+        let (item, qualifier) = callee.split_last()?;
+        if qualifier.len() < 2 {
+            return None;
+        }
+        let bare = busty_resolve::builtin_type_path(self.res, self.store, self.module, qualifier)?;
+        Some(vec![bare.to_owned(), item.clone()])
+    }
+
     /// Whether a path's qualifier names the type a value has: the last segment is
     /// the type's own name, and for a builtin the name this build spells it by.
     fn qualifier_names(&self, qualifier: &[String], ty: Ty) -> bool {
@@ -11891,6 +12135,14 @@ self.is_place(base)
             );
             false
         };
+        // A callee whose qualifier reaches a builtin collection type through the
+        // module that carries it — `alloc::vec::Vec::new`, or `vec::Vec::new` under
+        // a `use alloc::vec;` — is read as the bare spelling. The type is a builtin
+        // of this compiler rather than an item a path walk can land on, so walking
+        // the qualifier as modules reports a name missing from a module that really
+        // carries it, and rustc resolves both spellings to the one type.
+        let bare_callee = self.builtin_qualifier(callee);
+        let callee: &[String] = bare_callee.as_deref().unwrap_or(callee);
         // A name bound to a value is called through that value: a closure, a
         // function pointer, or a function item held in a local. A name bound to no
         // local is resolved as an item path below, which is what keeps `f(…)` for a
@@ -12023,6 +12275,50 @@ self.is_place(base)
                     kind: TExprKind::PtrCopy { src: Box::new(src), dst: Box::new(dst), count: Box::new(count), overlapping },
                 });
             }
+            // `ptr::write_bytes(dst, val, count)` is the third of the family. Its
+            // count is in elements of the pointee — rustc's own
+            // `write_bytes::<u32>(p, 0, 2)` zeroes both words, not two bytes — and
+            // its fill is a `u8` whatever the pointee is, so the element width
+            // scales the length rather than the value. The destination must be
+            // `*mut`: a `*const` is rustc's E0596, as it is for `ptr::write`.
+            if item == "write_bytes" && args.len() == 3 && (qualifier.iter().map(String::as_str).collect::<Vec<_>>() == ["ptr"] || qualifier.iter().map(String::as_str).collect::<Vec<_>>() == ["core", "ptr"] || qualifier.iter().map(String::as_str).collect::<Vec<_>>() == ["std", "ptr"]) {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                self.require_unsafe(span, "a call to `ptr::write_bytes`")?;
+                let dst = self.check_expr(&args[0], None)?;
+                let (elem, mutable) = match self.representative(dst.ty) {
+                    Ty::RawPtr { elem, mutable } => (elem.ty(self.store), mutable),
+                    other => {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            span,
+                            format!("mismatched types: expected a raw pointer, found `{}`", self.shown(other)),
+                        );
+                        return Err(());
+                    }
+                };
+                if !mutable {
+                    // `write_bytes` takes a `*mut T`, so a `*const` here is
+                    // rustc's E0308 "types differ in mutability" — not the
+                    // E0594 an assignment behind a shared reference is.
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `*mut {}`, found `*const {}`", elem.name(), elem.name()),
+                    );
+                    return Err(());
+                }
+                let value = self.check_expr(&args[1], Some(Ty::Int(IntTy::U8)))?;
+                let value = self.coerce(span, Ty::Int(IntTy::U8), value)?;
+                let count = self.check_expr(&args[2], Some(Ty::Int(IntTy::Usize)))?;
+                let count = self.coerce(span, Ty::Int(IntTy::Usize), count)?;
+                return Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::PtrWriteBytes { dst: Box::new(dst), value: Box::new(value), count: Box::new(count) },
+                });
+            }
             // `Shape::Circle(…)` is a constructor and `Point::new(…)` an
             // associated function; both are reached through a type, wherever the
             // type's path starts.
@@ -12039,6 +12335,39 @@ self.is_place(base)
                     return Err(());
                 }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span, &[]);
+            }
+            // `T::Assoc::method(…)`: the qualifier's first segment is a type
+            // parameter in scope, and its second names an associated type of that
+            // parameter's bound. rustc reads the qualifier in the type namespace —
+            // the projection the bound binds — and dispatches the item on that
+            // type, so it is never a module. `zmij` writes it as
+            // `Float::SigType::from(0)` inside `fn write<Float: FloatTraits>`,
+            // where `SigType: UInt` and `UInt: From<u8>`: this build walked
+            // `Float` as a module and answered `E0433 could not find `Float` in
+            // the crate root`, a name the program plainly declares.
+            //
+            // A binding the instantiation does not settle has no type to dispatch
+            // on, and `assoc_type_in` refuses it by name — picking the bound's
+            // default would compile a call on a type the program never chose.
+            if qualifier.len() == 2 && self.assoc_base(&qualifier[0]) {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
+                let Some(base) = self.assoc_type_in(&qualifier[0], &qualifier[1], callee_span) else {
+                    return Err(());
+                };
+                // A conversion is the **bound's** to decide, before any impl row
+                // or table the concrete type happens to have: rustc resolves
+                // `from` among the bounds the declaration wrote, so `from(true)`
+                // is refused where the bound promises only `From<u8>`. It also
+                // is the answer `cargo` needs — the widening conversions are the
+                // table `u32::from` reads, not `impl From<u8> for u32`.
+                if let Some(call) =
+                    self.assoc_bound_conversion(&qualifier[0], &qualifier[1], base, item, args, hint, span, callee_span)?
+                {
+                    return Ok(call);
+                }
+                return self.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args);
             }
             // `Vec::len(&v)`: the qualifier names a container this build models
             // without a def, so no type path answers it and the module walk
@@ -12301,8 +12630,20 @@ self.is_place(base)
             }
             if let Some(def) = self.try_value_path(callee, callee_span) {
                 let Some(sig) = self.res.sig(def).cloned() else {
-                    refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
-                    return Err(());
+                    // A value that is not a function, called: a `static` holding a
+                    // function's address is the one that works — `static S: fn(u8)
+                    // -> u8 = f; S(1)` calls through the address the static stores,
+                    // exactly as a local does — and anything else is rustc's E0618
+                    // at the value's own type ("expected function, found `u8`"),
+                    // which is what the value call answers.
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
+                    let callee_expr = ExprTree {
+                        span: callee_span,
+                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), span: callee_span })),
+                    };
+                    return self.check_value_call(&callee_expr, args, span);
                 };
                 if let Some(rw) = self.check_iter_once(def, args, span)? {
                     return Ok(rw);
@@ -12471,8 +12812,20 @@ self.is_place(base)
         // compiled with no block anywhere — in a closure or not.
         self.require_unsafe_callee(def, span)?;
         let Some(sig) = self.sig_of(def) else {
-            refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
-            return Err(());
+            // A value that is not a function, called. A `static` holding a
+            // function's address is the one that works — `static S: fn(u8) -> u8 =
+            // f; S(1)` calls through the address the static stores, exactly as a
+            // local does — and anything else is rustc's E0618 at the value's own
+            // type ("expected function, found `u8`"), which is what the value call
+            // answers.
+            if !type_args_ok(self, callee_span) {
+                return Err(());
+            }
+            let callee_expr = ExprTree {
+                span: callee_span,
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], span: callee_span })),
+            };
+            return self.check_value_call(&callee_expr, args, span);
         };
         let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
         // `where F: Feed<Item = i64>` asks what the argument's associated type is.
@@ -25610,6 +25963,9 @@ self.is_place(base)
                 .iter()
                 .map(|use_scope| BlockUse { scope: 0, ..use_scope.clone() })
                 .collect(),
+            // And the blocks too: a closure written inside a block that declared
+            // an item names it, exactly as the block's own statements do.
+            block_scopes: self.block_scopes.clone(),
             item_views: Vec::new(),
             closure: Some(ClosureBody {
                 env_local: 0,
@@ -32075,6 +32431,14 @@ self.is_place(base)
         }
         if let ExprKind::Call(payload) = &expr.kind {
             let CallExpr { callee, callee_span, type_args, args } = &**payload;
+            // A callee written through the module that carries a builtin collection
+            // type — `alloc::vec::Vec::new`, and `vec::Vec::new` under a
+            // `use alloc::vec;` — is read as the bare spelling (see
+            // [`Checker::builtin_qualifier`]): none of the arms below, and no path
+            // walk in `check_call`, would find an item there, because the type is
+            // built into this compiler rather than declared in the module.
+            let bare_callee = self.builtin_qualifier(callee);
+            let callee: &Vec<String> = bare_callee.as_ref().unwrap_or(callee);
             // A `core::arch` call this build's module does not carry: refused by
             // name before any path lookup, so the explicit spelling and the glob
             // one answer the same thing instead of `E0425`.
@@ -32464,6 +32828,22 @@ self.function_item_of(segments)
                             Code::CAST_REF_TO_INT,
                             format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
                         ),
+                        // A function's address is a pointer, so its refusals are
+                        // the pointer's own: a `bool` target is E0054's words and a
+                        // `char` target E0604's, and a float or a fat pointer is
+                        // E0606's.
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Bool) => (
+                            Code::CAST_TO_BOOL,
+                            format!("cannot cast `{}` as `{}`", self.shown(from), self.shown(to)),
+                        ),
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Char) => (
+                            Code::CAST_TO_CHAR,
+                            format!("only `u8` can be cast as `char`, not `{}`", self.shown(from)),
+                        ),
+                        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Float(_) | Ty::Slice { .. } | Ty::Str) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                        ),
                         (Ty::PrimRef { .. }, Ty::Int(_)) => (
                             Code::CAST_REF_TO_INT,
                             format!(
@@ -32480,6 +32860,22 @@ self.function_item_of(segments)
                     };
                     self.diags.error(code, span, message);
                     return Err(());
+                }
+                // A function's address is one word, so a target of two words is
+                // rustc's E0606: `f as *const CStr` is refused there, and this
+                // build's `*const CStr` is the two-word pointer a `CStr` costs.
+                if matches!(from, Ty::FnItem(_) | Ty::FnPtr(_)) {
+                    if let Ty::RawPtr { elem, .. } = to {
+                        let pointee = elem.ty(self.store);
+                        if matches!(pointee, Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def)) {
+                            self.diags.error(
+                                Code::CAST_REF_TO_INT,
+                                span,
+                                format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                            );
+                            return Err(());
+                        }
+                    }
                 }
                 (to, TExprKind::Cast { value: Box::new(value), to })
             }
@@ -37221,6 +37617,11 @@ impl Finalize<'_> {
             TExprKind::PtrCopy { src, dst, count, .. } => {
                 self.expr(src, false);
                 self.expr(dst, false);
+                self.expr(count, false);
+            }
+            TExprKind::PtrWriteBytes { dst, value, count } => {
+                self.expr(dst, false);
+                self.expr(value, false);
                 self.expr(count, false);
             }
             TExprKind::Fmt { target, parts } => {

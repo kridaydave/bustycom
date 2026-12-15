@@ -1219,7 +1219,21 @@ fn path_value(
         )));
     };
     let Some(item) = res.value_item(def).cloned() else {
-        return Err(LenMiss::Refused(format!("`{}` is not a constant", segments.join("::"))));
+        // A function's address is a value: `static S: fn() -> u8 = f;` places the
+        // address the linker resolves, so the fold answers the symbol rather than
+        // a number. A generic function has no one address until an instantiation
+        // names it, which is a refusal by name rather than a symbol that would
+        // resolve to nothing.
+        return match res.sig(def) {
+            Some(_) if store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::GENERICS != 0) => {
+                Err(LenMiss::Refused(format!(
+                    "the generic function `{}`, whose address no instantiation names",
+                    segments.join("::")
+                )))
+            }
+            Some(_) => Ok(ConstData::FnAddr(def)),
+            None => Err(LenMiss::Refused(format!("`{}` is not a constant", segments.join("::")))),
+        };
     };
     if item.is_static {
         return Err(LenMiss::Refused(format!(

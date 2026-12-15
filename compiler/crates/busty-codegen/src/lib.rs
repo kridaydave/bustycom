@@ -415,6 +415,7 @@ impl<'a> CodegenItem<'a> {
                     },
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
+                    Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
                     Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
@@ -1415,6 +1416,15 @@ fn const_data_ir(
             promoted.push(format!("@{label} = private unnamed_addr constant {target_ty} {target_value}\n"));
             Ok(("ptr".to_owned(), format!("@{label}")))
         }
+        // A function's address, where the type is the pointer it is: one `ptr` to
+        // the function's own symbol, which the linker resolves. An integer target
+        // is refused rather than written, because a number in read-only data is an
+        // address that is wrong the moment the program is linked.
+        (Ty::FnPtr(_), ConstData::FnAddr(def)) => Ok(("ptr".to_owned(), format!("@{}", item.symbol_at(*def)))),
+        (Ty::Int(_), ConstData::FnAddr(_)) => Err(
+            "a `static` of an integer whose initialiser is a function's address (rustc places the address; this build places an address only in a `fn` pointer)"
+                .to_owned(),
+        ),
         (other, _) => Err(format!("a `static` of `{}` whose initialiser this backend cannot place", other.name())),
     }
 }
@@ -1884,6 +1894,9 @@ impl LlvmBackend {
                     }
                     Rvalue::PtrCopy { .. } if !needed_libc.contains(&"llvm.memcpy") => {
                         needed_libc.push("llvm.memcpy");
+                    }
+                    Rvalue::PtrWriteBytes { .. } if !needed_libc.contains(&"llvm.memset") => {
+                        needed_libc.push("llvm.memset");
                     }
                     _ => {}
                 }
@@ -4109,6 +4122,36 @@ impl LlvmBackend {
                             ));
                         }
                     }
+                    Rvalue::PtrWriteBytes { dst, value, count } => {
+                        let (to, _) = value_of(item, dst, &mut temps, &mut ir)?;
+                        let (val, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (n, _) = value_of(item, count, &mut temps, &mut ir)?;
+                        let elem = match dest_ty {
+                            Ty::Unit => match operand_ty(item, dst) {
+                                Some(Ty::RawPtr { elem, .. }) => elem,
+                                _ => ElemTy::Int(busty_store::IntTy::U8),
+                            },
+                            Ty::RawPtr { elem, .. } => elem,
+                            other => {
+                                return Err(format!("a fill of a `{}`, which is not a raw pointer", other.name()))
+                            }
+                        };
+                        // The count is in elements of the pointee, so the length
+                        // is scaled here exactly as `PtrCopy`'s is: a
+                        // `write_bytes::<u32>(p, 0, 2)` fills eight bytes. The
+                        // fill byte itself is never scaled — it is a `u8` at
+                        // every pointee width.
+                        let size = elem_bytes(item, elem);
+                        let bytes = temps.next();
+                        if size == 1 {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, 1\n"));
+                        } else {
+                            ir.push_str(&format!("  %{bytes} = mul i64 {n}, {size}\n"));
+                        }
+                        ir.push_str(&format!(
+                            "  call void @llvm.memset.p0.i64(ptr {to}, i8 {val}, i64 %{bytes}, i1 false)\n"
+                        ));
+                    }
                     Rvalue::Use(operand) => {
                         // The same copy through an operand: a wide aggregate is
                         // bytes in one place and bytes in the other, never an SSA
@@ -5147,6 +5190,11 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         Rvalue::PtrCopy { src, dst, count, .. } => {
             note(src, site, uses);
             note(dst, site, uses);
+            note(count, site, uses);
+        }
+        Rvalue::PtrWriteBytes { dst, value, count } => {
+            note(dst, site, uses);
+            note(value, site, uses);
             note(count, site, uses);
         }
         Rvalue::Call { callee, args } => {
@@ -6409,6 +6457,44 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{observed} = extractvalue {{ i8, i1 }} %{pair}, 0\n"));
             ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
             store_result(ir, "i1", &irwrite::ssa(&value));
+        }
+        // `AtomicPtr<T>`: one pointer, so every operation is the eight-byte
+        // family's at `ptr`. The `store` is an `atomicrmw xchg` rather than a
+        // `store atomic` because the native backend lowers a `store atomic` as a
+        // plain `mov` — atomic, and a release store, but not the `seq_cst` store
+        // the ordering argument asks for — while `xchg` carries the lock prefix
+        // that makes the write sequentially consistent. A pointer's address is
+        // the value; nothing here reads through it.
+        "__busty_atomic_load_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic ptr, ptr {pointer} seq_cst, align 8\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&value));
+        }
+        "__busty_atomic_store_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+        }
+        "__busty_atomic_swap_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw xchg ptr {pointer}, ptr {value} seq_cst\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&previous));
+        }
+        "__busty_atomic_compare_exchange_ptr" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (current, _) = argument(1, temps, ir)?;
+            let (new, _) = argument(2, temps, ir)?;
+            let pair = temps.next();
+            let observed = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = cmpxchg ptr {pointer}, ptr {current}, ptr {new} seq_cst seq_cst\n"
+            ));
+            ir.push_str(&format!("  %{observed} = extractvalue {{ ptr, i1 }} %{pair}, 0\n"));
+            store_result(ir, "ptr", &irwrite::ssa(&observed));
         }
         // An `Arc` is the same block an `Rc` is: `{ value: T, strong: i64, weak:
         // i64 }`, which is what makes it one word wherever it is held and what
@@ -10934,6 +11020,14 @@ fn cast_value(
         (Ty::Int(_), Ty::RawPtr { .. }) => {
             irwrite::cast(ir, &temp, "inttoptr", &from_llvm, text, "ptr")
         }
+        // A function item's operand is already the address it names (`@symbol`)
+        // and a function pointer's value is one, so the cast is the same two
+        // instructions a data pointer's is: nothing at all to a raw pointer, and
+        // `ptrtoint` to an integer.
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::RawPtr { .. }) => return Ok(text.to_owned()),
+        (Ty::FnItem(_) | Ty::FnPtr(_), Ty::Int(_)) => {
+            irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
+        }
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::Int(_)) => {
             irwrite::cast(ir, &temp, "ptrtoint", "ptr", text, &to_llvm)
         }
@@ -12233,6 +12327,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
         "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n",
         "llvm.memmove" => "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "llvm.memset" => "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n",
         "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
         "close" => "declare i32 @close(i32 noundef)\n",
         "read" => "declare i64 @read(i32 noundef, ptr noundef, i64 noundef)\n",

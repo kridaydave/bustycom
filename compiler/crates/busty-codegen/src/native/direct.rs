@@ -431,6 +431,14 @@ impl Builder<'_, '_> {
                 let label = blob(self, bytes.clone(), false);
                 Some((IrTy::Ptr, Init::Ptr(label)))
             }
+            // A function's address is one relocated word pointing at the
+            // function's own symbol — the same `Abs64` a `&str` static's pointer
+            // is, with the callee where the bytes would be. An integer target is
+            // left to the text path, which refuses it by name.
+            (Ty::FnPtr(_), ConstData::FnAddr(def)) => {
+                let symbol = symbol_of_with(self.item.prefix, self.item.externs, *def);
+                Some((IrTy::Ptr, Init::Ptr(symbol)))
+            }
             // `&[a, b]` and `&value` in a `static`: the referent is a constant of
             // its own, so it becomes a read-only global and the static carries its
             // address. `Bytes` was answered above — a literal's bytes are placed by

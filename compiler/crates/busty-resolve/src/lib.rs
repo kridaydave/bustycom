@@ -1346,6 +1346,10 @@ pub struct Resolution {
     /// rustc gives a block's items the block's scope, so this is the scope a name
     /// a body writes is looked up in; a module-level item has no entry here.
     nested: HashMap<DefId, DefId>,
+    /// The block an expansion declared an item in, by the item's def: the scope
+    /// [`Resolution::nested_name`] keeps the name to, beside the owner that keeps
+    /// it out of the module.
+    block_scoped: HashMap<DefId, (FileId, u32)>,
     /// Every function's signature, keyed by def — templates included, and every
     /// instantiation appended as its own row. A call is checked against this
     /// table, which is what makes forward and recursive references ordinary.
@@ -2066,24 +2070,51 @@ impl Resolution {
 
     /// Whether `owner`'s own block already declares `name` in this namespace:
     /// rustc's `E0428` inside one body, and nothing at all between two bodies.
-    fn nested_taken(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace, owner: DefId) -> bool {
+    fn nested_taken(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace, owner: DefId, block: Option<(FileId, u32)>) -> bool {
         if name == "_" {
             return false;
         }
         let scope = self.module(module);
         let names = if ns == Namespace::Type { &scope.types } else { &scope.values };
-        names.iter().any(|entry| entry.owner == Some(owner) && store.get_str(entry.name) == Some(name))
+        // A name a block declares collides inside that block and nowhere else: two
+        // arms that each declare `FN` are two blocks one body holds, which rustc
+        // accepts, and a name written in the body itself is a third block that
+        // shadows them both.
+        names.iter().any(|entry| {
+            entry.owner == Some(owner)
+                && store.get_str(entry.name) == Some(name)
+                && self.block_scoped.get(&entry.def).copied() == block
+        })
     }
 
     /// The item a body's own name names, in one namespace: the innermost block's
     /// declaration wins, then the block around it, then the item that holds both.
     /// `None` leaves the module's names — and the prelude's — to answer.
-    pub fn nested_name(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace, owner: DefId) -> Option<DefId> {
+    pub fn nested_name(
+        &self,
+        store: &Store,
+        module: ModuleId,
+        name: &str,
+        ns: Namespace,
+        owner: DefId,
+        blocks: &[(FileId, u32)],
+    ) -> Option<DefId> {
         let scope = self.module(module);
         let names = if ns == Namespace::Type { &scope.types } else { &scope.values };
         let mut at = Some(owner);
         while let Some(current) = at {
-            if let Some(entry) = names.iter().find(|entry| entry.owner == Some(current) && store.get_str(entry.name) == Some(name)) {
+            if let Some(entry) = names.iter().find(|entry| {
+                entry.owner == Some(current)
+                    && store.get_str(entry.name) == Some(name)
+                    // A name an expansion declared lives in the block it declared it
+                    // in, and in no block that merely sits in the same body: the
+                    // caller names the blocks it has open, and a name from another
+                    // invocation's block is not one of them.
+                    && match self.block_scoped.get(&entry.def) {
+                        Some(block) => blocks.contains(block),
+                        None => true,
+                    }
+            }) {
                 return Some(entry.def);
             }
             at = self.nested.get(&current).copied();
@@ -2108,6 +2139,12 @@ impl Resolution {
     /// one in the value namespace.
     pub fn lookup_value(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
         self.binding(store, module, name, Namespace::Value).map(|entry| entry.def)
+    }
+
+    /// The block an expansion declared this item in, when one did: the scope its
+    /// name belongs to, and the only place it belongs.
+    pub fn block_of(&self, def: DefId) -> Option<(FileId, u32)> {
+        self.block_scoped.get(&def).copied()
     }
 
     /// A module-level constant or static by def.
@@ -6769,6 +6806,9 @@ fn mentions_projection(store: &Store, ty: Ty) -> bool {
 fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
     let elem = |elem: ElemTy| match elem {
         ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::String | ElemTy::Bytes => true,
+        // `()` is one type however it is written, so two sides naming it are the
+        // same shape.
+        ElemTy::Unit => true,
         ElemTy::Adt(def) => comparable_shape(store, res, Ty::Adt(def)),
         ElemTy::Ref { def, mutable } => comparable_shape(store, res, Ty::Ref { def, mutable }),
         ElemTy::Tuple(id) => store
@@ -6924,9 +6964,19 @@ impl DefIndex {
 struct Hoisted {
     items: Vec<(Span, DefId)>,
     starts: HashMap<(FileId, u32), DefId>,
+    /// The block an expansion declared the item in, by the item's span: rustc's
+    /// block scope, which the item's owner cannot carry. A macro's expansion is
+    /// a block at the invocation, and two invocations in one body are two
+    /// blocks — a name one declared is not a name the other can see.
+    blocks: HashMap<(FileId, u32), (FileId, u32)>,
 }
 
 impl Hoisted {
+    /// The block an expansion declared this item in, if one did.
+    fn block_of(&self, span: Span) -> Option<(FileId, u32)> {
+        self.blocks.get(&(span.file, span.lo)).copied()
+    }
+
     fn owner_of(&self, span: Span, inside: bool) -> Option<DefId> {
         if self.items.is_empty() {
             return None;
@@ -7080,6 +7130,9 @@ fn register_items<'a>(
         let owner = owners.owner_of(item.span, matches!(item.data, ItemData::Impl(_)));
         if let Some(owner) = owner {
             res.nested.insert(def, owner);
+        }
+        if let Some(block) = owners.block_of(item.span) {
+            res.block_scoped.insert(def, block);
         }
         let Some(row) = store.defs.get(def as usize).cloned() else { continue };
         match (&item.data, row.kind) {
@@ -9425,13 +9478,69 @@ pub fn builtin_path_name(name: &str) -> Option<&'static str> {
 }
 
 fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
+    builtin_carried_by(res, module, last)
+}
+
+/// Whether `module` is the module rustc declares `name` in: `Vec` in `vec`, `Box`
+/// in `boxed`, `String` in `string`, under either sysroot root.
+///
+/// The test is the module, not the spelling, because one module has several
+/// spellings — `alloc::vec`, `std::vec`, and whatever a crate's own `use` binds
+/// the module to — and every one of them names the same builtin. A crate's own
+/// module of the same name is not a root this compiler ships, so it does not
+/// answer here and its `Vec` stays the crate's own type.
+fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> bool {
     let module_name = res.module_name(module);
-    match last {
-        "Vec" => module_name == "std::vec" || module_name == "alloc::vec",
-        "String" => module_name == "std::string" || module_name == "alloc::string",
-        "Box" => module_name == "std::boxed" || module_name == "alloc::boxed",
+    let Some((root, tail)) = module_name.split_once("::") else { return false };
+    if root != "std" && root != "alloc" {
+        return false;
+    }
+    match name {
+        "Vec" => tail == "vec",
+        "Box" => tail == "boxed",
+        "String" => tail == "string",
         _ => false,
     }
+}
+
+/// The builtin collection type a written path names, when the path is one of the
+/// three reached through the module that really carries it: `alloc::vec::Vec`,
+/// `std::vec::Vec`, and the same under a crate's own alias — `use alloc::vec;`
+/// then `vec::Vec<T>` is the name written at the point of use, and rustc resolves
+/// it to the one type.
+///
+/// A path is read through modules and the last segment is an item of the module
+/// it lands in; for these three there is no item row to land on (they are
+/// builtins this compiler models without a declaration), so the walk would report
+/// the name missing in a module that really carries it.
+pub fn builtin_type_path(res: &Resolution, store: &Store, from: ModuleId, segments: &[String]) -> Option<&'static str> {
+    if segments.len() < 2 {
+        return None;
+    }
+    // `start` may consume more than one segment — a leading `::` names a crate in
+    // two — so the item and its module prefix are read from what it left.
+    let (start, consumed) = res.start(store, from, segments, false, Span::DUMMY).ok()?;
+    let (last, prefix) = segments[consumed.min(segments.len())..].split_last()?;
+    let module = res.walk_modules(store, start, prefix, from).ok()?;
+    builtin_carried_by(res, module, last).then(|| match last.as_str() {
+        "Vec" => "Vec",
+        "Box" => "Box",
+        _ => "String",
+    })
+}
+
+/// The builtin collection type a written *type* names, in any spelling: the
+/// absolute path ([`builtin_path_name`]) or one reached through a crate's module
+/// alias ([`builtin_type_path`]).
+pub fn builtin_type_spelling(res: &Resolution, store: &Store, from: ModuleId, name: &str) -> Option<&'static str> {
+    if let Some(bare) = builtin_path_name(name) {
+        return Some(bare);
+    }
+    if !name.contains("::") {
+        return None;
+    }
+    let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+    builtin_type_path(res, store, from, &segments)
 }
 
 fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
@@ -10402,18 +10511,29 @@ struct Scope<'a> {
     /// The item whose body this signature is written in, when it is a block's:
     /// the names that body declares are the ones this signature may use.
     owner: Option<DefId>,
+    /// The blocks whose names this declaration may use: the one an expansion
+    /// declared it in, when one did. An `impl` a macro wrote names the struct the
+    /// same macro wrote, and rustc's block scope is what lets it.
+    blocks: Vec<(FileId, u32)>,
 }
 
 impl<'a> Scope<'a> {
     /// A scope with no trait and no impl bindings: a function's own parameters.
     fn plain(params: &'a [GenericParam], self_ty: Option<Ty>) -> Scope<'a> {
-        Scope { params, self_ty, self_trait: None, bindings: &[], owner: None }
+        Scope { params, self_ty, self_trait: None, bindings: &[], owner: None, blocks: Vec::new() }
     }
 
     /// The same scope, for a signature written in `owner`'s block: a `struct` that
     /// body declares is a type this signature may name.
     fn owned(mut self, owner: Option<DefId>) -> Scope<'a> {
         self.owner = owner;
+        self
+    }
+
+    /// The same scope, for a declaration an expansion wrote inside a block: the
+    /// names that block declares are ones it may use.
+    fn within(mut self, block: Option<(FileId, u32)>) -> Scope<'a> {
+        self.blocks.extend(block);
         self
     }
 }
@@ -10517,7 +10637,7 @@ pub fn register(
     files: &[ParsedFile],
     const_fns: ConstFns,
     externs: &Externs,
-    hoisted: &[(Span, (FileId, u32))],
+    hoisted: &[(Span, (FileId, u32), Option<(FileId, u32)>)],
     diags: &mut Diags,
 ) -> Resolution {
     // The items a body declared — their span, and the def of the item that
@@ -10530,10 +10650,13 @@ pub fn register(
         for (def, row) in store.defs.iter().enumerate() {
             by_span.entry((row.file, row.span_lo)).or_insert(def as DefId);
         }
-        for (span, owner) in hoisted {
+        for (span, owner, block) in hoisted {
             if let Some(def) = by_span.get(owner) {
                 owners.items.push((*span, *def));
                 owners.starts.insert((span.file, span.lo), *def);
+                if let Some(block) = block {
+                    owners.blocks.insert((span.file, span.lo), *block);
+                }
             }
         }
     }
@@ -10541,6 +10664,7 @@ pub fn register(
         assoc_decl_bounds: Vec::new(),
         builtins: Builtins::default(),
         nested: HashMap::new(),
+        block_scoped: HashMap::new(),
         modules: ModuleTree { modules: vec![Module {
             def: None,
             parent: None,
@@ -10799,7 +10923,7 @@ pub fn register(
     for (def, item, module) in &pending {
         let PendingItem::Trait(t) = item else { continue };
         let params = res.params(*def).to_vec();
-        let scope = Scope { params: &params, self_ty: Some(Ty::Param(0)), self_trait: Some(*def), bindings: &[], owner: res.nested.get(def).copied() };
+        let scope = Scope { params: &params, self_ty: Some(Ty::Param(0)), self_trait: Some(*def), bindings: &[], owner: res.nested.get(def).copied(), blocks: res.block_scoped.get(def).copied().into_iter().collect() };
         let mut supertraits = Vec::new();
         for bound in &t.supertraits {
             let (name, written, bound_bindings): (&String, &[TySrc], &[(String, TySrc)]) = match bound {
@@ -11060,7 +11184,7 @@ pub fn register(
         let PendingItem::Fn(f) = item else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
-        let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied());
+        let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied()).within(res.block_scoped.get(def).copied());
         let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) else { continue };
         if f.foreign && !declare_c_abi(&mut res, *def, f, &sig, span, diags) {
             continue;
@@ -12747,7 +12871,7 @@ fn apply_bound(
                 "FnMut" => CallKind::FnMut,
                 _ => CallKind::FnOnce,
             };
-            let scope = Scope { params: all, self_ty, self_trait, bindings: &[], owner: None };
+            let scope = Scope { params: all, self_ty, self_trait, bindings: &[], owner: None, blocks: Vec::new() };
             let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
             let mut resolved = true;
             for input in inputs {
@@ -13042,7 +13166,7 @@ fn where_subject_bound(
     // phase reads.
     let mark = diags.checkpoint();
     let subject = {
-        let scope = Scope { params, self_ty, self_trait, bindings, owner: None };
+        let scope = Scope { params, self_ty, self_trait, bindings, owner: None, blocks: Vec::new() };
         ty_of(store, res, module, subject_src, &scope, "a `where` clause's subject", span, diags)
     };
     let Some(subject) = subject else {
@@ -13255,7 +13379,7 @@ fn register_name(
     // path can spell, so any number of them coexist (`itoa` expands one per
     // integer type).
     let taken = match owner {
-        Some(owner) => res.nested_taken(store, module, name, Namespace::Value, owner),
+        Some(owner) => res.nested_taken(store, module, name, Namespace::Value, owner, res.block_scoped.get(&def).copied()),
         None => name != "_" && res.binding(store, module, name, Namespace::Value).is_some(),
     };
     if taken {
@@ -13298,7 +13422,7 @@ fn register_type_name(
     }
     let owner = res.nested.get(&def).copied();
     let taken = match owner {
-        Some(owner) => res.nested_taken(store, module, name, Namespace::Type, owner),
+        Some(owner) => res.nested_taken(store, module, name, Namespace::Type, owner, res.block_scoped.get(&def).copied()),
         None => res.binding(store, module, name, Namespace::Type).is_some(),
     };
     if taken {
@@ -14726,7 +14850,7 @@ fn ty_of(
             // path: `impl Point` written beside `struct Point` names that one.
             let declared = scope
                 .owner
-                .and_then(|owner| res.nested_name(store, module, name, Namespace::Type, owner));
+                .and_then(|owner| res.nested_name(store, module, name, Namespace::Type, owner, &scope.blocks));
             match declared.or_else(|| res.lookup_type(store, module, name)) {
                 Some(def) => {
                     // An alias names a type like a struct does, but a bare use
@@ -14877,7 +15001,7 @@ fn ty_of(
             // written beside `struct P` inside one function names that `P`, and no
             // other item's signature may.
             let nested = match (segments.len(), scope.owner) {
-                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner),
+                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner, &scope.blocks),
                 _ => None,
             };
             let found = match nested {
@@ -14906,9 +15030,11 @@ fn ty_of(
         }
         // A builtin written as a path (`alloc::boxed::Box<u8>`, `std::vec::Vec<u8>`):
         // the same name the `use` spelling binds, so it is read as the bare one and
-        // every arm below answers it exactly as it answers `Box<u8>`.
-        TySrc::App { name, args } if builtin_path_name(name).is_some() => {
-            let name = builtin_path_name(name).expect("guarded above").to_owned();
+        // every arm below answers it exactly as it answers `Box<u8>`. The path is
+        // read by module as well as by spelling, so `use alloc::vec;` and then
+        // `vec::Vec<u8>` names the same type the absolute spelling does.
+        TySrc::App { name, args } if builtin_type_spelling(res, store, module, name).is_some() => {
+            let name = builtin_type_spelling(res, store, module, name).expect("guarded above").to_owned();
             let rewritten = TySrc::App { name, args: args.clone() };
             ty_of(store, res, module, &rewritten, scope, what, span, diags)
         }
@@ -15194,6 +15320,10 @@ fn ty_of(
             Some(Ty::Str) => Some(Ty::Str),
             // A pointer to an array is thin, its pointee the array itself.
             Some(array @ Ty::Array { .. }) => Some(Ty::Ptr(store.intern_pointee(array))),
+            // A pointer to `()`: one word whose pointee has no byte to read. It is
+            // the type a function's address is stored in (memchr's `type Fn =
+            // *mut ();`), and every operation on it is a pointer's.
+            Some(Ty::Unit) => Some(Ty::RawPtr { elem: ElemTy::Unit, mutable: *mutable }),
             // A declaration may name a parameter: `fn peek<T>(p: *const T)` is a
             // pointer whose pointee the instantiation supplies, and both
             // substitutions now walk an `ElemTy`, so what reaches a body at a call is
@@ -15722,7 +15852,7 @@ fn resolve_alias_rows<'a>(
         let mut resolved_any = false;
         for (def, tree, module) in alias_pending {
             let params = res.params(def).to_vec();
-            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied());
+            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied()).within(res.block_scoped.get(&def).copied());
             let span = store
                 .defs
                 .get(def as usize)
@@ -17195,7 +17325,7 @@ fn register_trait(
     // The declaration's own parameter scope, with `Self` at index 0, so a bound
     // written after a colon can name both: `type Seq: SerializeSeq<Ok = Self::Ok>`
     // and `type Deserializer: Deserializer<'de, Error = E>`.
-    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
+    let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied(), blocks: res.block_scoped.get(&def).copied().into_iter().collect() };
     let mut assoc_types = Vec::with_capacity(tree.assoc_types.len());
     let mut seen_assoc: Vec<&str> = Vec::new();
     for assoc in &tree.assoc_types {
@@ -17436,7 +17566,7 @@ fn register_trait(
             return;
         }
         let own_params = method_params[own_start..].to_vec();
-        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied() };
+        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: Some(def), bindings: &[], owner: res.nested.get(&def).copied(), blocks: res.block_scoped.get(&def).copied().into_iter().collect() };
         let mut params = Vec::with_capacity(method.f.params.len());
         let mut failed = false;
         for param in &method.f.params {
@@ -17589,8 +17719,9 @@ fn register_impl(
             let segments: Vec<String> = path.split("::").map(str::to_owned).collect();
             // A trait the enclosing body declared answers first: two functions may
             // each write `trait T` and `impl T for …` means the one next to it.
+            let blocks: Vec<(FileId, u32)> = res.block_scoped.get(&impl_def).copied().into_iter().collect();
             let nested = match (segments.len(), res.nested.get(&impl_def).copied()) {
-                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner),
+                (1, Some(owner)) => res.nested_name(store, module, &segments[0], Namespace::Type, owner, &blocks),
                 _ => None,
             };
             let local = nested
@@ -17745,7 +17876,7 @@ fn register_impl(
     // concrete one. An inherent impl is only for a struct or an enum this crate
     // declares — a primitive has no fields to project. An impl a body declares
     // names that body's types, exactly as the body does.
-    let scope = Scope::plain(&params, None).owned(res.nested.get(&impl_def).copied());
+    let scope = Scope::plain(&params, None).owned(res.nested.get(&impl_def).copied()).within(res.block_scoped.get(&impl_def).copied());
     // `impl Trait for str`: `str` is unsized, and this build spells the value it is
     // reached through — `&str`, two words — as `Ty::Str`. An impl block is the one
     // other place rustc allows the bare name, so the header takes the same type its
@@ -18048,7 +18179,7 @@ fn register_impl(
                     );
                     return;
                 };
-                let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings, owner: res.nested.get(&impl_def).copied() };
+                let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings, owner: res.nested.get(&impl_def).copied(), blocks: res.block_scoped.get(&impl_def).copied().into_iter().collect() };
                 // `type Target = dyn StdError + Send + Sync;` binds the unsized
                 // object type itself, the same exception a free alias gets.
                 let ty = match object_type(
@@ -18457,6 +18588,7 @@ fn register_impl(
             self_trait: trait_def,
             bindings: &bindings,
             owner: res.nested.get(&def).copied(),
+            blocks: res.block_scoped.get(&def).copied().into_iter().collect(),
         };
         let Some(sig) = signature_of(store, res, module, def, f, receiver_ty, &method_scope, span, diags) else { continue };
         // What the trait asks for is a signature, not just a name: rustc's E0050
