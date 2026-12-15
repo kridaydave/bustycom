@@ -1805,43 +1805,49 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
 
 "#),
     // always
-    ("", r#"    pub mod alloc {
+    ("", r#"    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
+
+"#),
+    // num
+    //
+    // `std::num` re-exports `core::num`, and that floor module is demand-only: a crate
+    // that names none of these pays for neither. The `pub use` is one line because
+    // `declared_names` reads a re-export from the line it is written on — a brace list
+    // wrapped across two declares nothing, and the fragment is then kept only by the
+    // word `num` rather than by every name it serves.
+    ("num", r#"    /// wrappers through whichever of the two paths it writes. The items stay
+    pub mod num {
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+    }
+"#),
+    // alloc
+    //
+    // The `alloc` crate's own surface, as `std` re-exports it: `Layout` and
+    // `alloc::alloc`'s three functions, `Cow`, `ToOwned`, `Borrow` and
+    // `ToString`. Every line here names `crate::__busty_alloc_crate`, so this
+    // fragment and that module have to be spliced together or neither — a
+    // re-export of a module the demand rule elided is an import no program wrote
+    // and resolution refuses it. A crate that names none of these pays for
+    // neither: `hello` was keeping 195 lines of allocator surface and two
+    // trait impls it never reached.
+    ("alloc", r#"    pub mod alloc {
         /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
         /// it here and in `alloc::alloc`; this build declares it once, beside the
         /// allocator that allocates with it, so the three paths are one type.
         pub use crate::__busty_alloc_crate::alloc::Layout;
 
         pub mod borrow {
-            /// `alloc::borrow::Cow`: a borrowed or owned `B`, spelled by its
-            /// tag byte. rustc's `Cow` is an enum with the borrow in the
-            /// `Borrowed` variant; here the two shapes are a tag and two
-            /// fields, so a value is one struct either way and `as_ref`
-            /// answers this build's `&B` for the borrowed half and the owned
-            /// half's view for the other. `B` is `str` in every use this
-            /// build can lay out; the owned half carries a `String`.
-            pub struct Cow<B: ?Sized> {
-                owned_tag: bool,
-                borrowed: &B,
-                owned: String,
+            /// `alloc::borrow::Cow`: rustc's enum, two variants wide —
+            /// `Borrowed(&'a B)` and `Owned(<B as ToOwned>::Owned)`. `B` is `str`
+            /// in every use this build lays out, and the owned half is the
+            /// `String` a `str` owns, so an owned `Cow` holds one buffer. The tag
+            /// is the enum's own, which is what makes `Cow::Borrowed(s)` and
+            /// `Cow::Owned(s)` patterns a crate can write.
+            pub enum Cow<'a, B: ?Sized> {
+                Borrowed(&'a B),
+                Owned(String),
             }
 
-            // `Borrowed` is source; `Owned`'s half is the kernel's, because the
-            // borrowed field's default is the one value no source body can
-            // write for a bare `B`. The other constructors and views are the
-            // checker's, on this type by name.
-            impl<B: ?Sized> Cow<B> {
-                pub fn Borrowed(value: &B) -> Cow<B> {
-                    Cow { owned_tag: false, borrowed: value, owned: String::new() }
-                }
-
-                pub fn Owned(value: String) -> Cow<B> {
-                    __busty_cow_owned(value)
-                }
-            }
-
-            fn __busty_cow_owned<B: ?Sized>(value: String) -> Cow<B> {
-                loop {}
-            }
         }
     }
 
@@ -1858,18 +1864,6 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub use crate::__busty_alloc_crate::borrow::Borrow;
     }
 
-    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
-    /// wrappers through whichever of the two paths it writes. The items stay
-    /// declared in `core::num`, so `std::num::Wrapping` and `core::num::Wrapping`
-    /// are one type rather than two that happen to share a shape.
-    pub mod num {
-        pub use crate::core::num::{
-            FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize,
-            NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating,
-            TryFromIntError, Wrapping,
-        };
-    }
-
     /// `std::string`: the one item rustc re-exports from `alloc::string` into this
     /// module. `String` itself is a builtin of this build, reached by its own path.
     pub mod string {
@@ -1877,6 +1871,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     }
 
 "#),
+
     // rc
     ("rc", r#"
 
@@ -3532,6 +3527,18 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub struct ParseIntError {
             kind: u8,
         }
+
+        impl ParseIntError {
+            /// The error a radix parse answers: the same kind byte an integer
+            /// `parse` writes, because the field is this module's and the twelve
+            /// `core::num` radix parsers are not. rustc builds these inside
+            /// `core::num::from_str_radix`, whose signature this build cannot
+            /// spell — a `Result<T, ParseIntError>` over a type parameter — so the
+            /// constructor is here and those bodies call it.
+            pub fn radix_error() -> ParseIntError {
+                ParseIntError { kind: 1 }
+            }
+        }
     }
 
 "#),
@@ -4160,6 +4167,211 @@ pub mod time {
     }
 "#),
 
+    // core num ops
+    ("core_num_ops", r#"    /// `core::num`'s wrapper arithmetic: `Wrapping` and `Saturating` per width.
+    ///
+    /// Its own fragment because of what an impl set costs rather than what it
+    /// says: `Wrapping` and `Saturating` take `Add`, `Sub`, `Mul`, `Div`, `Rem` and
+    /// a signed `Neg`, and each of those is a width's own — 84 `impl` blocks and
+    /// ~90 method rows. Spliced into the always-on floor they were paid for by
+    /// every program, `fn main() {}` included, which is a cost no program that
+    /// never writes `Wrapping` should carry. The `pub use` below is what the
+    /// demand rule reads for the wrappers and `SERVES` is what it reads for
+    /// `from_str_radix`, whose bodies live here too: a crate that names `Wrapping`,
+    /// `Saturating` or `from_str_radix` keeps this fragment, and no other does.
+    ///
+    /// The operators are the integer's own method of that meaning — `wrapping_add`
+    /// for `Wrapping`, `saturating_add` for `Saturating` — so neither wrapper can
+    /// answer with the other's arithmetic: `Saturating(250u8) + Saturating(10u8)`
+    /// is 255 and `Wrapping(250u8) + Wrapping(10u8)` is 4. They are written per
+    /// width rather than once over `T: Add` because those methods are on the
+    /// widths and a bound cannot name them.
+    mod core_num_ops {
+        pub use crate::core::num::{Saturating, Wrapping};
+        use crate::std::str::ParseIntError;
+        /// `Wrapping<T>`'s unsigned operators: the integer's `wrapping_*` method of
+        /// the same name. There is no `Deref` — rustc 1.99 has none either, and
+        /// `*w` on a `Wrapping` is E0614 there, so adding one would accept a
+        /// program the reference refuses.
+
+        macro_rules! wrapping_unsigned {
+            ($int:ty) => {
+                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+            };
+        }
+
+        /// The signed half: the same five operators, whose `wrapping_div` and
+        /// `wrapping_rem` answer `MIN / -1` and `MIN % -1` with `MIN` and `0`
+        /// instead of trapping, plus `Neg`.
+        macro_rules! wrapping_signed {
+            ($int:ty) => {
+                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+                impl core::ops::Neg for Wrapping<$int> { type Output = Wrapping<$int>; fn neg(self) -> Wrapping<$int> { Wrapping(self.0.wrapping_neg()) } }
+            };
+        }
+
+        /// `Saturating<T>`'s unsigned operators: the integer's `saturating_*`
+        /// method of the same name, which answers `MAX` where a wrapping add would
+        /// answer `4`.
+        macro_rules! saturating_unsigned {
+            ($int:ty) => {
+                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+            };
+        }
+
+        /// The signed half, plus `Neg`. Negation is `saturating_mul(-1)`: this
+        /// build's integer surface has no `saturating_neg`, and the two agree on
+        /// every value of a two's-complement width, the one that matters being
+        /// `MIN` — negated `MIN` is `MAX`, not `MIN`.
+        macro_rules! saturating_signed {
+            ($int:ty) => {
+                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+                impl core::ops::Neg for Saturating<$int> { type Output = Saturating<$int>; fn neg(self) -> Saturating<$int> { Saturating(self.0.saturating_mul(-1)) } }
+            };
+        }
+
+        wrapping_unsigned!(u8);
+        wrapping_unsigned!(u16);
+        wrapping_unsigned!(u32);
+        wrapping_unsigned!(u64);
+        wrapping_unsigned!(u128);
+        wrapping_unsigned!(usize);
+        wrapping_signed!(i8);
+        wrapping_signed!(i16);
+        wrapping_signed!(i32);
+        wrapping_signed!(i64);
+        wrapping_signed!(i128);
+        wrapping_signed!(isize);
+        saturating_unsigned!(u8);
+        saturating_unsigned!(u16);
+        saturating_unsigned!(u32);
+        saturating_unsigned!(u64);
+        saturating_unsigned!(u128);
+        saturating_unsigned!(usize);
+        saturating_signed!(i8);
+        saturating_signed!(i16);
+        saturating_signed!(i32);
+        saturating_signed!(i64);
+        saturating_signed!(i128);
+        saturating_signed!(isize);
+
+        /// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
+        /// byte that is not a digit of `radix`, an empty digit string, or a value
+        /// past `limit`.
+        ///
+        /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
+        /// below the radix, the accumulator is a `u128` because the widest value a
+        /// parse can read is one, and the width's own limits are the caller's
+        /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
+        /// error, which is what a caller that wrote one meant.
+        fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
+            if radix < 2 || radix > 36 {
+                return None;
+            }
+            let mut acc: u128 = 0;
+            let mut i: usize = from;
+            while i < bytes.len() {
+                let b = bytes[i];
+                let d: u32 = if b >= 48 && b <= 57 {
+                    (b - 48) as u32
+                } else if b >= 65 && b <= 90 {
+                    (b - 65) as u32 + 10
+                } else if b >= 97 && b <= 122 {
+                    (b - 97) as u32 + 10
+                } else {
+                    return None;
+                };
+                if d >= radix {
+                    return None;
+                }
+                let Some(scaled) = acc.checked_mul(radix as u128) else {
+                    return None;
+                };
+                let Some(summed) = scaled.checked_add(d as u128) else {
+                    return None;
+                };
+                if summed > limit {
+                    return None;
+                }
+                acc = summed;
+                i += 1;
+            }
+            if i == from {
+                return None;
+            }
+            Some(acc)
+        }
+
+        /// The twelve `from_str_radix` bodies: one per width, because the limit a
+        /// magnitude is judged against is the width's own, and a negative value's
+        /// magnitude limit is one larger than a positive one's. `$signed` is
+        /// whether the width carries a sign — a `-` read by an unsigned width is
+        /// the error rustc answers.
+        macro_rules! radix_parsers {
+            ($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
+                $(
+                    pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
+                        let bytes = text.as_bytes();
+                        let mut from: usize = 0;
+                        let mut negative = false;
+                        if bytes.len() > 0 {
+                            if bytes[0] == 45 {
+                                negative = true;
+                                from = 1;
+                            } else if bytes[0] == 43 {
+                                from = 1;
+                            }
+                        }
+                        if negative && !$signed {
+                            return Err(ParseIntError::radix_error());
+                        }
+                        let limit: u128 = if negative { $max_neg } else { $max_pos };
+                        let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
+                            return Err(ParseIntError::radix_error());
+                        };
+                        if negative {
+                            Ok((mag as $int).wrapping_neg())
+                        } else {
+                            Ok(mag as $int)
+                        }
+                    }
+                )*
+            };
+        }
+
+        radix_parsers! {
+            radix_u8(u8, false, 255u128, 255u128),
+            radix_u16(u16, false, 65535u128, 65535u128),
+            radix_u32(u32, false, 4294967295u128, 4294967295u128),
+            radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
+            radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
+            radix_i8(i8, true, 127u128, 128u128),
+            radix_i16(i16, true, 32767u128, 32768u128),
+            radix_i32(i32, true, 2147483647u128, 2147483648u128),
+            radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
+            radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
+            radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
+        }
+    }
+
+"#),
     ("net", r#"
     /// `std::net`: the address types, their parsers and their printing.
     ///
@@ -5315,8 +5527,9 @@ const STD_PTR: &str = r#"    pub use crate::core::ptr;
 
 /// Every module a crate may reach without needing: the `std` modules this build
 /// declares that a program which never names them pays nothing for.
-pub const DEMANDED: [&str; 19] = [
-    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace", "text", "net", "mem", "cmp", "ops"
+pub const DEMANDED: [&str; 22] = [
+    "sync", "cell", "collections", "io", "fs", "env", "ffi", "path", "os", "process", "thread", "time", "rc", "backtrace",
+    "text", "net", "mem", "cmp", "ops", "core_num_ops", "alloc", "num"
 ];
 
 /// Write the surface one crate sees into `into`: every fragment every crate needs,
@@ -5448,6 +5661,21 @@ fn re_exported_names(line: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Names a fragment serves that it does not declare: a *method* a crate's call is
+/// rewritten into, which no `pub use` can spell.
+///
+/// The demand rule reads items, and `from_str_radix` is an associated function of
+/// the integer widths — the checker rewrites `<int>::from_str_radix(digits, radix)`
+/// into the width's body, so the crate's text names a method and the fragment that
+/// holds the bodies declares none. `core_num_ops` serves the wrapper operators
+/// through the `pub use` it carries and the radix bodies through this row.
+const SERVES: &[(&str, &[&str])] = &[("core_num_ops", &["from_str_radix"])];
+
+/// The extra names one fragment serves, or nothing when it declares all it offers.
+fn serves_of(name: &str) -> &'static [&'static str] {
+    SERVES.iter().find(|(fragment, _)| *fragment == name).map(|(_, names)| *names).unwrap_or(&[])
+}
+
 /// The demandable modules this crate's own text names.
 ///
 /// A module is kept when the crate writes one of the names it declares — `Path`
@@ -5459,16 +5687,38 @@ fn re_exported_names(line: &'static str) -> Vec<&'static str> {
 pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<&'static str> {
     let mut kept: Vec<&'static str> = FRAGMENTS
         .iter()
-        // `text` is not decided by a word: the module it holds declares `pub mod str`, and
-        // every crate writes `&str`, so a word scan would keep it always. The criterion is a
-        // crate's own names ([`names_text`]), and `splice` carries the answer in.
+        // Two fragments are not decided by the names their text declares:
+        //
+        // - `text` holds the module `str`, and every crate writes `&str`, so a word
+        //   scan would keep it always. Its criterion is a crate's own names
+        //   ([`names_text`]), and `splice` carries that answer in.
+        // - `alloc` declares modules whose *names* (`alloc`, `borrow`, `string`) are
+        //   words a program writes for other reasons — `std::string::String` makes
+        //   every such crate "demand" it by declaration — so it is decided by its own
+        //   list below, the same list the floor's assembly reads. The two answers have
+        //   to be one answer: a prelude that re-exports `crate::__busty_alloc_crate`
+        //   for a crate whose floor elided it is an import no program wrote.
         .filter(|(name, body)| {
             !name.is_empty()
                 && *name != "text"
-                && declared_names(body).iter().any(|declared| words.contains(declared))
+                && *name != "alloc"
+                && (declared_names(body).iter().any(|declared| words.contains(declared))
+                    || serves_of(name).iter().any(|served| words.contains(served)))
         })
         .map(|(name, _)| *name)
         .collect();
+    // `alloc` is not decided by the names its text *declares* alone: a call
+    // `s.to_owned()` names no declaration at all, and the impl that answers it is
+    // in this fragment. Its own list carries both halves — see
+    // [`ALLOC_CRATE_WORDS`] — and this is the same test the floor's assembly makes.
+    if !kept.contains(&"alloc") && ALLOC_CRATE_WORDS.iter().any(|name| words.contains(name)) {
+        kept.push("alloc");
+    }
+    match alloc_crate_forced() {
+        Some(true) if !kept.contains(&"alloc") => kept.push("alloc"),
+        Some(false) => kept.retain(|name| *name != "alloc"),
+        _ => {}
+    }
     // A fragment that will be spliced keeps the modules its own text names. The
     // floor re-exports `crate::std::sync::atomic::{..}` and names
     // `crate::std::io::Utf8Error`, so a program that keeps the floor keeps both —
@@ -5540,31 +5790,67 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
         if name.is_empty() || demanded.contains(name) {
             continue;
         }
-        if let Some(module) = declared_module(body) {
+        for module in declared_modules(body) {
             out.push((module, name));
         }
     }
     out
 }
 
-/// The module a fragment's text declares: the first `pub mod` in it, or — for a
-/// fragment that is a path re-export rather than a declaration — the last segment
-/// of the path it re-exports.
+/// The modules a fragment's text declares, one per `pub mod` at the fragment's own
+/// depth — or, for a fragment that is a path re-export rather than a declaration,
+/// the last segment of the path it re-exports.
 ///
-/// A re-exported module whose fragment is elided leaves a node the resolver has to
-/// answer as "the surface does not carry it"; without the row the resolver instead
-/// reported a missing `MaybeUninit` for every crate.
-fn declared_module(body: &'static str) -> Option<&'static str> {
-    body.lines().find_map(|line| {
-        let line = line.trim_start();
-        if let Some(rest) = line.strip_prefix("pub mod ") {
-            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-            return (len > 0).then(|| &rest[..len]);
-        }
-        let rest = line.strip_prefix("pub use crate::core::")?;
+/// *Every* module, not the first one: the `alloc` fragment declares `std::alloc`,
+/// `std::borrow` and `std::string` together with the alloc crate's own module, and a
+/// marker that named only `alloc` left the other two looking like modules this build
+/// never declared — `use std::borrow::Cow;` came back as `E0432` instead of the
+/// shipped-module refusal that says the surface is missing. Depth is what tells a
+/// fragment's own modules from the ones nested inside them (`std::alloc`'s inner
+/// `borrow` is part of `alloc`, not a sibling).
+///
+/// The `pub use crate::core::X` arm is for the re-export fragments (`core::ptr`,
+/// `mem`, `cmp`, `ops`): a re-exported module whose fragment is elided leaves a node
+/// the resolver has to answer as "the surface does not carry it", and without the row
+/// the resolver instead reported a missing item for every crate.
+fn declared_modules(body: &'static str) -> Vec<&'static str> {
+    let name_of = |rest: &'static str| {
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         (len > 0).then(|| &rest[..len])
-    })
+    };
+    // Two shapes a crate cannot path to: a path re-export (`core::ptr` is
+    // `pub use crate::core::ptr`) and a private module that carries an impl set
+    // (`mod core_num_ops`). A fragment that opens with one of those is that module
+    // and nothing else, whichever order the rest of its text is in.
+    let mut declared: Vec<(usize, &'static str)> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        if let Some(rest) = trimmed.strip_prefix("pub mod ") {
+            if let Some(name) = name_of(rest) {
+                declared.push((line.len() - trimmed.len(), name));
+                continue;
+            }
+        }
+        if declared.is_empty() {
+            // `mod ` before `pub use`: an impl-set fragment opens `mod X {` and then
+            // re-exports inside it, and it is `X` the resolver knows.
+            if let Some(rest) = trimmed.strip_prefix("mod ").or_else(|| trimmed.strip_prefix("pub use crate::core::")) {
+                if let Some(name) = name_of(rest) {
+                    return vec![name];
+                }
+            }
+        }
+    }
+    // The fragment's own modules are the shallowest ones it writes: a fragment
+    // spliced inside `std` writes them at four spaces and `time` — a root module —
+    // at none, while `sync`'s `atomic` and `collections`' two maps are a level
+    // deeper and belong to their parents.
+    match declared.iter().map(|(indent, _)| *indent).min() {
+        Some(shallowest) => {
+            declared.into_iter().filter(|(indent, _)| *indent == shallowest).map(|(_, name)| name).collect()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// Whether this text names `module` by a qualified path: `crate::std::io::Error`,
@@ -5621,6 +5907,66 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         ffi: any(&["CString"]),
     }
 }
+
+/// Whether the crate reaches the `alloc` crate's surface: `Layout` and
+/// `alloc::alloc`'s functions, `Cow`, `ToOwned`, `Borrow`, `ToString`, and the
+/// methods that surface's own impls answer.
+///
+/// The names are read from the crate's words the way [`names_rc`] reads `Rc`, and
+/// they include the *method* names (`to_owned`, `to_string`, `borrow`) as well as
+/// the declared ones: a program that writes `s.to_owned()` never says `ToOwned`,
+/// and a rule that only matched declared names would elide the impl that answers
+/// the call — a refusal invented by a memory optimisation. The match is eager in
+/// that direction on purpose: keeping the fragment for a crate that happens to hold
+/// a local called `borrow` costs text, and dropping it for one that calls
+/// `to_owned` costs correctness.
+pub fn names_alloc_crate<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    ALLOC_CRATE_WORDS.iter().any(|name| words.contains(name))
+}
+
+/// The instrument's switch for the `alloc` crate's surface: `BUSTY_ALLOC_CRATE=on`
+/// or `=off` forces the fragment in or out, and every reader of the demand answer
+/// asks here so one binary can measure both arms of one fragment.
+///
+/// It is read in exactly two places — the floor's assembly and [`demanded_by`] —
+/// because the floor's `alloc::borrow`, `alloc::alloc` and the prelude's
+/// `std::alloc`/`std::borrow`/`std::string` re-exports are one decision: forcing
+/// the floor on and leaving the re-export out dangles an import, which is a text
+/// no program wrote.
+pub fn alloc_crate_forced() -> Option<bool> {
+    match std::env::var("BUSTY_ALLOC_CRATE").ok().as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// The identifiers that keep the `alloc` crate's surface: the names its text
+/// declares and the methods its impls answer. `to_string_lossy` is the second of
+/// those that build a `Cow` a crate never spells by name — `OsString`/`Path` answer
+/// it, and the value it hands back is this surface's `Cow`. One list, read by both the floor's
+/// assembly ([`names_alloc_crate`], over the crate's texts) and the fragment's
+/// demand ([`demanded_by`], over the same words), so the two can never disagree
+/// about whether a crate reaches it.
+pub const ALLOC_CRATE_WORDS: &[&str] = &[
+    "Layout",
+    "Cow",
+    "ToOwned",
+    "ToString",
+    "Borrow",
+    "to_owned",
+    "to_string",
+    "to_string_lossy",
+    "borrow",
+    "from_size_align_unchecked",
+    "handle_alloc_error",
+    "alloc",
+    "format",
+];
 
 /// Whether the crate reaches `Rc` or `Weak` by any spelling. One scan answers for
 /// both halves of the `std::rc` surface: the `"rc"` fragment and the floor's
@@ -5709,6 +6055,120 @@ pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Whether a floor text that was built reaches a name the scalar rows define.
+///
+/// The text arrives already stripped of comment lines, so what is scanned is exactly
+/// what a crate parses: a doc comment that mentions `u8::default()` ships nowhere and
+/// imposes nothing.
+pub fn floor_text_reaches_scalar_rows(text: &str) -> bool {
+    floor_body_reaches_scalar_rows(text)
+}
+
+/// Whether a spliced `std` fragment reaches a name the scalar rows define.
+///
+/// The floor is not the only text a body lives in: `Cell::take` is in the `cell`
+/// fragment, and a crate that names `Cell` splices that fragment's bodies whether
+/// or not it ever writes `default`. Closing the demand set over the floor alone
+/// leaves exactly this hole, so the closure reads both sets.
+pub fn fragment_bodies_reach_scalar_rows(demanded: &[&'static str]) -> bool {
+    FRAGMENTS
+        .iter()
+        .filter(|(name, _)| name.is_empty() || demanded.contains(name))
+        .any(|(_, body)| floor_body_reaches_scalar_rows(body))
+}
+
+/// Whether the crate writes any of `keys`, by the same word scan the other `core`
+/// flags use: a name is demanded by the crate that spells it.
+pub fn names_words<'a>(texts: impl Iterator<Item = &'a str>, keys: &'static [&'static str]) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    keys.iter().any(|key| words.contains(key))
+}
+
+/// Whether one spliced floor body reaches a name the scalar `Clone`/`Default`/`Hash`
+/// rows define.
+///
+/// The floor's own bodies are written in this build's Rust and call these rows:
+/// `Cell::take` is `self.replace(T::default())`. A crate that never writes
+/// `default` still type-checks that body when it calls `take`, so the demand for the
+/// rows has to flow from the *spliced text*, not only from the crate's words.
+pub fn floor_body_reaches_scalar_rows(body: &str) -> bool {
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    if keys.is_empty() {
+        return false;
+    }
+    // A *call* on a primitive or a type parameter is what reaches a scalar row:
+    // `T::default()`, `u8::default()`, `self.start.clone()` where the field is `T`.
+    // A declaration (`fn clone(&self)`, `pub mod hash`) and a trait-method call on a
+    // named receiver (`self.as_str().hash(state)`) do not, and treating them as
+    // demands is what made this closure cost every crate the rows back.
+    let mut hit = false;
+    for_each_kept_line(body, |line| {
+        if hit {
+            return;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("mod ") || trimmed.starts_with("pub mod ") || trimmed.starts_with("impl ") {
+            return;
+        }
+        // A `fn` line names its own method; the *body* after the parameter list is
+        // what can call a row, and a one-line body has to be read too.
+        let mut scan = line;
+        if let Some(rest) = trimmed.strip_prefix("pub fn ").or_else(|| trimmed.strip_prefix("fn ")) {
+            scan = match rest.find(')') {
+                Some(close) => &rest[close..],
+                None => "",
+            };
+        }
+        hit = keys.iter().any(|key| calls_a_scalar(scan, key));
+    });
+    hit
+}
+
+/// Whether `line` calls `key` on a primitive type or a type parameter.
+fn calls_a_scalar(line: &str, key: &str) -> bool {
+    const PRIMITIVES: [&str; 17] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool",
+        "char", "f32", "f64", "String",
+    ];
+    let mut from = 0;
+    while let Some(at) = line[from..].find(key) {
+        let i = from + at;
+        from = i + key.len();
+        let after = line[i + key.len()..].trim_start();
+        if !after.starts_with('(') && !after.starts_with("::") {
+            continue;
+        }
+        let before = line[..i].trim_end();
+        // `T::default()`, `u8::default()`: a path whose last segment is the key.
+        if let Some(receiver) = before.strip_suffix("::") {
+            let name = receiver
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            let type_like = name.len() == 1 && name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if type_like || PRIMITIVES.contains(&name) {
+                return true;
+            }
+            continue;
+        }
+        // `self.start.clone()`: a method call whose receiver is a field, so the
+        // question is the field's type — only a primitive field name can be read
+        // from the text, and a `T` field is caught by the `T::` form above when the
+        // body is written that way.
+        if before.ends_with('.') {
+            let receiver = before.trim_end_matches('.').trim_end();
+            let field = receiver.rsplit('.').next().unwrap_or("");
+            if PRIMITIVES.contains(&field) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the crate writes a name the scalar rows answer.
 ///
 /// The rows are 70 lines of `impl Clone`/`Default`/`Hash` over the primitives, and
@@ -5721,13 +6181,12 @@ pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     for text in texts {
         collect_words(text, &mut words);
     }
-    // A spliced fragment may not name a row another gated block carries: the `cell`
-    // fragment's own `Cell::take` body is `self.replace(T::default())`, so a crate
-    // that reaches `core::cell` needs the scalar `Default` rows whether or not it
-    // writes the name itself.
+    // A spliced *fragment* can carry a body that calls a row this scan cannot see,
+    // because the call is in text the crate never wrote: `Cell::take` is
+    // `self.replace(T::default())`. That is a closure over what is spliced, not a
+    // word this list can hold — it lives in `fragment_bodies_reach_scalar_rows`, and
+    // naming `Cell` here was the special case it replaced.
     keys.iter().any(|key| words.contains(key))
-        || words.contains("Cell")
-        || words.contains("cell")
 }
 
 /// Whether the crate reaches the atomics, by any spelling: an `Atomic*` type, the
@@ -5956,6 +6415,146 @@ pub fn names_vec_into_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "IntoIter"))
 }
 
+
+/// Whether the crate names `core::hint`'s surface.
+///
+/// Two functions whose bodies are promises rather than work, and a crate that writes
+/// neither resolves nothing in the module.
+pub fn names_hint<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["black_box", "unreachable_unchecked", "hint"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
+/// Whether the crate names `core::marker`'s surface: the two auto traits a crate binds
+/// with `impl Send for`, and `PhantomData`.
+///
+/// Eager in the safe direction for the words a crate writes without meaning the traits
+/// (`Send`/`Sync` in a doc comment are skipped, one in a signature is a bound this
+/// module has to answer).
+pub fn names_marker<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["PhantomData", "Send", "Sync", "marker", "thread", "spawn"];
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    WORDS.iter().any(|name| words.contains(name))
+}
+
+/// Whether the crate formats a value with `{:?}`, or names a macro that formats its
+/// arguments that way.
+///
+/// The scalar `Debug` impls have no name a crate must spell: `println!("{:?}", x)` reaches
+/// the impl for `x`'s type through the placeholder alone, and `assert_eq!` formats both
+/// sides through `Debug` in an expansion this compiler writes. So the scan reads the
+/// placeholders inside string literals as well as the names.
+pub fn names_debug_format<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["assert_eq", "assert_ne", "dbg"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)) || formats_debug(text))
+}
+
+/// Whether a text's string literals carry a `?` placeholder: `{:?}`, `{:#?}`, `{0:?}`,
+/// `{x:?}`, `{:>8?}`. `{{` is an escaped brace and opens no placeholder.
+fn formats_debug(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        index += 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => break,
+                _ => index += 1,
+            }
+        }
+        if placeholder_asks_debug(&text[start..index.min(text.len())]) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether one literal's placeholders ask for `Debug`: the spec between a `:` and its
+/// closing `}` carries a `?`.
+fn placeholder_asks_debug(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            index += 2;
+            continue;
+        }
+        let Some(close) = literal[index..].find('}') else { return false };
+        let placeholder = &literal[index + 1..index + close];
+        if let Some((_, spec)) = placeholder.split_once(':') {
+            if spec.contains('?') {
+                return true;
+            }
+        }
+        index += close + 1;
+    }
+    false
+}
+
+
+/// Whether the crate names an item `core::num` declares.
+///
+/// The module is the two wrappers, the twelve `NonZero` members, the float kinds and
+/// the conversion error: 204 lines spliced into every crate, and a crate that names
+/// none of them has nothing in it to resolve. `hello` is such a crate.
+///
+/// A word scan rather than a declaration walk, because the answer feeds the floor's
+/// own splice (`Floor::num`) and the surface's `std::num` is decided by the same
+/// names — see [`NUM_NAMES`] for the two entries that are not the module's own
+/// declarations.
+pub fn names_num<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for text in texts {
+        collect_words(text, &mut words);
+    }
+    NUM_NAMES.iter().any(|name| words.contains(name))
+}
+
+/// The names a crate spells to reach `core::num`. Every item the module declares
+/// `pub`, and `the_num_names_cover_every_item_the_module_declares` in the pipeline
+/// fails on one it gains without the scan learning it.
+///
+/// Two entries are not declarations of the module. `classify` is a float's own
+/// method and answers a `FpCategory`, so `1.5f32.classify()` reaches the module
+/// without writing the enum's name. `from_str_radix` is an integer's associated
+/// function: it is a row the checker answers today, and the radix parsers are
+/// declared in `core::num` by the impl-set split (#763), so a crate that writes the
+/// call keeps the module whether or not that landing is in.
+pub const NUM_NAMES: &[&str] = &[
+    "FpCategory",
+    "NonZeroI128",
+    "NonZeroI16",
+    "NonZeroI32",
+    "NonZeroI64",
+    "NonZeroI8",
+    "NonZeroIsize",
+    "NonZeroU128",
+    "NonZeroU16",
+    "NonZeroU32",
+    "NonZeroU64",
+    "NonZeroU8",
+    "NonZeroUsize",
+    "Saturating",
+    "TryFromIntError",
+    "Wrapping",
+    "classify",
+    "from_str_radix",
+];
+
 /// Whether the crate reaches the `proc_macro` crate. `extern crate proc_macro;` is
 /// the only item that binds it — rustc keeps `proc_macro` out of the extern prelude
 /// of a crate that is not itself a proc-macro build, so a bare `proc_macro::…` path
@@ -6012,7 +6611,7 @@ pub const TEXT_NAMES: &[&str] = &[
 /// The fragments whose own text names `std::str`, and which therefore cannot be spliced
 /// without it. `path` reads `crate::std::str::from_utf8` to answer a component's text
 /// without copying it; a test holds this list to the fragments' text.
-pub const TEXT_DEPENDENTS: &[&str] = &["path"];
+pub const TEXT_DEPENDENTS: &[&str] = &["path", "core_num_ops"];
 
 pub fn names_proc_macro<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
@@ -6818,6 +7417,27 @@ pub fn classify(
         .and_then(|core| module(core, "num"))
         .map(|num_mod| item(Some(num_mod), "FpCategory", true))
         .unwrap_or(0);
+    // `core::num`'s twelve radix parsers, in `IntTy::radix_slot`'s order. The
+    // checker rewrites `<int>::from_str_radix(digits, radix)` into a call of the
+    // one the receiver's width names, so each is looked up by name once here
+    // rather than by path at every call site.
+    let from_str_radix = {
+        let names = [
+            "radix_u8", "radix_u16", "radix_u32", "radix_u64", "radix_u128", "radix_usize",
+            "radix_i8", "radix_i16", "radix_i32", "radix_i64", "radix_i128", "radix_isize",
+        ];
+        let mut slots = [0u32; 12];
+        // The bodies live in the `core_num_ops` fragment, so they are looked up
+        // where that fragment declares its module — a crate that never names
+        // `Wrapping`, `Saturating` or `from_str_radix` has no such module and every
+        // slot stays zero, which the checker refuses by name.
+        if let Some(ops_mod) = module(0, "std").and_then(|std| module(std, "core_num_ops")) {
+            for (slot, name) in names.iter().enumerate() {
+                slots[slot] = item(Some(ops_mod), name, false);
+            }
+        }
+        slots
+    };
     // `core::cell`'s two operations are the backend's: a load and a store through a
     // shared reference. The other two names in that module are declared and left
     // unbound on purpose, so calling one refuses by name.
@@ -7079,6 +7699,7 @@ pub fn classify(
         err: err_variant as u32,
         some: some_variant as u32,
         fp_category,
+        from_str_radix,
     });
     store.intrinsics = intrinsics;
     store.not_built = not_built;
@@ -7133,6 +7754,36 @@ mod tests {
         assert!(with.len() > without.len());
     }
 
+    /// A fragment of `impl` blocks has no `pub struct` to declare, so the demand
+    /// rule learns what it serves from its `pub use` line: `core_num_ops` carries
+    /// `Wrapping` and `Saturating` and nothing else, and a crate that names neither
+    /// must not pay its 84 rows.
+    #[test]
+    fn a_fragment_of_impls_is_demanded_by_the_names_its_pub_use_serves() {
+        let mut words = std::collections::HashSet::new();
+        collect_words("fn main() { println!(\"hi\"); }", &mut words);
+        let quiet = demanded_by(&words, "");
+        assert!(!quiet.contains(&"core_num_ops"), "the impl fragment was kept for a crate that names nothing");
+
+        let mut words = std::collections::HashSet::new();
+        collect_words("use std::num::Wrapping;\nfn main() { let _ = Wrapping(1u8); }", &mut words);
+        assert!(demanded_by(&words, "").contains(&"core_num_ops"), "`Wrapping` did not demand its impls");
+
+        // The other half of the pair, through the path a crate writes it by.
+        let mut words = std::collections::HashSet::new();
+        collect_words("use core::num::Saturating;\n", &mut words);
+        assert!(demanded_by(&words, "").contains(&"core_num_ops"), "`Saturating` did not demand its impls");
+
+        // And the fragment really is the one that carries them.
+        let with = source(&["core_num_ops"]);
+        assert!(with.contains("impl core::ops::Add for Wrapping<$int>"), "the operators are not in the fragment");
+        assert!(with.contains("wrapping_unsigned!(u8);"), "the unsigned widths are not instantiated");
+        assert!(with.contains("saturating_signed!(isize);"), "the signed widths are not instantiated");
+        assert!(with.contains("pub use crate::core::num::{Saturating, Wrapping};"), "the fragment does not declare what it serves");
+        let without = source(&[]);
+        assert!(!without.contains("impl core::ops::Add for Wrapping<$int>"), "the operators spliced for a crate that names nothing");
+    }
+
     /// The two halves of the `std::rc` decision — the `"rc"` fragment and the
     /// floor's `alloc::rc` re-export — are answered by one scan of what the crate
     /// wrote. Asked by text and not by file name: the stdin root is `<stdin>`, so a
@@ -7154,11 +7805,13 @@ mod tests {
         assert!(!names_scalar_rows(std::iter::once("fn main() { println!(\"hello\"); }\n")));
         // Eager the safe way: a local that happens to be called `hash` keeps them.
         assert!(names_scalar_rows(std::iter::once("fn main() { let hash = 1; println!(\"{}\", hash); }\n")));
-        // A crate that reaches `core::cell` keeps them: the `cell` fragment's own
-        // `Cell::take` body calls `T::default()`, and a program that only writes
-        // `c.get()` / `c.take()` never spells the name the rows answer.
-        assert!(names_scalar_rows(std::iter::once("use std::cell::Cell;\nfn main() { let c = Cell::new(1u8); }\n")));
-        assert!(names_scalar_rows(std::iter::once("fn f(c: &core::cell::Cell<u8>) { c.take(); }\n")));
+        // A crate that reaches `core::cell` does *not* keep them by this scan: the
+        // name the rows answer is in the fragment's own `Cell::take` body, which the
+        // crate never writes. That demand is the closure's — see
+        // `fragment_bodies_reach_scalar_rows` and its test — so naming `Cell` here
+        // would be the special case the closure replaced.
+        assert!(!names_scalar_rows(std::iter::once("use std::cell::Cell;\nfn main() { let c = Cell::new(1u8); }\n")));
+        assert!(!names_scalar_rows(std::iter::once("fn f(c: &core::cell::Cell<u8>) { c.take(); }\n")));
         assert!(!names_scalar_rows(Vec::new().into_iter()));
     }
 
@@ -7363,14 +8016,13 @@ mod tests {
         // the module it left out.
         for name in DEMANDED {
             let body = FRAGMENTS.iter().find(|(fragment, _)| *fragment == name).expect("checked above").1;
-            if name == "text" {
-                // The one fragment whose demand name is not its module's: `str` is a word every
-                // crate writes, so the flag is `text` and [`names_text`] decides it. `omitted`
-                // still records the module the text declares, which is the resolver's question.
-                assert_eq!(declared_module(body), Some("str"), "the `text` fragment's module");
-                continue;
-            }
-            assert_eq!(declared_module(body), Some(name), "the `{name}` fragment's module");
+            // `text` is the one fragment whose demand name is not its module's: `str` is
+            // a word every crate writes, so the flag is `text` while `omitted` records the
+            // module the text declares, which is the resolver's question.
+            let want = if name == "text" { "str" } else { name };
+            assert_eq!(declared_modules(body).first().copied(), Some(want), "the `{name}` fragment's first module");
         }
     }
 }
+
+

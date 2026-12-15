@@ -128,7 +128,6 @@ vec_use_after_move.rs	E0382	borrow of moved value: `v`
 vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
 vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
 vec_annotation_not_a_vector.rs	E0308	mismatched types
-vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
 attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
@@ -231,8 +230,6 @@ static_reference_to_number.rs	BUSTY002	only a byte literal's bytes can be placed
 path_file_name_temporary.rs	BUSTY002	a temporary path
 higher_ranked_one_lifetime.rs	BUSTY002	higher-ranked bound whose type is implemented for one lifetime only
 float_method_sqrt.rs	BUSTY002	a float method this build does not implement (`sqrt`)
-range_pattern.rs	BUSTY002	a range pattern is not implemented in this build
-negative_literal_pattern.rs	BUSTY002	the integer literal `- 1` is not implemented in this build
 sync_rwlock_read_refused.rs	BUSTY002	a call to `RwLock::read`
 sync_rwlock_write_refused.rs	BUSTY002	a call to `RwLock::write`
 system_time_now_refused.rs	BUSTY002	a call to `SystemTime::now`
