@@ -5028,7 +5028,7 @@ impl<'a> Checker<'a> {
                 }
                 continue;
             }
-            let answer = self.res.bound_answer(ty, bound.trait_def, &bound.args, &[]);
+            let answer = self.res.bound_answer(self.store, ty, bound.trait_def, &bound.args, &[]);
             let name = self.res.trait_name(self.store, bound.trait_def);
             if let Some((code, message)) = bound_failure(answer, self.shown(ty), name) {
                 self.diags.error(code, info.span, message);
@@ -6636,7 +6636,7 @@ impl<'a> Checker<'a> {
     /// instance, which a call to a function never does.
     fn report_broken_bounds(&mut self, template: DefId, args: &[Ty], span: Span) -> bool {
         let params = self.res.params(template).to_vec();
-        let broken = self.res.broken_bounds_with(self.store, template, args);
+        let broken = self.res.broken_bounds(self.store, template, args);
         let found = broken.into_iter().find(|(arg, bound, _)| bound_really_broken(self.res, self.store, *arg, *bound));
         let Some((arg, bound, bound_args)) = found else {
             return true;
@@ -6669,7 +6669,7 @@ impl<'a> Checker<'a> {
         span: Span,
         params: &[busty_resolve::GenericParam],
     ) -> bool {
-        let answer = self.res.bound_answer(arg, bound, bound_args, args);
+        let answer = self.res.bound_answer(self.store, arg, bound, bound_args, args);
         let name = self.res.bound_name(bound, bound_args, params);
         let Some((code, message)) = bound_failure(answer, self.shown(arg), name) else {
             return false;
@@ -9092,7 +9092,7 @@ self.is_place(base)
         let want_name = self.res.ty_name(want);
         // A bound that re-asks itself is not a subject that implements nothing:
         // rustc names the cycle (E0275) and never reaches the binding question.
-        let answer = self.res.bound_answer(arg, trait_def, &[], &[]);
+        let answer = self.res.bound_answer(self.store, arg, trait_def, &[], &[]);
         if let Some(reported) = bound_failure(answer, arg_name.clone(), trait_name.clone()) {
             return reported;
         }
@@ -13465,7 +13465,7 @@ self.is_place(base)
             );
             return Err(());
         };
-        if !self.res.implements(concrete, trait_def) {
+        if !self.res.implements(self.store, concrete, trait_def) {
             let trait_name = self.res.trait_name(self.store, trait_def);
             let ty_name = self.shown(concrete);
             self.diags.error(
@@ -21455,7 +21455,7 @@ self.is_place(base)
             }
         }
         let Some(from_def) = self.res.builtin_trait_def("From") else { return Ok(None) };
-        if !self.res.implements_args(target, from_def, &[recv_ty], &[], &[]) {
+        if !self.res.implements_args(self.store, target, from_def, &[recv_ty], &[], &[]) {
             return Ok(None);
         }
         let Some((method, inst)) = self.conversion_method(target, from_def, &[recv_ty], "from", span) else {
@@ -21789,7 +21789,7 @@ self.is_place(base)
             self.diags.rewind(mark);
             return Ok(None);
         };
-        if !self.res.implements_args(base_ty, asref_def, &[target], &[], &[]) {
+        if !self.res.implements_args(self.store, base_ty, asref_def, &[target], &[], &[]) {
             self.diags.rewind(mark);
             return Ok(None);
         }
@@ -32800,9 +32800,18 @@ self.function_item_of(segments)
                                         .first()
                                         .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
                                 if unit {
-                                    let inst: Vec<Ty> = (0..self.res.params(value).len())
-                                        .map(|_| self.fresh_generic(span))
-                                        .collect();
+                                    // A generic unit struct's value is an
+                                    // instantiation whose arguments the context
+                                    // supplies: `W { h: ::std::marker::PhantomData }`
+                                    // on a field declared `PhantomData<u8>` is the
+                                    // field's argument, exactly as the bare spelling
+                                    // is. One open generic per parameter is what
+                                    // settles the ones nothing names.
+                                    let params = self.res.params(value).len();
+                                    let inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+                                        Some(Some((want, args))) if want == value && args.len() == params => args,
+                                        _ => (0..params).map(|_| self.fresh_generic(span)).collect(),
+                                    };
                                     let ty = if inst.is_empty() {
                                         Ty::Adt(value)
                                     } else {
@@ -35711,7 +35720,7 @@ impl Finalize<'_> {
                 if self.reported_bounds.contains(&id) {
                     return ty;
                 }
-                for (arg, bound, bound_args) in self.res.broken_bounds(def, &args) {
+                for (arg, bound, bound_args) in self.res.broken_bounds(self.store, def, &args) {
                     if !bound_really_broken(self.res, self.store, arg, bound) {
                         continue;
                     }
@@ -36009,7 +36018,7 @@ impl Finalize<'_> {
                 // names the cycle (E0275) instead of saying the type does not
                 // implement the trait (E0277), and a program it reports that way
                 // gets the same sentence here.
-                let answer = self.res.bound_answer(*arg, bound, bound_args, &args);
+                let answer = self.res.bound_answer(self.store, *arg, bound, bound_args, &args);
                 if answer == busty_resolve::BoundAnswer::Overflow {
                     let name = self.res.bound_name(bound, bound_args, &params);
                     if let Some((code, message)) = bound_failure(answer, self.res.ty_name(*arg), name) {
@@ -37870,7 +37879,7 @@ fn failing_member(
     bound_args: &[Ty],
     subst: &[Ty],
 ) -> Option<(Ty, Ty)> {
-    let holds = |member: Ty| res.bound_holds_in(member, bound, bound_args, subst);
+    let holds = |member: Ty| res.bound_holds_in(store, member, bound, bound_args, subst);
     match ty {
         Ty::Tuple(index) => store.tuple_of(index)?.iter().copied().find_map(|member| {
             if holds(member) {
@@ -37905,7 +37914,7 @@ fn report_unmet_bound(
     // so it is refused by name, naming the lifetime the impl wrote and the binder
     // the use asked for.
     if let Some(lifetime) = res.higher_ranked_breaks(arg, bound) {
-        if res.bound_holds_in(arg, bound, bound_args, subst) {
+        if res.bound_holds_in(store, arg, bound, bound_args, subst) {
             let name = res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params);
             refusal(
                 diags,
