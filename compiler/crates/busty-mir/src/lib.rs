@@ -3007,6 +3007,28 @@ impl Builder<'_> {
                 );
                 Ok(Operand::Copy(out))
             }
+            // A `char` pattern as the text it spells: the scalar written into a
+            // four-byte slot of this frame's — the widest encoding a scalar has —
+            // and read back as the pair of words the byte kernels take. The slot
+            // is zeroed first so the bytes past the encoding are defined, and the
+            // length is the width the encoder returned rather than the slot's.
+            TExprKind::CharText(inner) => {
+                let code = self.lower_expr(inner)?;
+                let byte = Ty::Int(IntTy::U8);
+                let buffer = self.temp(Ty::Array { elem: ElemTy::Int(IntTy::U8), len: 4 });
+                self.assign(buffer, Rvalue::ArrayRepeat { value: Operand::Int(0, byte), len: 4 });
+                let view = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: true });
+                self.assign(
+                    view,
+                    Rvalue::MakeSlice { place: Place { local: buffer, projections: Vec::new() }, elem: ElemTy::Int(IntTy::U8), len: 4 },
+                );
+                let text = self.temp(expr.ty);
+                self.assign(
+                    text,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), args: vec![code, Operand::Copy(view)] },
+                );
+                Ok(Operand::Copy(text))
+            }
             TExprKind::MapNew { .. } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::MapNew), args: Vec::new() });
