@@ -295,9 +295,14 @@ impl ProcMacroCrate {
         })?;
         // SAFETY: `symbol` was found in this dylib's own bytes and carries rustc's
         // declaration prefix, so the slot is a `&'static [ProcMacro]` written by
-        // the `proc-macro` crate for exactly this purpose. That the slot's
-        // `ProcMacro` layout matches this process's `proc_macro` is the caller's
-        // precondition (same rustc generation), not something checked here.
+        // the `proc-macro` crate for exactly this purpose; the null check below
+        // covers the one way that can be wrong on a well-formed crate. That the
+        // slot's `ProcMacro` layout matches this process's `proc_macro` is the
+        // caller's precondition (same rustc generation), not something checked here.
+        // The `'static` awarded to the slice is real only while the dylib stays
+        // loaded, which the field order in `ProcMacroCrate` and its `Drop` establish
+        // (see the struct's field comments), and the slice is read-only: expansion
+        // goes through the `client` fn pointers it holds, never by rewriting it.
         let decls: &'static [proc_macro::bridge::client::ProcMacro] = unsafe {
             let slot = lib.get::<*const &'static [proc_macro::bridge::client::ProcMacro]>(symbol.as_bytes()).map_err(|e| {
                 MacroError::new(ErrorCode::Load, format!("`{symbol}` in {} is not a declaration slot: {e}", path.display()))

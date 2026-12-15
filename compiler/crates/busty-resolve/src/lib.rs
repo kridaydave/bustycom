@@ -1965,6 +1965,37 @@ impl Resolution {
         }
     }
 
+    /// [`Resolution::ty_name`] with the store in reach, for the two shapes whose names
+    /// live in a table this function can read: a tuple's members and an array whose
+    /// element is itself a tuple. Everything else delegates, because a decl order that
+    /// names a `Box`, a closure or a captured address is better served by whichever
+    /// caller wants it — an arm no call site can reach is a claim nobody checks.
+    ///
+    /// A caller without a store asks [`Resolution::ty_name`] and gets `{tuple}` for a
+    /// tuple rather than a wrong name; the bound-failure sentence is the caller that
+    /// can always have one, and rustc names the members there.
+    pub fn ty_name_with(&self, store: &Store, ty: Ty) -> String {
+        match ty {
+            Ty::Tuple(index) => match store.tuple_of(index) {
+                Some(elements) => {
+                    let listed: Vec<String> = elements.iter().map(|element| self.ty_name_with(store, *element)).collect();
+                    match elements.len() {
+                        1 => format!("({},)", listed[0]),
+                        _ => format!("({})", listed.join(", ")),
+                    }
+                }
+                None => "{tuple}".to_owned(),
+            },
+            // An element carried inline is the only one `ty_name_in` can see, so a
+            // tuple element is where `[{tuple}; 2]` came from.
+            Ty::Array { elem, len } => match elem.inline_ty() {
+                Some(element) => format!("[{}; {len}]", self.ty_name_with(store, element)),
+                None => format!("[{}; {len}]", self.ty_name(elem.ty(store))),
+            },
+            other => self.ty_name(other),
+        }
+    }
+
     pub fn ty_name(&self, ty: Ty) -> String {
         match ty {
             Ty::Adt(def) => self.adt_name(def).unwrap_or("{struct}").to_owned(),
@@ -10051,6 +10082,38 @@ pub fn register(
         alias_pending = next;
     }
 
+    // 4c. The fields that waited for an alias. The field pass above runs before
+    //     the alias pass because an alias may name a struct whose fields are laid
+    //     out there (`type R<T> = Result<T, Error>`), and the alias pass runs to a
+    //     fixpoint for the reason it gives. The two orders are both needed, so a
+    //     struct whose field names a generic alias applied to its own parameter
+    //     (`type Buf<T> = Vec<T>; struct Bufs<T> { buf: Buf<T> }`) was deferred by
+    //     the field pass and had no row when an `impl` below instantiated it at
+    //     step 7 — refused as `an instantiation of `Bufs`, a type declared without a
+    //     layout`. Every alias has a row now, so the wait is over here.
+    //     A field still unresolved after this names something this pass cannot lay
+    //     out — a length written as an associated constant is the shape — and it
+    //     keeps waiting for the pass after the impls, which is where `deferred` goes.
+    let mut still_deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::with_capacity(deferred.len());
+    for (def, item, module) in deferred {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None);
+        let mut scratch = Diags::new();
+        res.building.push(def);
+        let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
+        res.building.pop();
+        match resolved {
+            Some(adt_def) => res.adts.push(def, adt_def),
+            None if scratch.has_errors() => {
+                for diagnostic in scratch.items() {
+                    diags.push(diagnostic.clone());
+                }
+            }
+            None => still_deferred.push((def, item, module)),
+        }
+    }
+    let deferred = still_deferred;
+
     // 5. Signatures, now that `Ty` can name a struct or an enum.
     for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
@@ -12623,16 +12686,14 @@ fn array_len(
         );
         return None;
     }
-    // A primitive's own bound (`[T; <u8>::MAX]`): no impl declares it, and the
-    // value is the width's own, exactly as in a body.
+    // A primitive's own constant (`[T; <u8>::MAX]`, `[T; <u16>::BITS]`): no impl
+    // declares it, and the value is the one the store's table gives the same
+    // spelling in a body.
     if trait_path.is_none() {
-        if let Ty::Int(int) = self_ty {
-            match name.as_str() {
-                "MIN" => return Some(ArrayLength::Value(int.min().max(0) as u64)),
-                "MAX" => return Some(ArrayLength::Value(int.max().max(0) as u64)),
-                "BITS" => return Some(ArrayLength::Value(int.bits() as u64)),
-                _ => {}
-            }
+        if let Some(value) =
+            busty_store::primitive_const(under_alias(res, self_ty), name).and_then(busty_store::PrimConst::int_value)
+        {
+            return Some(ArrayLength::Value(value.max(0) as u64));
         }
     }
     let candidates = match trait_path {
@@ -13039,24 +13100,27 @@ fn len_value_env(
             len_binary(*op, left, right)
         }
         Ek::QualifiedPath(path) if path.trait_path.is_empty() => {
-            // `<u8>::MAX`: a primitive's own bound, as in `len_path_value`.
-            match &path.self_ty {
-                TySrc::Int(int) => match path.name.as_str() {
-                    "MIN" => Ok(LenVal::Int(int.min())),
-                    "MAX" => Ok(LenVal::Int(int.max())),
-                    "BITS" => Ok(LenVal::Int(int.bits() as i128)),
-                    _ => Err(LenMiss::Refused(format!("no associated constant named `{}` on this primitive", path.name))),
-                },
-                TySrc::Named(head) => match busty_store::IntTy::from_name(head) {
-                    Some(int) => match path.name.as_str() {
-                        "MIN" => Ok(LenVal::Int(int.min())),
-                        "MAX" => Ok(LenVal::Int(int.max())),
-                        "BITS" => Ok(LenVal::Int(int.bits() as i128)),
-                        _ => Err(LenMiss::Refused(format!("no associated constant named `{}` on this primitive", path.name))),
+            // `<u8>::MAX` / `<Mask>::BITS`: a primitive's own constant, read from
+            // the type the qualifier names — an alias to it included — so this
+            // folds what the same name written as a path folds.
+            let owner = const_owner_src(res, store, module, &path.self_ty, res.len_self_ty.unwrap_or(Ty::Unit));
+            match owner.map(|ty| under_alias(res, ty)) {
+                Some(ty) => match busty_store::primitive_const(ty, &path.name) {
+                    Some(bound) => match bound.int_value() {
+                        Some(value) => Ok(LenVal::Int(value)),
+                        None => Err(LenMiss::Refused(format!(
+                            "`{}` on `{}` is a float, which no length this build folds can be",
+                            path.name,
+                            res.ty_name(ty)
+                        ))),
                     },
-                    None => Err(LenMiss::Refused(format!("`{}` is not a primitive type here", head))),
+                    None => Err(LenMiss::Refused(format!(
+                        "no associated constant named `{}` on `{}`",
+                        path.name,
+                        res.ty_name(ty)
+                    ))),
                 },
-                other => Err(LenMiss::Refused(format!("a bound on `{}` in a constant", other.describe()))),
+                None => Err(LenMiss::Refused(format!("a bound on `{}` in a constant", path.self_ty.describe()))),
             }
         }
         Ek::MethodCall(payload) if payload.name == "ilog10" && payload.args.is_empty() => {
@@ -13260,24 +13324,35 @@ fn layout_is_known(res: &Resolution, store: &Store, ty: Ty) -> bool {
     }
 }
 
-/// One of a float's integer-valued constants, by the type's own name and the
-/// constant's: the counts rustc gives `RADIX`, `MANTISSA_DIGITS`, `DIGITS` and the
-/// four exponents. `None` for anything else, including the type's float values,
-/// which no length can be.
-fn float_count(ty: &str, name: &str) -> Option<i64> {
-    let wide = match busty_store::FloatTy::from_name(ty)? {
-        busty_store::FloatTy::F64 => true,
-        busty_store::FloatTy::F32 => false,
-    };
-    Some(match name {
-        "RADIX" => i64::from(if wide { f64::RADIX } else { f32::RADIX }),
-        "MANTISSA_DIGITS" => i64::from(if wide { f64::MANTISSA_DIGITS } else { f32::MANTISSA_DIGITS }),
-        "DIGITS" => i64::from(if wide { f64::DIGITS } else { f32::DIGITS }),
-        "MAX_EXP" => i64::from(if wide { f64::MAX_EXP } else { f32::MAX_EXP }),
-        "MIN_EXP" => i64::from(if wide { f64::MIN_EXP } else { f32::MIN_EXP }),
-        "MAX_10_EXP" => i64::from(if wide { f64::MAX_10_EXP } else { f32::MAX_10_EXP }),
-        "MIN_10_EXP" => i64::from(if wide { f64::MIN_10_EXP } else { f32::MIN_10_EXP }),
-        _ => return None,
+/// The type a name denotes with every alias in front of it taken off: with
+/// `type Mask = u16;`, the `Ty::Adt` that `Mask::BITS` resolves its head to is
+/// `u16` — the type whose own constants it reads.
+///
+/// A chain ends where the row is not an alias, and the count bounds a cycle
+/// (refused separately, as `E0391`). A generic alias's right-hand side names its
+/// own parameters, so it is answered as written and a constant read through it is
+/// not a primitive's.
+fn under_alias(res: &Resolution, ty: Ty) -> Ty {
+    let mut ty = ty;
+    for _ in 0..32 {
+        let Ty::Adt(def) = ty else { break };
+        let Some(row) = res.aliases.get(def) else { break };
+        ty = row.rhs;
+    }
+    ty
+}
+
+/// A primitive's constant as the registration-time folders hold it: an integer as
+/// its value, a float as its value, and a non-finite one as the number its own bit
+/// pattern is — the same value rustc's constant is, which prints as `NaN` or `inf`.
+fn prim_const_value(bound: busty_store::PrimConst) -> Option<ConstVal> {
+    Some(match bound {
+        busty_store::PrimConst::Int { value, .. } => ConstVal::Int(value),
+        busty_store::PrimConst::Float { value, .. } => ConstVal::Float(value),
+        busty_store::PrimConst::FloatBits { bits, ty } => ConstVal::Float(match ty {
+            busty_store::FloatTy::F32 => f64::from(f32::from_bits(bits as u32)),
+            busty_store::FloatTy::F64 => f64::from_bits(bits),
+        }),
     })
 }
 
@@ -13301,29 +13376,22 @@ fn len_path_value(
         // *inherent* constant when the type has one — `impl Float for f64 { const
         // MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS; }` is the primitive's own
         // count, not a recursion through the impl it is written in — so `Self` is
-        // read as the type it was bound to here.
-        let primitive = match segments[0].as_str() {
-            "Self" => res.len_self_ty.map(|ty| res.ty_name(ty)),
-            other => Some(other.to_owned()),
+        // read as the type it was bound to here. Every other head is the type the
+        // name denotes, an alias or a `use`d name included: `[u8; Mask::BITS]` with
+        // `type Mask = u16;` reads the length `[u8; u16::BITS]` reads. A float's
+        // counts are integers and fold, and a float's *value* — `f32::MAX` — has no
+        // integer to be, so it is refused rather than read as one.
+        let head = match segments[0].as_str() {
+            "Self" => res.len_self_ty,
+            other => const_owner(res, store, module, other, Ty::Unit),
         };
-        if let Some(int) = primitive.as_deref().and_then(busty_store::IntTy::from_name) {
-            match segments[1].as_str() {
-                "MIN" => return Ok(LenVal::Int(int.min())),
-                "MAX" => return Ok(LenVal::Int(int.max())),
-                "BITS" => return Ok(LenVal::Int(int.bits() as i128)),
-                _ => {}
-            }
-        }
-        // A float's own counts, which are integers: `[u8; f64::MAX_10_EXP as usize]`
-        // and zmij's `[u64; f64::MAX_10_EXP - Self::MIN_DEC_EXP + 1]`. The value is
-        // the one the checker gives the same spelling in a body, so a length and a
-        // `println!` cannot disagree about it.
-        if let Some(ty) = primitive.as_deref() {
-            if busty_store::FloatTy::from_name(ty).is_some() {
-                if let Some(count) = float_count(ty, &segments[1]) {
-                    return Ok(LenVal::Int(count as i128));
-                }
-            }
+        if let Some(bound) = head.and_then(|ty| busty_store::primitive_const(under_alias(res, ty), &segments[1])) {
+            return match bound.int_value() {
+                Some(value) => Ok(LenVal::Int(value)),
+                None => Err(LenMiss::Refused(format!(
+                    "`{written}` is a float, which no length this build folds can be"
+                ))),
+            };
         }
     }
     let mut at = module;
@@ -18467,17 +18535,13 @@ fn const_expr(
         }
         ExprKind::Path(path) if path.segments.len() == 2 => {
             let (head, name) = (&path.segments[0], &path.segments[1]);
-            // A primitive's own bounds, as in `len_path_value`: no item declares
-            // them, and `$Signed::MAX.ilog10()` reads this one first.
-            if let Some(int) = busty_store::IntTy::from_name(head) {
-                match name.as_str() {
-                    "MIN" => return Some(ConstVal::Int(int.min())),
-                    "MAX" => return Some(ConstVal::Int(int.max())),
-                    "BITS" => return Some(ConstVal::Int(int.bits() as i128)),
-                    _ => {}
-                }
-            }
             let owner = const_owner(res, store, module, head, self_ty)?;
+            // A primitive's own constant, as in `len_path_value`: no item declares
+            // it, `$Signed::MAX.ilog10()` reads it, and an alias to the primitive
+            // (`type Mask = u16;` then `Mask::MAX`) answers the same value.
+            if let Some(bound) = busty_store::primitive_const(under_alias(res, owner), name) {
+                return prim_const_value(bound);
+            }
             let constant = res.const_by_name(owner, name)?;
             // A constant of the same type that is still being folded is a cycle:
             // rustc's E0391, refused here as "not a literal this build evaluates".
@@ -18554,13 +18618,8 @@ fn const_expr(
             // `<u8>::MAX`: no trait is named, so the primitive's own bound is
             // the value — the qualified spelling of the two-segment path above.
             if path.trait_path.is_empty() {
-                if let Ty::Int(int) = owner {
-                    match path.name.as_str() {
-                        "MIN" => return Some(ConstVal::Int(int.min())),
-                        "MAX" => return Some(ConstVal::Int(int.max())),
-                        "BITS" => return Some(ConstVal::Int(int.bits() as i128)),
-                        _ => {}
-                    }
+                if let Some(bound) = busty_store::primitive_const(under_alias(res, owner), &path.name) {
+                    return prim_const_value(bound);
                 }
             }
             let trait_def = res.trait_path(store, module, &path.trait_path.join("::"))?;

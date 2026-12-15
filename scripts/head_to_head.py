@@ -162,7 +162,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from harness.core import exec as ex  # noqa: E402
-from harness.core import fixture, host, util  # noqa: E402
+from harness.core import fixture, host, identity, util  # noqa: E402
 
 # The debug build, named rather than defaulted to. `head_to_head` has no default for
 # `--bustc`; the two instruments that import this (`shape_peak`, `phase_peak`) measure
@@ -1700,7 +1700,17 @@ def main(argv=None):
                    timeout=input_timeout, budget=args.budget_s, deadline=deadline,
                    attribute=args.attribution)
     noise_after = host.noise()
+    binary = identity.binary_identity(args.bustc, ROOT)
     problems = gate(rows)
+    if binary and binary.get("stale"):
+        # Kept beside the rows rather than raised: the artifact is still written, so a
+        # reader sees the peaks this binary produced and the sentence saying which tree
+        # they are not about.
+        problems.append(
+            "the compiler is older than the tree it is being read as: %s was written %s "
+            "and the newest source is %s, so this sweep measured a binary this tree did "
+            "not produce. Rebuild, then measure again"
+            % (binary.get("path"), binary.get("written"), binary.get("newest_source")))
     if any(row["status"] == "budget" for row in rows):
         finish({"ok": False, "error": "the wall budget ran out", "rows": rows,
                 "summary": summary_of(rows), "measured": len(rows)}, 3)
@@ -1710,10 +1720,17 @@ def main(argv=None):
         "ok": not problems,
         "error": problems[0] if len(problems) == 1 else (problems or None),
         "measured": summary["claimable"],
-        "bustc": {"path": os.path.abspath(args.bustc),
-                  "sha256": _sha256_file(os.path.abspath(args.bustc)),
-                  "md5": _md5_file(os.path.abspath(args.bustc)),
-                  "profile": profile_of(args.bustc)},
+        # The binary this row is about, and whether the tree holds a source newer than
+        # it: `written`, `newest_source` and `stale` come from `harness.core.identity`,
+        # the same record the corpus gate names a verdict by. A stale binary is a
+        # different compiler, so it is a problem here and a refusal in `check_bar.py`
+        # rather than a footnote -- the peak of a binary nobody built from this tree is
+        # not a number about this tree.
+        "bustc": dict({"path": os.path.abspath(args.bustc),
+                       "sha256": _sha256_file(os.path.abspath(args.bustc)),
+                       "md5": _md5_file(os.path.abspath(args.bustc)),
+                       "profile": profile_of(args.bustc)},
+                      **(binary or {})),
         "rustc": _rustc_version(),
         "host": {"hostname": info.get("hostname"),
                  "cpu": info.get("cpu", {}).get("Model name"),

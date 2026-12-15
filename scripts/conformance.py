@@ -107,6 +107,9 @@ import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from harness.core import identity as shared_identity  # noqa: E402
 PAGE = os.path.join(ROOT, "README.md")
 CORPUS = os.path.join(ROOT, "conformance", "corpus")
 ARTIFACT = os.path.join(ROOT, "conformance", "scoreboard.json")
@@ -1287,62 +1290,33 @@ def digest_of(path):
         return None
 
 
-# Where a compiler's sources live, for the staleness half of `binary_identity`.
-# `cargo` decides what to rebuild from mtimes and fingerprints, so an artifact
-# survives a tree it no longer matches: a branch that changes one crate's source
-# rebuilds that crate, and the verdict can still be about a binary whose other
-# crates are the ones it inherited — or, when the tree does not compile at all,
-# about a binary nothing in this tree could have produced.
-SOURCE_ROOTS = ("compiler/crates", "compiler/Cargo.toml", "compiler/Cargo.lock")
+# Where a compiler's sources live, and the record that says which binary produced a
+# verdict. One definition, in `harness/core/identity.py`, shared with
+# `scripts/head_to_head.py` and `scripts/check_bar.py`: `cargo` decides what to rebuild
+# from mtimes and fingerprints, so an artifact survives a tree it no longer matches, and
+# every instrument that answers "which compiler was this?" has to give the same answer.
+# The keys and the path spelling are unchanged by the move (`path` is relative to the
+# repository when the binary is inside it), so this file's record is byte-identical.
+SOURCE_ROOTS = shared_identity.SOURCE_ROOTS
 
 
 def source_mtimes():
     """Every `.rs` file and manifest under the compiler, with its mtime."""
-    stamps = []
-    for root in SOURCE_ROOTS:
-        full = os.path.join(ROOT, root)
-        if os.path.isfile(full):
-            stamps.append(os.path.getmtime(full))
-            continue
-        for base, dirs, files in os.walk(full):
-            dirs[:] = [d for d in dirs if d != "target"]
-            for name in files:
-                if name.endswith(".rs") or name == "Cargo.toml":
-                    stamps.append(os.path.getmtime(os.path.join(base, name)))
-    return stamps
+    return shared_identity.source_mtimes(ROOT)
 
 
 def binary_identity(bustc):
     """What a verdict was computed by: the binary's path, its md5, when it was
     written, and whether the tree holds a source newer than it.
 
-    A build that printed `Finished` can hand back a binary built before the last
-    edit, and a gate whose numbers did not move cannot tell an author which tree
-    they are about. Naming the binary beside the verdict answers that in one line;
-    `stale` is the other half, because a source newer than the binary means the
-    build covered a tree this verdict is not about. Every artifact carries this
-    block and `binary_problems` fails a run whose binary is older than its tree — a
-    field only `--text` printed meant the mode CI runs (`--gate --shard … --json`)
-    published a verdict about a binary nothing in the record named. It is outside
-    `MEASUREMENT`, so a re-run on the same tree does not restamp the committed
-    record.
+    The record lives in `harness/core/identity.py`; this is the name this file's callers
+    use. Every artifact carries this block and `binary_problems` fails a run whose binary
+    is older than its tree — a field only `--text` printed meant the mode CI runs
+    (`--gate --shard … --json`) published a verdict about a binary nothing in the record
+    named. It is outside `MEASUREMENT`, so a re-run on the same tree does not restamp the
+    committed record.
     """
-    try:
-        with open(bustc, "rb") as f:
-            digest = hashlib.md5(f.read()).hexdigest()
-        written = os.path.getmtime(bustc)
-    except OSError:
-        return None
-    stamps = source_mtimes()
-    newest = max(stamps) if stamps else None
-    return {
-        "path": repo_path(bustc),
-        "md5": digest,
-        "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)),
-        "newest_source": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest))
-                          if newest is not None else None),
-        "stale": newest is not None and newest > written,
-    }
+    return shared_identity.binary_identity(bustc, ROOT)
 
 
 def binary_problems(artifact):
