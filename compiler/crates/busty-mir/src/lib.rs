@@ -999,17 +999,9 @@ fn option_payload_place(place: &Place) -> Place {
 fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
     let mut projections = Vec::new();
     let mut ty = ty;
-    loop {
-        let pointee = match ty {
-            Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::AppRef { app, .. } => Ty::App(app),
-            Ty::PrimRef { elem, .. } => elem.ty(store),
-            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
-                Some(pointee) => pointee,
-                None => break,
-            },
-            _ => break,
-        };
+    // The layer map is the checker's own, so the projection the patterns are
+    // matched in is the type the checker typed them against.
+    while let Some(pointee) = busty_typeck::pattern_pointee_once(store, ty) {
         projections.push(Projection::Deref);
         ty = pointee;
     }
@@ -6700,25 +6692,26 @@ impl Builder<'_> {
                 self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
             }
             TPat::Int { value, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Int(*value, ty)));
+                let (operand, ty) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Int(*value, ty)));
             }
             TPat::Bool(value) => {
-                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
+                let (operand, _) = self.pattern_value(place);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, operand, Operand::Bool(*value)));
             }
             // Both ends of a range are one comparison each, and the test is their
             // conjunction. The bound is the scrutinee's own type, so a `char`
             // range compares code points and an integer one its values.
             TPat::IntRange { lo, hi, inclusive, .. } => {
-                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                let (operand, ty) = self.pattern_value(place);
                 let above = self.temp(Ty::Bool);
-                self.assign(above, Rvalue::Binary(BinOp::Ge, Operand::Copy(place.local), Operand::Int(*lo, ty)));
+                self.assign(above, Rvalue::Binary(BinOp::Ge, operand, Operand::Int(*lo, ty)));
                 let below = self.temp(Ty::Bool);
                 let op = match inclusive {
                     true => BinOp::Le,
                     false => BinOp::Lt,
                 };
-                self.assign(below, Rvalue::Binary(op, Operand::Copy(place.local), Operand::Int(*hi, ty)));
+                self.assign(below, Rvalue::Binary(op, operand, Operand::Int(*hi, ty)));
                 self.assign(yes, Rvalue::Binary(BinOp::BitAnd, Operand::Copy(above), Operand::Copy(below)));
             }
             // The length is the whole test: `[a, b]` matches a slice of two and
@@ -6757,6 +6750,32 @@ impl Builder<'_> {
             }
         }
         Some(Operand::Copy(yes))
+    }
+
+    /// The operand a pattern's scalar test compares, and the type that value has.
+    /// A pattern over a reference is matched against the value the reference names
+    /// — the checker peels the same layers to type it — so the place the pattern
+    /// hands the test carries those dereferences, and the comparison reads through
+    /// them into a temporary rather than testing the address the scrutinee local
+    /// holds. The layer types come from the checker's own
+    /// `pattern_pointee_once`, so the two cannot disagree about what is behind a
+    /// reference.
+    fn pattern_value(&mut self, place: &Place) -> (Operand, Ty) {
+        let mut ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+        if place.projections.is_empty() {
+            return (Operand::Copy(place.local), ty);
+        }
+        for projection in &place.projections {
+            match projection {
+                Projection::Deref => ty = busty_typeck::pattern_pointee_once(self.store, ty).unwrap_or(ty),
+                // A scalar test is made against the pattern's own place, whose only
+                // projections are the dereferences above; a field has its own local.
+                _ => {}
+            }
+        }
+        let value = self.temp(ty);
+        self.assign(value, Rvalue::Read(place.clone()));
+        (Operand::Copy(value), ty)
     }
 
     /// Whether this pattern takes a `Copy`-less value out of the scrutinised
