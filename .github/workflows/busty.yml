@@ -1897,7 +1897,13 @@ jobs:
         # base pair did not run) are a *measurement that did not happen* -- a refusal, a
         # rung this check cannot enumerate, a missing build -- and they are reported as
         # skipped-not-passed with a warning, because a flake in this lane must not read
-        # as a 10x violation. Any other code is this job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
+        # as a 10x violation. 6 (the host was too busy for a ratio to be claimed) is a
+        # measurement that did not happen too, and it is red on purpose: a green check
+        # over a busy-host row is a merge block clearing on a number the crew rules
+        # forbid quoting, so the lane asks for a re-run instead. 7 (the binary is older
+        # than the tree) is red for the same reason: the row is about a compiler this
+        # checkout did not produce, so a re-run is the answer. Any other code is this
+        # job's own bug. `memory/bar` is inside the `memory/` upload below ('Keep the
         # peaks'), so a red bar can be read without re-running anything.
         #
         # What a violation prints is the whole enforcement: the rung, the own ratio
@@ -1942,6 +1948,17 @@ jobs:
             0) echo "::notice::the 10x bar holds on every priced rung; see memory/bar/report.txt" ;;
             2) echo "::error::the 10x bar is violated; see memory/bar/report.txt" ; exit 2 ;;
             3|4|5) echo "::warning::the bar was not measured (exit $code) -- skipped, not passed; see memory/bar/report.txt" ;;
+            # The host was too busy for a ratio to be claimed (`noise.level` not quiet, or
+            # `can_claim_differences` false). That is neither a pass nor a violation of
+            # the bar, so it is its own red: re-running this lane on a quiet runner is the
+            # fix, and a green check over a busy-host row is the reading this code exists
+            # to stop.
+            6) echo "::error::the host was too busy for a bar reading, so nothing was judged -- re-run this lane; see memory/bar/report.txt" ; exit 6 ;;
+            # The binary is older than a source under `compiler/`, so this run describes a
+            # compiler this checkout did not produce. The step above already built it: a
+            # red here means that build handed back a stale binary, or that the build
+            # step was skipped, and either is a defect in the job rather than in the tree.
+            7) echo "::error::the compiler is older than this tree, so the row describes a different compiler -- rebuild and re-run; see memory/bar/report.txt" ; exit 7 ;;
             *) echo "::error::check_bar.py exited $code, which is this job's own fault" ; exit "$code" ;;
           esac
 
