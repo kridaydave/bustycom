@@ -10701,6 +10701,9 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
                 }
         })
     }
+    /// The spans every item already in the list is keyed by. Built only once an
+    /// item has been found — the crate that declares none pays for no set at all,
+    /// which is every crate whose bodies call no macro.
     fn known(items: &[ItemTree]) -> HashSet<(FileId, u32)> {
         let mut out = HashSet::new();
         walk_items(items, &mut |item| {
@@ -10715,7 +10718,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         s: &mut Session,
         item: &ItemTree,
         f: &busty_syntax::FnTree,
-        seen: &HashSet<(FileId, u32)>,
+        seen: Option<&HashSet<(FileId, u32)>>,
     ) -> Vec<(ItemTree, Option<(FileId, u32)>)> {
         let mut owned = None;
         let body = match f.body_span {
@@ -10744,7 +10747,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         };
         busty_syntax::nested_items_scoped(body)
             .into_iter()
-            .filter(|(nested, _)| !seen.contains(&(nested.span.file, nested.span.lo)))
+            .filter(|(nested, _)| !seen.is_some_and(|seen| seen.contains(&(nested.span.file, nested.span.lo))))
             .map(|(nested, block)| (nested, block.map(|span| (span.file, span.lo))))
             .collect()
     }
@@ -10754,7 +10757,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn of_item(
         s: &mut Session,
         item: &ItemTree,
-        seen: &HashSet<(FileId, u32)>,
+        seen: Option<&HashSet<(FileId, u32)>>,
     ) -> Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> {
         let mut out = Vec::new();
         let mut take = |body: &busty_syntax::FnTree, owner: Span, out: &mut Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)>| {
@@ -10782,7 +10785,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     // expanded by any pass — the item pass never sees them as stripped — so each
     // round expands what the last one hoisted and looks again, until nothing new
     // is written.
-    let mut seen = known(items);
+    let mut seen: Option<HashSet<(FileId, u32)>> = None;
     // Only the items the last round hoisted can hold a body no earlier round
     // expanded, so each round reads the list past the last one's end: the first
     // round is the whole crate, and every round after it is what it just added.
@@ -10790,12 +10793,22 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     for _ in 0..EXPANSION_HOIST_ROUNDS {
         let mut found: Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> = Vec::new();
         for item in items[scanned..].iter() {
-            for (nested, owner, block) in of_item(s, item, &seen) {
-                seen.insert((nested.span.file, nested.span.lo));
-                found.push((nested, owner, block));
-            }
+            found.extend(of_item(s, item, seen.as_ref()));
         }
         scanned = items.len();
+        if found.is_empty() {
+            return;
+        }
+        // The first item found is what makes the list worth reading: everything
+        // already in it was hoisted by the pass above, and the statement it was
+        // written in is still in the body this walk just read.
+        // Read against the list, never against itself: two items one body declares
+        // are two items, and only one already in the list is a second hoist.
+        let seen = seen.get_or_insert_with(|| known(items));
+        found.retain(|(item, _, _)| !seen.contains(&(item.span.file, item.span.lo)));
+        for (item, _, _) in &found {
+            seen.insert((item.span.file, item.span.lo));
+        }
         if found.is_empty() {
             return;
         }
