@@ -390,19 +390,45 @@ match name.as_str() {
         }
     }
 
-    /// Whether a name's own type is a sequence — a slice, an array or a vector.
+    /// Whether a place's own type is a sequence — a slice, an array or a vector.
+    ///
+    /// A field counts, and must: `s.items.iter().map(|x| x.clone())` answered a
+    /// different collection than the same chain over a local, because a receiver
+    /// that was not a bare name never rooted a chain. It fell back to the value
+    /// path — `.iter()` materialised the sequence into a vector and `map` ran over
+    /// *that* — where an item is a value rather than the address of the slot, so
+    /// `x.clone()` on it selected the reference's own `Clone` instead of the
+    /// pointee's. One predicate answers "is this a sequence", and the shape of the
+    /// receiver is not part of the question.
     fn sequence_root(&self, expr: &ExprTree) -> bool {
-        let ExprKind::Path(payload) = &expr.kind else { return false };
-        let segments = &payload.segments;
-        if segments.len() != 1 {
-            return false;
-        }
-        match self.lookup_local(&segments[0]) {
-            Some(local) => matches!(
-                self.representative(self.locals[local as usize].ty),
-                Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
-            ),
-            None => false,
+        let Some(ty) = self.silent_place_ty(expr) else { return false };
+        matches!(self.representative(ty), Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. })
+    }
+
+    /// The type a place expression names, read without evaluating it and without
+    /// reporting anything: a name, or a field of one walked through the type's own
+    /// declaration. `None` is an expression this cannot answer, which leaves the
+    /// caller on the value path exactly as before — the point of the silence is
+    /// that probing a receiver must never be what produces a diagnostic.
+    fn silent_place_ty(&self, expr: &ExprTree) -> Option<Ty> {
+        match &expr.kind {
+            ExprKind::Path(payload) if payload.segments.len() == 1 => {
+                let local = self.lookup_local(&payload.segments[0])?;
+                Some(self.locals[local as usize].ty)
+            }
+            ExprKind::Field(payload) => {
+                let base = self.representative(self.silent_place_ty(&payload.base)?);
+                // A field of a `&S` is read through the reference, which is the
+                // one projection this walk takes without a place to project.
+                let base = match base {
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    other => other,
+                };
+                let (def, _) = self.decompose(base)?;
+                let index = self.adt(def)?.field_index(0, &payload.field)?;
+                self.res.layout(def)?.variants.first()?.fields.get(index as usize).copied()
+            }
+            _ => None,
         }
     }
 
