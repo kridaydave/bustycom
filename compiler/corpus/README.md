@@ -179,6 +179,46 @@ comparison. Neither is a discovery.
 | `p_supertrait_prelude_traits_resolve` | a trait whose supertraits are prelude names the crate never imports (`From`, `PartialOrd`) resolves its rows, where before the declaration stopped at `E0405` |
 | `p_prelude_from_partialord_rows` | the prelude impl rows for the primitives an impl must discharge: `u32: From<u8>`, `u32: Into<u64>`, `u32: PartialOrd` |
 | `p43_user_into_iterator` | a `for` over a container whose walk is its own `impl IntoIterator`, with no `use` in the file: the loop desugars to the container's `into_iter` and steps the iterator that call answers |
+| `format_spec` | a placeholder's flags reach the runtime leaf: `{:x}`, `{:#06x}` and the three alignments of a width, which this program pinned as a refusal until the record was laid |
+| `p_struct_literal_turbofish` | a struct literal with a turbofish on its template (`Wrap::<i64> { v: 5 }`), which both front ends used to fold into the type name |
+| `char_spec` | a `char` at a placeholder's flags: a width with a fill and each alignment, and a precision that truncates the scalar — the program that took the question `refusals/char_width.rs` used to answer |
+| `p_struct_field_release` | a struct owning a `String` releases it when the struct drops, and the destructors run in rustc's order: a value's own `Drop::drop` first, then its fields in declaration order |
+| `p_ref_mut_string` | a `&mut String` borrowed with no expected type, passed to a `&mut String` parameter |
+| `p_ref_container_for_loop` | a `for` loop over `&Vec<T>`, walking the vector's slice |
+| `generic_ref_builtin` | `&U` at `String`, `Vec<u8>` and a struct by turbofish — a reference to a builtin argument |
+| `p_ref_mut_str` | a `&mut str` parameter reached from a `&mut String`, the bytes written through `str::as_bytes_mut` |
+| `p_vec_of_strings` | `Vec<String>` — the reader, the writer, `join`, vector equality, `pop`/`clear`/`extend`, an array of `String`s, and a vector in a struct, with every element buffer released |
+| `sync_atomic_widths` | the six atomic widths below eight bytes: their layout, a store/load at each, and fetch_add/fetch_sub/compare_exchange at both signs |
+| `p42_into_through_generic` | the caller's expectation settling a call's own generic parameter — `id("x".into())`, a bounded `T: From<u8>`, a struct field, a `Result` payload and an `Option` payload, each converted at the type the position names |
+| `p_vec_of_vec` | a `Vec<Vec<i64>>` and a `Vec<Vec<String>>`: a push of a literal and of a built inner vector, `extend` from another outer vector, a walk by reference reading each row's own length, an inner row's length read through the outer index, an element that owns a buffer of its own (`String`), and every inner block released where the outer gives it up |
+| `p_system_time_shape` | `SystemTime`'s shape with no clock reading: its width, `UNIX_EPOCH` at zero, five seconds added and read back, and both directions of a distance |
+| `p_vec_len_temporary` | a vector temporary answering `len`/`is_empty`, released where the statement ends |
+| `p_saturating_shape` | `Saturating<T>`: rustc's tuple-struct layout for `u8`/`u32`/`u64`, the field reached through a blanket impl over the parameter, and `std::num`/`core::num` proven to be one type |
+| `p_concat_over_stringify` | `stringify!` over a keyword (`self`, `Self`, `crate`), `concat!` folding a `stringify!` argument, and `format!` whose format string is that whole `concat!` |
+| `p_iter_fold_temporary` | `fold` over a receiver that is not a place: an array literal, a vector built in place, and a `filter` above a `fold` over a temporary array |
+| `p_str_split_wider_separator` | `str::split` with a separator wider than one byte and with a separator computed at run time: the walk compares the scalar's own UTF-8 bytes, so `"aéb".split('é')` and `"a😀b".split('😀')` are two parts each and every segment is text of the length printed beside it |
+| `deref_self_target_slice` | `impl Deref` with `type Target = [u8]` and `fn deref(&self) -> &Self::Target`: a reference to a slice is the slice, so the projection and the `&[u8]` the body answers are one type |
+| `deref_slice_target_len` | `impl Deref` with `type Target = [T]`: a method call on the wrapper reaches the slice's own `len`/`is_empty` through the `Deref` level rustc's probe walks, on a wrapper whose target is an array subrange and one that answers a literal slice |
+| `p_tuple_order` | a tuple's order, which is `PartialOrd` over the fields in declaration order: the first differing field decides, a tie defers to the next, `<=`/`>` are that order plus equality, and a nested tuple and a `&str` field order as their own types do |
+| `p_cmp_min_max` | `core::cmp::min` and `core::cmp::max` over `u8`, `i64`, `u128`, `char`, `&str` and `Ordering`, in both spellings (`core::cmp::max`, `std::cmp::min`), with the tie going to the first argument and both arguments still usable after the call |
+| `p_dyn_two_bounds` | an object whose bound list names an auto trait (`&(dyn Shape + Send)`): the object is one trait's table either way, and the markers are carried in the type so `Box<dyn Error + Send>` and `Box<dyn Error + Send + Sync>` stay two types |
+| `p_option_of_parameter` | `Option<T>` whose `T` is the function's own type parameter: the returned value read back at `u8` and `i64`, and the slot sized at the call (2 for `u8`, 32 for `u128`) — the program `refusals/option_type_parameter.rs` became |
+| `p_refcell_counter` | `RefCell`: the borrow count enforced at run time — two shared borrows, `borrow_mut` and `try_borrow_mut` refused while one is alive and taken after, the write through the guard, `replace` and `into_inner` |
+| `p_static_storage` | `static` storage: a folded constructor initialiser, one address, a `static mut` written under `unsafe`, and an atomic static |
+| `p_pattern_ranges` | `lo..=hi` and `lo..hi` patterns over an integer, a `char` and a `u8`, a negative lower bound, and a range beside a literal in one or-pattern — clap_lex's `is_number` answers among them |
+| `p_pattern_literal_signs` | a pattern's own literal forms: the negated integer `-1`, the `char` `'x'` and `'\n'`, and the `u8` byte literal `b'.'` |
+| `p_match_guard` | `match` arms with a guard: `pattern if condition => …` over a binding (`b if b.is_ascii()`), three guarded arms in a row on one `Option`, a variant payload the guard reads and a second arm that binds it again when the guard is false, and a guard on a nested pattern's own binding — the program `refusals/match_guard.rs` became |
+| `float_to_int_saturates` | `as` from a float: `1e300 as i64` and `NaN as i64` at the edges, `300.9 as u8` and `-300.9 as u8` at a narrow one, `-1.0 as u32`, and two fractional values that must still truncate toward zero |
+| `float_own_constants` | `f64`'s and `f32`'s own constants: the seven counts folded into an array length, and the four values, each with rustc's number |
+| `p_vec_of_zero_sized` | `Vec<Empty>` of a zero-sized element: the length is the count, no buffer exists, and `push`/`pop` move the count alone |
+| `supertrait_obligation_on_scalar` | `trait Label: Display` implemented for `u32`/`u64`/`char`: the supertrait obligation asks the same question every bound asks, beside the associated types the impls bind |
+| `p_bytes_iterator_and_len` | `str::Bytes` satisfies `I: Iterator<Item = u8>`, and `ExactSizeIterator::len` steps down as the walk consumes bytes |
+| `assoc_const_expression_folds` | an associated constant whose initialiser is an expression: a trait default and an impl's own, each folded by the layout pass and by the checker so the printed value and the length agree |
+| `p_chars_iterator_bound` | `str::Chars` satisfies a bound of `Iterator` with `Item` pinned to `char` |
+| `p_char_indices_byte_index` | `str::CharIndices` yields the **byte** index of each scalar, through a bound and through a loop |
+| `p_bytes_double_ended` | `str::Bytes` is a `DoubleEndedIterator`: `next_back` shares the front walk's window, and `.rev()` asks it for every step |
+| `p_chars_consumer_methods` | `count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator` |
+| `p_char_indices_backward_walk` | `str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives |
 
 <!-- /corpus:programs -->
 

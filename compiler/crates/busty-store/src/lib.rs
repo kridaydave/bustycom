@@ -647,10 +647,18 @@ pub enum Intrinsic {
     /// files in a loop failed `open` with `EMFILE`. Appended last so no existing
     /// id moves.
     FileClose,
+    /// `Command`'s description given back: the block `Command::new` allocated, the
+    /// program's copy, and every argument and environment word appended to it. One
+    /// `free` per word and two for the description's own fields, run from the
+    /// value's destructor. Until this existed nothing gave any of it back, so a
+    /// `Command` leaked its whole argument list — a block and a copy per word, per
+    /// `Command` the program ever built. Appended after `FileClose` so neither
+    /// landing moves the other's id. Appended last so no existing id moves.
+    CommandDrop,
     /// `__busty_dir_close(handle)`: one `closedir` of the `DIR *` an
     /// `fs::read_dir` opened — the block `opendir` allocated goes back and the
     /// descriptor with it. `ReadDir`'s destructor is the only caller. Appended
-    /// after `FileClose` so `File`'s id keeps the position it landed at.
+    /// after `CommandDrop` so neither landing moves the other's id.
     ReadDirClose,
 }
 
@@ -847,7 +855,8 @@ impl Intrinsic {
             130 => Intrinsic::ThreadSleep,
             131 => Intrinsic::AvailableParallelism,
             133 => Intrinsic::FileClose,
-            134 => Intrinsic::ReadDirClose,
+            134 => Intrinsic::CommandDrop,
+            135 => Intrinsic::ReadDirClose,
             // `101` and `102` are `CellGet` and `CellSet`'s enum positions, and no
             // code maps them: `from_code` answers `None` there, as it did before
             // the spec leaves were appended, because a `Cell` call is lowered from
@@ -1548,10 +1557,17 @@ impl ElemTy {
     }
 
     pub fn ty(self, store: &Store) -> Ty {
+        self.ty_in(&store.pointees)
+    }
+
+    /// [`ty`](Self::ty) against the pointee table alone, for a phase that holds the
+    /// table and not the store: the backend keeps `&[Ty]` beside its module rather
+    /// than the store the table was built from.
+    pub fn ty_in(self, pointees: &[Ty]) -> Ty {
         match self.inline() {
             Some(ty) => ty,
             None => match self {
-                ElemTy::Vec(id) | ElemTy::Option(id) => store.pointee_of(id).unwrap_or(Ty::Unit),
+                ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
                 _ => unreachable!("only a container element is out of line"),
             },
         }
@@ -1611,7 +1627,99 @@ impl ElemTy {
     }
 }
 
+impl Ty {
+    /// Whether this type is a reference: the four shapes [`reference_layers`]
+    /// reads through, in one place so a caller asking "is this one?" cannot answer
+    /// it with a list that has drifted from the walk's.
+    pub fn is_reference(self) -> bool {
+        matches!(self, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. })
+    }
+}
+
+/// One reference layer between a value and the value behind it: what the layer
+/// points at, and whether it is a `&mut` (a layer that may be written through).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReferenceLayer {
+    pub ty: Ty,
+    pub mutable: bool,
+}
+
+/// Every reference layer between `ty` and the value behind it, outermost first;
+/// empty when `ty` is not a reference.
+///
+/// This is the one answer to "what is behind this reference, if anything", and it
+/// is here rather than in each phase because three phases ask it — the checker
+/// decides what a pattern binds, MIR how many dereferences the scrutinee's place
+/// carries, and the backend how many pointer loads its tag and payload reads
+/// need — and four copies of the walk (one of them missing a shape) is what
+/// produced a wrong-code bug: `match &n { 0 }` printing `other` where rustc
+/// printed `zero`. `pointees` is the store's row table, which is where the
+/// pointee of a `&Option<T>` or a `&Vec<T>` lives; every other layer names its
+/// own pointee.
+pub fn reference_layers(ty: Ty, pointees: &[Ty]) -> Vec<ReferenceLayer> {
+    let mut layers = Vec::new();
+    let mut ty = ty;
+    while let Some(layer) = reference_layer(ty, pointees) {
+        layers.push(layer);
+        ty = layer.ty;
+    }
+    layers
+}
+
+/// What one reference layer of `ty` points at, and whether it is a `&mut`; `None`
+/// when `ty` is not a reference. The step [`reference_layers`] repeats.
+pub fn reference_layer(ty: Ty, pointees: &[Ty]) -> Option<ReferenceLayer> {
+    let (ty, mutable) = match ty {
+        Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
+        Ty::AppRef { app, mutable } => (Ty::App(app), mutable),
+        Ty::RefTo { pointee, mutable } => (pointees.get(pointee as usize).copied()?, mutable),
+        // A value carried inline — a tuple, a struct, an `Option`, a scalar — is a
+        // `PrimRef`, and what is behind it is the pointee its element names.
+        Ty::PrimRef { elem, mutable } => (elem.ty_in(pointees), mutable),
+        _ => return None,
+    };
+    Some(ReferenceLayer { ty, mutable })
+}
+
+/// The layers a *pattern* over `ty` is read through: [`reference_layers`], with the
+/// checker's rule about which `PrimRef` layers a pattern may match through.
+///
+/// A value carried inline — `&5`, `&true`, `&(1, 2)`, `&E` — is a `PrimRef`, and a
+/// pattern reads the value the address names: a structural shape's tests walk the
+/// place the dereference names (`Discriminant`, `OptionTag`) or need no test at
+/// all, and a scalar's verdict is a literal or a range, which MIR reads through the
+/// same dereference into a temporary. What is not read is a view (`&str`,
+/// `&[u8]`) or a header behind a second pointer (`&String`, `&Vec<T>`): what their
+/// pointer names is a buffer, and two or three words read out of it are not the
+/// value. That rule is the difference between this walk and
+/// [`reference_layers`], which answers the shape without asking what a pattern may
+/// do with it.
+pub fn pattern_layers(ty: Ty, pointees: &[Ty]) -> Vec<ReferenceLayer> {
+    let mut layers = Vec::new();
+    let mut ty = ty;
+    loop {
+        let Some(layer) = reference_layer(ty, pointees) else { break };
+        if matches!(ty, Ty::PrimRef { .. }) && !pattern_pointee_shape(layer.ty) {
+            break;
+        }
+        layers.push(layer);
+        ty = layer.ty;
+    }
+    layers
+}
+
+/// Whether a pattern may be matched through a `PrimRef` that names this type: a
+/// struct or enum, a tuple, an `Option`, or a scalar.
+fn pattern_pointee_shape(ty: Ty) -> bool {
+    matches!(ty, Ty::Adt(_) | Ty::Tuple(_) | Ty::Option { .. } | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_))
+}
+
+fn is_scalar(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
+}
+
 /// The auto-trait bounds written beside a trait object's own trait: `dyn
+/// StdError + Send + Sync`. They are a promise about the value that no vtable/// The auto-trait bounds written beside a trait object's own trait: `dyn
 /// StdError + Send + Sync`. They are a promise about the value that no vtable
 /// entry answers — every type this build names holds all three, so the object
 /// keeps one shape — and they are part of the type's identity all the same:
@@ -2448,6 +2556,11 @@ pub struct VariantDef {
     /// Whether the variant was written with braces. A struct variant has no name in
     /// the value namespace at all, and only `V { … }` patterns it.
     pub named: bool,
+    /// The tag value this variant is written as: the declared discriminant
+    /// (`A = 7`), or the previous variant's value plus one. It is what an enum
+    /// value holds in its tag, what `E::A as u8` answers and what a `match`
+    /// compares — so it is the one place the two could disagree.
+    pub value: i128,
 }
 
 /// One struct or enum declaration, after registration resolved its field types.
@@ -2523,6 +2636,9 @@ impl FieldName {
 pub struct VariantLayout {
     pub first: u32,
     pub fields: Vec<Ty>,
+    /// The tag value this variant's value carries, which is its declared
+    /// discriminant rather than its position.
+    pub tag: i128,
 }
 
 /// An ADT's layout, computed once at registration and read by type checking (to
@@ -2863,6 +2979,18 @@ impl Store {
         self.pointees.get(index as usize).copied()
     }
 
+    /// Every reference layer between `ty` and the value behind it, outermost
+    /// first; empty when `ty` is not a reference. See [`reference_layers`].
+    pub fn reference_layers(&self, ty: Ty) -> Vec<ReferenceLayer> {
+        reference_layers(ty, &self.pointees)
+    }
+
+    /// The layers a *pattern* over `ty` is read through — [`reference_layers`],
+    /// stopping before a scalar. See [`pattern_layers`].
+    pub fn pattern_layers(&self, ty: Ty) -> Vec<ReferenceLayer> {
+        pattern_layers(ty, &self.pointees)
+    }
+
     /// The row a pointee type already has, for a reader that names a
     /// [`Ty::RefTo`] without being able to intern one: a phase after the checker
     /// (MIR lowering) builds the reference a written `&String` already has rather
@@ -3089,6 +3217,66 @@ impl Footprint for Store {
 mod tests {
     use super::*;
 
+    /// The one walk the checker, MIR and the backend read a pattern's scrutinee
+    /// through. Every shape it must answer, and the two rules a caller leans on: a
+    /// layer says whether it is `&mut`, and a scalar behind a reference is not read
+    /// through at all.
+    #[test]
+    fn the_reference_walk_answers_every_shape_once() {
+        fn share(store: &mut Store, ty: Ty) -> Ty {
+            Ty::RefTo { pointee: store.intern_pointee(ty), mutable: false }
+        }
+        let mut store = Store::new();
+        let file = store.add_file("a.rs", 10).unwrap();
+        let def = store.add_def(DefRow { file, ..DefRow::default() });
+        let tuple = store.intern_tuple(&[Ty::Int(IntTy::I64), Ty::Int(IntTy::I64)]);
+        let char_ref = share(&mut store, Ty::Char);
+        let inner = share(&mut store, Ty::Bool);
+        let twin = share(&mut store, inner);
+
+        // Not a reference: no layers, and a pattern matches the value itself.
+        assert!(store.reference_layers(Ty::Int(IntTy::I64)).is_empty());
+        assert!(store.pattern_layers(Ty::Int(IntTy::I64)).is_empty());
+
+        // A struct reference: one layer, and the mutability is the layer's own.
+        assert_eq!(
+            store.reference_layers(Ty::Ref { def, mutable: true }),
+            vec![ReferenceLayer { ty: Ty::Adt(def), mutable: true }]
+        );
+
+        // A reference to a value carried inline is a `PrimRef`, whose pointee is the
+        // element's own type — the shape a `&(i64, i64)` is.
+        assert_eq!(
+            store.reference_layers(Ty::PrimRef { elem: ElemTy::Tuple(tuple), mutable: false }),
+            vec![ReferenceLayer { ty: Ty::Tuple(tuple), mutable: false }]
+        );
+
+        // A reference inside a reference: both layers, outermost first.
+        assert_eq!(
+            store.reference_layers(twin),
+            vec![
+                ReferenceLayer { ty: inner, mutable: false },
+                ReferenceLayer { ty: Ty::Bool, mutable: false },
+            ]
+        );
+
+        // A scalar behind a reference *is* read through for a pattern: its verdict
+        // is a literal or a range, and MIR reads that test through the same
+        // dereference into a temporary, so the comparison lands on the value and
+        // not on the address.
+        assert_eq!(store.reference_layers(char_ref).len(), 1);
+        assert_eq!(store.pattern_layers(char_ref).len(), 1);
+        assert_eq!(store.pattern_layers(twin).len(), 2);
+
+        // What a pattern does *not* read through is a header behind a second
+        // pointer: what its address names is a buffer, and two or three words out
+        // of it are not the value. This is the one rule that separates the pattern
+        // walk from the shape walk, and the reason both exist.
+        let header = Ty::PrimRef { elem: ElemTy::String, mutable: false };
+        assert_eq!(store.reference_layers(header).len(), 1);
+        assert!(store.pattern_layers(header).is_empty());
+    }
+
     #[test]
     fn the_hir_row_is_sixteen_bytes() {
         assert_eq!(std::mem::size_of::<HirNode>(), 16);
@@ -3197,7 +3385,8 @@ mod tests {
         assert_eq!(Intrinsic::CurrentDir.code(), 127);
         assert_eq!(Intrinsic::CharEncodeUtf8.code(), 132);
         assert_eq!(Intrinsic::FileClose.code(), 133);
-        assert_eq!(Intrinsic::ReadDirClose.code(), 134);
+        assert_eq!(Intrinsic::CommandDrop.code(), 134);
+        assert_eq!(Intrinsic::ReadDirClose.code(), 135);
         assert_eq!(Intrinsic::ThreadStart.code(), 128);
         assert_eq!(Intrinsic::AvailableParallelism.code(), 131);
         // `from_code` is where a moved id goes wrong *quietly*: a call decodes to the

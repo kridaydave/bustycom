@@ -1155,7 +1155,7 @@ fn open_head(head: Ty) -> bool {
             | Ty::ConstParam(_)
     ) || matches!(
         head,
-        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. }
+        Ty::Array { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } | Ty::RawPtr { elem, .. } | Ty::Slice { elem, .. }
             if elem.is_open()
     )
         // Every `Ty::Box` is a blanket head: its pointee is a row in the store, and
@@ -1189,6 +1189,21 @@ pub use busty_store::Intrinsic;
 #[derive(Clone, Copy, Debug)]
 pub struct AliasDef {
     pub rhs: Ty,
+}
+
+/// One derive a `--crate-type proc-macro` crate declares: the name it is invoked
+/// by, the function that expands it, and the helper attributes it registers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcMacroDerive {
+    /// The name written in `#[proc_macro_derive(Name)]`, which is how a use site
+    /// asks for this derive.
+    pub name: String,
+    /// The function the attribute sits on. It is the expander: one `TokenStream`
+    /// in, one out.
+    pub function: String,
+    /// The helper attributes in `attributes(a, b)`, which rustc registers so a
+    /// use site may write `#[a]` beside the derive.
+    pub attributes: Vec<String>,
 }
 
 /// One dependency's decoded metadata image, indexed by the module that roots it
@@ -1276,6 +1291,14 @@ pub struct Resolution {
     /// crate root. Only the exported ones are reachable from another crate, and
     /// only by name: a macro's tokens are not an item a metadata image carries.
     pub macros: Vec<(String, ModuleId, bool)>,
+    /// The derives a `--crate-type proc-macro` crate declares, in the order it
+    /// wrote them: the name the macro is invoked by, the `pub fn` that expands it,
+    /// and the helper attributes it registered. Only a proc-macro build can carry
+    /// one — an attribute that declares a derive outside one is an error the driver
+    /// raises before this list is read — and the registration the driver appends to
+    /// such a crate is generated from this list, so a derive the crate wrote and
+    /// this list does not hold is a derive nothing could expand.
+    pub proc_macro_derives: Vec<ProcMacroDerive>,
     /// What a dependency's metadata image holds, by the module that roots it, so a
     /// path a dependent wrote into a crate this build *did* read is answered with
     /// the shape that withheld the item rather than as a name that does not exist.
@@ -1456,6 +1479,10 @@ pub struct Resolution {
     /// layout is refused by name rather than laid out at the width an unsettled
     /// projection reads as.
     pub stuck_projection: Option<DefId>,
+    /// The declarations whose layout never settled, and the field that stopped it.
+    /// An instantiation of one of them quotes this, so the refusal says which
+    /// field has no layout rather than only that the type has none.
+    layout_refusals: Vec<(DefId, String)>,
     /// Instantiations built while reading declarations, before the impls that
     /// bind their projections exist: their fields are substituted again once the
     /// bindings are in, and the layouts follow from that answer.
@@ -1464,6 +1491,13 @@ pub struct Resolution {
     /// that is still open before this point may yet be bound; after it, an
     /// instantiation that still carries one is one nothing binds.
     pub impls_read: bool,
+    /// Whether every declared struct's fields have been settled. Until they have,
+    /// an instantiation a path asks for can be missing because its fields are
+    /// still waiting on an alias, which is an ordering fact rather than a defect:
+    /// the alias pass runs before the fields and again after them, and only the
+    /// second answer is about the program (`type A2 = Foo<u8>` where `Foo`'s field
+    /// is itself an alias).
+    pub instantiation_settled: bool,
     /// The bounds each trait's declaration puts on its associated types, keyed by
     /// the trait and the *interned* name a projection row holds. Written as each
     /// declaration is read, because an impl registered later asks about them
@@ -5275,6 +5309,16 @@ impl Resolution {
                 }
                 _ => false,
             },
+            // `impl<T> Serialize for [T]` against a receiver of `&[M]`: the
+            // element binds the impl's parameter exactly as a vector's does, the
+            // same call and not a slice-shaped special case. The mutability has to
+            // agree, because `&[T]` and `&mut [T]` are two impls rustc keeps apart.
+            Ty::Slice { elem, mutable } => match actual {
+                Ty::Slice { elem: theirs, mutable: their_mutable } if their_mutable == mutable => {
+                    self.match_template_elem(elem, theirs, binds)
+                }
+                _ => false,
+            },
             other => other == actual,
         }
     }
@@ -7252,6 +7296,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     fields,
                     tuple: variant.tuple,
                     named: variant.named,
+                    value: variants.len() as i128,
                 });
             }
             let kind = match structure.kind {
@@ -7964,6 +8009,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
             kind: AdtKind::Struct,
             variants: vec![VariantDef {
                 name: String::new(),
+                value: 0,
                 // A zero-sized layout is a struct with **no field at all**, not a
                 // field of `[u8; 0]` or `()`: either one gives the placeholder a
                 // byte in this build's layout, and a struct holding it then comes
@@ -9719,6 +9765,173 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape<'_>) -> Verdict {
 /// blanket refusal of its own and no accepted attribute can be dropped in silence:
 /// an ignored one is reported as a warning naming what it decided that this build
 /// does not.
+/// The payload of `#[proc_macro_derive(…)]`: the name a use site invokes the
+/// derive by, and the helper attributes the attribute registers.
+///
+/// One function, because two readers ask the same question: [`judge_attrs`] turns
+/// a malformed payload into a diagnostic, and the driver reads the same answer to
+/// generate the table a loader reads. A grammar written twice would be two
+/// grammars, and a crate whose declaration one of them accepted and the other
+/// refused would compile into an artifact no loader could read.
+pub fn proc_macro_derive_spec(attr: &busty_syntax::Attr) -> Result<(String, Vec<String>), String> {
+    let args = attr.args.trim();
+    let mut terms = split_top_level(args).into_iter();
+    let Some(derive) = terms.next().filter(|term| !term.is_empty()) else {
+        return Err("it names no derive".to_owned());
+    };
+    let derive: &str = &derive;
+    if !is_one_identifier(derive) {
+        return Err(format!("it names `{derive}`, and a derive's name is one identifier"));
+    }
+    let mut helpers: Vec<String> = Vec::new();
+    for term in terms {
+        // The arguments are token text, so a space sits between `attributes` and
+        // its parentheses (`attributes (a , b)`): the term is matched on its name
+        // and its parentheses, and the spaces between tokens are skipped.
+        let term: &str = &term;
+        let Some(inner) = term.strip_prefix("attributes").map(str::trim) else {
+            return Err(format!(
+                "`{term}` is not `attributes(…)`, the one term that follows a derive's name"
+            ));
+        };
+        let Some(inner) = inner.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else {
+            return Err("its `attributes` term has no parentheses".to_owned());
+        };
+        for helper in inner.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+            if !is_one_identifier(helper) {
+                return Err(format!("it registers helper attribute `{helper}`, and a helper attribute's name is one identifier"));
+            }
+            helpers.push(helper.to_owned());
+        }
+    }
+    Ok((derive.to_owned(), helpers))
+}
+
+/// Decide one of the three proc-macro entry-point attributes, or answer `None` for
+/// every other attribute (which [`classify`] decides).
+///
+/// `#[proc_macro_derive(Name)]` declares a derive: a use site writes
+/// `#[derive(Name)]` and this crate's `pub fn` is the expander. rustc reads it on a
+/// function of a `--crate-type proc-macro` crate and nowhere else, so a function is
+/// the only shape it is accepted on here; the crate-type half is the driver's to
+/// check, because only the driver knows what artifact it was asked for.
+///
+/// `#[proc_macro]` (a function-like macro) and `#[proc_macro_attribute]` are
+/// **refused by kind**: the compiler has no surface that invokes either, so a
+/// declaration of one would be a macro nothing could expand, and the diagnostic
+/// says which kind rather than "an attribute this build has not classified".
+fn judge_proc_macro_attr(
+    attr: &busty_syntax::Attr,
+    shape: Shape<'_>,
+    span: Span,
+    name: &str,
+    subject: &str,
+    res: &mut Resolution,
+    diags: &mut Diags,
+) -> Option<Verdict> {
+    match attr.path.as_str() {
+        "proc_macro_derive" => {}
+        "proc_macro" | "proc_macro_attribute" => {
+            let kind = match attr.path.as_str() {
+                "proc_macro" => "a function-like proc macro",
+                _ => "an attribute proc macro",
+            };
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!(
+                    "{} on {subject} is not implemented in this build: it declares {kind}, and only a derive (`#[proc_macro_derive]`) is expanded"
+                , attr.describe()),
+            );
+            return Some(Verdict::Refused("it declares a proc macro kind this build cannot invoke"));
+        }
+        _ => return None,
+    }
+    match shape {
+        Shape::Fn => {}
+        _ => {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!(
+                    "{} on {subject} is not implemented in this build: it declares a derive, and only a function declares one",
+                    attr.describe()
+                ),
+            );
+            return Some(Verdict::Refused("only a function can be an expander"));
+        }
+    }
+    // `#[proc_macro_derive(Name)]` or `#[proc_macro_derive(Name, attributes(a, b))]`,
+    // read by the one function that knows that grammar: `judge_attrs` is where a
+    // malformed one becomes a diagnostic, and the pipeline reads the same function
+    // to generate the registration a loader calls.
+    let (derive, helpers) = match proc_macro_derive_spec(attr) {
+        Ok(spec) => spec,
+        Err(reason) => {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!("{} on {subject} is not implemented in this build: {reason}", attr.describe()),
+            );
+            return Some(Verdict::Refused("the attribute is not the derive grammar"));
+        }
+    };
+    // Two declarations of one macro name are rustc's `E0428` at the second one: a
+    // use site that asked for it could not be told which expander runs. Two derives
+    // may share an expander function (one function can declare several macros), so
+    // the name is what collides.
+    if res.proc_macro_derives.iter().any(|decl| decl.name == derive) {
+        diags.error(
+            Code::RESOLVE_FAILED,
+            span,
+            format!("the name `{derive}` is defined twice: `#[proc_macro_derive({derive})]` is already declared in this crate"),
+        );
+        return Some(Verdict::Refused("a derive of this name is already declared"));
+    }
+    res.proc_macro_derives.push(ProcMacroDerive { name: derive.to_owned(), function: name.to_owned(), attributes: helpers });
+    Some(Verdict::Honoured)
+}
+
+/// The comma-separated terms of one attribute's argument text, split where the
+/// comma is not inside parentheses: `Name , attributes (a , b)` is two terms, and
+/// the two helper names are one term's payload rather than terms of their own.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for ch in text.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                terms.push(current.trim().to_owned());
+                current.clear();
+            }
+            other => current.push(other),
+        }
+    }
+    terms.push(current.trim().to_owned());
+    terms
+}
+
+/// Whether the text is exactly one identifier: a name a macro or an attribute can
+/// be invoked by. Written as the same rule the lexer uses rather than as a
+/// character test, so `foo::bar` and `r#type` are not names this answers for.
+fn is_one_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else { return false };
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
 fn judge_attrs(
     attrs: &busty_syntax::Attrs,
     shape: Shape<'_>,
@@ -9764,6 +9977,16 @@ fn judge_attrs(
         false => format!("{} `{}`", shape.describe(), name),
     };
     for attr in &attrs.list {
+        // The three attributes that make a function an entry point of a proc-macro
+        // crate are decided here rather than in [`classify`]: they are the only
+        // attributes whose answer depends on what the *crate* is, and the only ones
+        // a declaration is read out of rather than a layout decided by.
+        if let Some(verdict) = judge_proc_macro_attr(attr, shape, span, name, &subject, res, diags) {
+            if !matches!(verdict, Verdict::Honoured) {
+                accepted = false;
+            }
+            continue;
+        }
         match classify(attr, shape) {
             Verdict::Honoured => {}
             // Said once per reason per crate: the message names the first item
@@ -10013,13 +10236,16 @@ pub fn register(
         building: Vec::new(),
         infinite: None,
         stuck_projection: None,
+        layout_refusals: Vec::new(),
         pending_layouts: Vec::new(),
         impls_read: false,
+        instantiation_settled: false,
         pending_sites: HashMap::new(),
         len_self_ty: None,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
         macros: Vec::new(),
+        proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
         foreign_methods: Vec::new(),
         ambiguous: Vec::new(),
@@ -10393,8 +10619,14 @@ pub fn register(
     //     parameters held as slots. It runs after the fields above because
     //     `type R<T> = Result<T, Error>` instantiates an enum whose layout this
     //     pass has just built, and to a fixpoint for the same reason a field is:
-    //     an alias may name another declared below it. An alias that names only
-    //     itself never resolves, and is refused rather than looping.
+    //     an alias may name another declared below it.
+    //
+    //     A right-hand side that instantiates a struct whose own fields were still
+    //     waiting on an alias finds no layout yet — `type A2 = Foo<u8>` where
+    //     `Foo`'s field is `Alias<T>` — which is ordering rather than a defect:
+    //     [`Resolution::instantiation_settled`] keeps that answer quiet, the alias
+    //     is left waiting, and it is asked again once the struct retries are done.
+    //     Only what is still waiting then is a cycle.
     let mut alias_pending: Vec<(DefId, &TypeAliasTree, ModuleId)> = pending
         .iter()
         .filter_map(|(def, item, module)| match item {
@@ -10402,65 +10634,27 @@ pub fn register(
             _ => None,
         })
         .collect();
-    while !alias_pending.is_empty() {
-        let mut next: Vec<(DefId, &TypeAliasTree, ModuleId)> = Vec::new();
-        let mut resolved_any = false;
-        for (def, tree, module) in alias_pending {
-            let params = res.params(def).to_vec();
-            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied());
-            let span = store
-                .defs
-                .get(def as usize)
-                .map(|row| Span::new(row.file, row.span_lo, 0))
-                .unwrap_or(Span::DUMMY);
-            // `type Target = dyn StdError + Send + Sync;` names the unsized object
-            // type itself: one of the three positions an object may sit with no
-            // value behind it.
-            match object_type(store, &mut res, module, &tree.rhs, "a type alias", span, diags) {
-                Ok(Some(rhs)) => {
-                    res.aliases.push(def, AliasDef { rhs });
-                    resolved_any = true;
-                    continue;
-                }
-                Ok(None) => {}
-                Err(()) => continue,
-            }
-            let mut scratch = Diags::new();
-            match ty_of(store, &mut res, module, &tree.rhs, &scope, "a type alias", span, &mut scratch) {
-                Some(rhs) => {
-                    res.aliases.push(def, AliasDef { rhs });
-                    resolved_any = true;
-                }
-                None if scratch.has_errors() => {
-                    for diagnostic in scratch.items() {
-                        diags.push(diagnostic.clone());
-                    }
-                }
-                None => next.push((def, tree, module)),
-            }
-        }
-        if next.is_empty() {
+    let mut alias_waiting = resolve_alias_rows(store, &mut res, alias_pending, diags);
+
+    // 4c. The two fixpoints above wait on each other where an alias names a struct
+    //     whose own field names another alias, so they alternate until neither has
+    //     anything left to give: each round retries the structs the field pass
+    //     deferred, then the aliases that wanted one of them. Silent, because a
+    //     field or an alias that still fails is reported where its other reasons
+    //     are known — the deferred pass after the impls and the one after the
+    //     constants.
+    loop {
+        let (left, moved) = retry_adt_fields(store, &mut res, deferred);
+        deferred = left;
+        let before = alias_waiting.len();
+        let waiting = resolve_alias_rows(store, &mut res, std::mem::take(&mut alias_waiting), diags);
+        let aliases_moved = waiting.len() < before;
+        alias_waiting = waiting;
+        if !moved && !aliases_moved {
             break;
         }
-        if !resolved_any {
-            // Nothing in this batch could be built and none failed on its own
-            // terms: each names an alias that never settles, which is a cycle.
-            for (def, tree, _) in next {
-                let span = store
-                    .defs
-                    .get(def as usize)
-                    .map(|row| Span::new(row.file, row.span_lo, 0))
-                    .unwrap_or(Span::DUMMY);
-                diags.error(
-                    Code::RECURSIVE_ALIAS,
-                    span,
-                    format!("cycle detected when expanding type alias `{}`: its definition names itself", tree.name),
-                );
-            }
-            break;
-        }
-        alias_pending = next;
     }
+    res.instantiation_settled = true;
 
     // 4c. The fields that waited for an alias. The field pass above runs before
     //     the alias pass because an alias may name a struct whose fields are laid
@@ -10614,7 +10808,6 @@ pub fn register(
             None => waiting.push((def, item, module)),
         }
     }
-
     // Module-level constants: their declared type, which every read site is checked
     // against. After the impls, because a type may be sized by an associated
     // constant (`const TABLE: [u16; u8::M]`). The initialiser is kept for the
@@ -10660,6 +10853,61 @@ pub fn register(
         }
     }
 
+    // 7b-bis. Enum discriminants: the tag each variant's values carry.
+    //
+    //     A discriminant may name a module-level constant (`V = FLAG as i8`), and
+    //     this pass is the first with those values read, so the tag chain is
+    //     settled here rather than at registration: explicit values as folded,
+    //     every later variant as the previous value plus one. `E0081` — two
+    //     variants with one tag — is reported where the second is written.
+    for (def, item, module) in &pending {
+        let PendingItem::Enum(e) = item else { continue };
+        if !e.variants.iter().any(|variant| variant.discriminant.is_some()) {
+            continue;
+        }
+        let mut next = 0i128;
+        let mut values: Vec<i128> = Vec::with_capacity(e.variants.len());
+        let mut failed = false;
+        for variant in &e.variants {
+            let mut value = next;
+            if let Some(expr) = &variant.discriminant {
+                let mut seen = Vec::new();
+                match const_expr(*module, store, &res, expr, Ty::Unit, &mut seen) {
+                    Some(ConstVal::Int(written)) => value = written,
+                    _ => {
+                        refusal(
+                            diags,
+                            variant.name_span,
+                            &format!(
+                                "the discriminant of `{}` (this build folds an integer constant there, and this one names something it cannot read yet)",
+                                variant.name
+                            ),
+                        );
+                        failed = true;
+                    }
+                }
+            }
+            if let Some(earlier) = values.iter().position(|seen| *seen == value) {
+                diags.error(
+                    Code::DUPLICATE_DISCRIMINANT,
+                    variant.name_span,
+                    format!("discriminant value `{value}` already exists (it is `{}`'s)", e.variants[earlier].name),
+                );
+                failed = true;
+            }
+            values.push(value);
+            next = value + 1;
+        }
+        if failed {
+            continue;
+        }
+        if let Some(row) = res.adts.get_mut(*def) {
+            for (variant, value) in row.variants.iter_mut().zip(values) {
+                variant.value = value;
+            }
+        }
+    }
+
     // 7c. The fields that waited for a module-level `const`: `tail: [u8; TAIL_BYTES]`
     //     is the shape `semver` writes, and the constant it names is a value this
     //     pass folds. Now that every constant exists, each resolves or reports the
@@ -10686,23 +10934,29 @@ pub fn register(
                 // field, because `BUSTY001 the fields of def 1849 could not be
                 // resolved` reached the reader as an internal code with no span and
                 // a number that meant nothing to them.
+                // Every kind of declaration, not only a `struct`: `anyhow` writes
+                // this shape as an enum variant (`ChainState::Buffered { rest:
+                // vec::IntoIter<&dyn StdError> }`), and an enum that got only the
+                // guard below said nothing a reader could act on.
                 let mut named = false;
-                if let PendingItem::Struct(s) = item {
-                    for field in &s.fields {
+                let adt_name = store.defs.get(def as usize).and_then(|row| store.get_str(row.name)).map(str::to_owned).unwrap_or_default();
+                for (variant, fields) in adt_field_groups(item) {
+                    for field in fields {
                         let mut scratch = Diags::new();
-                        let what = format!("a field of `{}`", s.name);
+                        let what = format!("a field of `{adt_name}`");
                         if ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch).is_none()
                             && !scratch.has_errors()
                         {
+                            let where_ = match variant {
+                                Some(variant) => format!("field `{}` of variant `{variant}` of `{adt_name}`", field.describe()),
+                                None => format!("field `{}` of `{adt_name}`", field.describe()),
+                            };
                             diags.error(
                                 Code::UNSUPPORTED,
                                 field.span,
-                                format!(
-                                    "the type of field `{}` of `{}` has no layout in this build: the type or alias it names was refused where it was declared",
-                                    field.describe(),
-                                    s.name
-                                ),
+                                format!("the type of {where_} has no layout in this build: the type or alias it names was refused where it was declared"),
                             );
+                            res.layout_refusals.push((def, where_));
                             named = true;
                         }
                     }
@@ -10722,6 +10976,12 @@ pub fn register(
             }
         }
     }
+
+    // Every struct that can be built has been, so the aliases still waiting asked
+    // for one that cannot be: each names a type whose fields never settled, and is
+    // a cycle or a second report of a refusal already given.
+    alias_waiting = resolve_alias_rows(store, &mut res, alias_waiting, diags);
+    report_alias_cycle(store, &alias_waiting, diags);
 
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
@@ -11451,29 +11711,20 @@ fn reference_pointee(ty: Ty) -> bool {
 }
 
 /// Whether this type is a container the header cannot key a call against even
-/// though its element is one of the enclosing item's parameters: a slice
-/// (`&[A]`), whose receiver is a two-word view no settled self type equals, or an
-/// array whose length is that parameter (`[A; N]`, which would need one impl to
-/// answer for every length). The element is an [`ElemTy`] and no receiver's head
-/// equals the open shape, so [`register_impl`] refuses the header by name.
+/// though its element is one of the enclosing item's parameters: an array whose
+/// length is that parameter (`[A; N]`, which would need one impl to answer for
+/// every length, and nothing here keys a call on a const).
 ///
-/// A vector or an option of the parameter is not one of these any more: each has
-/// a template arm in [`Resolution::match_template_in`] and a blanket head in
-/// [`open_head`], so a call settles which impl it means — `impl<T> Serialize for
-/// Option<T>` is serde's own header. A box never was: its pointee is a `Ty` row
-/// rather than an element, so `Box<A>` is keyed by `candidate_fits` like any other
-/// pointer.
-fn open_container_element(store: &Store, ty: Ty) -> bool {
-    match ty {
-        Ty::Slice { elem, .. } => elem.is_open(),
-        // `[T; 9]` is not one of these: its element is inline and its length is
-        // part of the type, so the header is a template a call settles (see the
-        // array arm in [`Resolution::match_template_in`]). A length that is the
-        // impl's own const parameter is still refused — one impl would have to
-        // answer for every length, and nothing here keys a call on a const.
-        Ty::ArrayParam { .. } => true,
-        _ => false,
-    }
+/// Nothing else is one any more. A vector, an option or a slice of the parameter
+/// has a template arm in [`Resolution::match_template_in`], so a call settles
+/// which impl it means — `impl<T> Serialize for Option<T>` and `impl<T>
+/// Serialize for [T]` are serde's own headers. The slice needed its receiver
+/// spelled as well as its template arm, because a slice's `&self` is the
+/// two-word view (`Ty::Slice`) rather than a reference to a settled self type. A
+/// box never was one: its pointee is a `Ty` row rather than an element, so
+/// `Box<A>` is keyed by `candidate_fits` like any other pointer.
+fn open_container_element(ty: Ty) -> bool {
+    matches!(ty, Ty::ArrayParam { .. })
 }
 
 /// Whether a reference type names a type parameter anywhere inside it: `S<T>` does,
@@ -14871,7 +15122,20 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
         _ => false,
     };
     if declared_without_layout {
-        refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build"));
+        if !res.instantiation_settled {
+            return;
+        }
+        // The declaration whose layout never settled named the field that stopped
+        // it, and this says the same thing: `an instantiation of `ChainState`` alone
+        // left the reader to guess which of its fields this build cannot build.
+        match res.layout_refusals.iter().find(|(unlaid, _)| *unlaid == template) {
+            Some((_, which)) => refusal(
+                diags,
+                span,
+                &format!("an instantiation of `{named}`, whose layout never settled: the type of {which} has no layout in this build"),
+            ),
+            None => refusal(diags, span, &format!("an instantiation of `{named}`, a type declared without a layout this build can build")),
+        }
         return;
     }
     diags.error(
@@ -14957,6 +15221,150 @@ fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
     align
 }
 
+/// Retry the structs whose fields were waiting, without reporting anything.
+///
+/// The two fixpoints wait on each other in both directions: `type A2 = Foo<u8>`
+/// needs `Foo`'s fields substituted, and `Foo`'s field may name an alias that is
+/// itself still waiting. This runs one round of each so the caller can alternate
+/// them until neither moves; a field that still fails here is retried where the
+/// diagnostics are owed (the deferred pass after the impls, and the one after the
+/// constants).
+fn retry_adt_fields<'a, 'p>(
+    store: &mut Store,
+    res: &mut Resolution,
+    pending: Vec<(DefId, &'a PendingItem<'p>, ModuleId)>,
+) -> (Vec<(DefId, &'a PendingItem<'p>, ModuleId)>, bool) {
+    let mut left: Vec<(DefId, &'a PendingItem, ModuleId)> = Vec::new();
+    let mut moved = false;
+    for (def, item, module) in pending {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None);
+        let mut scratch = Diags::new();
+        res.building.push(def);
+        let resolved = resolve_adt(store, res, module, item, &scope, &mut scratch);
+        res.building.pop();
+        match resolved {
+            Some(adt_def) if !scratch.has_errors() => {
+                res.adts.push(def, adt_def);
+                moved = true;
+            }
+            _ => left.push((def, item, module)),
+        }
+    }
+    (left, moved)
+}
+
+/// Resolve a batch of type aliases to a fixpoint, returning the ones that never
+/// settled.
+///
+/// A right-hand side that fails with a diagnostic of its own has failed for good
+/// and is reported once. One that fails silently is waiting for a name this pass
+/// has not built yet, and is returned rather than refused: an alias may name an
+/// instantiation of a struct whose own *fields* name an alias, so the two
+/// fixpoints wait on each other — `type A2 = Foo<u8>` needs `Foo`'s fields
+/// substituted, and `Foo`'s field is `Alias<T>`. The caller runs the struct pass's
+/// retry between two calls to this one, and what is still waiting then is a cycle.
+fn resolve_alias_rows<'a>(
+    store: &mut Store,
+    res: &mut Resolution,
+    alias_pending: Vec<(DefId, &'a TypeAliasTree, ModuleId)>,
+    diags: &mut Diags,
+) -> Vec<(DefId, &'a TypeAliasTree, ModuleId)> {
+    let mut alias_pending = alias_pending;
+    while !alias_pending.is_empty() {
+        let mut next: Vec<(DefId, &'a TypeAliasTree, ModuleId)> = Vec::new();
+        let mut resolved_any = false;
+        for (def, tree, module) in alias_pending {
+            let params = res.params(def).to_vec();
+            let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied());
+            let span = store
+                .defs
+                .get(def as usize)
+                .map(|row| Span::new(row.file, row.span_lo, 0))
+                .unwrap_or(Span::DUMMY);
+            // `type Target = dyn StdError + Send + Sync;` names the unsized object
+            // type itself: one of the three positions an object may sit with no
+            // value behind it.
+            match object_type(store, res, module, &tree.rhs, "a type alias", span, diags) {
+                Ok(Some(rhs)) => {
+                    res.aliases.push(def, AliasDef { rhs });
+                    resolved_any = true;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(()) => continue,
+            }
+            let mut scratch = Diags::new();
+            match ty_of(store, res, module, &tree.rhs, &scope, "a type alias", span, &mut scratch) {
+                Some(rhs) => {
+                    res.aliases.push(def, AliasDef { rhs });
+                    resolved_any = true;
+                }
+                None if scratch.has_errors() => {
+                    for diagnostic in scratch.items() {
+                        diags.push(diagnostic.clone());
+                    }
+                }
+                None => next.push((def, tree, module)),
+            }
+        }
+        if next.is_empty() {
+            return Vec::new();
+        }
+        if !resolved_any {
+            return next;
+        }
+        alias_pending = next;
+    }
+    Vec::new()
+}
+
+/// Refuse the aliases a batch left waiting **that name one another** as a cycle.
+///
+/// A cycle is a definition that names itself, so the sentence is right only where
+/// the right-hand side names another alias this batch could not build. An alias
+/// whose right-hand side names an instantiation instead is the *second* report of
+/// a refusal already given — `type A = Bad<u8>` over a struct whose field has no
+/// type is `E0220` at the field, and a cycle claim there names a defect the
+/// program does not have — so it stays silent: its own uses are refused by name,
+/// exactly as an alias whose right-hand side was refused is.
+fn report_alias_cycle(store: &Store, waiting: &[(DefId, &TypeAliasTree, ModuleId)], diags: &mut Diags) {
+    for (def, tree, _) in waiting {
+        let names_a_waiting_alias = match &tree.rhs {
+            busty_syntax::TySrc::Named(name) => waiting.iter().any(|(_, other, _)| &other.name == name),
+            busty_syntax::TySrc::Path(path) => path
+                .last()
+                .is_some_and(|last| waiting.iter().any(|(_, other, _)| &other.name == last)),
+            _ => false,
+        };
+        if !names_a_waiting_alias {
+            continue;
+        }
+        let span = store
+            .defs
+            .get(*def as usize)
+            .map(|row| Span::new(row.file, row.span_lo, 0))
+            .unwrap_or(Span::DUMMY);
+        diags.error(
+            Code::RECURSIVE_ALIAS,
+            span,
+            format!("cycle detected when expanding type alias `{}`: its definition names itself", tree.name),
+        );
+    }
+}
+
+/// The field groups of a declaration, each with the variant that owns it: `None`
+/// for a struct or a union, whose fields belong to the type itself, and the
+/// variant's name for an enum, because `ChainState::Buffered { rest }` is a field
+/// no reader can find from the type alone.
+fn adt_field_groups<'a>(item: &'a PendingItem<'a>) -> Vec<(Option<&'a str>, &'a [busty_syntax::FieldTree])> {
+    match item {
+        PendingItem::Struct(s) | PendingItem::Union(s) => vec![(None, s.fields.as_slice())],
+        PendingItem::Enum(e) => e.variants.iter().map(|variant| (Some(variant.name.as_str()), variant.fields.as_slice())).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// One struct or enum, with its fields resolved.
 fn resolve_adt(
     store: &mut Store,
@@ -14992,6 +15400,7 @@ fn resolve_adt(
                     fields,
                     tuple: s.style == FieldsStyle::Tuple,
                     named: s.style == FieldsStyle::Named,
+                    value: 0,
                 }],
                 align: repr_align(&s.attrs),
             })
@@ -15019,6 +15428,7 @@ fn resolve_adt(
                     fields,
                     tuple: false,
                     named: true,
+                    value: 0,
                 }],
                 // `#[repr(C)]` and `#[repr(transparent)]` say nothing a union
                 // does not already mean — every field starts at offset 0 — and
@@ -15029,15 +15439,15 @@ fn resolve_adt(
             })
         }
         PendingItem::Enum(e) => {
-            let mut variants = Vec::with_capacity(e.variants.len());
+            let mut variants: Vec<VariantDef> = Vec::with_capacity(e.variants.len());
             let mut duplicate = false;
             for variant in &e.variants {
-                if variant.discriminant {
-                    // An explicit discriminant changes the tag, and a `match` on
-                    // the tag would then be wrong if the value were dropped.
-                    refusal(diags, variant.name_span, "an explicit enum discriminant (`Variant = value`)");
-                    return None;
-                }
+                // The tag value is settled by `resolve_discriminants` once the
+                // module's constants have their values — a discriminant may name
+                // one, and this pass runs before they are read. Until then the
+                // variant's position stands in, which is what an enum that writes
+                // no discriminant gets anyway.
+                let value = variants.len() as i128;
                 if variants.iter().any(|seen: &VariantDef| seen.name == variant.name) {
                     diags.error(
                         Code::DUPLICATE_DEFINITION,
@@ -15074,6 +15484,7 @@ fn resolve_adt(
                     fields,
                     tuple: variant.style == FieldsStyle::Tuple,
                     named: variant.style == FieldsStyle::Named,
+                    value,
                 });
             }
             if duplicate {
@@ -15252,7 +15663,7 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         // that binds it to `()` count the same width, and a later variant's payload
         // lands on the member the declaration gives it.
         let width = fields.len() as u32;
-        layout.variants.push(VariantLayout { first, fields });
+        layout.variants.push(VariantLayout { first, fields, tag: variant.value });
         first += width;
     }
     layout
@@ -15662,7 +16073,7 @@ fn transparent_layout(
     Some(AdtLayout {
         has_tag: false,
         union: false,
-        variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect() }],
+        variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect(), tag: 0 }],
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
@@ -16881,15 +17292,11 @@ fn register_impl(
         }
         None => return,
     };
-    // `impl<A> Mk for Vec<A>`: a trait impl whose self type is a container naming
-    // the impl's own parameter as its element. A method is reached through the head
-    // of its self type, and a container has no template row to key an open shape
-    // against — the element is an `ElemTy`, which holds a parameter but no
-    // instantiation slot — so no call settles this block and every caller of it is
-    // told the method does not exist (`E0599`). Refused at the header, naming the
-    // shape: `impl<T: Clone> ToOwned for Vec<T>` is exactly this and is the one
-    // this build cannot answer.
-    if trait_def.is_some() && open_container_element(store, self_ty) {
+    // `impl<A> Mk for [A; N]`: a trait impl whose self type is an array whose length
+    // is the impl's own const parameter. One block would have to answer for every
+    // length and nothing here keys a call on a const, so the header is refused by
+    // name rather than registered for a call that can never settle it.
+    if trait_def.is_some() && open_container_element(self_ty) {
         refusal(diags, tree.self_ty_span, &format!("a trait `impl` for {}", res.ty_name(self_ty)));
         return;
     }
@@ -17423,6 +17830,16 @@ fn register_impl(
                     // never be called, and the numbers below would give it a `&str`
                     // that its body cannot write through.
                     (ReceiverKind::Ref, Ty::Str) | (ReceiverKind::Ref, Ty::StrMut) | (ReceiverKind::Ref, Ty::StrPointee) => Ty::Str,
+                    // `impl Serialize for [T]`: a slice's self type is already the
+                    // two-word view (`Ty::Slice` is the spelling of `&[T]` here), so
+                    // the borrow its methods take is that same view — the rule
+                    // `str`'s receiver follows. The `&self` this replaces was a
+                    // reference to the view (`&&[T]`), a shape with no `len` and no
+                    // index behind it, so a slice impl could not read its own
+                    // receiver: `self.len()` was `E0599` under either spelling of
+                    // the header.
+                    (ReceiverKind::Ref, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: false },
+                    (ReceiverKind::MutRef, Ty::Slice { elem, .. }) => Ty::Slice { elem, mutable: true },
                     // `impl Display for dyn Expected`: a borrow of the object is
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
@@ -18999,6 +19416,17 @@ fn const_expr(
                 (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_mul(b)?)),
                 (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_div(b)?)),
                 (BinOp::Rem, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_rem(b)?)),
+                // The bit forms a discriminant is commonly written with: flag
+                // enums spell `1 << 3`, masks `A | B`.
+                (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Some(ConstVal::Int(a.checked_shl(u32::try_from(b).ok()?)?))
+                }
+                (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Some(ConstVal::Int(a.checked_shr(u32::try_from(b).ok()?)?))
+                }
+                (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
+                (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
+                (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
                 (BinOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a + b)),
                 (BinOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a - b)),
                 (BinOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => Some(ConstVal::Float(a * b)),
@@ -19013,6 +19441,17 @@ fn const_expr(
                 (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
                 _ => None,
             }
+        }
+        // A constant of this module by its bare name: `enum E { V = FLAG as i8 }`
+        // is how a status code is declared next to the flag it stands for.
+        ExprKind::Path(path) if path.segments.len() == 1 => {
+            let def = res.lookup_value(store, module, &path.segments[0])?;
+            let item = res.value_item(def)?;
+            if item.is_static {
+                return None;
+            }
+            let at = item.module;
+            const_expr(at, store, res, &item.value, self_ty, seen)
         }
         ExprKind::Path(path) if path.segments.len() == 2 => {
             let (head, name) = (&path.segments[0], &path.segments[1]);

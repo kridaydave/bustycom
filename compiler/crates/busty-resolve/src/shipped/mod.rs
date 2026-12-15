@@ -168,6 +168,18 @@ pub struct Builtins {
     /// reason `chars()` goes through `Chars::from_text`.
     pub str_is_char_boundary: Option<DefId>,
     pub char_len_utf8: Option<DefId>,
+    /// `core::slice::Iter`: the borrowed walk of a slice, declared in the prelude
+    /// source's `core::slice` and built by the checker where a sequence's own
+    /// `.iter()` sits in a position that names it (`typeck`'s `slice_iter_value`).
+    /// It is not a `BuiltinKind` template: nothing here lowers it by name, so the
+    /// checker instantiates it at the caller's element itself.
+    pub slice_iter: Option<DefId>,
+    /// `core::char_pred::{len_utf8, len_utf16, to_digit}`: `char`'s width and
+    /// digit answers, called by the checker where a program writes one. The
+    /// predicates rustc gives `char` are range tests and need no row.
+    pub char_width_utf8: Option<DefId>,
+    pub char_width_utf16: Option<DefId>,
+    pub char_digit: Option<DefId>,
 }
 
 impl Builtins {

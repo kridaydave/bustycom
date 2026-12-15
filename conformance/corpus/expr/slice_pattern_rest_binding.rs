@@ -1,17 +1,25 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// stdout = "1 2\n"
+// kind = "pass"
+// stdout = "4 3\n1 0 2\n6\n"
 // exit = 0
 //
-// `rest @ ..`: a rest bound to a name, which is a subslice value this build has no
-// way to hand out. rustc binds it and prints all three elements; the shape is
-// refused by name rather than read as a plain `..`.
+// `rest @ ..` binds the run the `..` stands for as a slice of its own, so its
+// length is the value's length less the elements written around it — three here
+// for a slice of four with one element named. The middle form counts the trailing
+// element from the end of the value, not from the pattern.
 // ---
 fn main() {
-    let data = [1i64, 2, 3];
-    let s: &[i64] = &data[..];
-    match s {
-        [first, rest @ ..] => println!("{first} {}", rest.len()),
+    let v: &[u8] = &[4, 5, 6, 7];
+    if let [head, rest @ ..] = v {
+        println!("{} {}", head, rest.len());
+    }
+    let two: &[u8] = &[1, 2];
+    match two {
+        [a, mid @ .., z] => println!("{} {} {}", a, mid.len(), z),
+        _ => println!("none"),
+    }
+    let arr = [10u8, 20, 30, 40];
+    match arr {
+        [first, .., last] => println!("{}", first + last - 44),
         _ => println!("none"),
     }
 }
