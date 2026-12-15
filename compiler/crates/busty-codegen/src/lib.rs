@@ -2412,6 +2412,15 @@ impl LlvmBackend {
                     Statement::Swap { base, i, j } => {
                         let (left, element_ty) = checked_element(item, base, i, &mut temps, &mut ir)?;
                         let (right, _) = checked_element(item, base, j, &mut temps, &mut ir)?;
+                        // An element of no bytes has nothing to move and both
+                        // addresses are the same one (the stride is zero), so the
+                        // two bounds checks above are all of this statement. Its
+                        // bytes are also the one thing here a module cannot spell:
+                        // a `load void` of the element read eight bytes past a
+                        // null buffer, which the native encoder faulted on.
+                        if irwrite::is_void(item, element_ty) {
+                            continue;
+                        }
                         let slot = temps.next();
                         ir.push_str(&format!("  %{slot} = alloca {}\n", item.llvm(element_ty)));
                         let held = temps.next();
@@ -3151,6 +3160,18 @@ impl LlvmBackend {
                         ir.push_str(&format!("{outside}:\n  call void @busty_panic_index(i64 {}, i64 {at})\n  unreachable\n", header.len));
                         ir.push_str(&format!("{inside}:\n"));
                         let element = elem_ty(item, *elem);
+                        // An element of no bytes is taken out by the length alone:
+                        // there is no value to load and the frame has no slot for
+                        // one, so the taken value is `()` and nothing moves. The
+                        // load/store pair emitted anyway read as an eight-byte load
+                        // from the element's address — a null buffer for a `Vec<Z>` —
+                        // which faulted on the native arm.
+                        if irwrite::is_void(item, element) {
+                            let shorter = temps.next();
+                            ir.push_str(&format!("  %{shorter} = sub i64 {}, 1\n", header.len));
+                            ir.push_str(&format!("  store i64 %{shorter}, ptr {}\n", header.len_slot));
+                            continue;
+                        }
                         let taken_at = element_address(item, element, &header.data, &at, &mut temps, &mut ir);
                         let taken = temps.next();
                         ir.push_str(&format!("  %{taken} = load {}, ptr {taken_at}\n", item.llvm(element)));
@@ -7685,7 +7706,7 @@ fn checked_element(
     let element = temps.next();
     ir.push_str(&format!(
         "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
-        item.llvm(elem)
+        item.value_llvm(elem)
     ));
     Ok((irwrite::ssa(&element), elem))
 }
@@ -8147,7 +8168,7 @@ fn element_address(
     ir: &mut String,
 ) -> String {
     let at = temps.next();
-    ir.push_str(&format!("  %{at} = getelementptr inbounds {}, ptr {data}, i64 {index}\n", item.llvm(elem_ty)));
+    ir.push_str(&format!("  %{at} = getelementptr inbounds {}, ptr {data}, i64 {index}\n", item.value_llvm(elem_ty)));
     irwrite::ssa(&at)
 }
 
@@ -8222,7 +8243,10 @@ fn emit_vec_insert(
     }
     let (written, value_ty) = value_of(item, value, temps, ir)?;
     let element = elem_ty(item, elem);
-    if value_ty != element {
+    // A zero-byte element has no value to store, and the value being inserted has
+    // no type of its own to compare: `value_of` answers `()` for one. Both sides
+    // are empty, which is the agreement this check is for.
+    if !(irwrite::is_void(item, value_ty) && irwrite::is_void(item, element)) && value_ty != element {
         return Err(format!("an insert of a `{}` into a `Vec<{:?}>`", value_ty.name(), elem));
     }
     let fits = temps.next();
@@ -8233,6 +8257,14 @@ fn emit_vec_insert(
     ir.push_str(&format!("{inside}:\n"));
     let needed = temps.next();
     ir.push_str(&format!("  %{needed} = add i64 {}, 1\n", header.len));
+    // An element of no bytes inserts by the length alone: there is no capacity to
+    // ask for, no run of bytes to shift and nothing to store — every element
+    // address is the buffer's own, and the buffer is null. The general path
+    // emitted `store void`, which no assembler takes.
+    if irwrite::is_void(item, element) {
+        ir.push_str(&format!("  store i64 %{needed}, ptr {}\n", header.len_slot));
+        return Ok(());
+    }
     emit_vec_ensure(item, base, &irwrite::ssa(&needed), elem, temps, ir)?;
     // The growth may have moved the buffer, so its address is read after it.
     let data = temps.next();
