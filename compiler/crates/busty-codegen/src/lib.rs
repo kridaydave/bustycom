@@ -11771,7 +11771,14 @@ pub mod inprocess {
                     target_machine::LLVMCodeModel::LLVMCodeModelDefault,
                 );
                 if machine.is_null() {
-                    return Err(format!("{HOST_FAILURE_PREFIX}could not create an LLVM target machine for `{triple}`"));
+                    // `crate::`-qualified: this sits inside `mod inprocess`, where a
+                    // crate-root const is not in scope, and the default build never
+                    // compiles this line — a name that only exists at the root is an
+                    // `E0425` the plain `cargo build` cannot see.
+                    return Err(format!(
+                        "{}could not create an LLVM target machine for `{triple}`",
+                        crate::HOST_FAILURE_PREFIX
+                    ));
                 }
                 Ok(Assembler { machine, triple: triple_c })
             }
