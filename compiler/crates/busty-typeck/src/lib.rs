@@ -450,6 +450,12 @@ pub enum TExprKind {
     Cast { value: Box<TExpr>, to: Ty },
     /// `&literal`: the value in a slot of its own, whose address is the borrow.
     TempRef { value: Box<TExpr>, mutable: bool },
+    /// A constant read whose value is placed in read-only data rather than built
+    /// in a slot: `const NAMES: &[&str] = &["a", "b"]` read in a body. A `const`
+    /// has no storage — rustc promotes a copy of its value at every use — and this
+    /// is that promotion as a value, so the address a body takes is the same
+    /// read-only address the static holding the same shape would point at.
+    ConstData(busty_store::ConstData),
     /// `s.get(i)` / `s.get_unchecked(i)`: the address of `s[i]` without the panic
     /// a plain index makes. `checked` is whether an absent element is a `None`
     /// (`get`) or the caller has promised the index is in bounds
@@ -2051,6 +2057,7 @@ fn shift_block(block: &mut TBlock) {
 
 fn shift_expr(expr: &mut TExpr) {
     match &mut expr.kind {
+        TExprKind::ConstData(_) => {}
         TExprKind::Local(local) => shift_local(local),
         TExprKind::Read { place }
         | TExprKind::Move { place }
@@ -26190,7 +26197,8 @@ self.is_place(base)
     /// the diagnostic calls it, and what the local is called.
     fn materialize_const(&mut self, def: DefId, name: &str, scope: usize) {
         let Some(item) = self.res.value_item(def) else { return };
-        let (module, ty, value, item_span, is_static) = (item.module, item.ty, item.value.clone(), item.span, item.is_static);
+        let (module, ty, value, item_span, is_static, placed) =
+            (item.module, item.ty, item.value.clone(), item.span, item.is_static, item.folded.clone());
         if self.const_locals.iter().any(|(seen, _)| *seen == def) {
             return;
         }
@@ -26237,10 +26245,17 @@ self.is_place(base)
         // `const TAIL: usize = 8 * (size_of::<u64>() < 8) as usize;` readable.
         // A `static` is a place with an address, so its initialiser stays the
         // initialiser; a `const` is the value it declares.
-        let folded = if is_static { None } else { self.folded_const(ty, &value, module, item_span) };
-        let checked = match folded {
-            Some(checked) => Ok(checked),
-            None => self.check_expr(&value, Some(ty)),
+        // A reference-typed `const` whose value was placed at registration is that
+        // value: the read is an address into read-only data, and building the
+        // initialiser in a slot would make a borrow of a temporary where rustc
+        // promotes a constant.
+        let placed = if is_static { None } else { placed };
+        let checked = match placed {
+            Some(data) => Ok(TExpr { ty, span: item_span, kind: TExprKind::ConstData(data) }),
+            None => match self.folded_const(ty, &value, module, item_span) {
+                Some(checked) => Ok(checked),
+                None => self.check_expr(&value, Some(ty)),
+            },
         };
         self.in_const = outer_in_const;
         self.self_ty = outer_self;
@@ -35568,7 +35583,8 @@ impl Finalize<'_> {
             }
         }
         match &mut expr.kind {
-            TExprKind::Str(_)
+            TExprKind::ConstData(_)
+            | TExprKind::Str(_)
             | TExprKind::Unit
             | TExprKind::VecClear(_)
             | TExprKind::Char(_)
@@ -36411,7 +36427,10 @@ pub fn byte_blob(expr: &TExpr) -> Option<Vec<u8>> {
 
 fn not_constant(store: &busty_store::Store, expr: &TExpr) -> Option<&'static str> {
     match &expr.kind {
-        TExprKind::Int(_)
+        // A constant read whose value is already placed in read-only data: the
+        // reference is that address, which outlives the body by construction.
+        TExprKind::ConstData(_)
+        | TExprKind::Int(_)
         | TExprKind::Float(_)
         | TExprKind::Bool(_)
         | TExprKind::Char(_)

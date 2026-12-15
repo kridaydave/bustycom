@@ -435,6 +435,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::MakeStr(_)
                     | Rvalue::StrLit { .. }
                     | Rvalue::BytesLit { .. }
+                    | Rvalue::ConstLit { .. }
                     | Rvalue::VecNew { .. }
                     | Rvalue::Capacity(_)
                     | Rvalue::Pop(_)
@@ -1581,6 +1582,12 @@ impl LlvmBackend {
                 continue;
             }
             storage.push_str(&format!("@{symbol} = linkonce_odr global {ty} {value}\n"));
+        }
+        // The promoted constants this body reads — a `const` of reference type has
+        // no storage, so its value is placed here and the body holds the address.
+        let mut consts_text: Vec<(String, String)> = Vec::with_capacity(item.mir.consts.len());
+        for (ty, data) in &item.mir.consts {
+            consts_text.push(const_data_ir(item, *ty, data, &mut arrays, &mut promoted, &mut written)?);
         }
         for line in &promoted {
             ir.push_str(line);
@@ -3819,6 +3826,15 @@ impl LlvmBackend {
                         } else {
                             ir.push_str(&format!("  store {{ ptr, i64 }} {{ ptr {label}, i64 {len} }}, ptr %l{}\n", dest.0));
                         }
+                    }
+                    // A promoted constant: its value is read-only data this module
+                    // placed before the body, and what the slot holds is where it is
+                    // — the pair a `&[T]` is, or the address alone for `&T`.
+                    Rvalue::ConstLit { index } => {
+                        let (ty_text, value_text) = consts_text
+                            .get(*index as usize)
+                            .ok_or_else(|| format!("a promoted constant {index}, which this module did not place"))?;
+                        ir.push_str(&format!("  store {ty_text} {value_text}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::SliceDataPtr(value) => {
                         let (data, _, _) = sequence_parts_of_value(item, value, &mut temps, &mut ir)?;
