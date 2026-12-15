@@ -1801,6 +1801,86 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub struct VecDeque<T> {
             p: __ptr<u8>,
         }
+
+        // `BinaryHeap`: rustc's max-heap, and the one table in this module whose
+        // *order* a program can see — `pop` answers the greatest element, whatever
+        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>`
+        // this declaration lays out, and every method below is a real body, so a
+        // heap of any element type is monomorphised like any other generic type.
+        //
+        // The methods serde_core's `seq_impl!` names are here — `clear`,
+        // `with_capacity`, `reserve`, `push` — and `new`, `len`, `is_empty`,
+        // `peek` and `pop` beside them. `pop` scans for the greatest element and
+        // removes it: rustc's is a sift-down over a binary heap, and the two agree
+        // on every observable answer (`pop` order, `peek`, `len`) because both keep
+        // the multiset. A scan is what this build can spell without a swap of two
+        // indices borrowed at once, which rustc refuses and this checker (like
+        // rustc's own borrow rules, unimplemented here) would have accepted.
+        pub struct BinaryHeap<T> {
+            data: Vec<T>,
+        }
+
+        impl<T: Ord> BinaryHeap<T> {
+            pub fn new() -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::new() }
+            }
+
+            pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+                BinaryHeap { data: Vec::with_capacity(capacity) }
+            }
+
+            pub fn len(&self) -> usize {
+                self.data.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.data.is_empty()
+            }
+
+            pub fn clear(&mut self) {
+                self.data.clear()
+            }
+
+            pub fn reserve(&mut self, additional: usize) {
+                self.data.reserve(additional)
+            }
+
+            pub fn push(&mut self, value: T) {
+                self.data.push(value)
+            }
+
+            pub fn peek(&self) -> Option<&T> {
+                let n = self.data.len();
+                if n == 0 {
+                    return None;
+                }
+                let mut best = 0;
+                let mut i = 1;
+                while i < n {
+                    if self.data[i] > self.data[best] {
+                        best = i;
+                    }
+                    i = i + 1;
+                }
+                Some(&self.data[best])
+            }
+
+            pub fn pop(&mut self) -> Option<T> {
+                let n = self.data.len();
+                if n == 0 {
+                    return None;
+                }
+                let mut best = 0;
+                let mut i = 1;
+                while i < n {
+                    if self.data[i] > self.data[best] {
+                        best = i;
+                    }
+                    i = i + 1;
+                }
+                Some(self.data.remove(best))
+            }
+        }
     }
 
 "#),
@@ -5903,7 +5983,7 @@ pub fn alloc_modules<'a>(texts: impl Iterator<Item = &'a str>) -> AllocModules {
         // the module and the table. A miss here refuses the import with "`alloc`
         // ships as a module and its items are not built yet", which names the
         // wrong module and hides that the mirror was simply not spliced.
-        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "collections", "btree_map"]),
+        collections: any(&["BTreeMap", "BTreeSet", "LinkedList", "VecDeque", "BinaryHeap", "collections", "btree_map"]),
         ffi: any(&["CString"]),
     }
 }
