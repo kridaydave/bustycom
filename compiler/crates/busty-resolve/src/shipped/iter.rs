@@ -4,7 +4,7 @@
 use busty_store::{ElemTy, IntTy, Store, Ty};
 use busty_syntax::ReceiverKind;
 
-use super::{Area, TraitRow};
+use super::{item, Area, Builtins, TraitRow};
 use crate::Resolution;
 
 pub(super) const AREA: Area = Area {
@@ -29,9 +29,16 @@ pub(super) const AREA: Area = Area {
             .provides(&["advance_back_by", "next_chunk_back", "nth_back", "rfind", "rfold", "try_rfold"]),
         TraitRow::members("ExactSizeIterator"),
     ],
-    locate: None,
+    locate: Some(locate),
     signature: Some(signature),
 };
+
+/// `core::slice::Iter`, the one shipped walk this area locates. It is declared in
+/// the prelude source (`pipeline`'s `CORE_SLICE_ITER`) and the checker builds one
+/// where a slice's own `.iter()` sits in a position that names it.
+fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
+    out.slice_iter = item(store, res, &["core", "slice", "Iter"]);
+}
 
 fn signature(store: &mut Store, _res: &mut Resolution, trait_name: &str, method: &str) -> Option<(Option<ReceiverKind>, Vec<Ty>, Ty)> {
     match (trait_name, method) {

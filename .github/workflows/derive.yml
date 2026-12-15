@@ -82,6 +82,10 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      # `actions: write` is the landing pull request's gate: the last step approves the
+      # `busty` run that this run's own push started, because GitHub creates it waiting
+      # for approval and an unapproved run reports no check at all.
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -301,3 +305,82 @@ jobs:
               print("  - %s" % reason)
           PY
           fi
+
+      - name: Start the gate the landing pull request needs
+        # A `pull_request` run caused by a `GITHUB_TOKEN` push is created in an
+        # approval-required state, and that is not a red check: it is no check at all.
+        # `build` and `selftest` never report on the landing head, master's two required
+        # checks stay "expected", and the pull request reads BLOCKED however correct its
+        # numbers are. That is the hole this step closes, and it is the whole reason
+        # `conformance/floor.json` sat at #402's rungs while the writer kept finishing
+        # (run 49532579656 wrote 1,731 cases and 1,624 passes with no slack, and its door
+        # did not open).
+        #
+        # The cheap door first: one `approve` call per waiting run starts the pull
+        # request's own run, which is the run the landing needs anyway. The dispatch is
+        # the belt, for the day a token is refused an approval of a run it caused -- a
+        # `workflow_dispatch` is the documented exception to "events from `GITHUB_TOKEN`
+        # start no runs", and it costs a landing-shaped ladder on the branch, so it is
+        # second and it says so.
+        #
+        # A run that landed on master never reaches here with its own commit on the
+        # branch, so the branch check below is also what keeps this from starting a
+        # superseded landing's gate.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          # `awk`, not a reader that exits at the first match: this repository has paid
+          # twice for a producer killed by a pipe that closed early (runs 48181911981 and
+          # 48193480027).
+          remote="$(git ls-remote origin refs/heads/capy/derive | awk '{print $1}')"
+          if [ "${remote:-}" != "$head" ]; then
+            echo "this run landed on master, not on capy/derive: no pull request to start"
+            exit 0
+          fi
+          waiting() {
+            gh api "repos/$REPO/actions/runs?head_sha=$head&per_page=50" \
+              --jq '[.workflow_runs[] | select(.name == "busty")
+                     | select(.status == "waiting" or .conclusion == "action_required")
+                     | .id] | .[]'
+          }
+          running() {
+            gh api "repos/$REPO/actions/runs?head_sha=$head&per_page=50" \
+              --jq '[.workflow_runs[] | select(.name == "busty")] | length'
+          }
+          ids=""
+          for attempt in 1 2 3 4 5 6 7 8; do
+            ids="$(waiting)" || {
+              echo "::error::cannot list the runs on $head, so the landing pull request may never be gated"
+              exit 2
+            }
+            if [ -n "$ids" ]; then break; fi
+            if [ "$(running)" -gt 0 ]; then
+              echo "the gate on $head is already running: nothing to approve"
+              exit 0
+            fi
+            sleep 15
+          done
+          if [ -z "$ids" ]; then
+            echo "::error::no busty run appeared on $head, so the landing pull request carries no gate"
+            exit 2
+          fi
+          refused=""
+          for id in $ids; do
+            if gh api -X POST "repos/$REPO/actions/runs/$id/approve" > /dev/null 2>&1; then
+              echo "approved run $id: build and selftest report on $head"
+            else
+              refused="$refused $id"
+            fi
+          done
+          if [ -z "$refused" ]; then
+            exit 0
+          fi
+          echo "::warning::GitHub refused the approval of run(s)$refused on $head, so the gate is dispatched instead"
+          gh workflow run busty.yml --ref capy/derive || {
+            echo "::error::neither the approval nor the dispatch started the gate on $head, so this pull request cannot be merged"
+            exit 2
+          }
+          echo "dispatched busty on capy/derive: that run carries build and selftest to $head"

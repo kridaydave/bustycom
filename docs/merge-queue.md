@@ -47,8 +47,9 @@ the next landing cancelled.
 that skipped it would wait on a check that never reports. What it must not do is pay the
 nightly ladder, and `TIERS` used to select exactly that for any event that was not
 `pull_request` — that expression now names `merge_group` beside `pull_request`, as do the
-portable rungs, `REPS` and `WARMUP`, and `selftest` skips its two load-sensitive sampler
-tests there for the same reason a pull request does.
+portable rungs and `WARMUP` (`REPS` no longer narrows: a pull request measures the same
+three reps an entry does, because three is what carries the A/A control), and `selftest`
+skips its two load-sensitive sampler tests there for the same reason a pull request does.
 
 `harness/tests/test_derived.py`'s `MergeQueueTest` holds all of it: it parses the jobs out
 of the workflow and **evaluates each `if`** for the event, so a required check that stops

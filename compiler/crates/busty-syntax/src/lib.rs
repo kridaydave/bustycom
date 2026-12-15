@@ -1783,6 +1783,11 @@ pub struct LetStmt {
 #[derive(Clone, Debug)]
 pub struct LetPatStmt {
     pub pattern: PatTree,
+    /// A written type, which is the pattern's type as much as the initialiser's:
+    /// `let None: Option<u8> = a;` is a pattern over `Option<u8>` whatever `a`
+    /// happens to be, and rustc reads it that way (`E0005` here, `E0308` when the
+    /// type is not the constructor's).
+    pub ty: Option<TySrc>,
     pub init: ExprTree,
     pub otherwise: Option<ExprTree>,
 }
@@ -6452,7 +6457,10 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
-        visibility: Vis::Private,
+        // `pub const` inside an `impl` is a value a dependent may name, so the
+        // modifier is read here like any other item's rather than assumed away:
+        // the metadata writer publishes exactly the ones that say it.
+        visibility: vis_of(&constant.vis),
     }
 }
 
@@ -7520,6 +7528,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                     span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: pat_tree(pat, lines, file),
+                        ty: None,
                         init: expr_tree(&init.expr, lines, file),
                         otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
                     })),
@@ -8987,6 +8996,13 @@ pub struct BuiltinExpansion {
     macro_use: Option<(Vec<String>, MacroScope)>,
     /// The module path of the items being expanded.
     module: Vec<String>,
+    /// The walk position of the `mod` item that opened each module on that path:
+    /// `module_entry[i]` is the declaration that entered the module at depth
+    /// `i + 1`. Textual scope reaches a module only from a `mod` declared after
+    /// the definition — `mod x;` written above a `macro_rules!` puts `x`
+    /// outside it — so the definition's place is compared with the entry's, not
+    /// with the place of the call inside the module.
+    module_entry: Vec<u32>,
     /// The directory of each file the item walk has descended into, by `FileId`.
     /// A relative `include_str!`/`include_bytes!` inside a file resolves beside
     /// *that* file, as rustc reads it; a body/expression expanded later finds its
@@ -9164,10 +9180,16 @@ impl BuiltinExpansion {
             .rev()
             .find(|((def, scope), imported)| {
                 def.name == name
-                    && (def.span.file == at.file || **imported)
                     && match &self.context {
-                        Some(caller) => scope.visible_in(caller),
-                        None => true,
+                        // Textual scope is a rule about modules, not files: a
+                        // definition reaches its own module and the `mod`s
+                        // declared after it, and a module's items may be written
+                        // in another file (`fmt/mod.rs` writing `fmt_impl!` for
+                        // `fmt/hex.rs`).
+                        Some(caller) => **imported || self.scope_sees(scope, caller),
+                        // No caller scope — an engine stood up for a unit test
+                        // sees the file's definitions only.
+                        None => def.span.file == at.file || **imported,
                     }
             })
             .map(|((def, _), _)| def);
@@ -9186,6 +9208,33 @@ impl BuiltinExpansion {
             // `pub use own_macro as second_name;` — the call is the alias, and the
             // arms are the macro the import named.
             .or_else(|| self.alias_definition(name, at, depth))
+    }
+
+    /// Whether a definition written in `scope` reaches a call in `caller`: in the
+    /// definition's own module or one below it, and entered from a `mod`
+    /// declaration that comes after the definition.
+    ///
+    /// Textual scope crosses a `mod` boundary — `mod fmt` writing `fmt_impl!` and
+    /// then `mod hex;` puts the macro in `hex`'s scope too — which is why the
+    /// files are not compared. What decides is where the walk met the two: a
+    /// definition after the `mod` that opened the caller's module is not text the
+    /// caller follows, and neither is anything the definition's own module wrote
+    /// after that.
+    fn scope_sees(&self, scope: &MacroScope, caller: &MacroScope) -> bool {
+        if !caller.modules.starts_with(&scope.modules) {
+            return false;
+        }
+        for depth in scope.modules.len()..caller.modules.len() {
+            match self.module_entry.get(depth) {
+                Some(entry) if *entry > scope.seq => {}
+                Some(_) => return false,
+                // The walk is not standing in that module: a body expanded from
+                // the item's stamp rather than from the item walk, which carries
+                // no `mod` places. The definition's module still encloses it.
+                None => break,
+            }
+        }
+        scope.seq <= caller.seq
     }
 
     /// The macro a `use` alias in scope at this point names, as its own arms.
@@ -9644,7 +9693,10 @@ impl BuiltinExpansion {
                                 None => (item_dir.clone(), item_mod_dir.clone()),
                             };
                             self.module.push(tree.name.clone());
+                            let entry = self.position;
+                            self.module_entry.push(entry);
                             self.expand_items(nested, diags, depth + 1, child_include.as_deref(), child_mod.as_deref());
+                            self.module_entry.pop();
                             self.module.pop();
                         }
                     }
@@ -9938,13 +9990,13 @@ impl BuiltinExpansion {
             (false, false, false) => format!(
                 "`{name}!` is defined in another module of this file, and a macro_rules macro is in scope only inside the module that writes it"
             ),
-            // The definition exists, in another file, and nothing imported it:
-            // rustc reaches it through a `use` of a plain `macro_rules!`
-            // definition, which this build does not read. An `#[macro_export]`
-            // definition is not this case — it is crate-root scope and is found
-            // wherever it is written.
+            // The definition exists, in another file, and no `mod` between its
+            // module and the call's is declared after it: textual scope ends
+            // where the module's text does, and this call is outside it. An
+            // `#[macro_export]` definition is not this case — it is crate-root
+            // scope and is found wherever it is written.
             (true, _, _) => format!(
-                "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it and in a `#[macro_use]` module: a `use` of a plain definition is not read"
+                "`{name}!` is defined in another file of this crate, in a module whose text does not reach this call: a `macro_rules!` is in scope from its definition to the end of the module that writes it and of every `mod` that file declares after it"
             ),
             // No definition the walk has reached is in scope: either none is
             // written where the call can see it, or one is written below it —
@@ -9965,7 +10017,7 @@ impl BuiltinExpansion {
                     import.path
                 ),
                 None => format!(
-                    "the {at}-level macro `{name}!` is not in scope where it is used: this build expands a `macro_rules!` macro only after the definition that writes it"
+                    "the {at}-level macro `{name}!` is not in scope where it is used: no `macro_rules!` of that name is written before it in its module or in a module this call's `mod` declarations follow"
                 ),
             },
         };
@@ -10760,6 +10812,7 @@ impl BuiltinExpansion {
                     span: stmt.span,
                     form: StmtForm::LetPat(Box::new(LetPatStmt {
                         pattern: self.pattern(&payload.pattern, diags, failed, depth),
+                        ty: payload.ty.clone(),
                         init: self.expr(&payload.init, diags, failed, depth),
                         otherwise: payload
                             .otherwise
@@ -11030,7 +11083,10 @@ impl BuiltinExpansion {
                                 .or_else(|| tree.file.as_ref().and_then(|file| module_dir_of(std::path::Path::new(file))))
                                 .or_else(|| mod_dir.map(std::path::Path::to_path_buf));
                             self.module.push(tree.name.clone());
+                            let entry = self.position;
+                            self.module_entry.push(entry);
                             self.expand_items(nested, diags, depth, child_include.as_deref(), child_mod.as_deref());
+                            self.module_entry.pop();
                             self.module.pop();
                             self.macro_use = saved;
                         }
@@ -14229,22 +14285,46 @@ mod tests {
     }
 
     #[test]
-    fn a_definition_in_another_file_is_named_as_such() {
-        // Two files of one crate: the definition is in file 1, the call in file 0.
-        let mut engine = BuiltinExpansion::default();
+    fn a_definition_below_the_mod_that_reaches_the_call_is_named_as_such() {
+        // `mod child;` before the definition: textual scope is the rest of the
+        // file, so `child` — a module of its own file — is outside it. rustc
+        // refuses the same program with "cannot find macro `across` in this
+        // scope".
+        let dir = scratch_dir("macro-mod-before-def");
+        let root = dir.join("lib.rs");
+        std::fs::write(dir.join("child.rs"), "across!();\n").expect("the child module");
+        std::fs::write(&root, "mod child;\nmacro_rules! across { () => { 1 }; }\n").expect("the crate root");
         let mut diags = Diags::new();
-        let mut files = parsed("macro_rules! across { () => { 1 }; }\nfn other() { }\n");
-        engine.expand_file(&mut files.items, &mut diags);
-        // A second file of the same crate: a different `FileId`, which is what
-        // makes the definition out of the caller's reach.
-        let mut caller = SynFrontend::default()
-            .parse_file(FileId(1), "fn main() { let x = across!(); }\n", &mut diags)
-            .expect("the caller parses");
-        engine.expand_file(&mut caller.items, &mut diags);
-        let caller_body = reread_body(&caller.items, "main", "fn main() { let x = across!(); }\n");
-        let _ = engine.expand_body(&caller_body, &mut diags);
+        let mut file = SynFrontend::default()
+            .parse_file(FileId(0), "mod child;\nmacro_rules! across { () => { 1 }; }\n", &mut diags)
+            .expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
         let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
-        assert!(message.contains("defined in another file"), "{message}");
+        assert!(message.contains("is not in scope where it is used"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_definition_above_the_mod_reaches_its_file_module() {
+        // The same two files with the two lines the other way round: a
+        // `macro_rules!` written before `mod child;` is in textual scope inside
+        // `child`, whatever file the module's items are written in.
+        let dir = scratch_dir("macro-mod-after-def");
+        let root = dir.join("lib.rs");
+        std::fs::write(dir.join("child.rs"), "across!();\n").expect("the child module");
+        std::fs::write(&root, "macro_rules! across { () => { fn f() {} }; }\nmod child;\n").expect("the crate root");
+        let mut diags = Diags::new();
+        let mut file = SynFrontend::default()
+            .parse_file(FileId(0), "macro_rules! across { () => { fn f() {} }; }\nmod child;\n", &mut diags)
+            .expect("the root parses");
+        let mut engine = BuiltinExpansion::default();
+        engine.set_crate_root(Some(&root));
+        engine.expand_file(&mut file.items, &mut diags);
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.is_empty(), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

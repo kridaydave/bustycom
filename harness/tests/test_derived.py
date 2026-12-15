@@ -1001,6 +1001,98 @@ class WriterWorkflowTest(unittest.TestCase):
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
+    def gate_script(self, tree, waiting="", approve="ok", on_branch=True, running="0"):
+        """Run the landing-gate step's shell with `git`, `gh` and `sleep` stubbed.
+
+        The step exists because a `pull_request` run caused by a `GITHUB_TOKEN` push is
+        created approval-required, and an unapproved run reports no check at all: the
+        landing pull request sat BLOCKED on master's two required checks for two days
+        while the writer finished run after run. Nothing in this repository can raise
+        that event, so the step's own shell is what a test can hold.
+        """
+        text = self.read("derive.yml")
+        block = text[text.index("      - name: Start the gate the landing pull request needs"):]
+        body = block.split("run: |", 1)[1]
+        body = "\n".join(line[10:] if line.startswith(" " * 10) else line
+                         for line in body.splitlines())
+        bin_dir = os.path.join(tree, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        head, other = "a" * 40, "b" * 40
+        stubs = {
+            "git": "#!/bin/sh\ncase \"$1\" in\n"
+                   "  rev-parse) echo \"$STUB_HEAD\" ;;\n"
+                   "  ls-remote) printf '%s\\trefs/heads/capy/derive\\n' \"$STUB_REMOTE\" ;;\n"
+                   "esac\n",
+            "sleep": "#!/bin/sh\nexit 0\n",
+            "gh": "#!/bin/sh\n"
+                  "echo \"$*\" >> \"$STUB_CALLS\"\n"
+                  "case \"$*\" in\n"
+                  "  */approve) [ \"$STUB_APPROVE\" = ok ] && exit 0 || exit 1 ;;\n"
+                  "  *'| length'*) echo \"$STUB_RUNNING\" ;;\n"
+                  "  *'--jq '*) echo \"$STUB_WAITING\" ;;\n"
+                  "esac\n"
+                  "exit 0\n",
+        }
+        for name, script in stubs.items():
+            path = os.path.join(bin_dir, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(script)
+            os.chmod(path, 0o755)
+        calls = os.path.join(tree, "calls.txt")
+        if os.path.exists(calls):
+            os.remove(calls)
+        env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                   REPO="kridaydave/bustycom", STUB_HEAD=head,
+                   STUB_REMOTE=head if on_branch else other,
+                   STUB_WAITING=waiting, STUB_APPROVE=approve, STUB_RUNNING=running,
+                   STUB_CALLS=calls, GH_TOKEN="x")
+        code = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", body], cwd=tree, env=env,
+                              capture_output=True, text=True)
+        logged = ""
+        if os.path.exists(calls):
+            with open(calls, encoding="utf-8") as f:
+                logged = f.read()
+        return code, logged
+
+    def test_the_landing_pull_request_is_started_so_that_it_can_be_merged(self):
+        tree = tempfile.mkdtemp(prefix="derive-gate-")
+        try:
+            # A run that landed on master left no pull request, and must not start one's gate.
+            code, logged = self.gate_script(tree, waiting="111 222", on_branch=False)
+            self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
+            self.assertNotIn("/approve", logged, "a landing on master started a pull request's gate")
+
+            # The cheap door: the pull request's own run, approved, is the gate it needs.
+            code, logged = self.gate_script(tree, waiting="111 222")
+            self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
+            self.assertIn("/actions/runs/111/approve", logged,
+                          "the waiting run is never approved, so the pull request cannot merge: %s" % logged)
+            self.assertIn("/actions/runs/222/approve", logged)
+            self.assertNotIn("workflow run", logged, "the expensive door was used when approval worked")
+
+            # And the belt: an approval GitHub refuses becomes the documented dispatch.
+            code, logged = self.gate_script(tree, waiting="111", approve="no")
+            self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
+            self.assertIn("workflow run busty.yml --ref capy/derive", logged,
+                          "an approval that was refused left the pull request with no gate: %s" % logged)
+
+            # A gate already running is not a gate to start, and a head with no run at all
+            # is the one state that must read red rather than pass quietly.
+            code, logged = self.gate_script(tree, running="1")
+            self.assertEqual(code.returncode, 0, code.stdout + code.stderr)
+            self.assertNotIn("/approve", logged)
+            code, _ = self.gate_script(tree)
+            self.assertEqual(code.returncode, 2, "a landing head with no run at all read green")
+            self.assertIn("::error::", code.stdout)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
+
+    def test_the_writer_may_approve_the_run_its_own_pull_request_started(self):
+        text = self.read("derive.yml")
+        permissions = self.section(text, "    permissions:\n      contents: write", "    steps:")
+        self.assertIn("actions: write", permissions,
+                      "the approval the landing gate needs is not a permission the job holds")
+
     def test_the_repository_has_exactly_one_writer(self):
         busty = self.read("busty.yml")
         self.assertNotIn("\n  derive:\n", busty, "the main workflow still defines a writer")
