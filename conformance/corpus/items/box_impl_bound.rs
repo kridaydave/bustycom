@@ -17,7 +17,7 @@
 // Clone` from `alloc`'s forwarding impl, one row per trait instead of one per
 // trait and pointee shape. `5` and not the box's address, so a build that copied
 // the wrong words cannot print the right number.
-
+// ---
 trait Show {
     fn show(&self) -> i64;
 }
