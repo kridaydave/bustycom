@@ -21766,6 +21766,13 @@ self.is_place(base)
                         .any(|variant| variant.fields.iter().any(|field| self.layout_owns(*field, depth + 1, copied)))
                 })
             }
+            // A `Vec`'s and a `Box`'s own words are the buffer: a *copy* of the
+            // header names it, so the copy is a second owner whatever the element
+            // is — `Vec<u8>` is the shape this answers `false` for if the walk only
+            // recurses into the element, and the copy then freed a buffer the
+            // sequence still held. The question below is about the element, which is
+            // what a value that is not a copy may answer for.
+            Ty::Vec { .. } | Ty::Box(_) if copied => true,
             Ty::Option { elem } | Ty::Vec { elem } => self.layout_owns(elem.ty(self.store), depth + 1, copied),
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } => self.layout_owns(elem.ty(self.store), depth + 1, copied),
             Ty::Tuple(index) => self
