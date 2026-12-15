@@ -946,7 +946,7 @@ class WriterWorkflowTest(unittest.TestCase):
         # already running is never touched.
         text = self.read("derive.yml")
         group = self.section(text, "concurrency:", "\npermissions:")
-        self.assertIn("group: derive-master", group,
+        self.assertIn("derive-master", group,
                       "the writer is no longer one serialised lane")
         self.assertIn("cancel-in-progress: false", group,
                       "a later landing can cancel a measurement again")
@@ -954,6 +954,19 @@ class WriterWorkflowTest(unittest.TestCase):
                 if line.strip().startswith("cancel-in-progress:")]
         self.assertEqual(keys, ["cancel-in-progress: false"],
                          "the file states a second concurrency key: %s" % keys)
+
+    def test_a_rehearsal_is_not_cancelled_by_the_next_landing(self):
+        # A dispatch names the tree it measures and is run when the automatic lane is
+        # jammed. In one group it never started: run 49557788970, dispatched on master's
+        # tip at 14:02Z, was cancelled two minutes later by a landing's trigger, because
+        # GitHub keeps one pending run per group and a newer run takes it. The rehearsal
+        # is the one trigger whose tree is a person's decision rather than the newest
+        # landing's, so it gets a group of its own.
+        group = self.section(self.read("derive.yml"), "concurrency:", "\npermissions:")
+        self.assertIn("github.event_name == 'workflow_dispatch'", group,
+                      "a rehearsal shares the landing group and is superseded by the next one")
+        self.assertIn("format('derive-rehearsal-{0}', github.run_id)", group,
+                      "a rehearsal is not keyed to its own run")
 
     def test_it_measures_with_the_build_that_run_made(self):
         text = self.read("derive.yml")

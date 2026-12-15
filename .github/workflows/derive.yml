@@ -50,7 +50,16 @@ concurrency:
   # pull request. The old freeze problem was a *succeeding* run being discarded by the next
   # landing; a dropped pending run here loses only the wait, because this writer builds the
   # tree itself and inherits nothing from the run that triggered it.
-  group: derive-master
+  #
+  # A rehearsal is exempt, and that is the whole of why this is an expression. A dispatch
+  # names the tree it measures and is run precisely when the automatic lane is jammed, and
+  # sharing this group meant the next landing in the minute after it started cancelled it
+  # before it began: the dispatch at 14:02Z (run 49557788970, on master's tip) was cancelled
+  # two minutes later by a landing's trigger and never reached a runner. Its own group is
+  # keyed on its own run, so it neither cancels a measurement nor is cancelled by one; two
+  # rehearsals at once race on `capy/derive` only through a leased push, which is what that
+  # lease is for.
+  group: ${{ github.event_name == 'workflow_dispatch' && format('derive-rehearsal-{0}', github.run_id) || 'derive-master' }}
   cancel-in-progress: false
 
 permissions:

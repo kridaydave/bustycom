@@ -140,6 +140,14 @@ a measurement already in flight is never discarded. Skipping a run whose sha mas
 already moved past was the other candidate, and it can starve exactly like the tail job this
 unit removed; queueing costs latency and converges.
 
+A **rehearsal is the exception**: `workflow_dispatch` is keyed to its own run id and shares
+nothing. A dispatch names the tree it measures and is run precisely when the automatic lane
+is jammed, and in the landing group it never started — the dispatch on master's tip at
+14:02Z was cancelled two minutes later by the next landing's trigger, before it reached a
+runner. The rehearsal is the one trigger whose tree is a person's decision rather than the
+newest landing's, so it does not compete for the pending slot; two rehearsals at once meet
+only at `capy/derive`'s leased push, which is what that lease is for.
+
 **The landing pull request's gate is started by the writer.** A `pull_request` run caused by
 a `GITHUB_TOKEN` push is created **approval-required**, and an approval-required run reports
 no check at all — not a red one. So `build` and `selftest` never appeared on the landing head,
