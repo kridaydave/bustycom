@@ -1195,7 +1195,14 @@ impl<'a> Parser<'a> {
             }
             Kind::Str => {
                 self.bump();
-                let value = unescape_str(inner_of(self.text(tok), 1)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let value = match unescape_str(inner_of(self.text(tok), 1)) {
+                    Ok(value) => value,
+                    // A malformed escape is a program rustc refuses, and the
+                    // sentence rustc refuses it with is the one this build can
+                    // already say; falling back to `syn` would refuse the same
+                    // program with "cannot parse string into token stream".
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Str(value) })
             }
             Kind::RawStr => {
@@ -1205,12 +1212,18 @@ impl<'a> Parser<'a> {
             }
             Kind::Byte => {
                 self.bump();
-                let byte = parse_byte(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let byte = match parse_byte(self.text(tok)) {
+                    Ok(byte) => byte,
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Int { value: (byte as i128).into(), suffix: Some(IntTy::U8) } })
             }
             Kind::ByteStr => {
                 self.bump();
-                let bytes = parse_byte_str(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let bytes = match parse_byte_str(self.text(tok)) {
+                    Ok(bytes) => bytes,
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::ByteStr(bytes) })
             }
             Kind::CStr => {
@@ -1219,7 +1232,10 @@ impl<'a> Parser<'a> {
             }
             Kind::Char => {
                 self.bump();
-                let c = parse_char(self.text(tok)).map_err(|m| Refusal { span: self.tok_span(tok), message: m })?;
+                let c = match parse_char(self.text(tok)) {
+                    Ok(c) => c,
+                    Err(message) => return Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Unsupported(message) }),
+                };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) })
             }
             Kind::Ident => self.ident_primary(),
@@ -2736,17 +2752,80 @@ fn parse_char(text: &str) -> Result<u32, String> {
 
 fn parse_byte(text: &str) -> Result<u8, String> {
     let inner = inner_of(text, 2);
-    let value = unescape_str(inner)?;
-    value.bytes().next().ok_or_else(|| format!("the byte literal `{text}`"))
+    let bytes = unescape_bytes(inner, "byte literal")?;
+    match bytes.as_slice() {
+        [] => Err("empty character literal".to_owned()),
+        [byte] => Ok(*byte),
+        _ => Err("character literal may only contain one codepoint".to_owned()),
+    }
 }
 
 fn parse_byte_str(text: &str) -> Result<Vec<u8>, String> {
     let body = &text[1..]; // drop the `b`
     if let Some(raw) = body.strip_prefix('r') {
+        // A raw byte string has no escapes at all: `br"\xff"` is the four bytes
+        // `\`, `x`, `f`, `f`, which is what its text already is.
         return Ok(raw_string_inner(raw)?.into_bytes());
     }
     let inner = inner_of(body, 1);
-    Ok(unescape_str(inner)?.into_bytes())
+    unescape_bytes(inner, "byte string literal")
+}
+
+/// A `b"…"` or `b'…'` body read as **bytes**: `\xNN` is the one byte with that
+/// value for every `NN` in 0x00..=0xFF. A `"…"` literal reads the same escape as
+/// the codepoint `U+00NN` and writes its UTF-8, which is right for a `str` and
+/// wrong for a byte string — `b"\xff"` is one byte, not `C3 BF` — so the two
+/// kinds do not share a decoder.
+///
+/// `kind` names the literal a refusal belongs to, because rustc's sentence for a
+/// non-ASCII character names it (`byte string literal`, `byte literal`); the rest
+/// of the sentences are rustc's own words for both.
+fn unescape_bytes(inner: &str, kind: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if !c.is_ascii() {
+                return Err(format!("non-ASCII character in {kind}"));
+            }
+            out.push(c as u8);
+            continue;
+        }
+        let Some(esc) = chars.next() else { return Err("a byte string escape".to_owned()) };
+        match esc {
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            '0' => out.push(b'\0'),
+            '\\' => out.push(b'\\'),
+            '\'' => out.push(b'\''),
+            '"' => out.push(b'"'),
+            '\n' => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            'x' => out.push(hex_escape(&mut chars)?),
+            'u' => return Err("unicode escape in byte string".to_owned()),
+            other => return Err(format!("unknown byte escape: `{other}`")),
+        }
+    }
+    Ok(out)
+}
+
+/// The byte a `\xNN` escape names, from exactly two hex digits and with no range
+/// limit: a byte literal is the one literal kind where 0x80..=0xFF is the value
+/// rather than an out-of-range escape.
+fn hex_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<u8, String> {
+    let mut digits = String::with_capacity(2);
+    for _ in 0..2 {
+        let Some(c) = chars.next() else { return Err("numeric character escape is too short".to_owned()) };
+        if !c.is_ascii_hexdigit() {
+            return Err(format!("invalid character in numeric character escape: `{c}`"));
+        }
+        digits.push(c);
+    }
+    Ok(u8::from_str_radix(&digits, 16).expect("two hex digits are one byte"))
 }
 
 fn raw_str_value(text: &str) -> Result<String, String> {
@@ -2786,28 +2865,35 @@ fn unescape_str(inner: &str) -> Result<String, String> {
                 }
             }
             'x' => {
-                let hi = chars.next().ok_or("a `\\x` escape")?;
-                let lo = chars.next().ok_or("a `\\x` escape")?;
-                let code = u8::from_str_radix(&format!("{hi}{lo}"), 16).map_err(|_| "a `\\x` escape".to_owned())?;
-                out.push(code as char);
+                let byte = hex_escape(&mut chars)?;
+                // A `str` escape may only name an ASCII byte: `\xff` in a string
+                // is rustc's "out of range hex escape", never `U+00FF`.
+                if byte > 0x7f {
+                    return Err("out of range hex escape".to_owned());
+                }
+                out.push(byte as char);
             }
             'u' => {
                 if chars.next() != Some('{') {
                     return Err("a `\\u` escape".to_owned());
                 }
                 let mut hex = String::new();
+                let mut closed = false;
                 for c in chars.by_ref() {
                     if c == '}' {
+                        closed = true;
                         break;
                     }
                     hex.push(c);
                 }
-                let code = u32::from_str_radix(&hex, 16).map_err(|_| "a `\\u` escape".to_owned())?;
-                if let Some(c) = char::from_u32(code) {
-                    out.push(c);
-                }
+                let code = u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .filter(|_| closed)
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| "invalid unicode character escape".to_owned())?;
+                out.push(code);
             }
-            other => out.push(other),
+            other => return Err(format!("unknown character escape: `{other}`")),
         }
     }
     Ok(out)

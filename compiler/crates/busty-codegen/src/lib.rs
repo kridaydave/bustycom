@@ -1240,7 +1240,7 @@ impl LlvmBackend {
             // own type. `[N x i8]` is that type, and it is what makes the layout
             // the type declaration says out loud the layout the checker computed.
             if layout.union {
-                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples);
+                let size = busty_store::size_of(Ty::Adt(def), item.layouts, item.tuples, item.pointees);
                 ir.push_str("%adt");
                 irwrite::dec(&mut ir, def as u64);
                 ir.push_str(" = type [");
@@ -1476,8 +1476,11 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
-                if matches!(rvalue, Rvalue::PopFront(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
+                if matches!(rvalue, Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) && !needed_libc.contains(&"llvm.memcpy") {
                     needed_libc.push("llvm.memcpy");
+                }
+                if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memmove") {
+                    needed_libc.push("llvm.memmove");
                 }
                 if matches!(rvalue, Rvalue::VecFromSlice(_)) {
                     needs_allocator = true;
@@ -2115,7 +2118,7 @@ impl LlvmBackend {
             ir.push_str(STR_CHAR_RUNTIME);
             ir.push('\n');
         }
-        if uses_char_encode {
+        if uses_char_encode || used_intrinsics.contains(&Intrinsic::CharEncodeUtf8) {
             ir.push_str(STR_CHAR_ENCODE);
             ir.push('\n');
         }
@@ -2644,6 +2647,29 @@ impl LlvmBackend {
                     // address is what the box holds.
                     Rvalue::Heap(operand) => {
                         let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        // A zero-sized pointee has no block to allocate: the box
+                        // holds the pointee's alignment as its address, which is
+                        // aligned and non-null like rustc's, and the release skips
+                        // the `free` that would have no allocation behind it. The
+                        // value itself occupies no bytes, so nothing is stored.
+                        // The *pointee* is what decides this, not the operand's
+                        // own type: a zero-sized struct reaches this arm as `()`
+                        // (it has no LLVM value at all), so asking the value would
+                        // see `Box<()>` — refused elsewhere — instead of `Box<Z>`.
+                        let pointee = match dest_ty {
+                            Ty::Box(row) => item.pointees.get(row as usize).copied(),
+                            _ => None,
+                        };
+                        if let Some(align) = pointee.and_then(|pointee| zero_sized_align(item, pointee)) {
+                            // `inttoptr` is an instruction here, not a constant
+                            // expression: a store of a constant `inttoptr` is a
+                            // module LLVM refuses, which is exactly the sort of
+                            // thing the native encoder is lenient about.
+                            let address = temps.next();
+                            ir.push_str(&format!("  %{address} = inttoptr i64 {align} to ptr\n"));
+                            ir.push_str(&format!("  store ptr %{address}, ptr %l{}\n", dest.0));
+                            continue;
+                        }
                         let size = match item.llvm(ty).as_str() {
                             "void" => return Err("a box of a value with no storage".to_owned()),
                             other => format!("ptrtoint (ptr getelementptr ({other}, ptr null, i32 1) to i64)"),
@@ -3013,8 +3039,13 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{from} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 1\n"));
                         let bytes = temps.next();
                         ir.push_str(&format!("  %{bytes} = mul i64 %{rest}, {size}\n"));
+                        // The ranges overlap whenever the vector keeps more than one
+                        // element, and `memcpy` on overlapping ranges is undefined
+                        // behaviour: `memmove`, which is what `Rvalue::Remove`'s shift
+                        // already calls, is the one that says the tail moves down in
+                        // place.
                         ir.push_str(&format!(
-                            "  call void @llvm.memcpy.p0.p0.i64(ptr %{data}, ptr %{from}, i64 %{bytes}, i1 false)\n"
+                            "  call void @llvm.memmove.p0.p0.i64(ptr %{data}, ptr %{from}, i64 %{bytes}, i1 false)\n"
                         ));
                         ir.push_str(&format!("  store i64 %{rest}, ptr {len_slot}\n"));
                         let tagged = temps.next();
@@ -3042,6 +3073,18 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{last} = sub i64 %{len}, 1\n"));
                         let data = temps.next();
                         irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
+                        // An element with no bytes has nothing to load: the option's
+                        // payload is zero bytes, so the tagged value is the whole
+                        // answer and the length is the only thing that changes.
+                        if matches!(dest_ty, Ty::Option { elem } if elem_bytes(item, elem) == 0) {
+                            let tagged = temps.next();
+                            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
+                            ir.push_str(&format!("  store {option_ty} %{tagged}, ptr %l{}\n", dest.0));
+                            ir.push_str(&format!("  store i64 %{last}, ptr {len_slot}\n"));
+                            ir.push_str(&format!("  br label %{join_bb}\n"));
+                            ir.push_str(&format!("{join_bb}:\n"));
+                            continue;
+                        }
                         let elem_ty = match dest_ty {
                             Ty::Option { elem } => item.llvm(elem_ty(item, elem)),
                             _ => return Err("a pop into a value that is not an option".to_owned()),
@@ -3732,6 +3775,7 @@ impl LlvmBackend {
                                 | Intrinsic::OsErrorKind
                                 | Intrinsic::ErrorKindOf
                                 | Intrinsic::Utf8ValidUpTo
+                                | Intrinsic::CharEncodeUtf8
                                 | Intrinsic::EnvVar
                                 | Intrinsic::EnvVarOs
                                 | Intrinsic::ArgsOs
@@ -4880,13 +4924,13 @@ fn member_llvm(item: &CodegenItem<'_>, ty: Ty) -> String {
 /// `busty_store`, so a program's `core::mem::size_of` and this backend cannot
 /// disagree about one type.
 fn align_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::align_of(ty, item.layouts, item.tuples)
+    busty_store::align_of(ty, item.layouts, item.tuples, item.pointees)
 }
 
 /// How many bytes a type's storage takes: [`busty_store::size_of`], for the same
 /// reason.
 fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::size_of(ty, item.layouts, item.tuples)
+    busty_store::size_of(ty, item.layouts, item.tuples, item.pointees)
 }
 
 /// How far into an `Arc`'s allocation the strong count sits: past the value, at
@@ -6343,7 +6387,9 @@ fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
 /// same table by slice.
 fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
     match elem {
-        ElemTy::Vec(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        // A container element is the row the module's pointee table holds: a
+        // `Vec<T>`'s, or a nested option's `Option<T>`.
+        ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
@@ -6353,11 +6399,26 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
 fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
     match ty {
         Ty::Vec { .. } => item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Vec(index as u32)),
+        Ty::Option { .. } => {
+            item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
+        }
         other => ElemTy::inline_of(other),
     }
 }
 
-pub(crate) fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+/// The alignment of a pointee with no bytes, or `None` when the pointee has storage.
+///
+/// A `Box<Z>` is the one owning pointer whose block does not exist: the value has no
+/// bytes, so the box holds an aligned, non-null address and nothing is allocated or
+/// freed. `alloc`'s own `Dangling` is this shape.
+fn zero_sized_align(item: &CodegenItem<'_>, ty: Ty) -> Option<u64> {
+    match ty {
+        Ty::Adt(def) => item.layout(def).filter(|layout| layout.is_zst()).map(|layout| layout.align.max(1)),
+        _ => None,
+    }
+}
+
+fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) => true,
         // A boxed slice owns its block whatever its elements are: the release is a
@@ -6550,6 +6611,12 @@ pub(crate) fn emit_drop(
             let Some(pointee) = item.pointees.get(id as usize).copied() else {
                 return Err(format!("a box of pointee {id}, which is not declared"));
             };
+            // A zero-sized pointee was never allocated, so its release is the `free`
+            // of nothing at all: the address the box holds is the alignment word,
+            // not a block, and freeing it is the one way this goes wrong loudly.
+            if zero_sized_align(item, pointee).is_some() {
+                return Ok(());
+            }
             let loaded = temps.next();
             irwrite::load_ty(ir, &loaded, "ptr", &pointer);
             if needs_glue(item, pointee) {
@@ -7971,6 +8038,14 @@ fn emit_vec_ensure(
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
+    // An element with no bytes has no buffer to grow: every element address is the
+    // buffer's own (the stride is zero) and the length is the count, so `push`
+    // never asks for capacity and `malloc(0)` is never called — the allocation this
+    // build has corrupted the heap with twice, once through a `reserve` sized from
+    // the count's width.
+    if elem_bytes(item, elem) == 0 {
+        return Ok(());
+    }
     let (_, _, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
     let cap = temps.next();
     irwrite::load_ty(ir, &cap, "i64", &cap_slot);
@@ -8012,16 +8087,33 @@ fn emit_push(
     ir: &mut String,
 ) -> Result<(), String> {
     let (written, ty) = value_of(item, value, temps, ir)?;
-    // A container element is pushed as its three words: the inner vector's block
-    // moves into the slot, and the binding it came from is emptied by the move that
-    // lowered it, so one block has one owner either way.
+    // The element is the *vector's*, never the value's: a container element is
+    // pushed as its three words, and a zero-sized one has no value at all to store
+    // (it reaches here as `()`, whose LLVM text is `void` — a store no assembler
+    // takes). Asking the place is also what keeps the stride and the allocation on
+    // one answer, the way `reserve` must.
+    let (_, place_ty) = place_address(item, base, temps, ir)?;
+    let Ty::Vec { elem: vec_elem } = place_ty else {
+        return Err(format!("a push onto `{}`, which holds no vector", place_ty.name()));
+    };
+    if elem_bytes(item, vec_elem) == 0 {
+        // No storage is written and no capacity is asked for: the length is the
+        // count, which is the whole of what a vector of nothing holds.
+        let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
+        let len = temps.next();
+        irwrite::load_ty(ir, &len, "i64", &len_slot);
+        let next = temps.next();
+        ir.push_str(&format!("  %{next} = add i64 %{len}, 1\n"));
+        ir.push_str(&format!("  store i64 %{next}, ptr {len_slot}\n"));
+        return Ok(());
+    }
     let elem = ty;
     let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
     let len = temps.next();
     irwrite::load_ty(ir, &len, "i64", &len_slot);
     let needed = temps.next();
     ir.push_str(&format!("  %{needed} = add i64 %{len}, 1\n"));
-    emit_vec_ensure(item, base, &irwrite::ssa(&needed), elem_for(item, elem).expect("a vector element"), temps, ir)?;
+    emit_vec_ensure(item, base, &irwrite::ssa(&needed), vec_elem, temps, ir)?;
     let (_, _, _, ptr_slot) = vec_words(item, base, temps, ir)?;
     let data = temps.next();
     irwrite::load_ty(ir, &data, "ptr", &ptr_slot);
@@ -8337,6 +8429,27 @@ fn emit_vec_extend(
         match ty { Ty::Vec { elem } => elem_ty(item, elem), other => return Err(format!("`extend` on a `{}`", other.name())) }
     };
     let elem = elem_for(item, elem_ty).ok_or("an `extend` element with no layout")?;
+    // An element with no bytes is extended by its count: no slot is written and no
+    // address is walked, so the length is the transfer. The loop below would read a
+    // `void` element out of a null buffer, which is the shape that faulted before
+    // this arm existed.
+    if elem_bytes(item, elem) == 0 {
+        let (_, len_slot, _, _) = vec_words(item, base, temps, ir)?;
+        let other = {
+            let pointer = place_address(item, other, temps, ir)?.0;
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+            slot
+        };
+        let len = temps.next();
+        irwrite::load_ty(ir, &len, "i64", &len_slot);
+        let olen = temps.next();
+        irwrite::load_ty(ir, &olen, "i64", &irwrite::ssa(&other));
+        let sum = temps.next();
+        ir.push_str(&format!("  %{sum} = add i64 %{len}, %{olen}\n"));
+        ir.push_str(&format!("  store i64 %{sum}, ptr {len_slot}\n"));
+        return Ok(());
+    }
     let (_, _, _, base_ptr) = vec_words(item, base, temps, ir)?;
     let olen_slot = {
         let pointer = place_address(item, other, temps, ir)?.0;
@@ -8527,6 +8640,15 @@ fn emit_vec_sort(
     Ok(())
 }
 
+/// Whether a type is this build's text: `&str`, or `&mut str` — the same two
+/// words with the mutability word set. Every reader of a text operand asks this
+/// one question, so a `&mut str` handed where source passes a `&str` (or where a
+/// `str` method's receiver is one, as `c.encode_utf8`'s answer is) reads as the
+/// text it views; only a write distinguishes the two.
+pub(crate) fn is_text(ty: Ty) -> bool {
+    matches!(ty, Ty::Str | Ty::StrMut)
+}
+
 /// `s.replace(from, to)`: the C runtime builds the answer's buffer and
 /// answers its length and capacity; the three words land in `dest`'s slot.
 fn emit_str_replace(
@@ -8539,15 +8661,15 @@ fn emit_str_replace(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
-    if !matches!(text_ty, Ty::Str) {
+    if !is_text(text_ty) {
         return Err(format!("`replace` on a `{}`", text_ty.name()));
     }
     let (from_data, from_len, from_ty) = sequence_parts_of_value(item, from, temps, ir)?;
-    if !matches!(from_ty, Ty::Str) {
+    if !is_text(from_ty) {
         return Err(format!("`replace` pattern `{}`", from_ty.name()));
     }
     let (to_data, to_len, to_ty) = sequence_parts_of_value(item, to, temps, ir)?;
-    if !matches!(to_ty, Ty::Str) {
+    if !is_text(to_ty) {
         return Err(format!("`replace` replacement `{}`", to_ty.name()));
     }
     let len_slot = temps.slot("i64");
@@ -8597,7 +8719,7 @@ fn emit_str_ascii_case(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
-    if !matches!(text_ty, Ty::Str) {
+    if !is_text(text_ty) {
         return Err(format!("a case mapping of a `{}`", text_ty.name()));
     }
     let len_slot = temps.slot("i64");
@@ -8626,11 +8748,11 @@ fn emit_str_find(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
-    if !matches!(text_ty, Ty::Str) {
+    if !is_text(text_ty) {
         return Err(format!("`find` on a `{}`", text_ty.name()));
     }
     let (pat_data, pat_len, pat_ty) = sequence_parts_of_value(item, pat, temps, ir)?;
-    if !matches!(pat_ty, Ty::Str) {
+    if !is_text(pat_ty) {
         return Err(format!("`find` pattern `{}`", pat_ty.name()));
     }
     let index = temps.next();
@@ -8663,7 +8785,7 @@ fn emit_str_repeat(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
-    if !matches!(text_ty, Ty::Str) {
+    if !is_text(text_ty) {
         return Err(format!("`repeat` on a `{}`", text_ty.name()));
     }
     let (count, count_ty) = value_of(item, count, temps, ir)?;
@@ -8738,7 +8860,7 @@ fn emit_str_join(
 ) -> Result<(), String> {
     let (items, count, _) = sequence_parts(item, base, temps, ir)?;
     let (sep_data, sep_len, sep_ty) = sequence_parts_of_value(item, sep, temps, ir)?;
-    if !matches!(sep_ty, Ty::Str) {
+    if !is_text(sep_ty) {
         return Err(format!("`join` separator `{}`", sep_ty.name()));
     }
     let len_slot = temps.slot("i64");
@@ -8771,7 +8893,7 @@ fn emit_str_trim(
     ir: &mut String,
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
-    if !matches!(text_ty, Ty::Str) {
+    if !is_text(text_ty) {
         return Err(format!("`trim` on a `{}`", text_ty.name()));
     }
     let len_slot = temps.slot("i64");
@@ -8799,8 +8921,10 @@ fn emit_str_test(
 ) -> Result<(), String> {
     let (text_data, text_len, text_ty) = sequence_parts_of_value(item, base, temps, ir)?;
     // A byte slice is the same two words a `&str` is, and the kernel reads
-    // bytes either way: `&[u8]`'s `starts_with` is the string test.
-    let is_bytes = |ty: Ty| matches!(ty, Ty::Str | Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. });
+    // bytes either way: `&[u8]`'s `starts_with` is the string test. Text in both
+    // spellings is the same question (`is_text`), so a `&mut str` tests too.
+    let is_bytes =
+        |ty: Ty| is_text(ty) || matches!(ty, Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. });
     if !is_bytes(text_ty) {
         return Err(format!("a text test on a `{}`", text_ty.name()));
     }
@@ -9255,7 +9379,7 @@ fn emit_string_from(
 ) -> Result<(), String> {
     let (data, len, cap, ptr_slot) = vec_words(item, base, temps, ir)?;
     let (bytes, bytes_len, ty) = sequence_parts_of_value(item, source, temps, ir)?;
-    if !matches!(ty, Ty::Str) {
+    if !is_text(ty) {
         return Err(format!("`String::from({})`, which is not a `&str`", ty.name()));
     }
     // The three words are the destination's before the branch: a `&str` of no
@@ -9292,7 +9416,7 @@ fn emit_str_push(
 ) -> Result<(), String> {
     let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
     let (bytes, bytes_len, ty) = sequence_parts_of_value(item, value, temps, ir)?;
-    if !matches!(ty, Ty::Str) {
+    if !is_text(ty) {
         return Err(format!("pushing a `{}` into a `String`", ty.name()));
     }
     let len = temps.next();
@@ -9542,7 +9666,7 @@ fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
 /// one said an enum's tag was counted once and `size_of` counted it twice, so a
 /// program that printed `size_of::<E>()` read a number the backend never used.
 fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
-    (busty_store::size_of(ty, item.layouts, item.tuples), busty_store::align_of(ty, item.layouts, item.tuples))
+    (busty_store::size_of(ty, item.layouts, item.tuples, item.pointees), busty_store::align_of(ty, item.layouts, item.tuples, item.pointees))
 }
 
 fn align_up(value: u64, align: u64) -> u64 {
@@ -9859,11 +9983,58 @@ fn cast_value(
             irwrite::cast(ir, &temp, op, &from_llvm, text, &to_llvm);
         }
         (Ty::Float(_), Ty::Int(int)) => {
+            // rustc's `as` from a float **saturates**: a value past the target's
+            // range becomes the target's MAX or MIN and a NaN becomes zero. The
+            // machine conversion alone does not — `cvttsd2si` leaves
+            // `0x8000000000000000` for every out-of-range value and every NaN, so
+            // `1e300 as i64` read `i64::MIN` where rustc answers `i64::MAX`, and
+            // `300.9 as u8` read 44 where rustc answers 255. The guards are written
+            // here, in the one IR both emitters read, so the two encoders cannot
+            // answer differently; the conversion in the middle only ever sees a
+            // value in range, where it truncates toward zero as rustc does.
+            let bits = int.bits();
+            let half = (2f64).powi((bits - 1) as i32);
+            let (upper, lower) = match int.signed() {
+                true => (half, -half),
+                // An unsigned target saturates below at zero, and everything
+                // negative — including `-0.5`, whose truncation is zero anyway —
+                // takes that path.
+                false => (half * 2.0, 0.0),
+            };
+            let hi = match int.signed() {
+                true if bits >= 64 => i64::MAX as i128,
+                true => (1i128 << (bits - 1)) - 1,
+                false if bits >= 64 => u64::MAX as i128,
+                false => (1i128 << bits) - 1,
+            };
+            let lo = match int.signed() {
+                true if bits >= 64 => i64::MIN as i128,
+                true => -(1i128 << (bits - 1)),
+                false => 0,
+            };
+            let above = temps.next();
+            ir.push_str(&format!(
+                "  %{above} = fcmp oge {from_llvm} {text}, {}\n",
+                float_literal(upper, from)
+            ));
+            let below = temps.next();
+            ir.push_str(&format!(
+                "  %{below} = fcmp olt {from_llvm} {text}, {}\n",
+                float_literal(lower, from)
+            ));
+            let nan = temps.next();
+            ir.push_str(&format!("  %{nan} = fcmp uno {from_llvm} {text}, {text}\n"));
             let op = match int.signed() {
                 true => "fptosi",
                 false => "fptoui",
             };
-            irwrite::cast(ir, &temp, op, &from_llvm, text, &to_llvm);
+            let raw = temps.next();
+            irwrite::cast(ir, &raw, op, &from_llvm, text, &to_llvm);
+            let high = temps.next();
+            ir.push_str(&format!("  %{high} = select i1 %{above}, {to_llvm} {hi}, {to_llvm} %{raw}\n"));
+            let low = temps.next();
+            ir.push_str(&format!("  %{low} = select i1 %{below}, {to_llvm} {lo}, {to_llvm} %{high}\n"));
+            ir.push_str(&format!("  %{temp} = select i1 %{nan}, {to_llvm} 0, {to_llvm} %{low}\n"));
         }
         (Ty::Float(a), Ty::Float(b)) => {
             let narrow = |ty: FloatTy| match ty {
@@ -12623,6 +12794,13 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
                 Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) => {
                     int_method_panics(&mut panics, item, *op, value);
                 }
+                // `c.encode_utf8(dst)` asks the buffer's length against the
+                // scalar's own width: a buffer shorter than the encoding is
+                // rustc's panic, not a write past the end.
+                Statement::Assign(
+                    _,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), .. },
+                ) => panics.push("encode"),
                 _ => {}
             }
         }
@@ -12634,16 +12812,27 @@ pub(crate) fn panic_kinds(item: &CodegenItem<'_>) -> Vec<&'static str> {
 
 pub(crate) fn panic_helper(kind: &str) -> String {
     // A capacity this build cannot represent is rustc's `capacity overflow` panic
-    // and its exit status, with no count to print.
-    if kind == "capacity" {
-        let text = "thread 'main' panicked at 'capacity overflow'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
-        let escaped = escape_c_string(text);
+    // and its exit status, with no count to print. `encode_utf8` on a buffer too
+    // short is the same shape: a fixed message and no value worth printing.
+    if kind == "capacity" || kind == "encode" {
+        let message = match kind {
+            "capacity" => "capacity overflow",
+            _ => "encode_utf8: buffer too small",
+        };
+        let symbol = match kind {
+            "capacity" => "busty_panic_capacity",
+            _ => "busty_panic_encode",
+        };
+        let text = format!(
+            "thread 'main' panicked at '{message}'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+        );
+        let escaped = escape_c_string(&text);
         let bytes = text.len() + 1;
         return format!(
-            "@.busty.busty_panic_capacity = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
-             define internal void @busty_panic_capacity() {{\n  \
+            "@.busty.{symbol} = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
+             define internal void @{symbol}() {{\n  \
              %err = load ptr, ptr @stderr\n  \
-             %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.busty_panic_capacity, i64 0, i64 0\n  \
+             %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.{symbol}, i64 0, i64 0\n  \
              %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt)\n  \
              call void @busty_unwind()\n  \
              unreachable\n\

@@ -1726,13 +1726,21 @@ impl Builder<'_> {
             // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
             Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
-            // A `&[u8]` payload prints as the list rustc prints, through the same
-            // loop a slice's own Debug uses.
-            Ty::Slice { elem: busty_store::ElemTy::Int(busty_store::IntTy::U8), .. } => {
-                let temp = self.temp(ty);
-                self.assign(temp, Rvalue::Use(operand));
-                let place = Place { local: temp, projections: Vec::new() };
-                self.write_slice_debug(formatter, place, busty_store::ElemTy::Int(busty_store::IntTy::U8))?;
+            // A payload whose own Debug is a *sequence* — a vector, a slice, an
+            // array — prints as the list rustc prints, through the same loop a
+            // sequence's own Debug uses. `{:?}` of `Some(vec![1, 2, 3])` had no arm
+            // here at all and was `BUSTY001`: the payload printer knew `&[u8]` and
+            // nothing else that iterates.
+            //
+            // The value is read, not owned. A copy of a vector's three words shares
+            // the buffer with whoever holds it, so this local is never registered
+            // for release — the binding's own drop is the one that frees it.
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
+                let place = Place { local: held, projections: Vec::new() };
+                self.write_slice_debug(formatter, place, elem)?;
             }
             Ty::String => {
                 // `operand` is a value: put it in a temp and view it.
@@ -1756,6 +1764,35 @@ impl Builder<'_> {
                 self.assign(held, Rvalue::Use(operand));
                 let reference = self.borrow_adt(Operand::Copy(held), ty)?;
                 self.write_adt_debug(formatter, reference, def)?;
+            }
+            // A nested option as a payload: `Some(Some(7))`, `Some(None)`,
+            // `None` — the same tag-and-payload walk the `Option` format part
+            // makes, one level in. The value is read, never owned: the copy this
+            // takes of it, and of its payload, is not registered for release, so
+            // nothing here frees what the option the caller holds still owns.
+            Ty::Option { elem } => {
+                let held = self.temp(ty);
+                self.assign(held, Rvalue::Use(operand));
+                self.set_flag(held, false);
+                let set = self.temp(Ty::Bool);
+                self.assign(set, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(set), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                self.append_lit(formatter, "Some(");
+                let payload_ty = elem.ty(self.store);
+                let payload = self.temp(payload_ty);
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                self.set_flag(payload, false);
+                self.write_debug_payload(formatter, Operand::Copy(payload), payload_ty)?;
+                self.append_lit(formatter, ")");
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.append_lit(formatter, "None");
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
             }
             Ty::Tuple(index) => {
                 // A tuple payload's Debug: `(a, b, c)` with each element read
@@ -2872,6 +2909,19 @@ impl Builder<'_> {
                 let bytes = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
                 self.assign(bytes, Rvalue::Use(value));
                 Ok(Operand::Copy(bytes))
+            }
+            // `c.encode_utf8(dst)`: the write into the caller's buffer and the
+            // `&mut str` over the bytes it laid — one call, because the width the
+            // pair's second word carries is the width the write returned.
+            TExprKind::CharEncodeUtf8 { value, dst } => {
+                let value = self.lower_expr(value)?;
+                let dst = self.lower_expr(dst)?;
+                let out = self.temp(expr.ty);
+                self.assign(
+                    out,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::CharEncodeUtf8), args: vec![value, dst] },
+                );
+                Ok(Operand::Copy(out))
             }
             TExprKind::MapNew { .. } => {
                 let temp = self.temp(expr.ty);
@@ -6245,18 +6295,32 @@ impl Builder<'_> {
             // `Some(A | B)`: the payload is read out of the option into a local and
             // the nested pattern is matched against that local, so the value has
             // one owner and the alternatives have a place to be compared in.
-            TPat::OptionNested { payload, inner, .. } => {
+            TPat::OptionNested { payload, inner, by_ref, .. } => {
                 let matched = self.new_block();
                 let Some(cond) = self.pattern_test(pattern, place) else { return Err(()) };
                 self.terminate(Terminator::Switch { cond, then_bb: matched, else_bb: on_fail });
                 self.switch_to(matched);
-                self.assign(Local(*payload), Rvalue::OptionPayload(Operand::Copy(place.local)));
-                if owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
-                    || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                // Read through a reference the payload is its address: the local
+                // holds the borrow and the nested pattern walks it, so nothing here
+                // owns what the option behind the reference still owns. A copy would
+                // be a second owner, and the arm's end would free it.
+                let value = match by_ref {
+                    true => Rvalue::Borrow(option_payload_place(place)),
+                    false => Rvalue::OptionPayload(Operand::Copy(place.local)),
+                };
+                self.assign(Local(*payload), value);
+                if !*by_ref
+                    && !pattern_moves_owned(self.store, &self.mir.locals, inner)
+                    && (owns_something(self.store, self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit))
+                        || owns_buffer(self.mir.locals.get(*payload as usize).copied().unwrap_or(Ty::Unit)))
                 {
                     self.set_flag(Local(*payload), true);
                 }
-                let payload_place = Place { local: Local(*payload), projections: Vec::new() };
+                let through = match by_ref {
+                    true => vec![Projection::Deref],
+                    false => Vec::new(),
+                };
+                let payload_place = Place { local: Local(*payload), projections: through };
                 self.lower_pattern(inner, &payload_place, on_match, on_fail)?;
                 Ok(())
             }
