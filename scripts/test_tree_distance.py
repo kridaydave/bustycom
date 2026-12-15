@@ -19,6 +19,7 @@ compiler runs and nothing is written outside a temporary directory.
 """
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -133,6 +134,60 @@ class RatioScope(unittest.TestCase):
         self.assertEqual(result["ratio"]["scope"], "the whole tree")
         self.assertEqual(result["ratio"]["crates"], 2)
         self.assertEqual(result["ratio"]["ratio"], 21.43)
+
+
+class FlagProbe(unittest.TestCase):
+    """A flag the probe cannot read is not a flag the compiler took.
+
+    `flag_surface` asks the compiler under test whether it accepts each flag, and the
+    only refusal it used to recognise was a diagnostic on the compiler's own arguments.
+    Everything else — silence with a non-zero exit, an error about the probe's source —
+    fell through to `accepted`, so a compiler that crashed on a flag was recorded as
+    taking it. The three stubs below are that input and the two answers that are real.
+    """
+
+    SPEC = ["--cfg", 'feature="serde"']
+
+    def surface(self, body):
+        work = tempfile.mkdtemp(prefix="flag-probe-test-")
+        self.addCleanup(shutil.rmtree, work, True)
+        td = tree_distance
+        saved_work = td.WORK
+        td.WORK = work
+        self.addCleanup(setattr, td, "WORK", saved_work)
+        stub = os.path.join(work, "bustc")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(stub, 0o755)
+        reference = {"invocations": [{"crate": "csv_core", "argv": ["rustc", "--crate-name", "csv_core"]
+                                      + self.SPEC + ["src/lib.rs"]}]}
+        table = tree_distance.flag_surface(reference, stub, None)
+        rows = {row["spec"]: row["bustc"] for row in table if row["spec"] != "--crate-name"}
+        self.assertEqual(sorted(rows), ["--cfg " + self.SPEC[1]], "the probe did not reach the flag")
+        return rows["--cfg " + self.SPEC[1]]
+
+    def test_a_clean_exit_is_accepted(self):
+        self.assertEqual(self.surface("exit 0\n"), "accepted")
+
+    def test_a_diagnostic_on_the_compilers_own_arguments_is_refused(self):
+        self.assertEqual(self.surface(
+            "echo '{\"message\":{\"level\":\"error\",\"message\":\"unknown flag\","
+            "\"spans\":[{\"line_start\":0}]}}'\nexit 1\n"), "refused")
+
+    def test_silence_with_a_failed_exit_is_unproven(self):
+        """A compiler that died on the flag never looked at it."""
+        self.assertEqual(self.surface("exit 1\n"), "unproven")
+        self.assertEqual(self.surface("exit 139\n"), "unproven")
+
+    def test_an_error_about_the_probes_source_is_unproven(self):
+        self.assertEqual(self.surface(
+            "echo '{\"message\":{\"level\":\"error\",\"message\":\"bad token\","
+            "\"spans\":[{\"file_name\":\"probe.rs\",\"line_start\":1}]}}'\nexit 1\n"), "unproven")
+
+    def test_an_error_with_no_span_is_unproven(self):
+        self.assertEqual(self.surface(
+            "echo '{\"message\":{\"level\":\"error\",\"message\":\"and then?\",\"spans\":[]}}'"
+            "\nexit 1\n"), "unproven")
 
 
 if __name__ == "__main__":
