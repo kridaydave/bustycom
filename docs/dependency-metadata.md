@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA6`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA7`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA6
+BUSTYMETA7
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
@@ -28,9 +28,9 @@ method	Point	new	busty_dep_<hash>_61	-		Point
 method	Point	norm1	busty_dep_<hash>_62	&self	&Point	i64
 trait-method	Named	Point	title	busty_dep_<hash>_63	&self	String
 trait-method	ToKebabCase	str	to_kebab_case	busty_dep_<hash>_64	&self	String
-struct	Slot	Slot{-bytes=opaque:24/1}
+struct	Slot	busty_dep_<hash>_65	Slot{-bytes=opaque:24/1}
 link	libleaf-1a2b3c4d.rlib
-struct	Point	Point{+x=i64|+y=i64}
+struct	Point	busty_dep_<hash>_66	Point{+x=i64|+y=i64}
 mod	geo
 trait	Named	name|title
 reexport	Token	geo::Token
@@ -119,9 +119,9 @@ carried, because a carried row names the symbol of a body this crate emitted; a
 defaulted method's body is the declaration's, and a call to one through a
 dependency's impl still refuses **by name** — `BUSTY002`, naming the trait and the
 crate — rather than answering `E0599` for a method rustc resolves. (An `impl` of a
-**shipped** trait — `Clone`, `Debug` — is carried by the next commit on this line;
-here it has no path this writer spells yet, so a `#[derive]` in a dependency still
-refuses.)
+**shipped** trait — `Clone`, `Debug` — is carried under the path a program writes,
+which is what makes a `#[derive]` in a dependency answerable; the writer spells
+that path for every impl that is not the floor's own.)
 
 A `mod` record is a public module path a dependent's `use` may pass *through* — it
 carries no items of its own, and without it `use dep::geo;` is a name that does not
