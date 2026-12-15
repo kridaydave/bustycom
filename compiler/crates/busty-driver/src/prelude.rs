@@ -142,126 +142,114 @@ fn for_each_kept_line(text: &str, mut keep: impl FnMut(&str)) {
 /// text is the same text one string used to hold: joined in this order it is the
 /// surface this build shipped before the split, so a fragment boundary is a place
 /// the splice may cut, never a change of what a crate sees.
-const ALWAYS_0: &str = r#"
-pub mod std {
-    // The `core::fmt` floor is its own synthesised source; a program reaches it
-    // through `std::fmt` exactly as it reaches rustc's.
-    pub use crate::core::fmt;
+const ALWAYS_0: &str = r#"pub mod std {
+// The `core::fmt` floor is its own synthesised source; a program reaches it
+// through `std::fmt` exactly as it reaches rustc's.
+pub use crate::core::fmt;
 "#;
 
-const CMP_REEXPORT: &str = r#"    pub use crate::core::cmp;
+const CMP_REEXPORT: &str = r#"pub use crate::core::cmp;
 "#;
 
-const ALWAYS_1: &str = r#"    // `std::ops` is rustc's re-export of `core::ops`, and the range surface and
-    // `Bound` live there: without it `std::ops::Range` resolved to a floor module
-    // with nothing in it while `core::ops::Range` worked, which is a wall no
-    // crate can see the shape of (`serde_core` asks for `Bound` through it).
+const ALWAYS_1: &str = r#"// `std::ops` is rustc's re-export of `core::ops`, and the range surface and
+// `Bound` live there: without it `std::ops::Range` resolved to a floor module
+// with nothing in it while `core::ops::Range` worked, which is a wall no
+// crate can see the shape of (`serde_core` asks for `Bound` through it).
 "#;
 
-const OPS_REEXPORT: &str = r#"    pub use crate::core::ops;
+const OPS_REEXPORT: &str = r#"pub use crate::core::ops;
 "#;
 
-const ALWAYS_2: &str = r#"    // `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
-    // `core::any::TypeId` are one type at two spellings. The module is declared in
-    // `core`'s own source; re-exporting it keeps the two paths one def.
-    pub use crate::core::any;
-    pub use crate::core::hash;
-    pub use crate::core::marker;
-    pub use crate::core::iter;
-    // `std::ptr`'s re-export goes in the `"ptr"` fragment's decision with the
-    // floor's `CORE_PTR`, for the reason `std::arch`'s does: an always-present
-    // `pub use crate::core::ptr;` is an import no crate asked for, and it keeps the
-    // non-null wrapper and the module's free functions in every crate's parse.
-    // `std::arch` is the path a crate spells the vector modules by, and rustc's
-    // `std` carries it as a re-export of `core::arch` — one declaration reached by
-    // two names, not two copies of it. It is not spliced here: it goes in the
-    // `"arch"` fragment at the end of this surface, because an always-present
-    // `pub use crate::core::arch;` keeps 266 lines of vector types in every crate's
-    // parse, and this re-export and the floor's `CORE_ARCH` are one decision.
-    // `std::convert` is rustc's re-export of `core::convert`, and a crate spells
-    // `Infallible` through either. The module is declared rather than the item
-    // re-exported bare, because a floor module with no items refuses a name the
-    // crate spelled correctly (`std::convert::Infallible` was `BUSTY002` while
-    // `core::convert::Infallible` worked, the same split `core::sync::atomic`
-    // had). `AsRef`/`AsMut` still reach this module through resolve's builtin
-    // trait table, which is consulted before an item lookup.
-    pub mod convert {
-        pub use crate::core::convert::Infallible;
-    }
-
-    /// `std::panic::Location`: where a caller stood. rustc fills the fields from
-    /// the call site; this build carries the same three parts and never fills them,
-    /// because a panic here records no caller — the divergence `#[track_caller]`
-    /// already carries ("this build's panics carry no caller location").
-    pub mod panic {
-        // rustc declares the two unwind markers in `core::panic` and re-exports
-        // them here, so one declaration answers both spellings.
-        pub use crate::core::panic::{RefUnwindSafe, UnwindSafe};
-
-        // `catch_unwind`'s leaves, in the `__busty_` kernel: the checkpoint is
-        // a `setjmp` the backend emits over a record it lays out; the hook is
-        // rustc's `panic_any` shape with no payload a caller can read, because
-        // this build's panics carry text and not a payload. Neither is called
-        // as source: the checker rewrites a `catch_unwind` call into the
-        // checkpoint form, and these register the leaves it lowers to.
-        pub struct CatchCheckpoint {
-            pub env: __ptr<u8>,
-            pub active: i64,
-        }
-
-        pub fn __busty_catch_set(cp: &mut CatchCheckpoint) -> i64 {
-            loop {}
-        }
-
-        pub fn __busty_catch_disarm(cp: &mut CatchCheckpoint) {
-            loop {}
-        }
-
-        pub struct Location<'a> {
-            file: &'a str,
-            line: u32,
-            column: u32,
-        }
-
-        // No `caller()` and no accessors: every one of them returns a reference,
-        // and a function returning a reference is refused by name in this build. The
-        // prelude is spliced into every crate, so declaring one here would refuse
-        // every program rather than the one that asked. A crate can name the type
-        // and pass one around; calling `Location::caller()` is refused where it is
-        // written, which is a wall named at the call rather than a prelude that
-        // stops everything.
-    }
-
-    // The error trait, reachable where rustc puts it.
-    pub mod error {
-        pub use crate::core::error::Error;
-    }
-
-    pub mod mem {
-        /// `drop` releases the value the way a scope's end would: this build emits
-        /// that glue where the call is, so the moved argument is not released twice.
-        pub fn drop<T>(value: T) {
-            __busty_release(value)
-        }
-
-        fn __busty_release<T>(value: T) {
-            loop {}
-        }
-
-        // rustc declares the rest of this module in `core::mem` and re-exports it
-        // here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
-        // the same function. `drop` stays declared above rather than re-exported
-        // because its body is this module's own.
+const ALWAYS_2: &str = r#"// `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
+// `core::any::TypeId` are one type at two spellings. The module is declared in
+// `core`'s own source; re-exporting it keeps the two paths one def.
+pub use crate::core::any;
+pub use crate::core::hash;
+pub use crate::core::marker;
+pub use crate::core::iter;
+// `std::ptr`'s re-export goes in the `"ptr"` fragment's decision with the
+// floor's `CORE_PTR`, for the reason `std::arch`'s does: an always-present
+// `pub use crate::core::ptr;` is an import no crate asked for, and it keeps the
+// non-null wrapper and the module's free functions in every crate's parse.
+// `std::arch` is the path a crate spells the vector modules by, and rustc's
+// `std` carries it as a re-export of `core::arch` — one declaration reached by
+// two names, not two copies of it. It is not spliced here: it goes in the
+// `"arch"` fragment at the end of this surface, because an always-present
+// `pub use crate::core::arch;` keeps 266 lines of vector types in every crate's
+// parse, and this re-export and the floor's `CORE_ARCH` are one decision.
+// `std::convert` is rustc's re-export of `core::convert`, and a crate spells
+// `Infallible` through either. The module is declared rather than the item
+// re-exported bare, because a floor module with no items refuses a name the
+// crate spelled correctly (`std::convert::Infallible` was `BUSTY002` while
+// `core::convert::Infallible` worked, the same split `core::sync::atomic`
+// had). `AsRef`/`AsMut` still reach this module through resolve's builtin
+// trait table, which is consulted before an item lookup.
+pub mod convert {
+pub use crate::core::convert::Infallible;
+}
+/// `std::panic::Location`: where a caller stood. rustc fills the fields from
+/// the call site; this build carries the same three parts and never fills them,
+/// because a panic here records no caller — the divergence `#[track_caller]`
+/// already carries ("this build's panics carry no caller location").
+pub mod panic {
+// rustc declares the two unwind markers in `core::panic` and re-exports
+// them here, so one declaration answers both spellings.
+pub use crate::core::panic::{RefUnwindSafe, UnwindSafe};
+// `catch_unwind`'s leaves, in the `__busty_` kernel: the checkpoint is
+// a `setjmp` the backend emits over a record it lays out; the hook is
+// rustc's `panic_any` shape with no payload a caller can read, because
+// this build's panics carry text and not a payload. Neither is called
+// as source: the checker rewrites a `catch_unwind` call into the
+// checkpoint form, and these register the leaves it lowers to.
+pub struct CatchCheckpoint {
+pub env: __ptr<u8>,
+pub active: i64,
+}
+pub fn __busty_catch_set(cp: &mut CatchCheckpoint) -> i64 {
+loop {}
+}
+pub fn __busty_catch_disarm(cp: &mut CatchCheckpoint) {
+loop {}
+}
+pub struct Location<'a> {
+file: &'a str,
+line: u32,
+column: u32,
+}
+// No `caller()` and no accessors: every one of them returns a reference,
+// and a function returning a reference is refused by name in this build. The
+// prelude is spliced into every crate, so declaring one here would refuse
+// every program rather than the one that asked. A crate can name the type
+// and pass one around; calling `Location::caller()` is refused where it is
+// written, which is a wall named at the call rather than a prelude that
+// stops everything.
+}
+// The error trait, reachable where rustc puts it.
+pub mod error {
+pub use crate::core::error::Error;
+}
+pub mod mem {
+/// `drop` releases the value the way a scope's end would: this build emits
+/// that glue where the call is, so the moved argument is not released twice.
+pub fn drop<T>(value: T) {
+__busty_release(value)
+}
+fn __busty_release<T>(value: T) {
+loop {}
+}
+// rustc declares the rest of this module in `core::mem` and re-exports it
+// here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
+// the same function. `drop` stays declared above rather than re-exported
+// because its body is this module's own.
 "#;
 
-const MEM_REEXPORT: &str = r#"        pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
+const MEM_REEXPORT: &str = r#"pub use crate::core::mem::{align_of, forget, replace, size_of, size_of_val, swap, take, ManuallyDrop, MaybeUninit};
 "#;
 
-const ALWAYS_3: &str = r#"    }
-    /// `std::hint`: rustc re-exports `core::hint`, which is where this build
-    /// declares `unreachable_unchecked`.
-    pub use crate::core::hint;
-
+const ALWAYS_3: &str = r#"}
+/// `std::hint`: rustc re-exports `core::hint`, which is where this build
+/// declares `unreachable_unchecked`.
+pub use crate::core::hint;
 "#;
 
 pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
@@ -273,1712 +261,1439 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     ("mem", MEM_REEXPORT),
     ("", ALWAYS_3),
     // sync
-    ("sync", r#"    pub mod sync {
-        /// The shipped `Option`, under a name that is not the word `Option`, for
-        /// the reason `std::rc`'s `UpgradeResult` is: `Weak::upgrade`'s signature
-        /// has to name the same type the `Some`/`None` arms build, and the bare
-        /// name in a type position resolves to the builtin reading.
-        pub use crate::std::option::Option as UpgradeResult;
-
-        pub mod atomic {
-            pub use crate::std::result::Result;
-
-            pub enum Ordering {
-                Relaxed,
-                Acquire,
-                Release,
-                AcqRel,
-                SeqCst,
-            }
-
-            pub struct AtomicBool {
-                v: bool,
-            }
-
-            impl AtomicBool {
-                pub const fn new(value: bool) -> AtomicBool {
-                    AtomicBool { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> bool {
-                    __busty_atomic_load_bool(self, order)
-                }
-
-                pub fn store(&self, value: bool, order: Ordering) {
-                    __busty_atomic_store_bool(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: bool,
-                    new: bool,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<bool, bool> {
-                    let observed = __busty_atomic_compare_exchange_bool(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            pub struct AtomicUsize {
-                v: usize,
-            }
-
-            impl AtomicUsize {
-                pub const fn new(value: usize) -> AtomicUsize {
-                    AtomicUsize { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> usize {
-                    __busty_atomic_load_usize(self, order)
-                }
-
-                pub fn store(&self, value: usize, order: Ordering) {
-                    __busty_atomic_store_usize(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: usize, order: Ordering) -> usize {
-                    __busty_atomic_add_usize(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: usize, order: Ordering) -> usize {
-                    __busty_atomic_sub_usize(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: usize,
-                    new: usize,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<usize, usize> {
-                    let observed = __busty_atomic_compare_exchange_usize(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            pub struct AtomicU64 {
-                v: u64,
-            }
-
-            impl AtomicU64 {
-                pub const fn new(value: u64) -> AtomicU64 {
-                    AtomicU64 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> u64 {
-                    __busty_atomic_load_u64(self, order)
-                }
-
-                pub fn store(&self, value: u64, order: Ordering) {
-                    __busty_atomic_store_u64(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
-                    __busty_atomic_add_u64(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
-                    __busty_atomic_sub_u64(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: u64,
-                    new: u64,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<u64, u64> {
-                    let observed = __busty_atomic_compare_exchange_u64(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            /// `AtomicU8`: one `u8`, which is what rustc's is — width 1 bytes,
-            /// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
-            /// `compare_exchange` are built; `swap` is not declared, which is the same
-            /// gap every other width here has and reads as `no method named swap`.
-            pub struct AtomicU8 {
-                v: u8,
-            }
-
-            impl AtomicU8 {
-                pub const fn new(value: u8) -> AtomicU8 {
-                    AtomicU8 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> u8 {
-                    __busty_atomic_load_u8(self, order)
-                }
-
-                pub fn store(&self, value: u8, order: Ordering) {
-                    __busty_atomic_store_u8(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: u8, order: Ordering) -> u8 {
-                    __busty_atomic_add_u8(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: u8, order: Ordering) -> u8 {
-                    __busty_atomic_sub_u8(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: u8,
-                    new: u8,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<u8, u8> {
-                    let observed = __busty_atomic_compare_exchange_u8(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            /// `AtomicI8`: one `i8`, which is what rustc's is — width 1 bytes,
-            /// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
-            /// `compare_exchange` are built; `swap` is not declared, which is the same
-            /// gap every other width here has and reads as `no method named swap`.
-            pub struct AtomicI8 {
-                v: i8,
-            }
-
-            impl AtomicI8 {
-                pub const fn new(value: i8) -> AtomicI8 {
-                    AtomicI8 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> i8 {
-                    __busty_atomic_load_i8(self, order)
-                }
-
-                pub fn store(&self, value: i8, order: Ordering) {
-                    __busty_atomic_store_i8(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: i8, order: Ordering) -> i8 {
-                    __busty_atomic_add_i8(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: i8, order: Ordering) -> i8 {
-                    __busty_atomic_sub_i8(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: i8,
-                    new: i8,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<i8, i8> {
-                    let observed = __busty_atomic_compare_exchange_i8(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            /// `AtomicU16`: one `u16`, which is what rustc's is — width 2 bytes,
-            /// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
-            /// `compare_exchange` are built; `swap` is not declared, which is the same
-            /// gap every other width here has and reads as `no method named swap`.
-            pub struct AtomicU16 {
-                v: u16,
-            }
-
-            impl AtomicU16 {
-                pub const fn new(value: u16) -> AtomicU16 {
-                    AtomicU16 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> u16 {
-                    __busty_atomic_load_u16(self, order)
-                }
-
-                pub fn store(&self, value: u16, order: Ordering) {
-                    __busty_atomic_store_u16(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: u16, order: Ordering) -> u16 {
-                    __busty_atomic_add_u16(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: u16, order: Ordering) -> u16 {
-                    __busty_atomic_sub_u16(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: u16,
-                    new: u16,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<u16, u16> {
-                    let observed = __busty_atomic_compare_exchange_u16(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            /// `AtomicI16`: one `i16`, which is what rustc's is — width 2 bytes,
-            /// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
-            /// `compare_exchange` are built; `swap` is not declared, which is the same
-            /// gap every other width here has and reads as `no method named swap`.
-            pub struct AtomicI16 {
-                v: i16,
-            }
-
-            impl AtomicI16 {
-                pub const fn new(value: i16) -> AtomicI16 {
-                    AtomicI16 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> i16 {
-                    __busty_atomic_load_i16(self, order)
-                }
-
-                pub fn store(&self, value: i16, order: Ordering) {
-                    __busty_atomic_store_i16(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: i16, order: Ordering) -> i16 {
-                    __busty_atomic_add_i16(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: i16, order: Ordering) -> i16 {
-                    __busty_atomic_sub_i16(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: i16,
-                    new: i16,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<i16, i16> {
-                    let observed = __busty_atomic_compare_exchange_i16(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            /// `AtomicU32`: one `u32`, which is what rustc's is — width 4 bytes,
-            /// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
-            /// `compare_exchange` are built; `swap` is not declared, which is the same
-            /// gap every other width here has and reads as `no method named swap`.
-            pub struct AtomicU32 {
-                v: u32,
-            }
-
-            impl AtomicU32 {
-                pub const fn new(value: u32) -> AtomicU32 {
-                    AtomicU32 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> u32 {
-                    __busty_atomic_load_u32(self, order)
-                }
-
-                pub fn store(&self, value: u32, order: Ordering) {
-                    __busty_atomic_store_u32(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
-                    __busty_atomic_add_u32(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
-                    __busty_atomic_sub_u32(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: u32,
-                    new: u32,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<u32, u32> {
-                    let observed = __busty_atomic_compare_exchange_u32(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            /// `AtomicI32`: one `i32`, which is what rustc's is — width 4 bytes,
-            /// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
-            /// `compare_exchange` are built; `swap` is not declared, which is the same
-            /// gap every other width here has and reads as `no method named swap`.
-            pub struct AtomicI32 {
-                v: i32,
-            }
-
-            impl AtomicI32 {
-                pub const fn new(value: i32) -> AtomicI32 {
-                    AtomicI32 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> i32 {
-                    __busty_atomic_load_i32(self, order)
-                }
-
-                pub fn store(&self, value: i32, order: Ordering) {
-                    __busty_atomic_store_i32(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: i32, order: Ordering) -> i32 {
-                    __busty_atomic_add_i32(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: i32, order: Ordering) -> i32 {
-                    __busty_atomic_sub_i32(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: i32,
-                    new: i32,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<i32, i32> {
-                    let observed = __busty_atomic_compare_exchange_i32(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            fn __busty_atomic_load_bool(a: &AtomicBool, order: Ordering) -> bool {
-                loop {}
-            }
-
-            fn __busty_atomic_store_bool(a: &AtomicBool, value: bool, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_bool(
-                a: &AtomicBool,
-                current: bool,
-                new: bool,
-                order: Ordering,
-            ) -> bool {
-                loop {}
-            }
-
-            fn __busty_atomic_load_usize(a: &AtomicUsize, order: Ordering) -> usize {
-                loop {}
-            }
-
-            fn __busty_atomic_store_usize(a: &AtomicUsize, value: usize, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_usize(a: &AtomicUsize, value: usize, order: Ordering) -> usize {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_usize(a: &AtomicUsize, value: usize, order: Ordering) -> usize {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_usize(
-                a: &AtomicUsize,
-                current: usize,
-                new: usize,
-                order: Ordering,
-            ) -> usize {
-                loop {}
-            }
-
-            fn __busty_atomic_load_u64(a: &AtomicU64, order: Ordering) -> u64 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_u64(a: &AtomicU64, value: u64, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_u64(a: &AtomicU64, value: u64, order: Ordering) -> u64 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_u64(a: &AtomicU64, value: u64, order: Ordering) -> u64 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_u64(
-                a: &AtomicU64,
-                current: u64,
-                new: u64,
-                order: Ordering,
-            ) -> u64 {
-                loop {}
-            }
-        
-            pub struct AtomicIsize {
-                v: isize,
-            }
-
-            impl AtomicIsize {
-                pub const fn new(value: isize) -> AtomicIsize {
-                    AtomicIsize { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> isize {
-                    __busty_atomic_load_isize(self, order)
-                }
-
-                pub fn store(&self, value: isize, order: Ordering) {
-                    __busty_atomic_store_isize(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: isize, order: Ordering) -> isize {
-                    __busty_atomic_add_isize(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: isize, order: Ordering) -> isize {
-                    __busty_atomic_sub_isize(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: isize,
-                    new: isize,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<isize, isize> {
-                    let observed = __busty_atomic_compare_exchange_isize(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            pub struct AtomicI64 {
-                v: i64,
-            }
-
-            impl AtomicI64 {
-                pub const fn new(value: i64) -> AtomicI64 {
-                    AtomicI64 { v: value }
-                }
-
-                pub fn load(&self, order: Ordering) -> i64 {
-                    __busty_atomic_load_i64(self, order)
-                }
-
-                pub fn store(&self, value: i64, order: Ordering) {
-                    __busty_atomic_store_i64(self, value, order)
-                }
-
-                pub fn fetch_add(&self, value: i64, order: Ordering) -> i64 {
-                    __busty_atomic_add_i64(self, value, order)
-                }
-
-                pub fn fetch_sub(&self, value: i64, order: Ordering) -> i64 {
-                    __busty_atomic_sub_i64(self, value, order)
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: i64,
-                    new: i64,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<i64, i64> {
-                    let observed = __busty_atomic_compare_exchange_i64(self, current, new, success);
-                    if observed == current {
-                        Result::Ok(observed)
-                    } else {
-                        Result::Err(observed)
-                    }
-                }
-            }
-
-            fn __busty_atomic_load_isize(a: &AtomicIsize, order: Ordering) -> isize {
-                loop {}
-            }
-
-            fn __busty_atomic_store_isize(a: &AtomicIsize, value: isize, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_isize(
-                a: &AtomicIsize,
-                current: isize,
-                new: isize,
-                order: Ordering,
-            ) -> isize {
-                loop {}
-            }
-
-            fn __busty_atomic_load_i64(a: &AtomicI64, order: Ordering) -> i64 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_i64(a: &AtomicI64, value: i64, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_i64(
-                a: &AtomicI64,
-                current: i64,
-                new: i64,
-                order: Ordering,
-            ) -> i64 {
-                loop {}
-            }
-
-            fn __busty_atomic_load_u8(a: &AtomicU8, order: Ordering) -> u8 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_u8(a: &AtomicU8, value: u8, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_u8(
-                a: &AtomicU8,
-                current: u8,
-                new: u8,
-                order: Ordering,
-            ) -> u8 {
-                loop {}
-            }
-            fn __busty_atomic_load_i8(a: &AtomicI8, order: Ordering) -> i8 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_i8(a: &AtomicI8, value: i8, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_i8(
-                a: &AtomicI8,
-                current: i8,
-                new: i8,
-                order: Ordering,
-            ) -> i8 {
-                loop {}
-            }
-            fn __busty_atomic_load_u16(a: &AtomicU16, order: Ordering) -> u16 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_u16(a: &AtomicU16, value: u16, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_u16(
-                a: &AtomicU16,
-                current: u16,
-                new: u16,
-                order: Ordering,
-            ) -> u16 {
-                loop {}
-            }
-            fn __busty_atomic_load_i16(a: &AtomicI16, order: Ordering) -> i16 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_i16(a: &AtomicI16, value: i16, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_i16(
-                a: &AtomicI16,
-                current: i16,
-                new: i16,
-                order: Ordering,
-            ) -> i16 {
-                loop {}
-            }
-            fn __busty_atomic_load_u32(a: &AtomicU32, order: Ordering) -> u32 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_u32(a: &AtomicU32, value: u32, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_u32(
-                a: &AtomicU32,
-                current: u32,
-                new: u32,
-                order: Ordering,
-            ) -> u32 {
-                loop {}
-            }
-            fn __busty_atomic_load_i32(a: &AtomicI32, order: Ordering) -> i32 {
-                loop {}
-            }
-
-            fn __busty_atomic_store_i32(a: &AtomicI32, value: i32, order: Ordering) {
-                loop {}
-            }
-
-            fn __busty_atomic_add_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
-                loop {}
-            }
-
-            fn __busty_atomic_sub_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
-                loop {}
-            }
-
-            fn __busty_atomic_compare_exchange_i32(
-                a: &AtomicI32,
-                current: i32,
-                new: i32,
-                order: Ordering,
-            ) -> i32 {
-                loop {}
-            }
-        }
-
-        pub use crate::std::option::Option;
-        pub use crate::std::result::Result;
-
-        pub struct PoisonError {
-            code: i32,
-        }
-
-        pub struct Arc<T> {
-            p: __ptr<T>,
-        }
-
-        // The word is the block's address and the value is that block's first
-        // field, so the target of the dereference is the pointer's own pointee.
-        // `T` is sized here: this build has no `?Sized` relaxation to write, so
-        // `Arc<str>` and `Arc<[u8]>` are types it cannot name.
-        impl<T> core::ops::Deref for Arc<T> {
-            type Target = T;
-
-            fn deref(&self) -> &T {
-                &*self.p
-            }
-        }
-
-        impl<T> Arc<T> {
-            pub fn new(value: T) -> Self {
-                __busty_arc_new(value)
-            }
-
-            pub fn clone(this: &Arc<T>) -> Self {
-                __busty_arc_clone(this)
-            }
-
-            pub fn strong_count(this: &Arc<T>) -> usize {
-                __busty_arc_strong_count(this)
-            }
-
-            pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool {
-                __busty_arc_ptr_eq(a, b)
-            }
-
-            pub fn weak_count(this: &Arc<T>) -> usize {
-                __busty_arc_weak_count(this)
-            }
-
-            /// `Arc`'s side of the same test: one strong handle and no `Weak`
-            /// besides the implicit one.
-            pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
-                __busty_arc_get_mut(this)
-            }
-
-            pub fn downgrade(this: &Arc<T>) -> Weak<T> {
-                __busty_arc_downgrade(this)
-            }
-        }
-
-        /// `std::sync::Weak`: the non-owning handle to an `Arc`'s block, the same
-        /// block `Rc`'s `Weak` counts — one strong count and one weak count, and
-        /// the block goes back when the weak count does, after the value's glue
-        /// ran at the last strong. The counts here are the atomic ones because an
-        /// `Arc` is `Sync`.
-        pub struct Weak<T> {
-            p: __ptr<T>,
-        }
-
-        impl<T> Weak<T> {
-            /// A handle to no block: it owns no count and never upgrades.
-            pub fn new() -> Self {
-                __busty_weak_new()
-            }
-
-            pub fn upgrade(&self) -> UpgradeResult<Arc<T>> {
-                __busty_weak_upgrade(self)
-            }
-
-            pub fn strong_count(&self) -> usize {
-                __busty_weak_strong_count(self)
-            }
-
-            pub fn weak_count(&self) -> usize {
-                __busty_weak_weak_count(self)
-            }
-        }
-
-        pub struct Mutex<T> {
-            p: __ptr<T>,
-        }
-
-        impl<T> Mutex<T> {
-            pub fn new(value: T) -> Self {
-                __busty_mutex_new(value)
-            }
-
-            pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError> {
-                __busty_mutex_lock(self)
-            }
-        }
-
-        pub struct MutexGuard<T> {
-            p: __ptr<T>,
-        }
-
-        pub struct RwLock<T> {
-            value: T,
-        }
-
-        impl<T> RwLock<T> {
-            pub fn new(value: T) -> Self {
-                RwLock { value }
-            }
-
-            pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
-                __busty_rwlock_not_built()
-            }
-
-            pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
-                __busty_rwlock_not_built()
-            }
-        }
-
-        pub struct RwLockReadGuard<T> {
-            p: __ptr<T>,
-        }
-
-        pub struct RwLockWriteGuard<T> {
-            p: __ptr<T>,
-        }
-
-        fn __busty_rwlock_not_built<T>() -> T {
-            loop {}
-        }
-
-        pub struct OnceLock<T> {
-            p: __ptr<T>,
-            ready: bool,
-        }
-
-        impl<T> OnceLock<T> {
-            pub fn new() -> Self {
-                __busty_once_lock_new()
-            }
-
-            pub fn get(&self) -> Option<__ptr<T>> {
-                if __busty_once_lock_ready(self) {
-                    Option::Some(__busty_once_lock_ptr(self))
-                } else {
-                    Option::None
-                }
-            }
-
-            pub fn set(&self, value: T) -> Result<(), T> {
-                if __busty_once_lock_ready(self) {
-                    Result::Err(value)
-                } else {
-                    __busty_once_lock_store(self, value);
-                    Result::Ok(unit_value())
-                }
-            }
-
-            // One call returns the address, and it is the same address whether the
-            // value was there already or the closure just wrote it: a body whose two
-            // arms return two separate allocations would be two pointer types in one
-            // template.
-            pub fn get_or_init(&self, f: fn() -> T) -> __ptr<T> {
-                if !__busty_once_lock_ready(self) {
-                    __busty_once_lock_store(self, f());
-                }
-                __busty_once_lock_ptr(self)
-            }
-        }
-
-        /// `std::sync::Once`: one run of a closure, and a word that remembers it ran.
-        ///
-        /// rustc's `Once` is a four-byte state word — `0` incomplete, `1` running,
-        /// `2` complete — and this one is the same word, because the word is the
-        /// whole type. The load is acquire and each store release, so the writes a
-        /// closure made are visible to the caller that then reads `is_completed`.
-        ///
-        /// Two runs it cannot reproduce, and neither is a program this build can
-        /// hold: rustc *blocks* a second thread that arrives at a `Once` in the
-        /// running state, where a store this build made is simply seen; and a call
-        /// made from inside the closure (`o.call_once` in `o.call_once(…)`) blocks
-        /// forever under rustc, where here the running word makes the inner call
-        /// skip. A `Once` in the poisoned state — the third word rustc reaches
-        /// when a closure unwinds — is likewise a state nothing here writes: a
-        /// panic in this build ends the process rather than unwinding a closure.
-        pub struct Once {
-            state: atomic::AtomicU32,
-        }
-
-        /// The state a closure is handed: rustc's `OnceState`, which is what
-        /// `call_once_force` is called with. rustc's is a platform handle and this
-        /// one is the state word it was read from, which is what `is_poisoned`
-        /// answers from — the word nothing here writes (see [`Once`]), so a program
-        /// cannot tell a forced call from an ordinary one.
-        pub struct OnceState {
-            state: u32,
-        }
-
-        impl OnceState {
-            pub fn is_poisoned(&self) -> bool {
-                self.state == 3
-            }
-        }
-
-        impl Once {
-            pub fn new() -> Once {
-                Once { state: atomic::AtomicU32::new(0) }
-            }
-
-            /// Whether the closure has run — `state == COMPLETE`, the test rustc's
-            /// own `is_completed` makes. `false` inside the closure itself, because
-            /// the word there is the running one, and that is the answer rustc gives
-            /// at the same point.
-            pub fn is_completed(&self) -> bool {
-                self.state.load(atomic::Ordering::Acquire) == 2
-            }
-
-            pub fn call_once(&self, f: fn()) {
-                if self.state.load(atomic::Ordering::Acquire) == 0 {
-                    self.state.store(1, atomic::Ordering::Release);
-                    f();
-                    self.state.store(2, atomic::Ordering::Release);
-                }
-            }
-
-            /// rustc's forced form: the closure runs even for a poisoned `Once`. Since
-            /// nothing here poisons one, this is `call_once` that also hands the
-            /// closure the state it started from — the reason `OnceState` exists.
-            pub fn call_once_force(&self, f: fn(&OnceState)) {
-                if self.state.load(atomic::Ordering::Acquire) != 2 {
-                    let state = OnceState { state: self.state.load(atomic::Ordering::Acquire) };
-                    f(&state);
-                    self.state.store(2, atomic::Ordering::Release);
-                }
-            }
-        }
-
-        fn __busty_arc_new<T>(value: T) -> Arc<T> {
-            loop {}
-        }
-
-        fn __busty_arc_clone<T>(this: &Arc<T>) -> Arc<T> {
-            loop {}
-        }
-
-        fn __busty_arc_strong_count<T>(this: &Arc<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_arc_ptr_eq<T>(a: &Arc<T>, b: &Arc<T>) -> bool {
-            loop {}
-        }
-
-        fn __busty_arc_weak_count<T>(this: &Arc<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_arc_downgrade<T>(this: &Arc<T>) -> Weak<T> {
-            loop {}
-        }
-
-        fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
-            loop {}
-        }
-
-        // The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
-        // one block shape, so one backend arm answers both modules' stub of the
-        // same name.
-        fn __busty_weak_new<T>() -> Weak<T> {
-            loop {}
-        }
-
-        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Arc<T>> {
-            loop {}
-        }
-
-        fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_mutex_new<T>(value: T) -> Mutex<T> {
-            loop {}
-        }
-
-        fn __busty_mutex_lock<T>(this: &Mutex<T>) -> Result<MutexGuard<T>, PoisonError> {
-            loop {}
-        }
-
-        // `()` is a value this build cannot write as an expression, and
-        // `Result<(), T>::Ok` needs one. A call is the one expression whose value
-        // can be it.
-        fn unit_value() {}
-
-        fn __busty_once_lock_new<T>() -> OnceLock<T> {
-            loop {}
-        }
-
-        fn __busty_once_lock_ready<T>(this: &OnceLock<T>) -> bool {
-            loop {}
-        }
-
-        fn __busty_once_lock_ptr<T>(this: &OnceLock<T>) -> __ptr<T> {
-            loop {}
-        }
-
-        fn __busty_once_lock_store<T>(this: &OnceLock<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_once_lock_init<T>(this: &OnceLock<T>, value: T) -> __ptr<T> {
-            loop {}
-        }
-
-        fn __busty_panic<T>() -> T {
-            loop {}
-        }
-    }
-
-    /// `core::cell`: a place whose contents may change under a shared borrow.
-    ///
-    /// `UnsafeCell<T>` is rustc's layout exactly — the value and nothing else — and
-    /// `get` is the one operation in this module a source body cannot write: a
-    /// `*mut T` out of a `&self`. The pointer is the value's own address, so a write
-    /// through it changes the cell rather than a copy of what it held.
-    ///
-    /// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
-    /// reads it and `set` writes it, both through a shared reference, and the width
-    /// stored is the value's rather than a word's. `replace` is the two composed,
-    /// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
-    /// — now that this build has a `Default` to call.
-    ///
-    /// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
-    /// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
-    /// time rather than argued away: `borrow` increments it (two shared borrows are
-    /// legal), `borrow_mut` stores −1 and panics when anything is borrowed, a
-    /// `borrow` over an outstanding mutable borrow panics, and every guard gives its
-    /// borrow back in `Drop`. `try_borrow` and `try_borrow_mut` run the same checks
-    /// and answer `Err` where the others panic, and `replace` takes the mutable
-    /// borrow for the duration of its swap.
-    ///
-    /// A guard is `{ borrow: &Cell<isize>, value: &UnsafeCell<T> }`: the counter it
-    /// must give back and the place it borrows. `Deref`/`DerefMut` read that place
-    /// through the cell's own pointer, so `*guard`, `guard.field` and `guard.method()`
-    /// are the value's, as rustc's are.
-    ///
-    /// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
-    /// zero-sized payload in a `Result` is a shape this build refuses, and nothing in
-    /// a program can observe the difference (both are matched as `Err(_)`).
+    ("sync", r#"pub mod sync {
+/// The shipped `Option`, under a name that is not the word `Option`, for
+/// the reason `std::rc`'s `UpgradeResult` is: `Weak::upgrade`'s signature
+/// has to name the same type the `Some`/`None` arms build, and the bare
+/// name in a type position resolves to the builtin reading.
+pub use crate::std::option::Option as UpgradeResult;
+pub mod atomic {
+pub use crate::std::result::Result;
+pub enum Ordering {
+Relaxed,
+Acquire,
+Release,
+AcqRel,
+SeqCst,
+}
+pub struct AtomicBool {
+v: bool,
+}
+impl AtomicBool {
+pub const fn new(value: bool) -> AtomicBool {
+AtomicBool { v: value }
+}
+pub fn load(&self, order: Ordering) -> bool {
+__busty_atomic_load_bool(self, order)
+}
+pub fn store(&self, value: bool, order: Ordering) {
+__busty_atomic_store_bool(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: bool,
+new: bool,
+success: Ordering,
+failure: Ordering,
+) -> Result<bool, bool> {
+let observed = __busty_atomic_compare_exchange_bool(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+pub struct AtomicUsize {
+v: usize,
+}
+impl AtomicUsize {
+pub const fn new(value: usize) -> AtomicUsize {
+AtomicUsize { v: value }
+}
+pub fn load(&self, order: Ordering) -> usize {
+__busty_atomic_load_usize(self, order)
+}
+pub fn store(&self, value: usize, order: Ordering) {
+__busty_atomic_store_usize(self, value, order)
+}
+pub fn fetch_add(&self, value: usize, order: Ordering) -> usize {
+__busty_atomic_add_usize(self, value, order)
+}
+pub fn fetch_sub(&self, value: usize, order: Ordering) -> usize {
+__busty_atomic_sub_usize(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: usize,
+new: usize,
+success: Ordering,
+failure: Ordering,
+) -> Result<usize, usize> {
+let observed = __busty_atomic_compare_exchange_usize(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+pub struct AtomicU64 {
+v: u64,
+}
+impl AtomicU64 {
+pub const fn new(value: u64) -> AtomicU64 {
+AtomicU64 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u64 {
+__busty_atomic_load_u64(self, order)
+}
+pub fn store(&self, value: u64, order: Ordering) {
+__busty_atomic_store_u64(self, value, order)
+}
+pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+__busty_atomic_add_u64(self, value, order)
+}
+pub fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
+__busty_atomic_sub_u64(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u64,
+new: u64,
+success: Ordering,
+failure: Ordering,
+) -> Result<u64, u64> {
+let observed = __busty_atomic_compare_exchange_u64(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicU8`: one `u8`, which is what rustc's is — width 1 bytes,
+/// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicU8 {
+v: u8,
+}
+impl AtomicU8 {
+pub const fn new(value: u8) -> AtomicU8 {
+AtomicU8 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u8 {
+__busty_atomic_load_u8(self, order)
+}
+pub fn store(&self, value: u8, order: Ordering) {
+__busty_atomic_store_u8(self, value, order)
+}
+pub fn fetch_add(&self, value: u8, order: Ordering) -> u8 {
+__busty_atomic_add_u8(self, value, order)
+}
+pub fn fetch_sub(&self, value: u8, order: Ordering) -> u8 {
+__busty_atomic_sub_u8(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u8,
+new: u8,
+success: Ordering,
+failure: Ordering,
+) -> Result<u8, u8> {
+let observed = __busty_atomic_compare_exchange_u8(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicI8`: one `i8`, which is what rustc's is — width 1 bytes,
+/// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicI8 {
+v: i8,
+}
+impl AtomicI8 {
+pub const fn new(value: i8) -> AtomicI8 {
+AtomicI8 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i8 {
+__busty_atomic_load_i8(self, order)
+}
+pub fn store(&self, value: i8, order: Ordering) {
+__busty_atomic_store_i8(self, value, order)
+}
+pub fn fetch_add(&self, value: i8, order: Ordering) -> i8 {
+__busty_atomic_add_i8(self, value, order)
+}
+pub fn fetch_sub(&self, value: i8, order: Ordering) -> i8 {
+__busty_atomic_sub_i8(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i8,
+new: i8,
+success: Ordering,
+failure: Ordering,
+) -> Result<i8, i8> {
+let observed = __busty_atomic_compare_exchange_i8(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicU16`: one `u16`, which is what rustc's is — width 2 bytes,
+/// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicU16 {
+v: u16,
+}
+impl AtomicU16 {
+pub const fn new(value: u16) -> AtomicU16 {
+AtomicU16 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u16 {
+__busty_atomic_load_u16(self, order)
+}
+pub fn store(&self, value: u16, order: Ordering) {
+__busty_atomic_store_u16(self, value, order)
+}
+pub fn fetch_add(&self, value: u16, order: Ordering) -> u16 {
+__busty_atomic_add_u16(self, value, order)
+}
+pub fn fetch_sub(&self, value: u16, order: Ordering) -> u16 {
+__busty_atomic_sub_u16(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u16,
+new: u16,
+success: Ordering,
+failure: Ordering,
+) -> Result<u16, u16> {
+let observed = __busty_atomic_compare_exchange_u16(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicI16`: one `i16`, which is what rustc's is — width 2 bytes,
+/// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicI16 {
+v: i16,
+}
+impl AtomicI16 {
+pub const fn new(value: i16) -> AtomicI16 {
+AtomicI16 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i16 {
+__busty_atomic_load_i16(self, order)
+}
+pub fn store(&self, value: i16, order: Ordering) {
+__busty_atomic_store_i16(self, value, order)
+}
+pub fn fetch_add(&self, value: i16, order: Ordering) -> i16 {
+__busty_atomic_add_i16(self, value, order)
+}
+pub fn fetch_sub(&self, value: i16, order: Ordering) -> i16 {
+__busty_atomic_sub_i16(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i16,
+new: i16,
+success: Ordering,
+failure: Ordering,
+) -> Result<i16, i16> {
+let observed = __busty_atomic_compare_exchange_i16(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicU32`: one `u32`, which is what rustc's is — width 4 bytes,
+/// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicU32 {
+v: u32,
+}
+impl AtomicU32 {
+pub const fn new(value: u32) -> AtomicU32 {
+AtomicU32 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u32 {
+__busty_atomic_load_u32(self, order)
+}
+pub fn store(&self, value: u32, order: Ordering) {
+__busty_atomic_store_u32(self, value, order)
+}
+pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
+__busty_atomic_add_u32(self, value, order)
+}
+pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
+__busty_atomic_sub_u32(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u32,
+new: u32,
+success: Ordering,
+failure: Ordering,
+) -> Result<u32, u32> {
+let observed = __busty_atomic_compare_exchange_u32(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicI32`: one `i32`, which is what rustc's is — width 4 bytes,
+/// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicI32 {
+v: i32,
+}
+impl AtomicI32 {
+pub const fn new(value: i32) -> AtomicI32 {
+AtomicI32 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i32 {
+__busty_atomic_load_i32(self, order)
+}
+pub fn store(&self, value: i32, order: Ordering) {
+__busty_atomic_store_i32(self, value, order)
+}
+pub fn fetch_add(&self, value: i32, order: Ordering) -> i32 {
+__busty_atomic_add_i32(self, value, order)
+}
+pub fn fetch_sub(&self, value: i32, order: Ordering) -> i32 {
+__busty_atomic_sub_i32(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i32,
+new: i32,
+success: Ordering,
+failure: Ordering,
+) -> Result<i32, i32> {
+let observed = __busty_atomic_compare_exchange_i32(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+fn __busty_atomic_load_bool(a: &AtomicBool, order: Ordering) -> bool {
+loop {}
+}
+fn __busty_atomic_store_bool(a: &AtomicBool, value: bool, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_compare_exchange_bool(
+a: &AtomicBool,
+current: bool,
+new: bool,
+order: Ordering,
+) -> bool {
+loop {}
+}
+fn __busty_atomic_load_usize(a: &AtomicUsize, order: Ordering) -> usize {
+loop {}
+}
+fn __busty_atomic_store_usize(a: &AtomicUsize, value: usize, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_usize(a: &AtomicUsize, value: usize, order: Ordering) -> usize {
+loop {}
+}
+fn __busty_atomic_sub_usize(a: &AtomicUsize, value: usize, order: Ordering) -> usize {
+loop {}
+}
+fn __busty_atomic_compare_exchange_usize(
+a: &AtomicUsize,
+current: usize,
+new: usize,
+order: Ordering,
+) -> usize {
+loop {}
+}
+fn __busty_atomic_load_u64(a: &AtomicU64, order: Ordering) -> u64 {
+loop {}
+}
+fn __busty_atomic_store_u64(a: &AtomicU64, value: u64, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u64(a: &AtomicU64, value: u64, order: Ordering) -> u64 {
+loop {}
+}
+fn __busty_atomic_sub_u64(a: &AtomicU64, value: u64, order: Ordering) -> u64 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u64(
+a: &AtomicU64,
+current: u64,
+new: u64,
+order: Ordering,
+) -> u64 {
+loop {}
+}
+pub struct AtomicIsize {
+v: isize,
+}
+impl AtomicIsize {
+pub const fn new(value: isize) -> AtomicIsize {
+AtomicIsize { v: value }
+}
+pub fn load(&self, order: Ordering) -> isize {
+__busty_atomic_load_isize(self, order)
+}
+pub fn store(&self, value: isize, order: Ordering) {
+__busty_atomic_store_isize(self, value, order)
+}
+pub fn fetch_add(&self, value: isize, order: Ordering) -> isize {
+__busty_atomic_add_isize(self, value, order)
+}
+pub fn fetch_sub(&self, value: isize, order: Ordering) -> isize {
+__busty_atomic_sub_isize(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: isize,
+new: isize,
+success: Ordering,
+failure: Ordering,
+) -> Result<isize, isize> {
+let observed = __busty_atomic_compare_exchange_isize(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+pub struct AtomicI64 {
+v: i64,
+}
+impl AtomicI64 {
+pub const fn new(value: i64) -> AtomicI64 {
+AtomicI64 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i64 {
+__busty_atomic_load_i64(self, order)
+}
+pub fn store(&self, value: i64, order: Ordering) {
+__busty_atomic_store_i64(self, value, order)
+}
+pub fn fetch_add(&self, value: i64, order: Ordering) -> i64 {
+__busty_atomic_add_i64(self, value, order)
+}
+pub fn fetch_sub(&self, value: i64, order: Ordering) -> i64 {
+__busty_atomic_sub_i64(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i64,
+new: i64,
+success: Ordering,
+failure: Ordering,
+) -> Result<i64, i64> {
+let observed = __busty_atomic_compare_exchange_i64(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+fn __busty_atomic_load_isize(a: &AtomicIsize, order: Ordering) -> isize {
+loop {}
+}
+fn __busty_atomic_store_isize(a: &AtomicIsize, value: isize, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
+loop {}
+}
+fn __busty_atomic_sub_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
+loop {}
+}
+fn __busty_atomic_compare_exchange_isize(
+a: &AtomicIsize,
+current: isize,
+new: isize,
+order: Ordering,
+) -> isize {
+loop {}
+}
+fn __busty_atomic_load_i64(a: &AtomicI64, order: Ordering) -> i64 {
+loop {}
+}
+fn __busty_atomic_store_i64(a: &AtomicI64, value: i64, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
+loop {}
+}
+fn __busty_atomic_sub_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i64(
+a: &AtomicI64,
+current: i64,
+new: i64,
+order: Ordering,
+) -> i64 {
+loop {}
+}
+fn __busty_atomic_load_u8(a: &AtomicU8, order: Ordering) -> u8 {
+loop {}
+}
+fn __busty_atomic_store_u8(a: &AtomicU8, value: u8, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+loop {}
+}
+fn __busty_atomic_sub_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u8(
+a: &AtomicU8,
+current: u8,
+new: u8,
+order: Ordering,
+) -> u8 {
+loop {}
+}
+fn __busty_atomic_load_i8(a: &AtomicI8, order: Ordering) -> i8 {
+loop {}
+}
+fn __busty_atomic_store_i8(a: &AtomicI8, value: i8, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+loop {}
+}
+fn __busty_atomic_sub_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i8(
+a: &AtomicI8,
+current: i8,
+new: i8,
+order: Ordering,
+) -> i8 {
+loop {}
+}
+fn __busty_atomic_load_u16(a: &AtomicU16, order: Ordering) -> u16 {
+loop {}
+}
+fn __busty_atomic_store_u16(a: &AtomicU16, value: u16, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+loop {}
+}
+fn __busty_atomic_sub_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u16(
+a: &AtomicU16,
+current: u16,
+new: u16,
+order: Ordering,
+) -> u16 {
+loop {}
+}
+fn __busty_atomic_load_i16(a: &AtomicI16, order: Ordering) -> i16 {
+loop {}
+}
+fn __busty_atomic_store_i16(a: &AtomicI16, value: i16, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+loop {}
+}
+fn __busty_atomic_sub_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i16(
+a: &AtomicI16,
+current: i16,
+new: i16,
+order: Ordering,
+) -> i16 {
+loop {}
+}
+fn __busty_atomic_load_u32(a: &AtomicU32, order: Ordering) -> u32 {
+loop {}
+}
+fn __busty_atomic_store_u32(a: &AtomicU32, value: u32, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+loop {}
+}
+fn __busty_atomic_sub_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u32(
+a: &AtomicU32,
+current: u32,
+new: u32,
+order: Ordering,
+) -> u32 {
+loop {}
+}
+fn __busty_atomic_load_i32(a: &AtomicI32, order: Ordering) -> i32 {
+loop {}
+}
+fn __busty_atomic_store_i32(a: &AtomicI32, value: i32, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+loop {}
+}
+fn __busty_atomic_sub_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i32(
+a: &AtomicI32,
+current: i32,
+new: i32,
+order: Ordering,
+) -> i32 {
+loop {}
+}
+}
+pub use crate::std::option::Option;
+pub use crate::std::result::Result;
+pub struct PoisonError {
+code: i32,
+}
+pub struct Arc<T> {
+p: __ptr<T>,
+}
+// The word is the block's address and the value is that block's first
+// field, so the target of the dereference is the pointer's own pointee.
+// `T` is sized here: this build has no `?Sized` relaxation to write, so
+// `Arc<str>` and `Arc<[u8]>` are types it cannot name.
+impl<T> core::ops::Deref for Arc<T> {
+type Target = T;
+fn deref(&self) -> &T {
+&*self.p
+}
+}
+impl<T> Arc<T> {
+pub fn new(value: T) -> Self {
+__busty_arc_new(value)
+}
+pub fn clone(this: &Arc<T>) -> Self {
+__busty_arc_clone(this)
+}
+pub fn strong_count(this: &Arc<T>) -> usize {
+__busty_arc_strong_count(this)
+}
+pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool {
+__busty_arc_ptr_eq(a, b)
+}
+pub fn weak_count(this: &Arc<T>) -> usize {
+__busty_arc_weak_count(this)
+}
+/// `Arc`'s side of the same test: one strong handle and no `Weak`
+/// besides the implicit one.
+pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+__busty_arc_get_mut(this)
+}
+pub fn downgrade(this: &Arc<T>) -> Weak<T> {
+__busty_arc_downgrade(this)
+}
+}
+/// `std::sync::Weak`: the non-owning handle to an `Arc`'s block, the same
+/// block `Rc`'s `Weak` counts — one strong count and one weak count, and
+/// the block goes back when the weak count does, after the value's glue
+/// ran at the last strong. The counts here are the atomic ones because an
+/// `Arc` is `Sync`.
+pub struct Weak<T> {
+p: __ptr<T>,
+}
+impl<T> Weak<T> {
+/// A handle to no block: it owns no count and never upgrades.
+pub fn new() -> Self {
+__busty_weak_new()
+}
+pub fn upgrade(&self) -> UpgradeResult<Arc<T>> {
+__busty_weak_upgrade(self)
+}
+pub fn strong_count(&self) -> usize {
+__busty_weak_strong_count(self)
+}
+pub fn weak_count(&self) -> usize {
+__busty_weak_weak_count(self)
+}
+}
+pub struct Mutex<T> {
+p: __ptr<T>,
+}
+impl<T> Mutex<T> {
+pub fn new(value: T) -> Self {
+__busty_mutex_new(value)
+}
+pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError> {
+__busty_mutex_lock(self)
+}
+}
+pub struct MutexGuard<T> {
+p: __ptr<T>,
+}
+pub struct RwLock<T> {
+value: T,
+}
+impl<T> RwLock<T> {
+pub fn new(value: T) -> Self {
+RwLock { value }
+}
+pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
+__busty_rwlock_not_built()
+}
+pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
+__busty_rwlock_not_built()
+}
+}
+pub struct RwLockReadGuard<T> {
+p: __ptr<T>,
+}
+pub struct RwLockWriteGuard<T> {
+p: __ptr<T>,
+}
+fn __busty_rwlock_not_built<T>() -> T {
+loop {}
+}
+pub struct OnceLock<T> {
+p: __ptr<T>,
+ready: bool,
+}
+impl<T> OnceLock<T> {
+pub fn new() -> Self {
+__busty_once_lock_new()
+}
+pub fn get(&self) -> Option<__ptr<T>> {
+if __busty_once_lock_ready(self) {
+Option::Some(__busty_once_lock_ptr(self))
+} else {
+Option::None
+}
+}
+pub fn set(&self, value: T) -> Result<(), T> {
+if __busty_once_lock_ready(self) {
+Result::Err(value)
+} else {
+__busty_once_lock_store(self, value);
+Result::Ok(unit_value())
+}
+}
+// One call returns the address, and it is the same address whether the
+// value was there already or the closure just wrote it: a body whose two
+// arms return two separate allocations would be two pointer types in one
+// template.
+pub fn get_or_init(&self, f: fn() -> T) -> __ptr<T> {
+if !__busty_once_lock_ready(self) {
+__busty_once_lock_store(self, f());
+}
+__busty_once_lock_ptr(self)
+}
+}
+/// `std::sync::Once`: one run of a closure, and a word that remembers it ran.
+///
+/// rustc's `Once` is a four-byte state word — `0` incomplete, `1` running,
+/// `2` complete — and this one is the same word, because the word is the
+/// whole type. The load is acquire and each store release, so the writes a
+/// closure made are visible to the caller that then reads `is_completed`.
+///
+/// Two runs it cannot reproduce, and neither is a program this build can
+/// hold: rustc *blocks* a second thread that arrives at a `Once` in the
+/// running state, where a store this build made is simply seen; and a call
+/// made from inside the closure (`o.call_once` in `o.call_once(…)`) blocks
+/// forever under rustc, where here the running word makes the inner call
+/// skip. A `Once` in the poisoned state — the third word rustc reaches
+/// when a closure unwinds — is likewise a state nothing here writes: a
+/// panic in this build ends the process rather than unwinding a closure.
+pub struct Once {
+state: atomic::AtomicU32,
+}
+/// The state a closure is handed: rustc's `OnceState`, which is what
+/// `call_once_force` is called with. rustc's is a platform handle and this
+/// one is the state word it was read from, which is what `is_poisoned`
+/// answers from — the word nothing here writes (see [`Once`]), so a program
+/// cannot tell a forced call from an ordinary one.
+pub struct OnceState {
+state: u32,
+}
+impl OnceState {
+pub fn is_poisoned(&self) -> bool {
+self.state == 3
+}
+}
+impl Once {
+pub fn new() -> Once {
+Once { state: atomic::AtomicU32::new(0) }
+}
+/// Whether the closure has run — `state == COMPLETE`, the test rustc's
+/// own `is_completed` makes. `false` inside the closure itself, because
+/// the word there is the running one, and that is the answer rustc gives
+/// at the same point.
+pub fn is_completed(&self) -> bool {
+self.state.load(atomic::Ordering::Acquire) == 2
+}
+pub fn call_once(&self, f: fn()) {
+if self.state.load(atomic::Ordering::Acquire) == 0 {
+self.state.store(1, atomic::Ordering::Release);
+f();
+self.state.store(2, atomic::Ordering::Release);
+}
+}
+/// rustc's forced form: the closure runs even for a poisoned `Once`. Since
+/// nothing here poisons one, this is `call_once` that also hands the
+/// closure the state it started from — the reason `OnceState` exists.
+pub fn call_once_force(&self, f: fn(&OnceState)) {
+if self.state.load(atomic::Ordering::Acquire) != 2 {
+let state = OnceState { state: self.state.load(atomic::Ordering::Acquire) };
+f(&state);
+self.state.store(2, atomic::Ordering::Release);
+}
+}
+}
+fn __busty_arc_new<T>(value: T) -> Arc<T> {
+loop {}
+}
+fn __busty_arc_clone<T>(this: &Arc<T>) -> Arc<T> {
+loop {}
+}
+fn __busty_arc_strong_count<T>(this: &Arc<T>) -> usize {
+loop {}
+}
+fn __busty_arc_ptr_eq<T>(a: &Arc<T>, b: &Arc<T>) -> bool {
+loop {}
+}
+fn __busty_arc_weak_count<T>(this: &Arc<T>) -> usize {
+loop {}
+}
+fn __busty_arc_downgrade<T>(this: &Arc<T>) -> Weak<T> {
+loop {}
+}
+fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+loop {}
+}
+// The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
+// one block shape, so one backend arm answers both modules' stub of the
+// same name.
+fn __busty_weak_new<T>() -> Weak<T> {
+loop {}
+}
+fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Arc<T>> {
+loop {}
+}
+fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
+loop {}
+}
+fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
+loop {}
+}
+fn __busty_mutex_new<T>(value: T) -> Mutex<T> {
+loop {}
+}
+fn __busty_mutex_lock<T>(this: &Mutex<T>) -> Result<MutexGuard<T>, PoisonError> {
+loop {}
+}
+// `()` is a value this build cannot write as an expression, and
+// `Result<(), T>::Ok` needs one. A call is the one expression whose value
+// can be it.
+fn unit_value() {}
+fn __busty_once_lock_new<T>() -> OnceLock<T> {
+loop {}
+}
+fn __busty_once_lock_ready<T>(this: &OnceLock<T>) -> bool {
+loop {}
+}
+fn __busty_once_lock_ptr<T>(this: &OnceLock<T>) -> __ptr<T> {
+loop {}
+}
+fn __busty_once_lock_store<T>(this: &OnceLock<T>, value: T) {
+loop {}
+}
+fn __busty_once_lock_init<T>(this: &OnceLock<T>, value: T) -> __ptr<T> {
+loop {}
+}
+fn __busty_panic<T>() -> T {
+loop {}
+}
+}
+/// `core::cell`: a place whose contents may change under a shared borrow.
+///
+/// `UnsafeCell<T>` is rustc's layout exactly — the value and nothing else — and
+/// `get` is the one operation in this module a source body cannot write: a
+/// `*mut T` out of a `&self`. The pointer is the value's own address, so a write
+/// through it changes the cell rather than a copy of what it held.
+///
+/// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
+/// reads it and `set` writes it, both through a shared reference, and the width
+/// stored is the value's rather than a word's. `replace` is the two composed,
+/// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
+/// — now that this build has a `Default` to call.
+///
+/// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
+/// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
+/// time rather than argued away: `borrow` increments it (two shared borrows are
+/// legal), `borrow_mut` stores −1 and panics when anything is borrowed, a
+/// `borrow` over an outstanding mutable borrow panics, and every guard gives its
+/// borrow back in `Drop`. `try_borrow` and `try_borrow_mut` run the same checks
+/// and answer `Err` where the others panic, and `replace` takes the mutable
+/// borrow for the duration of its swap.
+///
+/// A guard is `{ borrow: &Cell<isize>, value: &UnsafeCell<T> }`: the counter it
+/// must give back and the place it borrows. `Deref`/`DerefMut` read that place
+/// through the cell's own pointer, so `*guard`, `guard.field` and `guard.method()`
+/// are the value's, as rustc's are.
+///
+/// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
+/// zero-sized payload in a `Result` is a shape this build refuses, and nothing in
+/// a program can observe the difference (both are matched as `Err(_)`).
 "#),
     // cell
-    ("cell", r#"    pub mod cell {
-        pub struct UnsafeCell<T> {
-            value: T,
-        }
-
-        impl<T> UnsafeCell<T> {
-            pub const fn new(value: T) -> Self {
-                UnsafeCell { value }
-            }
-
-            pub fn get(&self) -> *mut T {
-                let shared: *const T = &self.value;
-                shared as *mut T
-            }
-
-            pub fn into_inner(self) -> T {
-                self.value
-            }
-        }
-
-        pub struct Cell<T> {
-            value: T,
-        }
-
-        impl<T: Copy> Cell<T> {
-            pub const fn new(value: T) -> Self {
-                Cell { value }
-            }
-
-            pub fn get(&self) -> T {
-                __busty_cell_get(self)
-            }
-
-            pub fn set(&self, value: T) {
-                __busty_cell_set(self, value)
-            }
-
-            pub fn replace(&self, value: T) -> T {
-                let old = __busty_cell_get(self);
-                __busty_cell_set(self, value);
-                old
-            }
-
-            /// rustc's `take` is `replace(T::default())`, and this build now has a
-            /// `Default` to call. The `Copy` bound is this impl's rather than
-            /// rustc's: a `Cell` of a type that is not `Copy` cannot be built here
-            /// at all, so a program that could take a non-`Copy` default was never
-            /// compilable through this `Cell`.
-            pub fn take(&self) -> T {
-                self.replace(T::default())
-            }
-        }
-
-        fn __busty_cell_get<T>(this: &Cell<T>) -> T {
-            loop {}
-        }
-
-        fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
-            loop {}
-        }
-
-        pub struct RefCell<T> {
-            borrow: Cell<isize>,
-            value: UnsafeCell<T>,
-        }
-
-        impl<T> RefCell<T> {
-            pub const fn new(value: T) -> Self {
-                RefCell { borrow: Cell::new(0), value: UnsafeCell::new(value) }
-            }
-
-            pub fn borrow(&self) -> Ref<T> {
-                let count = self.borrow.get();
-                if count < 0 {
-                    __busty_panic()
-                }
-                self.borrow.set(count + 1);
-                Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
-            }
-
-            pub fn try_borrow(&self) -> Result<Ref<T>, BorrowError> {
-                let count = self.borrow.get();
-                if count < 0 {
-                    return Err(BorrowError { _why: 0 });
-                }
-                self.borrow.set(count + 1);
-                Ok(Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
-            }
-
-            pub fn borrow_mut(&self) -> RefMut<T> {
-                let count = self.borrow.get();
-                if count != 0 {
-                    __busty_panic()
-                }
-                self.borrow.set(-1);
-                RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
-            }
-
-            pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
-                let count = self.borrow.get();
-                if count != 0 {
-                    return Err(BorrowMutError { _why: 0 });
-                }
-                self.borrow.set(-1);
-                Ok(RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
-            }
-
-            pub fn replace(&self, value: T) -> T {
-                let count = self.borrow.get();
-                if count != 0 {
-                    __busty_panic()
-                }
-                self.borrow.set(-1);
-                let place = self.value.get();
-                let old = crate::core::mem::replace(&mut *place, value);
-                self.borrow.set(0);
-                old
-            }
-
-            pub fn into_inner(self) -> T {
-                let cell = self.value;
-                cell.into_inner()
-            }
-        }
-
-        /// The shared borrow of a `RefCell`, as long as its binding lives: the
-        /// count it raised and the place it reads. Giving the count back is the
-        /// backend's, not a `Drop` body's: a floor body is emitted when a call
-        /// reaches it, and a value's glue names a drop symbol — `Ref`'s release is
-        /// `BuiltinRelease::SharedBorrow` in `busty-codegen`, one decrement of the
-        /// cell's `Cell<isize>`, which is why this type carries the reference.
-        pub struct Ref<'a, T> {
-            borrow: &'a Cell<isize>,
-            p: __ptr<T>,
-        }
-
-        impl<'a, T> Ref<'a, T> {
-            /// A second shared borrow of the same cell, which is `Clone`'s promise:
-            /// the count rises with the guard, so it falls twice when both end.
-            pub fn clone(&self) -> Ref<'a, T> {
-                let count = self.borrow.get();
-                self.borrow.set(count + 1);
-                Ref { borrow: self.borrow, p: self.p }
-            }
-        }
-
-        impl<'a, T> core::ops::Deref for Ref<'a, T> {
-            type Target = T;
-
-            fn deref(&self) -> &T {
-                &*self.p
-            }
-        }
-
-        /// The mutable borrow of a `RefCell`: the count it holds and the place it
-        /// writes. Its release clears the count (`BuiltinRelease::ExclusiveBorrow`).
-        pub struct RefMut<'a, T> {
-            borrow: &'a Cell<isize>,
-            p: __ptr<T>,
-        }
-
-        impl<'a, T> core::ops::Deref for RefMut<'a, T> {
-            type Target = T;
-
-            fn deref(&self) -> &T {
-                &*self.p
-            }
-        }
-
-        impl<'a, T> core::ops::DerefMut for RefMut<'a, T> {
-            fn deref_mut(&mut self) -> &mut T {
-                &mut *self.p
-            }
-        }
-
-        pub struct BorrowError {
-            _why: u8,
-        }
-
-        pub struct BorrowMutError {
-            _why: u8,
-        }
-
-        fn __busty_refcell_ptr<T>(this: &RefCell<T>) -> __ptr<T> {
-            loop {}
-        }
-
-        fn __busty_panic() {
-            loop {}
-        }
-
-    }
-
-
-
-
+    ("cell", r#"pub mod cell {
+pub struct UnsafeCell<T> {
+value: T,
+}
+impl<T> UnsafeCell<T> {
+pub const fn new(value: T) -> Self {
+UnsafeCell { value }
+}
+pub fn get(&self) -> *mut T {
+let shared: *const T = &self.value;
+shared as *mut T
+}
+pub fn into_inner(self) -> T {
+self.value
+}
+}
+pub struct Cell<T> {
+value: T,
+}
+impl<T: Copy> Cell<T> {
+pub const fn new(value: T) -> Self {
+Cell { value }
+}
+pub fn get(&self) -> T {
+__busty_cell_get(self)
+}
+pub fn set(&self, value: T) {
+__busty_cell_set(self, value)
+}
+pub fn replace(&self, value: T) -> T {
+let old = __busty_cell_get(self);
+__busty_cell_set(self, value);
+old
+}
+/// rustc's `take` is `replace(T::default())`, and this build now has a
+/// `Default` to call. The `Copy` bound is this impl's rather than
+/// rustc's: a `Cell` of a type that is not `Copy` cannot be built here
+/// at all, so a program that could take a non-`Copy` default was never
+/// compilable through this `Cell`.
+pub fn take(&self) -> T {
+self.replace(T::default())
+}
+}
+fn __busty_cell_get<T>(this: &Cell<T>) -> T {
+loop {}
+}
+fn __busty_cell_set<T>(this: &Cell<T>, value: T) {
+loop {}
+}
+pub struct RefCell<T> {
+borrow: Cell<isize>,
+value: UnsafeCell<T>,
+}
+impl<T> RefCell<T> {
+pub const fn new(value: T) -> Self {
+RefCell { borrow: Cell::new(0), value: UnsafeCell::new(value) }
+}
+pub fn borrow(&self) -> Ref<T> {
+let count = self.borrow.get();
+if count < 0 {
+__busty_panic()
+}
+self.borrow.set(count + 1);
+Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
+}
+pub fn try_borrow(&self) -> Result<Ref<T>, BorrowError> {
+let count = self.borrow.get();
+if count < 0 {
+return Err(BorrowError { _why: 0 });
+}
+self.borrow.set(count + 1);
+Ok(Ref { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
+}
+pub fn borrow_mut(&self) -> RefMut<T> {
+let count = self.borrow.get();
+if count != 0 {
+__busty_panic()
+}
+self.borrow.set(-1);
+RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) }
+}
+pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
+let count = self.borrow.get();
+if count != 0 {
+return Err(BorrowMutError { _why: 0 });
+}
+self.borrow.set(-1);
+Ok(RefMut { borrow: &self.borrow, p: __busty_refcell_ptr(self) })
+}
+pub fn replace(&self, value: T) -> T {
+let count = self.borrow.get();
+if count != 0 {
+__busty_panic()
+}
+self.borrow.set(-1);
+let place = self.value.get();
+let old = crate::core::mem::replace(&mut *place, value);
+self.borrow.set(0);
+old
+}
+pub fn into_inner(self) -> T {
+let cell = self.value;
+cell.into_inner()
+}
+}
+/// The shared borrow of a `RefCell`, as long as its binding lives: the
+/// count it raised and the place it reads. Giving the count back is the
+/// backend's, not a `Drop` body's: a floor body is emitted when a call
+/// reaches it, and a value's glue names a drop symbol — `Ref`'s release is
+/// `BuiltinRelease::SharedBorrow` in `busty-codegen`, one decrement of the
+/// cell's `Cell<isize>`, which is why this type carries the reference.
+pub struct Ref<'a, T> {
+borrow: &'a Cell<isize>,
+p: __ptr<T>,
+}
+impl<'a, T> Ref<'a, T> {
+/// A second shared borrow of the same cell, which is `Clone`'s promise:
+/// the count rises with the guard, so it falls twice when both end.
+pub fn clone(&self) -> Ref<'a, T> {
+let count = self.borrow.get();
+self.borrow.set(count + 1);
+Ref { borrow: self.borrow, p: self.p }
+}
+}
+impl<'a, T> core::ops::Deref for Ref<'a, T> {
+type Target = T;
+fn deref(&self) -> &T {
+&*self.p
+}
+}
+/// The mutable borrow of a `RefCell`: the count it holds and the place it
+/// writes. Its release clears the count (`BuiltinRelease::ExclusiveBorrow`).
+pub struct RefMut<'a, T> {
+borrow: &'a Cell<isize>,
+p: __ptr<T>,
+}
+impl<'a, T> core::ops::Deref for RefMut<'a, T> {
+type Target = T;
+fn deref(&self) -> &T {
+&*self.p
+}
+}
+impl<'a, T> core::ops::DerefMut for RefMut<'a, T> {
+fn deref_mut(&mut self) -> &mut T {
+&mut *self.p
+}
+}
+pub struct BorrowError {
+_why: u8,
+}
+pub struct BorrowMutError {
+_why: u8,
+}
+fn __busty_refcell_ptr<T>(this: &RefCell<T>) -> __ptr<T> {
+loop {}
+}
+fn __busty_panic() {
+loop {}
+}
+}
 "#),
     // always
-    ("", r#"    pub mod result {
-        pub enum Result<T, E> {
-            Ok(T),
-            Err(E),
-        }
-
-        // The three a caller reads a `Result` with, and the same `unwrap` rule an
-        // `Option`'s has: an `Err` unwinds the frames above it and ends the process
-        // with no message of its own.
-        impl<T, E> Result<T, E> {
-            pub fn is_ok(&self) -> bool {
-                match self {
-                    Result::Ok(_) => true,
-                    Result::Err(_) => false,
-                }
-            }
-
-            pub fn is_err(&self) -> bool {
-                match self {
-                    Result::Ok(_) => false,
-                    Result::Err(_) => true,
-                }
-            }
-
-            pub fn unwrap(self) -> T {
-                match self {
-                    Result::Ok(value) => value,
-                    Result::Err(_) => __busty_panic(),
-                }
-            }
-
-        }
-
-        fn __busty_panic<T>() -> T {
-            loop {}
-        }
-    }
-
-    pub mod option {
-        // One `Option` in this build: the tag-and-payload type `Some` and `None`
-        // build, which a type position reads through this declared item's name
-        // whether the name was written bare or bound by a `use`. So the item is
-        // a name, not a second enum — no `impl` here, because every method
-        // (`is_some`, `is_none`, `unwrap`, `map`, …) is the checker's on that
-        // one shape, for the borrowed spellings as well as the owned ones.
-        pub enum Option<T> {
-            Some(T),
-            None,
-        }
-    }
-
-    // `main` returning `Result<(), E>`: rustc ends such a program through
-    // `impl<E: Debug> Termination for Result<(), E>`, which prints `Error: {e:?}`
-    // on stderr and exits 1. The checker wraps the body of the crate's `main` in a
-    // call to `report` below, so the report is checked Rust rather than a shape the
-    // backend writes — and everything it needs (`{:?}`, the exit status) is the
-    // surface a program's own code already uses.
-    pub mod termination {
-        use crate::core::fmt::Debug;
-        use crate::std::result::Result;
-
-        // The same intrinsic `std::process::exit` is: a crate whose `main` returns
-        // a `Result` may never name `process`, and its module is spliced only when
-        // the crate's own text demands it.
-        fn __busty_exit(code: i32) {
-            loop {}
-        }
-
-        pub fn report<E: Debug>(result: Result<(), E>) {
-            match result {
-                Result::Ok(_) => (),
-                Result::Err(error) => {
-                    eprintln!("Error: {:?}", error);
-                    __busty_exit(1)
-                }
-            }
-        }
-    }
-
+    ("", r#"pub mod result {
+pub enum Result<T, E> {
+Ok(T),
+Err(E),
+}
+// The three a caller reads a `Result` with, and the same `unwrap` rule an
+// `Option`'s has: an `Err` unwinds the frames above it and ends the process
+// with no message of its own.
+impl<T, E> Result<T, E> {
+pub fn is_ok(&self) -> bool {
+match self {
+Result::Ok(_) => true,
+Result::Err(_) => false,
+}
+}
+pub fn is_err(&self) -> bool {
+match self {
+Result::Ok(_) => false,
+Result::Err(_) => true,
+}
+}
+pub fn unwrap(self) -> T {
+match self {
+Result::Ok(value) => value,
+Result::Err(_) => __busty_panic(),
+}
+}
+}
+fn __busty_panic<T>() -> T {
+loop {}
+}
+}
+pub mod option {
+// One `Option` in this build: the tag-and-payload type `Some` and `None`
+// build, which a type position reads through this declared item's name
+// whether the name was written bare or bound by a `use`. So the item is
+// a name, not a second enum — no `impl` here, because every method
+// (`is_some`, `is_none`, `unwrap`, `map`, …) is the checker's on that
+// one shape, for the borrowed spellings as well as the owned ones.
+pub enum Option<T> {
+Some(T),
+None,
+}
+}
+// `main` returning `Result<(), E>`: rustc ends such a program through
+// `impl<E: Debug> Termination for Result<(), E>`, which prints `Error: {e:?}`
+// on stderr and exits 1. The checker wraps the body of the crate's `main` in a
+// call to `report` below, so the report is checked Rust rather than a shape the
+// backend writes — and everything it needs (`{:?}`, the exit status) is the
+// surface a program's own code already uses.
+pub mod termination {
+use crate::core::fmt::Debug;
+use crate::std::result::Result;
+// The same intrinsic `std::process::exit` is: a crate whose `main` returns
+// a `Result` may never name `process`, and its module is spliced only when
+// the crate's own text demands it.
+fn __busty_exit(code: i32) {
+loop {}
+}
+pub fn report<E: Debug>(result: Result<(), E>) {
+match result {
+Result::Ok(_) => (),
+Result::Err(error) => {
+eprintln!("Error: {:?}", error);
+__busty_exit(1)
+}
+}
+}
+}
 "#),
     // collections
-    ("collections", r#"    pub mod collections {
-        // rustc keeps its default hasher here, so a program that wants one names
-        // this path; the type is `SipHash13`, SipHash-1-3 keyed with nothing,
-        // which is rustc's own `DefaultHasher` and prints the same value.
-        pub mod hash_map {
-            pub use crate::core::hash::SipHasher13 as DefaultHasher;
-            pub use crate::core::hash::RandomState;
-        }
-
-        // The table is a runtime's (`hashmap_runtime.c`, beside this file): the
-        // type owns one block, and every method a program calls is the compiler's
-        // — `HashMap::new`, `insert`, `get`, `entry` — so no body here is reached.
-        // The fields exist so the type has a layout the backend can emit and the
-        // glue has an address to hand the runtime when the binding dies.
-        pub struct HashMap<K, V, S = crate::core::hash::RandomState> {
-            p: __ptr<u8>,
-        }
-
-        // `entry(k)`'s answer: the block, and the key it was asked about —
-        // `or_insert` re-probes with that key rather than trusting a slot index,
-        // because a growth between the two calls would have moved it. The key sits
-        // at offset 8 (LP64: a pointer, then the key at its own alignment), which
-        // is where `busty-codegen`'s `hashmap` reads it.
-        pub struct Entry<K, V> {
-            map: __ptr<u8>,
-            key: K,
-        }
-
-        // `BTreeMap`: the sorted table is the std runtime's
-        // (`std_runtime.c`), and every method a program calls is the
-        // compiler's — `new`, `insert`, `get`, `contains_key`, `remove`,
-        // `len`, `entry` — so no body here is reached. The block rides as
-        // one pointer, exactly as `HashMap`'s does.
-        pub struct BTreeMap<K, V> {
-            p: __ptr<u8>,
-        }
-
-        // `entry(k)`'s answer, as `Entry`'s is: the block, then the key.
-        pub struct BTreeEntry<K, V> {
-            map: __ptr<u8>,
-            key: K,
-        }
-
-        // `BTreeSet`: the same sorted table with no value column, which is
-        // what makes a set's iteration order its key order. The block is the
-        // map runtime's (`std_runtime.c`), created at value width 0, and every
-        // method a program calls is the compiler's — `new`, `insert`,
-        // `contains`, `len`, `is_empty`, `remove`, `clear`, `iter` — so no body
-        // here is reached. A set rides as one pointer, exactly as a map does.
-        pub struct BTreeSet<T> {
-            p: __ptr<u8>,
-        }
-
-        // `HashSet`: `HashMap`'s table at value width 0 — the same
-        // open-addressing runtime (`hashmap_runtime.c`) with the same FNV-1a
-        // hash, so a set's iteration order is its table's layout and nothing a
-        // program may depend on. Every method a program calls is the compiler's
-        // — `new`, `insert`, `contains`, `len`, `remove`, `clear` — so no body
-        // here is reached. A set rides as one pointer, as a map does, and the
-        // element is the key: the table owns a `String` element's buffer and
-        // gives it back when the element is replaced, removed, cleared or freed.
-        pub struct HashSet<T, S = crate::core::hash::RandomState> {
-            p: __ptr<u8>,
-        }
-
-        /// `btree_map::Entry`, rustc's two variants over the block-and-key payload
-        /// `BTreeEntry` carries, so the shapes are one model with a tag rather
-        /// than two models. `Vacant` is the first variant and therefore tag 0,
-        /// `Occupied` tag 1 — the value `busty-codegen` writes comes from
-        /// `busty_btree_contains`, so the discriminant is a fact about the table
-        /// rather than a guess at the call site, and both payload slots are
-        /// written by the same instruction sequence.
-        ///
-        /// The payload structs are declared before the enum that names them: a
-        /// prelude item whose field names a type declared *below* it registers no
-        /// layout, and every instantiation is then refused as "declared without a
+    ("collections", r#"pub mod collections {
+// rustc keeps its default hasher here, so a program that wants one names
+// this path; the type is `SipHash13`, SipHash-1-3 keyed with nothing,
+// which is rustc's own `DefaultHasher` and prints the same value.
+pub mod hash_map {
+pub use crate::core::hash::SipHasher13 as DefaultHasher;
+pub use crate::core::hash::RandomState;
+}
+// The table is a runtime's (`hashmap_runtime.c`, beside this file): the
+// type owns one block, and every method a program calls is the compiler's
+// — `HashMap::new`, `insert`, `get`, `entry` — so no body here is reached.
+// The fields exist so the type has a layout the backend can emit and the
+// glue has an address to hand the runtime when the binding dies.
+pub struct HashMap<K, V, S = crate::core::hash::RandomState> {
+p: __ptr<u8>,
+}
+// `entry(k)`'s answer: the block, and the key it was asked about —
+// `or_insert` re-probes with that key rather than trusting a slot index,
+// because a growth between the two calls would have moved it. The key sits
+// at offset 8 (LP64: a pointer, then the key at its own alignment), which
+// is where `busty-codegen`'s `hashmap` reads it.
+pub struct Entry<K, V> {
+map: __ptr<u8>,
+key: K,
+}
+// `BTreeMap`: the sorted table is the std runtime's
+// (`std_runtime.c`), and every method a program calls is the
+// compiler's — `new`, `insert`, `get`, `contains_key`, `remove`,
+// `len`, `entry` — so no body here is reached. The block rides as
+// one pointer, exactly as `HashMap`'s does.
+pub struct BTreeMap<K, V> {
+p: __ptr<u8>,
+}
+// `entry(k)`'s answer, as `Entry`'s is: the block, then the key.
+pub struct BTreeEntry<K, V> {
+map: __ptr<u8>,
+key: K,
+}
+// `BTreeSet`: the same sorted table with no value column, which is
+// what makes a set's iteration order its key order. The block is the
+// map runtime's (`std_runtime.c`), created at value width 0, and every
+// method a program calls is the compiler's — `new`, `insert`,
+// `contains`, `len`, `is_empty`, `remove`, `clear`, `iter` — so no body
+// here is reached. A set rides as one pointer, exactly as a map does.
+pub struct BTreeSet<T> {
+p: __ptr<u8>,
+}
+// `HashSet`: `HashMap`'s table at value width 0 — the same
+// open-addressing runtime (`hashmap_runtime.c`) with the same FNV-1a
+// hash, so a set's iteration order is its table's layout and nothing a
+// program may depend on. Every method a program calls is the compiler's
+// — `new`, `insert`, `contains`, `len`, `remove`, `clear` — so no body
+// here is reached. A set rides as one pointer, as a map does, and the
+// element is the key: the table owns a `String` element's buffer and
+// gives it back when the element is replaced, removed, cleared or freed.
+pub struct HashSet<T, S = crate::core::hash::RandomState> {
+p: __ptr<u8>,
+}
+/// `btree_map::Entry`, rustc's two variants over the block-and-key payload
+/// `BTreeEntry` carries, so the shapes are one model with a tag rather
+/// than two models. `Vacant` is the first variant and therefore tag 0,
+/// `Occupied` tag 1 — the value `busty-codegen` writes comes from
+/// `busty_btree_contains`, so the discriminant is a fact about the table
+/// rather than a guess at the call site, and both payload slots are
+/// written by the same instruction sequence.
+///
+/// The payload structs are declared before the enum that names them: a
+/// prelude item whose field names a type declared *below* it registers no
+/// layout, and every instantiation is then refused as "declared without a
         /// layout this build can build". That is the order this needs, not a
-        /// property of the module it sits in.
-        pub mod btree_map {
-            pub use crate::std::collections::BTreeEntry;
-
-            pub struct VacantEntry<K, V> {
-                map: __ptr<u8>,
-                key: K,
-            }
-
-            pub struct OccupiedEntry<K, V> {
-                map: __ptr<u8>,
-                key: K,
-            }
-
-            pub enum Entry<K, V> {
-                Vacant(VacantEntry<K, V>),
-                Occupied(OccupiedEntry<K, V>),
-            }
-        }
-
-        /// `std::collections::LinkedList`: order is the type's definition, so the
-        /// model is the structure rustc's is — a doubly linked list whose nodes are
-        /// separate allocations, with the head, the tail and the length on the value
-        /// itself (three words, which is rustc's size for it too).
-        ///
-        /// A node is `{ value, next, prev }` with the value first, so a node's
-        /// address is its value's and an iterator's one reference is that address.
-        /// `std_runtime.c` makes and frees the nodes; `busty-codegen`'s `list`
-        /// module is what passes it the width and the alignment a node needs.
-        ///
-        /// What a program can do with one here: `new`, `push_front`, `push_back`,
-        /// `len`, `is_empty`, `clear`, `for item in &list`, and the two pops —
-        /// which the checker answers rather than a body here, because their
-        /// answer is an `Option<T>` and an `Option` of a type parameter is not a
-        /// type this build can name in a declaration.
-        ///
-        /// An element's destructor runs: a node owns its value, so `clear` and the
-        /// end of a binding both drain the list through a pop per node and release
-        /// the value out of it — a `String`, a `Box`, a struct holding either, and a
-        /// struct with its own `impl Drop` are one path, because whether a value
-        /// needs releasing is the emitter's question and not a list of types here.
-        ///
-        /// `insert`, `append` and `split_off` refuse by name — each names its own
-        /// method — rather than answering with a value this build cannot match rustc
-        /// on. The rest of rustc's surface is absent and
-        /// named here so the absence is a decision rather than an oversight:
-        /// `front`, `back`, `front_mut`, `back_mut` (`this build cannot spell a
-        /// return type that borrows a type parameter` — the wall `Rc::get_mut`
-        /// meets), `remove` (`Option<T>` again), `retain`/`drain`/`iter_mut` and
-        /// `iter` (a walk this build only writes as `for item in &list`).
-        pub struct LinkedList<T> {
-            head: usize,
-            tail: usize,
-            len: usize,
-        }
-
-        impl<T> LinkedList<T> {
-            /// An empty list: three zero words and no allocation, so `new` is a
-            /// value rather than a call into the runtime.
-            pub fn new() -> Self {
-                LinkedList { head: 0, tail: 0, len: 0 }
-            }
-
-            pub fn push_back(&mut self, value: T) {
-                __busty_list_push_back(self, value)
-            }
-
-            pub fn push_front(&mut self, value: T) {
-                __busty_list_push_front(self, value)
-            }
-
-            pub fn len(&self) -> usize {
-                __busty_list_len(self)
-            }
-
-            pub fn is_empty(&self) -> bool {
-                __busty_list_len(self) == 0
-            }
-
-            /// Every node goes back to the allocator and the list is empty again.
-            /// A second `clear` finds nothing to free, which is what makes reuse
-            /// after one ordinary.
-            pub fn clear(&mut self) {
-                __busty_list_clear(self)
-            }
-
-            pub fn insert(&mut self, index: usize, value: T) {
-                __busty_list_insert_not_built()
-            }
-
-            pub fn append(&mut self, other: &mut LinkedList<T>) {
-                __busty_list_append_not_built()
-            }
-
-            pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
-                __busty_list_split_off_not_built()
-            }
-
-        }
-
-        fn __busty_list_push_back<T>(this: &mut LinkedList<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_list_push_front<T>(this: &mut LinkedList<T>, value: T) {
-            loop {}
-        }
-
-        fn __busty_list_len<T>(this: &LinkedList<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_list_clear<T>(this: &mut LinkedList<T>) {
-            loop {}
-        }
-
-        fn __busty_list_insert_not_built<T>() -> T {
-            loop {}
-        }
-
-        fn __busty_list_append_not_built<T>() -> T {
-            loop {}
-        }
-
-        fn __busty_list_split_off_not_built<T>() -> T {
-            loop {}
-        }
-
-        // `VecDeque`: a ring a runtime owns (`std_runtime.c`), reached through
-        // the compiler's own methods — `new`, `with_capacity`, `push_back`,
-        // `push_front`, `pop_back`, `pop_front`, `clear`, `reserve`, `len`,
-        // `is_empty` — so no body here is reached. The block rides as one
-        // pointer, exactly as the two maps' do. The element is the
-        // instantiation's argument and its width is what the runtime is told;
-        // order, front to back, is the contract every one of those methods
-        // keeps, wrap or no wrap.
-        pub struct VecDeque<T> {
-            p: __ptr<u8>,
-        }
-
-        // `BinaryHeap`: rustc's max-heap, and the one table in this module whose
-        // *order* a program can see — `pop` answers the greatest element, whatever
-        // the insertion order was. No runtime owns it: the buffer is a `Vec<T>` this
-        // declaration lays out, and every method below is a real body, so a heap of
-        // any element type is monomorphised like any other generic type.
-        //
-        // It is a **sift**, the shape std's is: `push` puts the element at the end
-        // and walks it up while it is greater than its parent, `pop` moves the last
-        // element into the root and walks it down. `Vec::swap(i, j)` takes the two
-        // indices in one call, so no borrow of the buffer is alive across a write.
-        // The complexity is the contract — `push` and `pop` are `O(log n)` and
-        // `peek` is the root — and a scan for the greatest element would be `O(n)`
-        // in both while printing exactly the same bytes, which is a shape no
-        // conformance case can see and a `while let Some(&t) = h.peek()` loop turns
-        // quadratic.
-        //
-        // The impl blocks split the way rustc's do: `len`, `is_empty`, `clear`,
-        // `reserve`, `new`, `with_capacity` and `peek` are `impl<T>`, so a
-        // `BinaryHeap<String>` has a length even though `String` is not `Ord` here
-        // yet, and only `push`/`pop` ask for the ordering they use.
-        pub struct BinaryHeap<T> {
-            data: Vec<T>,
-        }
-
-        impl<T> BinaryHeap<T> {
-            pub fn new() -> BinaryHeap<T> {
-                BinaryHeap { data: Vec::new() }
-            }
-
-            pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
-                BinaryHeap { data: Vec::with_capacity(capacity) }
-            }
-
-            pub fn len(&self) -> usize {
-                self.data.len()
-            }
-
-            pub fn is_empty(&self) -> bool {
-                self.data.is_empty()
-            }
-
-            pub fn clear(&mut self) {
-                self.data.clear()
-            }
-
-            pub fn reserve(&mut self, additional: usize) {
-                self.data.reserve(additional)
-            }
-
-            pub fn peek(&self) -> Option<&T> {
-                if self.data.len() == 0 {
-                    None
-                } else {
-                    Some(&self.data[0])
-                }
-            }
-        }
-
-        impl<T: Ord> BinaryHeap<T> {
-            pub fn push(&mut self, value: T) {
-                self.data.push(value);
-                let mut i = self.data.len() - 1;
-                while i > 0 {
-                    let parent = (i - 1) / 2;
-                    if self.data[i] > self.data[parent] {
-                        self.data.swap(i, parent);
-                        i = parent;
-                    } else {
-                        i = 0;
-                    }
-                }
-            }
-
-            pub fn pop(&mut self) -> Option<T> {
-                let n = self.data.len();
-                if n == 0 {
-                    return None;
-                }
-                self.data.swap(0, n - 1);
-                let out = self.data.pop();
-                let last = self.data.len();
-                let mut i = 0;
-                loop {
-                    let left = 2 * i + 1;
-                    if left >= last {
-                        break;
-                    }
-                    let mut big = left;
-                    let right = left + 1;
-                    if right < last && self.data[right] > self.data[left] {
-                        big = right;
-                    }
-                    if self.data[big] > self.data[i] {
-                        self.data.swap(i, big);
-                        i = big;
-                    } else {
-                        break;
-                    }
-                }
-                out
-            }
-        }
-    }
-
+/// property of the module it sits in.
+pub mod btree_map {
+pub use crate::std::collections::BTreeEntry;
+pub struct VacantEntry<K, V> {
+map: __ptr<u8>,
+key: K,
+}
+pub struct OccupiedEntry<K, V> {
+map: __ptr<u8>,
+key: K,
+}
+pub enum Entry<K, V> {
+Vacant(VacantEntry<K, V>),
+Occupied(OccupiedEntry<K, V>),
+}
+}
+/// `std::collections::LinkedList`: order is the type's definition, so the
+/// model is the structure rustc's is — a doubly linked list whose nodes are
+/// separate allocations, with the head, the tail and the length on the value
+/// itself (three words, which is rustc's size for it too).
+///
+/// A node is `{ value, next, prev }` with the value first, so a node's
+/// address is its value's and an iterator's one reference is that address.
+/// `std_runtime.c` makes and frees the nodes; `busty-codegen`'s `list`
+/// module is what passes it the width and the alignment a node needs.
+///
+/// What a program can do with one here: `new`, `push_front`, `push_back`,
+/// `len`, `is_empty`, `clear`, `for item in &list`, and the two pops —
+/// which the checker answers rather than a body here, because their
+/// answer is an `Option<T>` and an `Option` of a type parameter is not a
+/// type this build can name in a declaration.
+///
+/// An element's destructor runs: a node owns its value, so `clear` and the
+/// end of a binding both drain the list through a pop per node and release
+/// the value out of it — a `String`, a `Box`, a struct holding either, and a
+/// struct with its own `impl Drop` are one path, because whether a value
+/// needs releasing is the emitter's question and not a list of types here.
+///
+/// `insert`, `append` and `split_off` refuse by name — each names its own
+/// method — rather than answering with a value this build cannot match rustc
+/// on. The rest of rustc's surface is absent and
+/// named here so the absence is a decision rather than an oversight:
+/// `front`, `back`, `front_mut`, `back_mut` (`this build cannot spell a
+/// return type that borrows a type parameter` — the wall `Rc::get_mut`
+/// meets), `remove` (`Option<T>` again), `retain`/`drain`/`iter_mut` and
+/// `iter` (a walk this build only writes as `for item in &list`).
+pub struct LinkedList<T> {
+head: usize,
+tail: usize,
+len: usize,
+}
+impl<T> LinkedList<T> {
+/// An empty list: three zero words and no allocation, so `new` is a
+/// value rather than a call into the runtime.
+pub fn new() -> Self {
+LinkedList { head: 0, tail: 0, len: 0 }
+}
+pub fn push_back(&mut self, value: T) {
+__busty_list_push_back(self, value)
+}
+pub fn push_front(&mut self, value: T) {
+__busty_list_push_front(self, value)
+}
+pub fn len(&self) -> usize {
+__busty_list_len(self)
+}
+pub fn is_empty(&self) -> bool {
+__busty_list_len(self) == 0
+}
+/// Every node goes back to the allocator and the list is empty again.
+/// A second `clear` finds nothing to free, which is what makes reuse
+/// after one ordinary.
+pub fn clear(&mut self) {
+__busty_list_clear(self)
+}
+pub fn insert(&mut self, index: usize, value: T) {
+__busty_list_insert_not_built()
+}
+pub fn append(&mut self, other: &mut LinkedList<T>) {
+__busty_list_append_not_built()
+}
+pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
+__busty_list_split_off_not_built()
+}
+}
+fn __busty_list_push_back<T>(this: &mut LinkedList<T>, value: T) {
+loop {}
+}
+fn __busty_list_push_front<T>(this: &mut LinkedList<T>, value: T) {
+loop {}
+}
+fn __busty_list_len<T>(this: &LinkedList<T>) -> usize {
+loop {}
+}
+fn __busty_list_clear<T>(this: &mut LinkedList<T>) {
+loop {}
+}
+fn __busty_list_insert_not_built<T>() -> T {
+loop {}
+}
+fn __busty_list_append_not_built<T>() -> T {
+loop {}
+}
+fn __busty_list_split_off_not_built<T>() -> T {
+loop {}
+}
+// `VecDeque`: a ring a runtime owns (`std_runtime.c`), reached through
+// the compiler's own methods — `new`, `with_capacity`, `push_back`,
+// `push_front`, `pop_back`, `pop_front`, `clear`, `reserve`, `len`,
+// `is_empty` — so no body here is reached. The block rides as one
+// pointer, exactly as the two maps' do. The element is the
+// instantiation's argument and its width is what the runtime is told;
+// order, front to back, is the contract every one of those methods
+// keeps, wrap or no wrap.
+pub struct VecDeque<T> {
+p: __ptr<u8>,
+}
+// `BinaryHeap`: rustc's max-heap, and the one table in this module whose
+// *order* a program can see — `pop` answers the greatest element, whatever
+// the insertion order was. No runtime owns it: the buffer is a `Vec<T>` this
+// declaration lays out, and every method below is a real body, so a heap of
+// any element type is monomorphised like any other generic type.
+//
+// It is a **sift**, the shape std's is: `push` puts the element at the end
+// and walks it up while it is greater than its parent, `pop` moves the last
+// element into the root and walks it down. `Vec::swap(i, j)` takes the two
+// indices in one call, so no borrow of the buffer is alive across a write.
+// The complexity is the contract — `push` and `pop` are `O(log n)` and
+// `peek` is the root — and a scan for the greatest element would be `O(n)`
+// in both while printing exactly the same bytes, which is a shape no
+// conformance case can see and a `while let Some(&t) = h.peek()` loop turns
+// quadratic.
+//
+// The impl blocks split the way rustc's do: `len`, `is_empty`, `clear`,
+// `reserve`, `new`, `with_capacity` and `peek` are `impl<T>`, so a
+// `BinaryHeap<String>` has a length even though `String` is not `Ord` here
+// yet, and only `push`/`pop` ask for the ordering they use.
+pub struct BinaryHeap<T> {
+data: Vec<T>,
+}
+impl<T> BinaryHeap<T> {
+pub fn new() -> BinaryHeap<T> {
+BinaryHeap { data: Vec::new() }
+}
+pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+BinaryHeap { data: Vec::with_capacity(capacity) }
+}
+pub fn len(&self) -> usize {
+self.data.len()
+}
+pub fn is_empty(&self) -> bool {
+self.data.is_empty()
+}
+pub fn clear(&mut self) {
+self.data.clear()
+}
+pub fn reserve(&mut self, additional: usize) {
+self.data.reserve(additional)
+}
+pub fn peek(&self) -> Option<&T> {
+if self.data.len() == 0 {
+None
+} else {
+Some(&self.data[0])
+}
+}
+}
+impl<T: Ord> BinaryHeap<T> {
+pub fn push(&mut self, value: T) {
+self.data.push(value);
+let mut i = self.data.len() - 1;
+while i > 0 {
+let parent = (i - 1) / 2;
+if self.data[i] > self.data[parent] {
+self.data.swap(i, parent);
+i = parent;
+} else {
+i = 0;
+}
+}
+}
+pub fn pop(&mut self) -> Option<T> {
+let n = self.data.len();
+if n == 0 {
+return None;
+}
+self.data.swap(0, n - 1);
+let out = self.data.pop();
+let last = self.data.len();
+let mut i = 0;
+loop {
+let left = 2 * i + 1;
+if left >= last {
+break;
+}
+let mut big = left;
+let right = left + 1;
+if right < last && self.data[right] > self.data[left] {
+big = right;
+}
+if self.data[big] > self.data[i] {
+self.data.swap(i, big);
+i = big;
+} else {
+break;
+}
+}
+out
+}
+}
+}
 "#),
     // always
-    ("", r#"    /// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
-
+    ("", r#"/// `std::num`: rustc re-exports `core::num` here, and a crate reaches the
 "#),
     // num
     //
@@ -1987,10 +1702,10 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     // `declared_names` reads a re-export from the line it is written on — a brace list
     // wrapped across two declares nothing, and the fragment is then kept only by the
     // word `num` rather than by every name it serves.
-    ("num", r#"    /// wrappers through whichever of the two paths it writes. The items stay
-    pub mod num {
-        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
-    }
+    ("num", r#"/// wrappers through whichever of the two paths it writes. The items stay
+pub mod num {
+pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+}
 "#),
     // alloc
     //
@@ -2002,1703 +1717,1500 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     // and resolution refuses it. A crate that names none of these pays for
     // neither: `hello` was keeping 195 lines of allocator surface and two
     // trait impls it never reached.
-    ("alloc", r#"    pub mod alloc {
-        /// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
-        /// it here and in `alloc::alloc`; this build declares it once, beside the
-        /// allocator that allocates with it, so the three paths are one type.
-        pub use crate::__busty_alloc_crate::alloc::Layout;
-
-        pub mod borrow {
-            /// `alloc::borrow::Cow`: rustc's enum, two variants wide —
-            /// `Borrowed(&'a B)` and `Owned(<B as ToOwned>::Owned)`. `B` is `str`
-            /// in every use this build lays out, and the owned half is the
-            /// `String` a `str` owns, so an owned `Cow` holds one buffer. The tag
-            /// is the enum's own, which is what makes `Cow::Borrowed(s)` and
-            /// `Cow::Owned(s)` patterns a crate can write.
-            pub enum Cow<'a, B: ?Sized> {
-                Borrowed(&'a B),
-                Owned(String),
-            }
-
-            /// `Clone`: the borrowed variant copies its reference, the owned one its
-            /// bytes. A kernel body, because the pattern that would write it —
-            /// `match self { Cow::Borrowed(b) => b, ... }` — binds a payload through
-            /// a reference, which this build refuses at the binding.
-            impl<'a, B: ?Sized> Clone for Cow<'a, B> {
-                fn clone(&self) -> Cow<'a, B> {
-                    __busty_cow_clone(self)
-                }
-            }
-
-            fn __busty_cow_clone<'a, B: ?Sized>(each: &Cow<'a, B>) -> Cow<'a, B> {
-                loop {}
-            }
-
-
-            /// `Display`: the text of whichever half is live, which is the view
-            /// `as_ref` answers — a `Cow` is written as the string it borrows or
-            /// owns, never as the enum. rustc declares this once over
-            /// `B: Display + ToOwned + ?Sized`; the only `B` this build lays out is
-            /// `str`, so the one instantiation is the whole of it and a `Cow` of
-            /// anything else is a bound that fails rather than an answer invented.
-            impl<'a> crate::core::fmt::Display for Cow<'a, str> {
-                pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
-                    f.write_str(self.as_ref());
-                    crate::core::fmt::Result::Ok(())
-                }
-            }
-
-            /// `Deref`: the text of whichever half is live, the same view `as_ref`
-            /// answers. `Target` is the unsized `str` — rustc's `Deref::Target` is
-            /// `?Sized` — so `&**self` over a `Cow` is the `&str` rustc answers, and
-            /// `Cow<str>`'s own methods are reached through this one level by the
-            /// method lookup that walks a user `Deref`. rustc declares it over
-            /// `B: ?Sized + ToOwned`; `str` is the only `B` this build lays out.
-            impl<'a> crate::core::ops::Deref for Cow<'a, str> {
-                type Target = str;
-
-                fn deref(&self) -> &str {
-                    match self {
-                        Cow::Borrowed(text) => *text,
-                        Cow::Owned(text) => text.as_str(),
-                    }
-                }
-            }
-
-        }
-    }
-
-    pub mod borrow {
-        pub use crate::std::alloc::borrow::Cow;
-        /// `std::borrow::ToOwned`: rustc's trait lives in `alloc::borrow` and is
-        /// re-exported here, which is where a crate that writes
-        /// `use std::borrow::ToOwned;` — serde_core does, at `de/impls.rs:1982` —
-        /// reaches it. The trait is declared once, in `alloc::borrow`, so
-        /// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
-        pub use crate::__busty_alloc_crate::borrow::ToOwned;
-        /// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
-        /// `ToOwned` above has: declared in `alloc::borrow`, reached here.
-        pub use crate::__busty_alloc_crate::borrow::Borrow;
-    }
-
-    /// `std::string`: the one item rustc re-exports from `alloc::string` into this
-    /// module. `String` itself is a builtin of this build, reached by its own path.
-    pub mod string {
-        pub use crate::__busty_alloc_crate::string::ToString;
-    }
-
+    ("alloc", r#"pub mod alloc {
+/// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
+/// it here and in `alloc::alloc`; this build declares it once, beside the
+/// allocator that allocates with it, so the three paths are one type.
+pub use crate::__busty_alloc_crate::alloc::Layout;
+pub mod borrow {
+/// `alloc::borrow::Cow`: rustc's enum, two variants wide —
+/// `Borrowed(&'a B)` and `Owned(<B as ToOwned>::Owned)`. `B` is `str`
+/// in every use this build lays out, and the owned half is the
+/// `String` a `str` owns, so an owned `Cow` holds one buffer. The tag
+/// is the enum's own, which is what makes `Cow::Borrowed(s)` and
+/// `Cow::Owned(s)` patterns a crate can write.
+pub enum Cow<'a, B: ?Sized> {
+Borrowed(&'a B),
+Owned(String),
+}
+/// `Clone`: the borrowed variant copies its reference, the owned one its
+/// bytes. A kernel body, because the pattern that would write it —
+/// `match self { Cow::Borrowed(b) => b, ... }` — binds a payload through
+/// a reference, which this build refuses at the binding.
+impl<'a, B: ?Sized> Clone for Cow<'a, B> {
+fn clone(&self) -> Cow<'a, B> {
+__busty_cow_clone(self)
+}
+}
+fn __busty_cow_clone<'a, B: ?Sized>(each: &Cow<'a, B>) -> Cow<'a, B> {
+loop {}
+}
+/// `Display`: the text of whichever half is live, which is the view
+/// `as_ref` answers — a `Cow` is written as the string it borrows or
+/// owns, never as the enum. rustc declares this once over
+/// `B: Display + ToOwned + ?Sized`; the only `B` this build lays out is
+/// `str`, so the one instantiation is the whole of it and a `Cow` of
+/// anything else is a bound that fails rather than an answer invented.
+impl<'a> crate::core::fmt::Display for Cow<'a, str> {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(self.as_ref());
+crate::core::fmt::Result::Ok(())
+}
+}
+/// `Deref`: the text of whichever half is live, the same view `as_ref`
+/// answers. `Target` is the unsized `str` — rustc's `Deref::Target` is
+/// `?Sized` — so `&**self` over a `Cow` is the `&str` rustc answers, and
+/// `Cow<str>`'s own methods are reached through this one level by the
+/// method lookup that walks a user `Deref`. rustc declares it over
+/// `B: ?Sized + ToOwned`; `str` is the only `B` this build lays out.
+impl<'a> crate::core::ops::Deref for Cow<'a, str> {
+type Target = str;
+fn deref(&self) -> &str {
+match self {
+Cow::Borrowed(text) => *text,
+Cow::Owned(text) => text.as_str(),
+}
+}
+}
+}
+}
+pub mod borrow {
+pub use crate::std::alloc::borrow::Cow;
+/// `std::borrow::ToOwned`: rustc's trait lives in `alloc::borrow` and is
+/// re-exported here, which is where a crate that writes
+/// `use std::borrow::ToOwned;` — serde_core does, at `de/impls.rs:1982` —
+/// reaches it. The trait is declared once, in `alloc::borrow`, so
+/// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
+pub use crate::__busty_alloc_crate::borrow::ToOwned;
+/// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
+/// `ToOwned` above has: declared in `alloc::borrow`, reached here.
+pub use crate::__busty_alloc_crate::borrow::Borrow;
+}
+/// `std::string`: the one item rustc re-exports from `alloc::string` into this
+/// module. `String` itself is a builtin of this build, reached by its own path.
+pub mod string {
+pub use crate::__busty_alloc_crate::string::ToString;
+}
 "#),
 
     // rc
-    ("rc", r#"
-
-    /// `std::rc`: one allocation, a strong count, a weak count, and the value.
-    ///
-    /// The block is `{ value: T, strong: i64, weak: i64 }`, with the two counts
-    /// past the value at a multiple of eight so the value's address is the
-    /// block's. `Rc::new` writes one strong count and one weak count — the
-    /// implicit weak every strong handle owns, which is what keeps a `Weak`'s
-    /// block alive after the last `Rc` is gone — `downgrade` adds a weak count,
-    /// `upgrade` takes a strong one only while some strong handle is alive, and
-    /// dropping the last strong handle runs the value's own glue and then gives
-    /// up the implicit weak. The weak count reaching zero returns the block to
-    /// the allocator, which is the only thing `Weak`'s own drop can do.
-    ///
-    /// The counters are plain integers, not atomics: an `Rc` is not `Sync`, so
-    /// there is no second thread whose ordering they would have to answer.
-    ///
-    /// `Rc::get_mut`/`make_mut`/`try_unwrap` are **not here**, and that is a
-    /// front-end wall rather than a gap: each returns a reference to the type
-    /// parameter's value (`&mut T`, `T` out of a shared handle), and a function
-    /// returning a reference to a *type parameter* is refused by this build. A
-    /// program that needs one meets a name that is not declared rather than a
-    /// count that lies.
-    pub mod rc {
-        /// The shipped `Option`, imported under a name that is not the word
-        /// `Option`: a type position wants the enum's own identity here, and the
-        /// builtin reading of the bare name would make the signature and the
-        /// constructor two different types.
-        pub use crate::std::option::Option as UpgradeResult;
-
-        pub struct Rc<T> {
-            p: __ptr<T>,
-        }
-
-        // The word is the block's address and the value is that block's first
-        // field, so the target of the dereference is the pointer's own pointee —
-        // the same arrangement `Arc` has.
-        impl<T> core::ops::Deref for Rc<T> {
-            type Target = T;
-
-            fn deref(&self) -> &T {
-                &*self.p
-            }
-        }
-
-        impl<T> Rc<T> {
-            pub fn new(value: T) -> Self {
-                __busty_rc_new(value)
-            }
-
-            pub fn clone(this: &Rc<T>) -> Self {
-                __busty_rc_clone(this)
-            }
-
-            pub fn strong_count(this: &Rc<T>) -> usize {
-                __busty_rc_strong_count(this)
-            }
-
-            pub fn weak_count(this: &Rc<T>) -> usize {
-                __busty_rc_weak_count(this)
-            }
-
-            pub fn downgrade(this: &Rc<T>) -> Weak<T> {
-                __busty_rc_downgrade(this)
-            }
-
-            pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
-                __busty_rc_ptr_eq(a, b)
-            }
-
-            /// The value itself while this is the only handle to it. A live
-            /// `Weak` counts as a reader and refuses the borrow, which is rustc's
-            /// rule and not a choice: it could upgrade and see the write.
-            pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
-                __busty_rc_get_mut(this)
-            }
-        }
-
-        pub struct Weak<T> {
-            p: __ptr<T>,
-        }
-
-        impl<T> Weak<T> {
-            pub fn new() -> Self {
-                __busty_weak_new()
-            }
-
-            /// `Some` only while some strong handle is alive. The count and the
-            /// handle it authorizes are one backend instruction pair, and a
-            /// single thread cannot split them.
-            pub fn upgrade(&self) -> UpgradeResult<Rc<T>> {
-                __busty_weak_upgrade(self)
-            }
-
-            pub fn strong_count(&self) -> usize {
-                __busty_weak_strong_count(self)
-            }
-
-            pub fn weak_count(&self) -> usize {
-                __busty_weak_weak_count(self)
-            }
-        }
-
-        fn __busty_rc_new<T>(value: T) -> Rc<T> {
-            loop {}
-        }
-
-        fn __busty_rc_clone<T>(this: &Rc<T>) -> Rc<T> {
-            loop {}
-        }
-
-        fn __busty_rc_strong_count<T>(this: &Rc<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_rc_weak_count<T>(this: &Rc<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_rc_downgrade<T>(this: &Rc<T>) -> Weak<T> {
-            loop {}
-        }
-
-        fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
-            loop {}
-        }
-
-        fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
-            loop {}
-        }
-
-        fn __busty_weak_new<T>() -> Weak<T> {
-            loop {}
-        }
-
-        fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Rc<T>> {
-            loop {}
-        }
-
-        fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
-            loop {}
-        }
-
-        fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
-            loop {}
-        }
-    }
+    ("rc", r#"/// `std::rc`: one allocation, a strong count, a weak count, and the value.
+///
+/// The block is `{ value: T, strong: i64, weak: i64 }`, with the two counts
+/// past the value at a multiple of eight so the value's address is the
+/// block's. `Rc::new` writes one strong count and one weak count — the
+/// implicit weak every strong handle owns, which is what keeps a `Weak`'s
+/// block alive after the last `Rc` is gone — `downgrade` adds a weak count,
+/// `upgrade` takes a strong one only while some strong handle is alive, and
+/// dropping the last strong handle runs the value's own glue and then gives
+/// up the implicit weak. The weak count reaching zero returns the block to
+/// the allocator, which is the only thing `Weak`'s own drop can do.
+///
+/// The counters are plain integers, not atomics: an `Rc` is not `Sync`, so
+/// there is no second thread whose ordering they would have to answer.
+///
+/// `Rc::get_mut`/`make_mut`/`try_unwrap` are **not here**, and that is a
+/// front-end wall rather than a gap: each returns a reference to the type
+/// parameter's value (`&mut T`, `T` out of a shared handle), and a function
+/// returning a reference to a *type parameter* is refused by this build. A
+/// program that needs one meets a name that is not declared rather than a
+/// count that lies.
+pub mod rc {
+/// The shipped `Option`, imported under a name that is not the word
+/// `Option`: a type position wants the enum's own identity here, and the
+/// builtin reading of the bare name would make the signature and the
+/// constructor two different types.
+pub use crate::std::option::Option as UpgradeResult;
+pub struct Rc<T> {
+p: __ptr<T>,
+}
+// The word is the block's address and the value is that block's first
+// field, so the target of the dereference is the pointer's own pointee —
+// the same arrangement `Arc` has.
+impl<T> core::ops::Deref for Rc<T> {
+type Target = T;
+fn deref(&self) -> &T {
+&*self.p
+}
+}
+impl<T> Rc<T> {
+pub fn new(value: T) -> Self {
+__busty_rc_new(value)
+}
+pub fn clone(this: &Rc<T>) -> Self {
+__busty_rc_clone(this)
+}
+pub fn strong_count(this: &Rc<T>) -> usize {
+__busty_rc_strong_count(this)
+}
+pub fn weak_count(this: &Rc<T>) -> usize {
+__busty_rc_weak_count(this)
+}
+pub fn downgrade(this: &Rc<T>) -> Weak<T> {
+__busty_rc_downgrade(this)
+}
+pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
+__busty_rc_ptr_eq(a, b)
+}
+/// The value itself while this is the only handle to it. A live
+/// `Weak` counts as a reader and refuses the borrow, which is rustc's
+/// rule and not a choice: it could upgrade and see the write.
+pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+__busty_rc_get_mut(this)
+}
+}
+pub struct Weak<T> {
+p: __ptr<T>,
+}
+impl<T> Weak<T> {
+pub fn new() -> Self {
+__busty_weak_new()
+}
+/// `Some` only while some strong handle is alive. The count and the
+/// handle it authorizes are one backend instruction pair, and a
+/// single thread cannot split them.
+pub fn upgrade(&self) -> UpgradeResult<Rc<T>> {
+__busty_weak_upgrade(self)
+}
+pub fn strong_count(&self) -> usize {
+__busty_weak_strong_count(self)
+}
+pub fn weak_count(&self) -> usize {
+__busty_weak_weak_count(self)
+}
+}
+fn __busty_rc_new<T>(value: T) -> Rc<T> {
+loop {}
+}
+fn __busty_rc_clone<T>(this: &Rc<T>) -> Rc<T> {
+loop {}
+}
+fn __busty_rc_strong_count<T>(this: &Rc<T>) -> usize {
+loop {}
+}
+fn __busty_rc_weak_count<T>(this: &Rc<T>) -> usize {
+loop {}
+}
+fn __busty_rc_downgrade<T>(this: &Rc<T>) -> Weak<T> {
+loop {}
+}
+fn __busty_rc_ptr_eq<T>(a: &Rc<T>, b: &Rc<T>) -> bool {
+loop {}
+}
+fn __busty_rc_get_mut<T>(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
+loop {}
+}
+fn __busty_weak_new<T>() -> Weak<T> {
+loop {}
+}
+fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Rc<T>> {
+loop {}
+}
+fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
+loop {}
+}
+fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
+loop {}
+}
+}
 "#),
     // io
-    ("io", r#"    pub mod io {
-        /// `std::io::Result<T>`: the `Result` this module's functions return, with
-        /// the io `Error` fixed as its error type. rustc models it as a public type
-        /// alias exactly here, so a signature writes `std::io::Result<()>` and names
-        /// this module's `Error` without importing the prelude enum.
-        pub type Result<T> = crate::std::result::Result<T, Error>;
-
-        pub enum ErrorKind {
-            NotFound,
-            PermissionDenied,
-            AlreadyExists,
-            IsADirectory,
-            NotADirectory,
-            InvalidInput,
-            Other,
-            /// `ENOTEMPTY`: `rmdir` on a directory that still holds entries.
-            DirectoryNotEmpty,
-            /// `WriteZero`: `Write::write_all` answered by a writer that takes no
-            /// bytes, which is rustc's own error for one that cannot progress.
-            WriteZero,
-        }
-
-        impl PartialEq for ErrorKind {
-            pub fn eq(&self, other: &ErrorKind) -> bool {
-                self.code() == other.code()
-            }
-        }
-
-        impl Eq for ErrorKind {}
-
-        impl ErrorKind {
-            /// The variant's own tag, which is what equality and the `error` code
-            /// in an [`Error`] both carry.
-            fn code(&self) -> u8 {
-                match self {
-                    ErrorKind::NotFound => 0,
-                    ErrorKind::PermissionDenied => 1,
-                    ErrorKind::AlreadyExists => 2,
-                    ErrorKind::IsADirectory => 3,
-                    ErrorKind::NotADirectory => 4,
-                    ErrorKind::InvalidInput => 5,
-                    ErrorKind::Other => 6,
-                    ErrorKind::DirectoryNotEmpty => 7,
-                    ErrorKind::WriteZero => 8,
-                }
-            }
-        }
-
-        pub struct Error {
-            /// The kind's own code, which is `ErrorKind`'s tag.
-            code: u8,
-            /// The `errno` the failing call left, or `0` for an error this build
-            /// makes itself (a failed `parse`, which has no OS call behind it).
-            raw: i32,
-        }
-
-        impl Error {
-            /// The error a writer that accepts no bytes answers: rustc's
-            /// `ErrorKind::WriteZero`, with no `errno` behind it.
-            pub fn write_zero() -> Error {
-                Error { code: ErrorKind::WriteZero.code(), raw: 0 }
-            }
-
-            pub fn kind(&self) -> ErrorKind {
-                loop {}
-            }
-
-            /// rustc's `raw_os_error`: the `errno` for an error a kernel call
-            /// produced, and `None` for one this build synthesised.
-            pub fn raw_os_error(&self) -> Option<i32> {
-                match self.raw == 0 {
-                    true => None,
-                    false => Some(self.raw),
-                }
-            }
-        }
-
-        /// rustc's rendering: the C library's text for the `errno`, then the
-        /// number — `No such file or directory (os error 2)`. An error this build
-        /// synthesised has no `errno` (a failed `parse`), and prints the kind's
-        /// name where rustc prints that operation's own message.
-        impl Display for Error {
-            pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
-                match self.raw == 0 {
-                    true => {
-                        f.write_str(kind_name(self.kind()));
-                    }
-                    false => {
-                        f.write_str(__busty_strerror(self.raw));
-                        f.write_str(" (os error ");
-                        f.write_int(self.raw as i64);
-                        f.write_str(")");
-                    }
-                }
-                crate::core::fmt::Result::Ok(())
-            }
-        }
-
-        fn kind_name(kind: ErrorKind) -> &'static str {
-            match kind {
-                ErrorKind::NotFound => "entity not found",
-                ErrorKind::PermissionDenied => "permission denied",
-                ErrorKind::AlreadyExists => "entity already exists",
-                ErrorKind::IsADirectory => "is a directory",
-                ErrorKind::NotADirectory => "not a directory",
-                ErrorKind::InvalidInput => "invalid input parameter",
-                ErrorKind::Other => "uncategorized error",
-                ErrorKind::DirectoryNotEmpty => "directory not empty",
-                ErrorKind::WriteZero => "failed to write whole buffer",
-            }
-        }
-
-        fn __busty_strerror(raw: i32) -> &'static str {
-            loop {}
-        }
-
-        pub enum SeekFrom {
-            Start(u64),
-            End(i64),
-            Current(i64),
-        }
-
-        /// Where a byte string stopped being text, and how much of it the
-        /// offending sequence claimed: rustc's `valid_up_to` is the offset of the
-        /// first byte that starts nothing, and `error_len` is `None` when the
-        /// input ended inside a sequence that was well-formed so far and
-        /// `Some(n)` when the sequence's `n`th byte is the first that cannot
-        /// belong to it.
-        ///
-        /// The two numbers travel as the one word the validator answers —
-        /// `((valid_up_to + 1) << 3) | error_len`, `busty-codegen`'s
-        /// `utf8_prefix` — so the error the checker builds and both accessors read
-        /// the same slot: `valid_up_to` unpacks it in the backend, `error_len`
-        /// here, and a zero `error_len` is the `None`.
-        pub struct Utf8Error {
-            packed: usize,
-        }
-
-        impl Utf8Error {
-            pub fn valid_up_to(&self) -> usize {
-                loop {}
-            }
-
-            pub fn error_len(&self) -> Option<usize> {
-                let claimed = self.packed & 7;
-                if claimed == 0 {
-                    None
-                } else {
-                    Some(claimed)
-                }
-            }
-        }
-
-        pub trait Read {
-            fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
-        }
-
-        pub trait Write {
-            fn write(&mut self, buf: &[u8]) -> Result<usize>;
-
-            /// rustc's trait declares `flush` and every impl must answer it; the
-            /// build's `write_all`, which rustc provides from `write`, is the
-            /// method this trait carries beyond them.
-            fn flush(&mut self) -> Result<()>;
-        }
-
-        /// `Write::write_all`, which rustc provides from `write`: the buffer is
-        /// taken a run at a time until it is empty, and a writer that accepts
-        /// nothing is `WriteZero`. This build has no provided methods, so the
-        /// checker lowers `write_all` on a `dyn Write` receiver to this call.
-        pub fn write_all(w: &mut dyn Write, buf: &[u8]) -> Result<()> {
-            let mut rest: &[u8] = buf;
-            let mut out = Ok(());
-            loop {
-                if rest.len() == 0 {
-                    break;
-                }
-                match w.write(rest) {
-                    Ok(n) => {
-                        if n == 0 {
-                            out = Err(Error::write_zero());
-                            break;
-                        }
-                        rest = &rest[n..];
-                    }
-                    Err(error) => {
-                        out = Err(error);
-                        break;
-                    }
-                }
-            }
-            out
-        }
-
-        /// The same walk for a concrete writer: `write_all` on a type with its own
-        /// `impl Write`, where the call is the impl's own `write` and no table is
-        /// built.
-        pub fn write_all_of<W: Write>(w: &mut W, buf: &[u8]) -> Result<()> {
-            let mut rest: &[u8] = buf;
-            let mut out = Ok(());
-            loop {
-                if rest.len() == 0 {
-                    break;
-                }
-                match w.write(rest) {
-                    Ok(n) => {
-                        if n == 0 {
-                            out = Err(Error::write_zero());
-                            break;
-                        }
-                        rest = &rest[n..];
-                    }
-                    Err(error) => {
-                        out = Err(error);
-                        break;
-                    }
-                }
-            }
-            out
-        }
-
-        pub trait Seek {
-            fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
-        }
-    }
-
+    ("io", r#"pub mod io {
+/// `std::io::Result<T>`: the `Result` this module's functions return, with
+/// the io `Error` fixed as its error type. rustc models it as a public type
+/// alias exactly here, so a signature writes `std::io::Result<()>` and names
+/// this module's `Error` without importing the prelude enum.
+pub type Result<T> = crate::std::result::Result<T, Error>;
+pub enum ErrorKind {
+NotFound,
+PermissionDenied,
+AlreadyExists,
+IsADirectory,
+NotADirectory,
+InvalidInput,
+Other,
+/// `ENOTEMPTY`: `rmdir` on a directory that still holds entries.
+DirectoryNotEmpty,
+/// `WriteZero`: `Write::write_all` answered by a writer that takes no
+/// bytes, which is rustc's own error for one that cannot progress.
+WriteZero,
+}
+impl PartialEq for ErrorKind {
+pub fn eq(&self, other: &ErrorKind) -> bool {
+self.code() == other.code()
+}
+}
+impl Eq for ErrorKind {}
+impl ErrorKind {
+/// The variant's own tag, which is what equality and the `error` code
+/// in an [`Error`] both carry.
+fn code(&self) -> u8 {
+match self {
+ErrorKind::NotFound => 0,
+ErrorKind::PermissionDenied => 1,
+ErrorKind::AlreadyExists => 2,
+ErrorKind::IsADirectory => 3,
+ErrorKind::NotADirectory => 4,
+ErrorKind::InvalidInput => 5,
+ErrorKind::Other => 6,
+ErrorKind::DirectoryNotEmpty => 7,
+ErrorKind::WriteZero => 8,
+}
+}
+}
+pub struct Error {
+/// The kind's own code, which is `ErrorKind`'s tag.
+code: u8,
+/// The `errno` the failing call left, or `0` for an error this build
+/// makes itself (a failed `parse`, which has no OS call behind it).
+raw: i32,
+}
+impl Error {
+/// The error a writer that accepts no bytes answers: rustc's
+/// `ErrorKind::WriteZero`, with no `errno` behind it.
+pub fn write_zero() -> Error {
+Error { code: ErrorKind::WriteZero.code(), raw: 0 }
+}
+pub fn kind(&self) -> ErrorKind {
+loop {}
+}
+/// rustc's `raw_os_error`: the `errno` for an error a kernel call
+/// produced, and `None` for one this build synthesised.
+pub fn raw_os_error(&self) -> Option<i32> {
+match self.raw == 0 {
+true => None,
+false => Some(self.raw),
+}
+}
+}
+/// rustc's rendering: the C library's text for the `errno`, then the
+/// number — `No such file or directory (os error 2)`. An error this build
+/// synthesised has no `errno` (a failed `parse`), and prints the kind's
+/// name where rustc prints that operation's own message.
+impl Display for Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match self.raw == 0 {
+true => {
+f.write_str(kind_name(self.kind()));
+}
+false => {
+f.write_str(__busty_strerror(self.raw));
+f.write_str(" (os error ");
+f.write_int(self.raw as i64);
+f.write_str(")");
+}
+}
+crate::core::fmt::Result::Ok(())
+}
+}
+fn kind_name(kind: ErrorKind) -> &'static str {
+match kind {
+ErrorKind::NotFound => "entity not found",
+ErrorKind::PermissionDenied => "permission denied",
+ErrorKind::AlreadyExists => "entity already exists",
+ErrorKind::IsADirectory => "is a directory",
+ErrorKind::NotADirectory => "not a directory",
+ErrorKind::InvalidInput => "invalid input parameter",
+ErrorKind::Other => "uncategorized error",
+ErrorKind::DirectoryNotEmpty => "directory not empty",
+ErrorKind::WriteZero => "failed to write whole buffer",
+}
+}
+fn __busty_strerror(raw: i32) -> &'static str {
+loop {}
+}
+pub enum SeekFrom {
+Start(u64),
+End(i64),
+Current(i64),
+}
+/// Where a byte string stopped being text, and how much of it the
+/// offending sequence claimed: rustc's `valid_up_to` is the offset of the
+/// first byte that starts nothing, and `error_len` is `None` when the
+/// input ended inside a sequence that was well-formed so far and
+/// `Some(n)` when the sequence's `n`th byte is the first that cannot
+/// belong to it.
+///
+/// The two numbers travel as the one word the validator answers —
+/// `((valid_up_to + 1) << 3) | error_len`, `busty-codegen`'s
+/// `utf8_prefix` — so the error the checker builds and both accessors read
+/// the same slot: `valid_up_to` unpacks it in the backend, `error_len`
+/// here, and a zero `error_len` is the `None`.
+pub struct Utf8Error {
+packed: usize,
+}
+impl Utf8Error {
+pub fn valid_up_to(&self) -> usize {
+loop {}
+}
+pub fn error_len(&self) -> Option<usize> {
+let claimed = self.packed & 7;
+if claimed == 0 {
+None
+} else {
+Some(claimed)
+}
+}
+}
+pub trait Read {
+fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+}
+pub trait Write {
+fn write(&mut self, buf: &[u8]) -> Result<usize>;
+/// rustc's trait declares `flush` and every impl must answer it; the
+/// build's `write_all`, which rustc provides from `write`, is the
+/// method this trait carries beyond them.
+fn flush(&mut self) -> Result<()>;
+}
+/// `Write::write_all`, which rustc provides from `write`: the buffer is
+/// taken a run at a time until it is empty, and a writer that accepts
+/// nothing is `WriteZero`. This build has no provided methods, so the
+/// checker lowers `write_all` on a `dyn Write` receiver to this call.
+pub fn write_all(w: &mut dyn Write, buf: &[u8]) -> Result<()> {
+let mut rest: &[u8] = buf;
+let mut out = Ok(());
+loop {
+if rest.len() == 0 {
+break;
+}
+match w.write(rest) {
+Ok(n) => {
+if n == 0 {
+out = Err(Error::write_zero());
+break;
+}
+rest = &rest[n..];
+}
+Err(error) => {
+out = Err(error);
+break;
+}
+}
+}
+out
+}
+/// The same walk for a concrete writer: `write_all` on a type with its own
+/// `impl Write`, where the call is the impl's own `write` and no table is
+/// built.
+pub fn write_all_of<W: Write>(w: &mut W, buf: &[u8]) -> Result<()> {
+let mut rest: &[u8] = buf;
+let mut out = Ok(());
+loop {
+if rest.len() == 0 {
+break;
+}
+match w.write(rest) {
+Ok(n) => {
+if n == 0 {
+out = Err(Error::write_zero());
+break;
+}
+rest = &rest[n..];
+}
+Err(error) => {
+out = Err(error);
+break;
+}
+}
+}
+out
+}
+pub trait Seek {
+fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
+}
+}
 "#),
     // fs
-    ("fs", r#"    pub mod fs {
-        use crate::std::io::Error;
-        use crate::std::io::Read;
-        use crate::std::io::Seek;
-        use crate::std::io::SeekFrom;
-        use crate::std::io::Write;
-        use crate::std::result::Result;
-
-        pub struct File {
-            fd: i64,
-        }
-
-        /// One `close`, on the descriptor a `File` owns. Declared and never
-        /// compiled: a call to it is the backend's `close(2)`, and the value's
-        /// destructor below is its only caller.
-        fn __busty_close(fd: i64) {
-            loop {}
-        }
-
-        /// A `File` gives its descriptor back when the value is dropped — at the
-        /// end of the binding's scope, or at an explicit `drop`, never before the
-        /// last `read`, `write` or `seek` that borrowed it. The one thing the type
-        /// owns is that number, so the destructor is the whole of its release:
-        /// nothing is buffered here (`write` is one `write(2)`) and there is no
-        /// other resource to hand back.
-        impl Drop for File {
-            fn drop(&mut self) {
-                __busty_close(self.fd)
-            }
-        }
-
-        impl File {
-            pub fn open(path: &str) -> Result<File, Error> {
-                loop {}
-            }
-
-            pub fn create(path: &str) -> Result<File, Error> {
-                loop {}
-            }
-        }
-
-        // `read`, `write` and `seek` are the `io` traits' own, exactly as rustc's
-        // are: a program that calls one imports the trait it comes from.
-        impl Read for File {
-            pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-                loop {}
-            }
-        }
-
-        impl Write for File {
-            pub fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
-                loop {}
-            }
-
-            /// A `File` here holds no userspace buffer: `write` is one `write(2)`
-            /// straight to the descriptor, so there is nothing left to push and
-            /// this answers what rustc's unbuffered file answers.
-            pub fn flush(&mut self) -> Result<(), Error> {
-                Result::Ok(())
-            }
-        }
-
-        impl Seek for File {
-            pub fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error> {
-                loop {}
-            }
-        }
-
-        pub struct Metadata {
-            len: u64,
-            mode: u32,
-        }
-
-        impl Metadata {
-            pub fn len(&self) -> u64 {
-                loop {}
-            }
-
-            pub fn is_file(&self) -> bool {
-                loop {}
-            }
-
-            pub fn is_dir(&self) -> bool {
-                loop {}
-            }
-        }
-
-        pub struct DirEntry {
-            name: [u8; 256],
-        }
-
-        impl DirEntry {
-            pub fn file_name(&self) -> &str {
-                loop {}
-            }
-        }
-
-        pub struct ReadDir {
-            handle: i64,
-        }
-
-        pub fn metadata(path: &str) -> Result<Metadata, Error> {
-            loop {}
-        }
-
-        pub fn create_dir(path: &str) -> Result<(), Error> {
-            loop {}
-        }
-
-        pub fn create_dir_all(path: &str) -> Result<(), Error> {
-            loop {}
-        }
-
-        /// `std::fs::remove_dir`: one `rmdir`, which fails on a directory that
-        /// still holds entries — rustc's own contract, and why `remove_dir_all`
-        /// below empties it first.
-        pub fn remove_dir(path: &str) -> Result<(), Error> {
-            loop {}
-        }
-
-        /// `std::fs::remove_dir_all`: every child removed first, then the
-        /// directory itself. A missing path is `NotFound` and not a success, which
-        /// is rustc's answer; rustc keeps removing after a failure and reports the
-        /// first error, and this one stops at that error instead, which can only
-        /// leave more behind, never less.
-        pub fn remove_dir_all(path: &str) -> Result<(), Error> {
-            let entries = match read_dir(path) {
-                Result::Ok(entries) => entries,
-                Result::Err(err) => return Result::Err(err),
-            };
-            for entry in entries {
-                let entry = match entry {
-                    Result::Ok(entry) => entry,
-                    Result::Err(err) => return Result::Err(err),
-                };
-                let child = crate::std::path::Path::new(path).join(entry.file_name());
-                let text = match child.to_str() {
-                    Option::Some(text) => text,
-                    Option::None => path,
-                };
-                let outcome = match child.is_dir() {
-                    true => remove_dir_all(text),
-                    false => remove_file(text),
-                };
-                match outcome {
-                    Result::Ok(_) => {}
-                    Result::Err(err) => return Result::Err(err),
-                }
-            }
-            remove_dir(path)
-        }
-
-        pub fn remove_file(path: &str) -> Result<(), Error> {
-            loop {}
-        }
-
-        pub fn write(path: &str, contents: &[u8]) -> Result<(), Error> {
-            loop {}
-        }
-
-        pub fn read_dir(path: &str) -> Result<ReadDir, Error> {
-            loop {}
-        }
-    }
-
+    ("fs", r#"pub mod fs {
+use crate::std::io::Error;
+use crate::std::io::Read;
+use crate::std::io::Seek;
+use crate::std::io::SeekFrom;
+use crate::std::io::Write;
+use crate::std::result::Result;
+pub struct File {
+fd: i64,
+}
+/// One `close`, on the descriptor a `File` owns. Declared and never
+/// compiled: a call to it is the backend's `close(2)`, and the value's
+/// destructor below is its only caller.
+fn __busty_close(fd: i64) {
+loop {}
+}
+/// A `File` gives its descriptor back when the value is dropped — at the
+/// end of the binding's scope, or at an explicit `drop`, never before the
+/// last `read`, `write` or `seek` that borrowed it. The one thing the type
+/// owns is that number, so the destructor is the whole of its release:
+/// nothing is buffered here (`write` is one `write(2)`) and there is no
+/// other resource to hand back.
+impl Drop for File {
+fn drop(&mut self) {
+__busty_close(self.fd)
+}
+}
+impl File {
+pub fn open(path: &str) -> Result<File, Error> {
+loop {}
+}
+pub fn create(path: &str) -> Result<File, Error> {
+loop {}
+}
+}
+// `read`, `write` and `seek` are the `io` traits' own, exactly as rustc's
+// are: a program that calls one imports the trait it comes from.
+impl Read for File {
+pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+loop {}
+}
+}
+impl Write for File {
+pub fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+loop {}
+}
+/// A `File` here holds no userspace buffer: `write` is one `write(2)`
+/// straight to the descriptor, so there is nothing left to push and
+/// this answers what rustc's unbuffered file answers.
+pub fn flush(&mut self) -> Result<(), Error> {
+Result::Ok(())
+}
+}
+impl Seek for File {
+pub fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error> {
+loop {}
+}
+}
+pub struct Metadata {
+len: u64,
+mode: u32,
+}
+impl Metadata {
+pub fn len(&self) -> u64 {
+loop {}
+}
+pub fn is_file(&self) -> bool {
+loop {}
+}
+pub fn is_dir(&self) -> bool {
+loop {}
+}
+}
+pub struct DirEntry {
+name: [u8; 256],
+}
+impl DirEntry {
+pub fn file_name(&self) -> &str {
+loop {}
+}
+}
+pub struct ReadDir {
+handle: i64,
+}
+pub fn metadata(path: &str) -> Result<Metadata, Error> {
+loop {}
+}
+pub fn create_dir(path: &str) -> Result<(), Error> {
+loop {}
+}
+pub fn create_dir_all(path: &str) -> Result<(), Error> {
+loop {}
+}
+/// `std::fs::remove_dir`: one `rmdir`, which fails on a directory that
+/// still holds entries — rustc's own contract, and why `remove_dir_all`
+/// below empties it first.
+pub fn remove_dir(path: &str) -> Result<(), Error> {
+loop {}
+}
+/// `std::fs::remove_dir_all`: every child removed first, then the
+/// directory itself. A missing path is `NotFound` and not a success, which
+/// is rustc's answer; rustc keeps removing after a failure and reports the
+/// first error, and this one stops at that error instead, which can only
+/// leave more behind, never less.
+pub fn remove_dir_all(path: &str) -> Result<(), Error> {
+let entries = match read_dir(path) {
+Result::Ok(entries) => entries,
+Result::Err(err) => return Result::Err(err),
+};
+for entry in entries {
+let entry = match entry {
+Result::Ok(entry) => entry,
+Result::Err(err) => return Result::Err(err),
+};
+let child = crate::std::path::Path::new(path).join(entry.file_name());
+let text = match child.to_str() {
+Option::Some(text) => text,
+Option::None => path,
+};
+let outcome = match child.is_dir() {
+true => remove_dir_all(text),
+false => remove_file(text),
+};
+match outcome {
+Result::Ok(_) => {}
+Result::Err(err) => return Result::Err(err),
+}
+}
+remove_dir(path)
+}
+pub fn remove_file(path: &str) -> Result<(), Error> {
+loop {}
+}
+pub fn write(path: &str, contents: &[u8]) -> Result<(), Error> {
+loop {}
+}
+pub fn read_dir(path: &str) -> Result<ReadDir, Error> {
+loop {}
+}
+}
 "#),
     // env
-    ("env", r#"    pub mod env {
-        use crate::core::fmt;
-        use crate::core::fmt::Debug;
-        use crate::core::fmt::Display;
-        use crate::std::ffi::OsString;
-        use crate::std::io::Error;
-        use crate::std::path::PathBuf;
-        use crate::std::result::Result;
-
-        /// Why `env::var` has no value: rustc's `std::env::VarError`, both variants
-        /// under rustc's names, with `Display`, `Debug`, `Clone` and `PartialEq`.
-        ///
-        /// **The one divergence, and where it comes from.** A payload cannot be
-        /// bound through a reference in this build ("a payload bound through a
+    ("env", r#"pub mod env {
+use crate::core::fmt;
+use crate::core::fmt::Debug;
+use crate::core::fmt::Display;
+use crate::std::ffi::OsString;
+use crate::std::io::Error;
+use crate::std::path::PathBuf;
+use crate::std::result::Result;
+/// Why `env::var` has no value: rustc's `std::env::VarError`, both variants
+/// under rustc's names, with `Display`, `Debug`, `Clone` and `PartialEq`.
+///
+/// **The one divergence, and where it comes from.** A payload cannot be
+/// bound through a reference in this build ("a payload bound through a
         /// reference" is refused by name), and every impl of a trait on an enum
-        /// takes `&self` — so `NotUnicode`'s `OsString` is not readable from inside
-        /// `Display`, `Debug`, `Clone` or `PartialEq`. Those four therefore see the
-        /// variant and not its text: `{:?}` renders `NotUnicode(..)`, a clone keeps
-        /// the variant with an empty string, and two `NotUnicode` values compare
-        /// equal. None of it is reachable from `env::var`, which cannot answer
-        /// `NotUnicode` at all because every `OsString` here holds UTF-8 — it takes
-        /// a program that writes `VarError::NotUnicode(..)` by hand to see it.
-        pub enum VarError {
-            /// The variable is not set.
-            NotPresent,
-            /// The value is not valid unicode.
-            NotUnicode(OsString),
-        }
-
-        impl VarError {
-            /// Whether this is the missing-variable variant, which is all of a
-            /// `&VarError` this build can read.
-            fn missing(&self) -> bool {
-                match self {
-                    VarError::NotPresent => true,
-                    VarError::NotUnicode(_) => false,
-                }
-            }
-        }
-
-        impl PartialEq for VarError {
-            pub fn eq(&self, other: &VarError) -> bool {
-                self.missing() == other.missing()
-            }
-        }
-
-        impl Eq for VarError {}
-
-        impl Clone for VarError {
-            pub fn clone(&self) -> VarError {
-                match self.missing() {
-                    true => VarError::NotPresent,
-                    false => VarError::NotUnicode(OsString::new()),
-                }
-            }
-        }
-
-        impl Debug for VarError {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match self.missing() {
-                    true => {
-                        f.write_str("NotPresent");
-                    }
-                    false => {
-                        f.write_str("NotUnicode(..)");
-                    }
-                }
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Display for VarError {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match self.missing() {
-                    true => {
-                        f.write_str("environment variable not found");
-                    }
-                    false => {
-                        f.write_str("environment variable was not valid unicode: ..");
-                    }
-                }
-                fmt::Result::Ok(())
-            }
-        }
-
-        /// The value of an environment variable, or why there is none — rustc's
-        /// signature and rustc's two answers. That is what a build script reads
-        /// `OUT_DIR`, `CARGO_CFG_*` and `CARGO_ENCODED_RUSTFLAGS` through, and
-        /// "unset" is a case it acts on rather than one it can miss.
-        pub fn var(name: &str) -> Result<String, VarError> {
-            match var_os(name) {
-                Some(text) => match text.to_str() {
-                    Some(view) => Result::Ok(String::from(view)),
-                    None => Result::Err(VarError::NotUnicode(text)),
-                },
-                None => Result::Err(VarError::NotPresent),
-            }
-        }
-
-        /// The value of an environment variable, or `None` when it is not set —
-        /// rustc's own signature, and the one a build script reads a path out of.
-        /// The `OsString` it answers copies nothing: it points at the process's
-        /// environment, which lives for the life of the process.
-        pub fn var_os(name: &str) -> Option<OsString> {
-            loop {}
-        }
-
-        /// The process's arguments, as rustc's `ArgsOs` hands them over one
-        /// by one. Here there is no iterator protocol to hand over: the
-        /// arguments are materialised where they are asked for, the same
-        /// shape a chain's source already is.
-        ///
-        /// Each word is copied out of the C runtime's table into a block the
-        /// `OsString` owns. rustc's `OsString` borrows that table and answers an
-        /// `OsStr` view; this build's owns its text, and its release is a `free`
-        /// — so a word that pointed into `argv` would be an invalid free as soon
-        /// as the vector holding it was dropped.
-        pub fn args_os() -> Vec<OsString> {
-            loop {}
-        }
-
-        /// The process's arguments, one `String` each — rustc's `args` answers an
-        /// `Args` iterator and this build has no iterator to hand out, so it
-        /// materialises the list the way [`args_os`] does and copies each word into
-        /// a string the caller owns.
-        pub fn args() -> Vec<String> {
-            let mut out: Vec<String> = Vec::new();
-            for arg in args_os() {
-                match arg.to_str() {
-                    Some(text) => out.push(String::from(text)),
-                    None => out.push(String::new()),
-                }
-            }
-            out
-        }
-
-        /// The process's working directory — rustc's signature and rustc's answer:
-        /// one `getcwd`, and the path it names owned by the value. The error is
-        /// `getcwd`'s own `errno` (a directory that was removed underneath the
-        /// process is `ENOENT`), with rustc's kind for it.
-        pub fn current_dir() -> Result<PathBuf, Error> {
-            loop {}
-        }
-    }
-
+/// takes `&self` — so `NotUnicode`'s `OsString` is not readable from inside
+/// `Display`, `Debug`, `Clone` or `PartialEq`. Those four therefore see the
+/// variant and not its text: `{:?}` renders `NotUnicode(..)`, a clone keeps
+/// the variant with an empty string, and two `NotUnicode` values compare
+/// equal. None of it is reachable from `env::var`, which cannot answer
+/// `NotUnicode` at all because every `OsString` here holds UTF-8 — it takes
+/// a program that writes `VarError::NotUnicode(..)` by hand to see it.
+pub enum VarError {
+/// The variable is not set.
+NotPresent,
+/// The value is not valid unicode.
+NotUnicode(OsString),
+}
+impl VarError {
+/// Whether this is the missing-variable variant, which is all of a
+/// `&VarError` this build can read.
+fn missing(&self) -> bool {
+match self {
+VarError::NotPresent => true,
+VarError::NotUnicode(_) => false,
+}
+}
+}
+impl PartialEq for VarError {
+pub fn eq(&self, other: &VarError) -> bool {
+self.missing() == other.missing()
+}
+}
+impl Eq for VarError {}
+impl Clone for VarError {
+pub fn clone(&self) -> VarError {
+match self.missing() {
+true => VarError::NotPresent,
+false => VarError::NotUnicode(OsString::new()),
+}
+}
+}
+impl Debug for VarError {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match self.missing() {
+true => {
+f.write_str("NotPresent");
+}
+false => {
+f.write_str("NotUnicode(..)");
+}
+}
+fmt::Result::Ok(())
+}
+}
+impl Display for VarError {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match self.missing() {
+true => {
+f.write_str("environment variable not found");
+}
+false => {
+f.write_str("environment variable was not valid unicode: ..");
+}
+}
+fmt::Result::Ok(())
+}
+}
+/// The value of an environment variable, or why there is none — rustc's
+/// signature and rustc's two answers. That is what a build script reads
+/// `OUT_DIR`, `CARGO_CFG_*` and `CARGO_ENCODED_RUSTFLAGS` through, and
+/// "unset" is a case it acts on rather than one it can miss.
+pub fn var(name: &str) -> Result<String, VarError> {
+match var_os(name) {
+Some(text) => match text.to_str() {
+Some(view) => Result::Ok(String::from(view)),
+None => Result::Err(VarError::NotUnicode(text)),
+},
+None => Result::Err(VarError::NotPresent),
+}
+}
+/// The value of an environment variable, or `None` when it is not set —
+/// rustc's own signature, and the one a build script reads a path out of.
+/// The `OsString` it answers copies nothing: it points at the process's
+/// environment, which lives for the life of the process.
+pub fn var_os(name: &str) -> Option<OsString> {
+loop {}
+}
+/// The process's arguments, as rustc's `ArgsOs` hands them over one
+/// by one. Here there is no iterator protocol to hand over: the
+/// arguments are materialised where they are asked for, the same
+/// shape a chain's source already is.
+///
+/// Each word is copied out of the C runtime's table into a block the
+/// `OsString` owns. rustc's `OsString` borrows that table and answers an
+/// `OsStr` view; this build's owns its text, and its release is a `free`
+/// — so a word that pointed into `argv` would be an invalid free as soon
+/// as the vector holding it was dropped.
+pub fn args_os() -> Vec<OsString> {
+loop {}
+}
+/// The process's arguments, one `String` each — rustc's `args` answers an
+/// `Args` iterator and this build has no iterator to hand out, so it
+/// materialises the list the way [`args_os`] does and copies each word into
+/// a string the caller owns.
+pub fn args() -> Vec<String> {
+let mut out: Vec<String> = Vec::new();
+for arg in args_os() {
+match arg.to_str() {
+Some(text) => out.push(String::from(text)),
+None => out.push(String::new()),
+}
+}
+out
+}
+/// The process's working directory — rustc's signature and rustc's answer:
+/// one `getcwd`, and the path it names owned by the value. The error is
+/// `getcwd`'s own `errno` (a directory that was removed underneath the
+/// process is `ENOENT`), with rustc's kind for it.
+pub fn current_dir() -> Result<PathBuf, Error> {
+loop {}
+}
+}
 "#),
     // ffi
-    ("ffi", r#"    pub mod ffi {
-        use crate::core::fmt;
-        use crate::core::fmt::Debug;
-        use crate::core::fmt::Display;
-        use crate::core::hash::Hash;
-
-        // The one `CStr` in the crate: `std::ffi::CStr` is `core::ffi::CStr`
-        // re-exported, as rustc's is, so a signature written against either path
-        // names the same type.
-        pub use crate::core::ffi::CStr;
-
-        /// An owned OS string — `std::ffi::OsString`.
-        ///
-        /// **Where this diverges from rustc, and why.** rustc's `OsString` is a
-        /// platform buffer that need not hold UTF-8, and `OsStr` is its *unsized*
-        /// borrowed form, so a `&OsStr` is a fat pointer into someone else's
-        /// bytes. This build has one string representation — a `String` of UTF-8
-        /// bytes — and no unsized type beyond `str`, so `OsStr` here is a second
-        /// sized struct and both own their text: `to_str` always answers `Some`,
-        /// and a path's `file_name` copies the segment out rather than borrowing
-        /// it. A build script reads the same bytes rustc hands it; a program that
-        /// puts a non-UTF-8 byte in an `OsString` cannot be written here at all,
-        /// and `compiler/corpus/README.md` says so beside the surface.
-        pub struct OsString {
-            s: String,
-        }
-
-        /// The borrowed form of an [`OsString`], usize apart from the ownership
-        /// rustc's unsized type has.
-        pub struct OsStr {
-            s: String,
-        }
-
-        impl OsString {
-            pub fn new() -> OsString {
-                OsString { s: String::new() }
-            }
-
-            /// rustc's takes `impl AsRef<OsStr>` and appends the bytes; this
-            /// build appends the text a `&str` carries, which is the one spelling
-            /// every caller in this tree writes.
-            pub fn push(&mut self, value: &str) {
-                self.s.push_str(value);
-            }
-
-            pub fn is_empty(&self) -> bool {
-                self.s.is_empty()
-            }
-
-            pub fn len(&self) -> usize {
-                self.s.len()
-            }
-
-            /// rustc's answers `None` when the bytes are not UTF-8; every
-            /// `OsString` here is UTF-8, so this is the view.
-            pub fn to_str(&self) -> Option<&str> {
-                Some(self.s.as_str())
-            }
-        }
-
-        impl OsStr {
-            /// rustc's borrows the text it is handed and answers `&OsStr`; this
-            /// build's `OsStr` owns its text, so the answer is a value that copies
-            /// the text — the same divergence `Path::new` carries.
-            pub fn new(value: &str) -> OsStr {
-                OsStr { s: String::from(value) }
-            }
-
-            pub fn is_empty(&self) -> bool {
-                self.s.is_empty()
-            }
-
-            pub fn len(&self) -> usize {
-                self.s.len()
-            }
-
-            pub fn to_str(&self) -> Option<&str> {
-                Some(self.s.as_str())
-            }
-
-            pub fn to_owned(&self) -> OsString {
-                OsString { s: String::from(self.s.as_str()) }
-            }
-        }
-
-        /// `a == b` byte for byte, which is what `PartialEq` on any of these four
-        /// text types is: this build has no `&str` comparison of its own, so the
-        /// kernel loop that `Option<&str>` already uses is the one they share.
-        pub fn eq(a: &str, b: &str) -> bool {
-            __busty_str_eq(a, b)
-        }
-
-        fn __busty_str_eq(a: &str, b: &str) -> bool {
-            loop {}
-        }
-
-        impl PartialEq for OsString {
-            pub fn eq(&self, other: &OsString) -> bool {
-                eq(self.s.as_str(), other.s.as_str())
-            }
-        }
-
-        impl Eq for OsString {}
-
-        impl Clone for OsString {
-            pub fn clone(&self) -> OsString {
-                OsString { s: String::from(self.s.as_str()) }
-            }
-        }
-
-        impl PartialEq for OsStr {
-            pub fn eq(&self, other: &OsStr) -> bool {
-                eq(self.s.as_str(), other.s.as_str())
-            }
-        }
-
-        impl Eq for OsStr {}
-
-        impl Debug for OsString {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str_debug(self.s.as_bytes());
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Debug for OsStr {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str_debug(self.s.as_bytes());
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Display for OsString {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str(self.s.as_str());
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl From<&str> for OsString {
-            pub fn from(value: &str) -> OsString {
-                OsString { s: String::from(value) }
-            }
-        }
-
-        // rustc reaches this through `From<String>`; clap's derive writes the
-        // bound `T: Into<OsString>` over the values a user passes
-        // (`Command::new`, `#[arg(env = …)]`), and a `String` is one of them.
-        // rustc's `impl<T: AsRef<OsStr>> From<&T> for OsString` is deliberately
-        // not declared: this build coerces a `&OsStr` to `&str` at an argument
-        // position, so the two impls would answer one call and
-        // `OsString::from(both)` is `E0034` — the borrowed spelling is reached
-        // through `to_owned` instead.
-        impl From<String> for OsString {
-            pub fn from(value: String) -> OsString {
-                // The text is copied rather than the buffer moved: moving a
-                // value out of a parameter into a field is the shape this
-                // build's destructor does not yet prove, and `CString::into_bytes`
-                // names the same limit.
-                OsString { s: String::from(value.as_str()) }
-            }
-        }
-
-
-        // `PartialOrd`/`Ord`/`Hash` for both spellings, in rustc's byte order:
-        // clap_lex's `ParsedArg` derives all three over a `&OsStr` field, and a
-        // derive that compares or hashes the field needs the impls to exist.
-        // The order is the text's own — this build's `OsStr` is UTF-8, so byte
-        // order and `str` order agree — and the hash is `str`'s, through the
-        // `&str` view, which is what `Hash for OsStr` mixes in rustc too.
-        impl PartialOrd for OsString {
-            pub fn lt(&self, other: &OsString) -> bool {
-                self.s.as_str() < other.s.as_str()
-            }
-            pub fn le(&self, other: &OsString) -> bool {
-                self.s.as_str() <= other.s.as_str()
-            }
-            pub fn gt(&self, other: &OsString) -> bool {
-                self.s.as_str() > other.s.as_str()
-            }
-            pub fn ge(&self, other: &OsString) -> bool {
-                self.s.as_str() >= other.s.as_str()
-            }
-        }
-
-        impl Ord for OsString {
-            pub fn cmp(&self, other: &OsString) -> crate::core::cmp::Ordering {
-                if self.s.as_str() < other.s.as_str() {
-                    crate::core::cmp::Ordering::Less
-                } else if other.s.as_str() < self.s.as_str() {
-                    crate::core::cmp::Ordering::Greater
-                } else {
-                    crate::core::cmp::Ordering::Equal
-                }
-            }
-        }
-
-        impl PartialOrd for OsStr {
-            pub fn lt(&self, other: &OsStr) -> bool {
-                self.s.as_str() < other.s.as_str()
-            }
-            pub fn le(&self, other: &OsStr) -> bool {
-                self.s.as_str() <= other.s.as_str()
-            }
-            pub fn gt(&self, other: &OsStr) -> bool {
-                self.s.as_str() > other.s.as_str()
-            }
-            pub fn ge(&self, other: &OsStr) -> bool {
-                self.s.as_str() >= other.s.as_str()
-            }
-        }
-
-        impl Ord for OsStr {
-            pub fn cmp(&self, other: &OsStr) -> crate::core::cmp::Ordering {
-                if self.s.as_str() < other.s.as_str() {
-                    crate::core::cmp::Ordering::Less
-                } else if other.s.as_str() < self.s.as_str() {
-                    crate::core::cmp::Ordering::Greater
-                } else {
-                    crate::core::cmp::Ordering::Equal
-                }
-            }
-        }
-
-        impl crate::core::hash::Hash for OsString {
-            pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
-                self.s.as_str().hash(state);
-            }
-        }
-
-        impl crate::core::hash::Hash for OsStr {
-            pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
-                self.s.as_str().hash(state);
-            }
-        }
-
-        /// An owned C string — `std::ffi::CString`.
-        ///
-        /// **The representation, and where it diverges.** rustc's is a heap
-        /// buffer whose last owned byte is a NUL; this one is a `Vec<u8>` whose
-        /// live bytes are the payload and whose spare capacity holds that NUL,
-        /// written once at construction and never moved, which is what `as_ptr`
-        /// hands a C ABI caller. The payload is what `as_bytes`/`to_bytes` view,
-        /// so no program reads the NUL, and the destructor is the vector's own:
-        /// a `CString` that goes out of scope returns its buffer, which is what
-        /// a loop constructing them proves rather than asserts.
-        ///
-        /// Two surfaces are the checker's rather than this text's: `as_bytes`
-        /// and `to_bytes` answer `&[u8]` and are read by `busty_typeck`'s
-        /// `check_method_call` off the field place, as it already does
-        /// `OsStr::as_encoded_bytes` — the return type is a signature this front
-        /// end accepts now, but the body is not: no signature here views a
-        /// `Vec<u8>` field as a slice. The
-        /// methods below that need a type this build cannot hand out — a `&CStr`,
-        /// a `CString` rebuilt from a raw pointer — are declared and refused by
-        /// name at the call site. `into_boxed_c_str` cannot be declared at all:
-        /// its answer is a `Box<CStr>`, and a `Box` of a type with no size is
-        /// refused where the declaration is written. `as_ptr` answers `*const i8`,
-        /// this target's `c_char`: the alias itself is a `pub type` and this
-        /// build refuses aliases, so a program that spells `c_char` is refused
-        /// before it reaches this type.
-        pub struct CString {
-            bytes: Vec<u8>,
-        }
-
-        /// The bytes `CString::new` refused: the position of the first interior
-        /// NUL and a copy of the bytes it was found in, as rustc's `NulError`
-        /// carries them, because its `Debug` prints both.
-        pub struct NulError {
-            position: usize,
-            bytes: Vec<u8>,
-        }
-
-        impl NulError {
-            /// Where the first interior NUL was: the position `Display` prints.
-            pub fn nul_position(&self) -> usize {
-                self.position
-            }
-        }
-
-        fn __busty_cstring_not_built<T>() -> T {
-            loop {}
-        }
-
-        fn cstring_copy(value: &[u8]) -> Vec<u8> {
-            let mut out: Vec<u8> = Vec::with_capacity(value.len());
-            let mut i = 0;
-            while i < value.len() {
-                out.push(value[i]);
-                i += 1;
-            }
-            out
-        }
-
-        /// The payload as the value it is: the bytes, then the NUL in the spare
-        /// slot `pop` leaves behind. Every constructor goes through here, so the
-        /// terminator cannot be missing from a value a clone or a `new` built.
-        fn cstring_payload(value: &[u8]) -> CString {
-            let mut bytes: Vec<u8> = Vec::with_capacity(value.len() + 1);
-            let mut i = 0;
-            while i < value.len() {
-                bytes.push(value[i]);
-                i += 1;
-            }
-            bytes.push(0);
-            let _ = bytes.pop();
-            CString { bytes }
-        }
-
-        impl CString {
-            /// The bytes a C string holds, refusing a NUL inside them. rustc's
-            /// takes `Into<Vec<u8>>` and keeps the vector; this takes the bytes
-            /// and copies them, and the checker reads a `String`, `&str`, `&[u8]`
-            /// or `Vec<u8>` argument into it at the call site.
-            pub fn new(value: &[u8]) -> Result<CString, NulError> {
-                let mut index = 0;
-                while index < value.len() {
-                    if value[index] == 0 {
-                        return Err(NulError { position: index, bytes: cstring_copy(value) });
-                    }
-                    index += 1;
-                }
-                Ok(cstring_payload(value))
-            }
-
-            /// The address the payload starts at, with the NUL one past its end.
-            /// A caller may keep it as long as the value lives, as in rustc.
-            pub fn as_ptr(&self) -> *const i8 {
-                (&self.bytes[..]).as_ptr() as *const i8
-            }
-
-            /// The payload as an owned vector — a copy, where rustc's hands the
-            /// buffer over: moving the field out of `self` is a shape this build
-            /// miscompiles (a double free at the end of the body).
-            pub fn into_bytes(self) -> Vec<u8> {
-                cstring_copy(&self.bytes[..])
-            }
-
-            /// The buffer handed to the caller, which must give it back — except
-            /// that `from_raw` is the wall this build names instead, so the
-            /// pointer a program takes here is one it has to free itself.
-            pub fn into_raw(self) -> *mut i8 {
-                let pointer = (&self.bytes[..]).as_ptr() as *mut i8;
-                crate::core::mem::forget(self);
-                pointer
-            }
-
-            pub fn as_c_str(&self) -> &CStr {
-                __busty_cstring_not_built()
-            }
-
-            pub unsafe fn from_raw(raw: *mut i8) -> CString {
-                __busty_cstring_not_built()
-            }
-
-            pub unsafe fn from_vec_unchecked(value: Vec<u8>) -> CString {
-                __busty_cstring_not_built()
-            }
-        }
-
-        impl Clone for CString {
-            fn clone(&self) -> CString {
-                cstring_payload(&self.bytes[..])
-            }
-        }
-
-        impl PartialEq for CString {
-            fn eq(&self, other: &CString) -> bool {
-                let left = &self.bytes[..];
-                let right = &other.bytes[..];
-                if left.len() != right.len() {
-                    return false;
-                }
-                let mut i = 0;
-                while i < left.len() {
-                    if left[i] != right[i] {
-                        return false;
-                    }
-                    i += 1;
-                }
-                true
-            }
-        }
-
-        impl Eq for CString {}
-
-        impl crate::core::fmt::Display for NulError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
-                write!(f, "nul byte found in provided data at position: {}", self.position);
-                crate::core::fmt::Result::Ok(())
-            }
-        }
-
-        /// rustc's `NulError` prints as `NulError(1, [104, 0, 105])`: the
-        /// position, then the bytes as a list. Both halves are written out
-        /// because this build's `{:?}` has no `Vec` or tuple leaf to borrow.
-        impl crate::core::fmt::Debug for NulError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
-                f.write_str("NulError(");
-                write!(f, "{}", self.position);
-                f.write_str(", [");
-                let mut i = 0;
-                while i < self.bytes.len() {
-                    if i > 0 {
-                        f.write_str(", ");
-                    }
-                    write!(f, "{}", self.bytes[i]);
-                    i += 1;
-                }
-                f.write_str("])");
-                crate::core::fmt::Result::Ok(())
-            }
-        }
-    }
-
+    ("ffi", r#"pub mod ffi {
+use crate::core::fmt;
+use crate::core::fmt::Debug;
+use crate::core::fmt::Display;
+use crate::core::hash::Hash;
+// The one `CStr` in the crate: `std::ffi::CStr` is `core::ffi::CStr`
+// re-exported, as rustc's is, so a signature written against either path
+// names the same type.
+pub use crate::core::ffi::CStr;
+/// An owned OS string — `std::ffi::OsString`.
+///
+/// **Where this diverges from rustc, and why.** rustc's `OsString` is a
+/// platform buffer that need not hold UTF-8, and `OsStr` is its *unsized*
+/// borrowed form, so a `&OsStr` is a fat pointer into someone else's
+/// bytes. This build has one string representation — a `String` of UTF-8
+/// bytes — and no unsized type beyond `str`, so `OsStr` here is a second
+/// sized struct and both own their text: `to_str` always answers `Some`,
+/// and a path's `file_name` copies the segment out rather than borrowing
+/// it. A build script reads the same bytes rustc hands it; a program that
+/// puts a non-UTF-8 byte in an `OsString` cannot be written here at all,
+/// and `compiler/corpus/README.md` says so beside the surface.
+pub struct OsString {
+s: String,
+}
+/// The borrowed form of an [`OsString`], usize apart from the ownership
+/// rustc's unsized type has.
+pub struct OsStr {
+s: String,
+}
+impl OsString {
+pub fn new() -> OsString {
+OsString { s: String::new() }
+}
+/// rustc's takes `impl AsRef<OsStr>` and appends the bytes; this
+/// build appends the text a `&str` carries, which is the one spelling
+/// every caller in this tree writes.
+pub fn push(&mut self, value: &str) {
+self.s.push_str(value);
+}
+pub fn is_empty(&self) -> bool {
+self.s.is_empty()
+}
+pub fn len(&self) -> usize {
+self.s.len()
+}
+/// rustc's answers `None` when the bytes are not UTF-8; every
+/// `OsString` here is UTF-8, so this is the view.
+pub fn to_str(&self) -> Option<&str> {
+Some(self.s.as_str())
+}
+}
+impl OsStr {
+/// rustc's borrows the text it is handed and answers `&OsStr`; this
+/// build's `OsStr` owns its text, so the answer is a value that copies
+/// the text — the same divergence `Path::new` carries.
+pub fn new(value: &str) -> OsStr {
+OsStr { s: String::from(value) }
+}
+pub fn is_empty(&self) -> bool {
+self.s.is_empty()
+}
+pub fn len(&self) -> usize {
+self.s.len()
+}
+pub fn to_str(&self) -> Option<&str> {
+Some(self.s.as_str())
+}
+pub fn to_owned(&self) -> OsString {
+OsString { s: String::from(self.s.as_str()) }
+}
+}
+/// `a == b` byte for byte, which is what `PartialEq` on any of these four
+/// text types is: this build has no `&str` comparison of its own, so the
+/// kernel loop that `Option<&str>` already uses is the one they share.
+pub fn eq(a: &str, b: &str) -> bool {
+__busty_str_eq(a, b)
+}
+fn __busty_str_eq(a: &str, b: &str) -> bool {
+loop {}
+}
+impl PartialEq for OsString {
+pub fn eq(&self, other: &OsString) -> bool {
+eq(self.s.as_str(), other.s.as_str())
+}
+}
+impl Eq for OsString {}
+impl Clone for OsString {
+pub fn clone(&self) -> OsString {
+OsString { s: String::from(self.s.as_str()) }
+}
+}
+impl PartialEq for OsStr {
+pub fn eq(&self, other: &OsStr) -> bool {
+eq(self.s.as_str(), other.s.as_str())
+}
+}
+impl Eq for OsStr {}
+impl Debug for OsString {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str_debug(self.s.as_bytes());
+fmt::Result::Ok(())
+}
+}
+impl Debug for OsStr {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str_debug(self.s.as_bytes());
+fmt::Result::Ok(())
+}
+}
+impl Display for OsString {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str(self.s.as_str());
+fmt::Result::Ok(())
+}
+}
+impl From<&str> for OsString {
+pub fn from(value: &str) -> OsString {
+OsString { s: String::from(value) }
+}
+}
+// rustc reaches this through `From<String>`; clap's derive writes the
+// bound `T: Into<OsString>` over the values a user passes
+// (`Command::new`, `#[arg(env = …)]`), and a `String` is one of them.
+// rustc's `impl<T: AsRef<OsStr>> From<&T> for OsString` is deliberately
+// not declared: this build coerces a `&OsStr` to `&str` at an argument
+// position, so the two impls would answer one call and
+// `OsString::from(both)` is `E0034` — the borrowed spelling is reached
+// through `to_owned` instead.
+impl From<String> for OsString {
+pub fn from(value: String) -> OsString {
+// The text is copied rather than the buffer moved: moving a
+// value out of a parameter into a field is the shape this
+// build's destructor does not yet prove, and `CString::into_bytes`
+// names the same limit.
+OsString { s: String::from(value.as_str()) }
+}
+}
+// `PartialOrd`/`Ord`/`Hash` for both spellings, in rustc's byte order:
+// clap_lex's `ParsedArg` derives all three over a `&OsStr` field, and a
+// derive that compares or hashes the field needs the impls to exist.
+// The order is the text's own — this build's `OsStr` is UTF-8, so byte
+// order and `str` order agree — and the hash is `str`'s, through the
+// `&str` view, which is what `Hash for OsStr` mixes in rustc too.
+impl PartialOrd for OsString {
+pub fn lt(&self, other: &OsString) -> bool {
+self.s.as_str() < other.s.as_str()
+}
+pub fn le(&self, other: &OsString) -> bool {
+self.s.as_str() <= other.s.as_str()
+}
+pub fn gt(&self, other: &OsString) -> bool {
+self.s.as_str() > other.s.as_str()
+}
+pub fn ge(&self, other: &OsString) -> bool {
+self.s.as_str() >= other.s.as_str()
+}
+}
+impl Ord for OsString {
+pub fn cmp(&self, other: &OsString) -> crate::core::cmp::Ordering {
+if self.s.as_str() < other.s.as_str() {
+crate::core::cmp::Ordering::Less
+} else if other.s.as_str() < self.s.as_str() {
+crate::core::cmp::Ordering::Greater
+} else {
+crate::core::cmp::Ordering::Equal
+}
+}
+}
+impl PartialOrd for OsStr {
+pub fn lt(&self, other: &OsStr) -> bool {
+self.s.as_str() < other.s.as_str()
+}
+pub fn le(&self, other: &OsStr) -> bool {
+self.s.as_str() <= other.s.as_str()
+}
+pub fn gt(&self, other: &OsStr) -> bool {
+self.s.as_str() > other.s.as_str()
+}
+pub fn ge(&self, other: &OsStr) -> bool {
+self.s.as_str() >= other.s.as_str()
+}
+}
+impl Ord for OsStr {
+pub fn cmp(&self, other: &OsStr) -> crate::core::cmp::Ordering {
+if self.s.as_str() < other.s.as_str() {
+crate::core::cmp::Ordering::Less
+} else if other.s.as_str() < self.s.as_str() {
+crate::core::cmp::Ordering::Greater
+} else {
+crate::core::cmp::Ordering::Equal
+}
+}
+}
+impl crate::core::hash::Hash for OsString {
+pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
+self.s.as_str().hash(state);
+}
+}
+impl crate::core::hash::Hash for OsStr {
+pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
+self.s.as_str().hash(state);
+}
+}
+/// An owned C string — `std::ffi::CString`.
+///
+/// **The representation, and where it diverges.** rustc's is a heap
+/// buffer whose last owned byte is a NUL; this one is a `Vec<u8>` whose
+/// live bytes are the payload and whose spare capacity holds that NUL,
+/// written once at construction and never moved, which is what `as_ptr`
+/// hands a C ABI caller. The payload is what `as_bytes`/`to_bytes` view,
+/// so no program reads the NUL, and the destructor is the vector's own:
+/// a `CString` that goes out of scope returns its buffer, which is what
+/// a loop constructing them proves rather than asserts.
+///
+/// Two surfaces are the checker's rather than this text's: `as_bytes`
+/// and `to_bytes` answer `&[u8]` and are read by `busty_typeck`'s
+/// `check_method_call` off the field place, as it already does
+/// `OsStr::as_encoded_bytes` — the return type is a signature this front
+/// end accepts now, but the body is not: no signature here views a
+/// `Vec<u8>` field as a slice. The
+/// methods below that need a type this build cannot hand out — a `&CStr`,
+/// a `CString` rebuilt from a raw pointer — are declared and refused by
+/// name at the call site. `into_boxed_c_str` cannot be declared at all:
+/// its answer is a `Box<CStr>`, and a `Box` of a type with no size is
+/// refused where the declaration is written. `as_ptr` answers `*const i8`,
+/// this target's `c_char`: the alias itself is a `pub type` and this
+/// build refuses aliases, so a program that spells `c_char` is refused
+/// before it reaches this type.
+pub struct CString {
+bytes: Vec<u8>,
+}
+/// The bytes `CString::new` refused: the position of the first interior
+/// NUL and a copy of the bytes it was found in, as rustc's `NulError`
+/// carries them, because its `Debug` prints both.
+pub struct NulError {
+position: usize,
+bytes: Vec<u8>,
+}
+impl NulError {
+/// Where the first interior NUL was: the position `Display` prints.
+pub fn nul_position(&self) -> usize {
+self.position
+}
+}
+fn __busty_cstring_not_built<T>() -> T {
+loop {}
+}
+fn cstring_copy(value: &[u8]) -> Vec<u8> {
+let mut out: Vec<u8> = Vec::with_capacity(value.len());
+let mut i = 0;
+while i < value.len() {
+out.push(value[i]);
+i += 1;
+}
+out
+}
+/// The payload as the value it is: the bytes, then the NUL in the spare
+/// slot `pop` leaves behind. Every constructor goes through here, so the
+/// terminator cannot be missing from a value a clone or a `new` built.
+fn cstring_payload(value: &[u8]) -> CString {
+let mut bytes: Vec<u8> = Vec::with_capacity(value.len() + 1);
+let mut i = 0;
+while i < value.len() {
+bytes.push(value[i]);
+i += 1;
+}
+bytes.push(0);
+let _ = bytes.pop();
+CString { bytes }
+}
+impl CString {
+/// The bytes a C string holds, refusing a NUL inside them. rustc's
+/// takes `Into<Vec<u8>>` and keeps the vector; this takes the bytes
+/// and copies them, and the checker reads a `String`, `&str`, `&[u8]`
+/// or `Vec<u8>` argument into it at the call site.
+pub fn new(value: &[u8]) -> Result<CString, NulError> {
+let mut index = 0;
+while index < value.len() {
+if value[index] == 0 {
+return Err(NulError { position: index, bytes: cstring_copy(value) });
+}
+index += 1;
+}
+Ok(cstring_payload(value))
+}
+/// The address the payload starts at, with the NUL one past its end.
+/// A caller may keep it as long as the value lives, as in rustc.
+pub fn as_ptr(&self) -> *const i8 {
+(&self.bytes[..]).as_ptr() as *const i8
+}
+/// The payload as an owned vector — a copy, where rustc's hands the
+/// buffer over: moving the field out of `self` is a shape this build
+/// miscompiles (a double free at the end of the body).
+pub fn into_bytes(self) -> Vec<u8> {
+cstring_copy(&self.bytes[..])
+}
+/// The buffer handed to the caller, which must give it back — except
+/// that `from_raw` is the wall this build names instead, so the
+/// pointer a program takes here is one it has to free itself.
+pub fn into_raw(self) -> *mut i8 {
+let pointer = (&self.bytes[..]).as_ptr() as *mut i8;
+crate::core::mem::forget(self);
+pointer
+}
+pub fn as_c_str(&self) -> &CStr {
+__busty_cstring_not_built()
+}
+pub unsafe fn from_raw(raw: *mut i8) -> CString {
+__busty_cstring_not_built()
+}
+pub unsafe fn from_vec_unchecked(value: Vec<u8>) -> CString {
+__busty_cstring_not_built()
+}
+}
+impl Clone for CString {
+fn clone(&self) -> CString {
+cstring_payload(&self.bytes[..])
+}
+}
+impl PartialEq for CString {
+fn eq(&self, other: &CString) -> bool {
+let left = &self.bytes[..];
+let right = &other.bytes[..];
+if left.len() != right.len() {
+return false;
+}
+let mut i = 0;
+while i < left.len() {
+if left[i] != right[i] {
+return false;
+}
+i += 1;
+}
+true
+}
+}
+impl Eq for CString {}
+impl crate::core::fmt::Display for NulError {
+fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
+write!(f, "nul byte found in provided data at position: {}", self.position);
+crate::core::fmt::Result::Ok(())
+}
+}
+/// rustc's `NulError` prints as `NulError(1, [104, 0, 105])`: the
+/// position, then the bytes as a list. Both halves are written out
+/// because this build's `{:?}` has no `Vec` or tuple leaf to borrow.
+impl crate::core::fmt::Debug for NulError {
+fn fmt(&self, f: &mut fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("NulError(");
+write!(f, "{}", self.position);
+f.write_str(", [");
+let mut i = 0;
+while i < self.bytes.len() {
+if i > 0 {
+f.write_str(", ");
+}
+write!(f, "{}", self.bytes[i]);
+i += 1;
+}
+f.write_str("])");
+crate::core::fmt::Result::Ok(())
+}
+}
+}
 "#),
     // path
-    ("path", r#"    pub mod path {
-        use crate::core::fmt;
-        use crate::core::fmt::Debug;
-        use crate::core::fmt::Display;
-        use crate::std::ffi::OsString;
-
-        /// A path, as `std::path::Path` is: a sequence of components over an OS
-        /// string.
-        ///
-        /// **The divergence, the same one `std::ffi` carries.** rustc's `Path` is
-        /// unsized and `&Path` borrows someone else's bytes; here `Path` is a
-        /// sized value holding its own, so `Path::new` copies and `parent` answers
-        /// a value instead of a borrow. Every answer below is rustc's for a UTF-8
-        /// path — the corpus compares the two compilers' output on a table of edge
-        /// cases — and what changes is ownership, not text.
-        ///
-        /// `file_name`, `extension` and `file_stem` are rustc's *borrows*:
-        /// `Option<&str>` here, a view into this path's own text, answering
-        /// `Option<&OsStr>` there. A name borrowed from the receiver is what lets
-        /// `path.file_name().and_then(|s| s.to_str())` hand a `&str` back to the
-        /// caller; the copy this build answered with was a value the statement
-        /// dropped, so the view read a released block. `&str` is this build's
-        /// spelling of a borrowed OS name, the same divergence `DirEntry::file_name`
-        /// already carries.
-        pub struct Path {
-            s: String,
-        }
-
-        /// An owned [`Path`]: the same text, held by the value.
-        pub struct PathBuf {
-            s: String,
-        }
-
-        impl Path {
-            /// rustc's takes `impl AsRef<OsStr>` behind a reference; this one takes
-            /// the text, and the compiler reads an `OsString`, an `OsStr`, a
-            /// `PathBuf` or a `&str` into it at the call site.
-            pub fn new(value: &str) -> Path {
-                Path { s: String::from(value) }
-            }
-
-            pub fn join(&self, other: &str) -> PathBuf {
-                PathBuf { s: joined(self.s.as_str(), other) }
-            }
-
-            pub fn parent(&self) -> Option<Path> {
-                match parent_end(self.s.as_str()) {
-                    Some(end) => Some(Path { s: segment(self.s.as_str(), 0, end) }),
-                    None => None,
-                }
-            }
-
-            /// rustc's `Option<&OsStr>`, borrowed from this path: the text of the
-            /// last component, or nothing for `..`, `.` and `/`, whose last
-            /// component is not a file name.
-            pub fn file_name(&self) -> Option<&str> {
-                let text = self.s.as_str();
-                match last_component(text) {
-                    Some(part) => match part.kind == 0 {
-                        true => Some(text_between(text, part.start, part.end)),
-                        false => None,
-                    },
-                    None => None,
-                }
-            }
-
-            /// rustc's `Option<&OsStr>`, borrowed: the text after the last `.` of
-            /// the file name, nothing when there is no `.` or the only one is the
-            /// name's first byte (`.hidden`), and nothing when the name is empty
-            /// after the dot (`a.`) — which answers `Some("")`, as rustc does.
-            pub fn extension(&self) -> Option<&str> {
-                let text = self.s.as_str();
-                match last_component(text) {
-                    Some(part) => match part.kind == 0 {
-                        true => match dot_in(text, part.start, part.end) {
-                            Some(dot) => Some(text_between(text, dot + 1, part.end)),
-                            None => None,
-                        },
-                        false => None,
-                    },
-                    None => None,
-                }
-            }
-
-            /// rustc's `Option<&OsStr>`, borrowed: the file name without its
-            /// extension, and the whole name when `extension` answers nothing —
-            /// `.hidden` is its own stem.
-            pub fn file_stem(&self) -> Option<&str> {
-                let text = self.s.as_str();
-                match last_component(text) {
-                    Some(part) => match part.kind == 0 {
-                        true => match dot_in(text, part.start, part.end) {
-                            Some(dot) => Some(text_between(text, part.start, dot)),
-                            None => Some(text_between(text, part.start, part.end)),
-                        },
-                        false => None,
-                    },
-                    None => None,
-                }
-            }
-
-            /// What `{}` prints. rustc answers a `Display` adapter that borrows the
-            /// path; here it is the path itself, whose `Display` impl below writes
-            /// the same bytes.
-            pub fn display(&self) -> Path {
-                Path { s: String::from(self.s.as_str()) }
-            }
-
-            /// rustc's rule, which this build copies byte for byte: the file
-            /// name's extension is replaced, a path with no file name (`/`, `..`,
-            /// `.`, the empty path) is answered unchanged, the separators after
-            /// the last component are dropped, and an empty `extension` takes the
-            /// dot with it (`foo.rs` → `foo`).
-            pub fn with_extension(&self, extension: &str) -> PathBuf {
-                PathBuf { s: with_extension(self.s.as_str(), extension) }
-            }
-
-            pub fn to_str(&self) -> Option<&str> {
-                Some(self.s.as_str())
-            }
-
-            pub fn exists(&self) -> bool {
-                __busty_path_exists(self.s.as_str())
-            }
-
-            pub fn is_dir(&self) -> bool {
-                __busty_path_is_dir(self.s.as_str())
-            }
-
-            pub fn is_file(&self) -> bool {
-                __busty_path_is_file(self.s.as_str())
-            }
-        }
-
-        impl PathBuf {
-            pub fn new() -> PathBuf {
-                PathBuf { s: String::new() }
-            }
-
-            /// rustc's takes `impl AsRef<Path>` and appends it the way `join`
-            /// does, in place: `b` absolute replaces the path, a separator goes
-            /// between them when there is none, and nothing is trimmed.
-            pub fn push(&mut self, other: &str) {
-                self.s = joined(self.s.as_str(), other);
-            }
-
-            pub fn join(&self, other: &str) -> PathBuf {
-                PathBuf { s: joined(self.s.as_str(), other) }
-            }
-
-            pub fn parent(&self) -> Option<PathBuf> {
-                match parent_end(self.s.as_str()) {
-                    Some(end) => Some(PathBuf { s: segment(self.s.as_str(), 0, end) }),
-                    None => None,
-                }
-            }
-
-            /// See [`Path::file_name`]: the same view, borrowed from this buffer.
-            pub fn file_name(&self) -> Option<&str> {
-                let text = self.s.as_str();
-                match last_component(text) {
-                    Some(part) => match part.kind == 0 {
-                        true => Some(text_between(text, part.start, part.end)),
-                        false => None,
-                    },
-                    None => None,
-                }
-            }
-
-            /// See [`Path::extension`]: the same view, borrowed from this buffer.
-            pub fn extension(&self) -> Option<&str> {
-                let text = self.s.as_str();
-                match last_component(text) {
-                    Some(part) => match part.kind == 0 {
-                        true => match dot_in(text, part.start, part.end) {
-                            Some(dot) => Some(text_between(text, dot + 1, part.end)),
-                            None => None,
-                        },
-                        false => None,
-                    },
-                    None => None,
-                }
-            }
-
-            /// See [`Path::file_stem`]: the same view, borrowed from this buffer.
-            pub fn file_stem(&self) -> Option<&str> {
-                let text = self.s.as_str();
-                match last_component(text) {
-                    Some(part) => match part.kind == 0 {
-                        true => match dot_in(text, part.start, part.end) {
-                            Some(dot) => Some(text_between(text, part.start, dot)),
-                            None => Some(text_between(text, part.start, part.end)),
-                        },
-                        false => None,
-                    },
-                    None => None,
-                }
-            }
-
-            pub fn display(&self) -> Path {
-                Path { s: String::from(self.s.as_str()) }
-            }
-
-            /// See [`Path::with_extension`]: the same rule over the same text.
-            pub fn with_extension(&self, extension: &str) -> PathBuf {
-                PathBuf { s: with_extension(self.s.as_str(), extension) }
-            }
-
-            pub fn to_str(&self) -> Option<&str> {
-                Some(self.s.as_str())
-            }
-
-            pub fn exists(&self) -> bool {
-                __busty_path_exists(self.s.as_str())
-            }
-
-            pub fn is_dir(&self) -> bool {
-                __busty_path_is_dir(self.s.as_str())
-            }
-
-            pub fn is_file(&self) -> bool {
-                __busty_path_is_file(self.s.as_str())
-            }
-        }
-
-        impl PartialEq for Path {
-            pub fn eq(&self, other: &Path) -> bool {
-                crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
-            }
-        }
-
-        impl Eq for Path {}
-
-        impl PartialEq for PathBuf {
-            pub fn eq(&self, other: &PathBuf) -> bool {
-                crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
-            }
-        }
-
-        impl Eq for PathBuf {}
-
-        impl Debug for Path {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str_debug(self.s.as_bytes());
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Debug for PathBuf {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str_debug(self.s.as_bytes());
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Display for Path {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str(self.s.as_str());
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Display for PathBuf {
-            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str(self.s.as_str());
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl From<&str> for PathBuf {
-            pub fn from(value: &str) -> PathBuf {
-                PathBuf { s: String::from(value) }
-            }
-        }
-
-        /// The path `a` with `b` appended, as `PathBuf::push` appends it: `b`
-        /// absolute replaces `a`, a separator goes between them when `a` does not
-        /// already end in one, and nothing is trimmed.
-        fn joined(a: &str, b: &str) -> String {
-            let bytes = b.as_bytes();
-            if bytes.len() > 0 && bytes[0] == 47 {
-                return String::from(b);
-            }
-            let mut out = String::new();
-            out.push_str(a);
-            if needs_separator(a) {
-                out.push('/');
-            }
-            out.push_str(b);
-            out
-        }
-
-        fn needs_separator(text: &str) -> bool {
-            let bytes = text.as_bytes();
-            bytes.len() > 0 && bytes[bytes.len() - 1] != 47
-        }
-
-        /// The bytes `text[start..end]` as a string. Every path this build carries
-        /// is UTF-8, so the error arm is unreachable — it is written rather than
-        /// unwrapped because `from_utf8` is the only way to build a `&str` from a
-        /// slice here.
-        fn segment(text: &str, start: usize, end: usize) -> String {
-            let bytes = text.as_bytes();
-            match crate::std::str::from_utf8(&bytes[start..end]) {
-                Ok(view) => String::from(view),
-                Err(_) => String::new(),
-            }
-        }
-
-        /// The text `text[start..end]` itself, borrowed from `text`: the view
-        /// `Path::file_name` and its two siblings answer. `from_utf8` hands back
-        /// the slice's own pointer and length, so this points into `text`'s buffer
-        /// and copies nothing — which is what makes the answer outlive the call.
-        fn text_between(text: &str, start: usize, end: usize) -> &str {
-            let bytes = text.as_bytes();
-            match crate::std::str::from_utf8(&bytes[start..end]) {
-                Ok(view) => view,
-                Err(_) => "",
-            }
-        }
-
-        /// One component of a path: which kind it is, and where its text is. A
-        /// struct rather than a tuple because this build has no tuples.
-        struct Component {
-            /// `0` normal, `1` `..`, `2` the root.
-            kind: u8,
-            start: usize,
-            end: usize,
-        }
-
-        /// The last component in `Components`' sense: separators are skipped, a
-        /// `.` component is not a component at all, and the root of a rooted path
-        /// is one.
-        ///
-        /// `None` when the path is empty or holds only `.` components, which is
-        /// where `Path::new(".").file_name()` answering nothing comes from.
-        fn last_component(text: &str) -> Option<Component> {
-            let bytes = text.as_bytes();
-            let mut index = 0;
-            let mut last: Option<Component> = None;
-            if bytes.len() > 0 && bytes[0] == 47 {
-                last = Some(Component { kind: 2, start: 0, end: 1 });
-                while index < bytes.len() && bytes[index] == 47 {
-                    index = index + 1;
-                }
-            }
-            while index < bytes.len() {
-                let start = index;
-                while index < bytes.len() && bytes[index] != 47 {
-                    index = index + 1;
-                }
-                let end = index;
-                while index < bytes.len() && bytes[index] == 47 {
-                    index = index + 1;
-                }
-                if end - start == 1 && bytes[start] == 46 {
-                    continue;
-                }
-                let kind = match end - start == 2 && bytes[start] == 46 && bytes[start + 1] == 46 {
-                    true => 1,
-                    false => 0,
-                };
-                last = Some(Component { kind, start, end });
-            }
-            last
-        }
-
-        /// Where the parent's text ends, or `None` when there is no parent: the
-        /// text before the last component, trimmed back over its own separators,
-        /// and `/` when that leaves nothing on a rooted path. The root is the one
-        /// component whose parent does not exist, and an empty path has none
-        /// either.
-        fn parent_end(text: &str) -> Option<usize> {
-            let bytes = text.as_bytes();
-            if bytes.len() == 0 {
-                return None;
-            }
-            let rooted = bytes[0] == 47;
-            match last_component(text) {
-                None => match rooted {
-                    true => None,
-                    false => Some(0),
-                },
-                Some(part) => match part.kind == 2 {
-                    true => None,
-                    false => {
-                        let mut end = part.start;
-                        while end > 0 && bytes[end - 1] == 47 {
-                            end = end - 1;
-                        }
-                        if end == 0 && rooted {
-                            return Some(1);
-                        }
-                        Some(end)
-                    }
-                },
-            }
-        }
-
-        /// `text` with the last component's extension replaced, which is
-        /// `Path::with_extension`. A path whose last component is not a file name
-        /// (`/`, `..`, `.`, the empty path) has no extension to replace and is
-        /// answered as written; otherwise everything up to the component, its
-        /// stem, and `.` + `extension` when that is not empty — the separators
-        /// after the component are dropped, so `foo/` becomes `foo.rs`.
-        fn with_extension(text: &str, extension: &str) -> String {
-            let part = match last_component(text) {
-                Some(part) => part,
-                None => return String::from(text),
-            };
-            if part.kind != 0 {
-                return String::from(text);
-            }
-            let stem_end = match dot_in(text, part.start, part.end) {
-                Some(dot) => dot,
-                None => part.end,
-            };
-            let mut out = String::new();
-            let prefix = segment(text, 0, part.start);
-            out.push_str(prefix.as_str());
-            let stem = segment(text, part.start, stem_end);
-            out.push_str(stem.as_str());
-            if extension.as_bytes().len() > 0 {
-                out.push('.');
-                out.push_str(extension);
-            }
-            out
-        }
-
-        /// The last `.` inside `text[start..end]`, or `None` when there is none or
-        /// the only one is the component's first byte — which is what makes
-        /// `.hidden` have no extension.
-        fn dot_in(text: &str, start: usize, end: usize) -> Option<usize> {
-            let bytes = text.as_bytes();
-            let mut at = end;
-            while at > start {
-                at = at - 1;
-                if bytes[at] == 46 {
-                    if at == start {
-                        return None;
-                    }
-                    return Some(at);
-                }
-            }
-            None
-        }
-
-        // The three questions a path asks the file system, as `stat` answers them:
-        // `exists` is "anything is there", and the other two read its `S_IFDIR`
-        // and `S_IFREG` bits. A failing `stat` is `false` in all three, which is
-        // rustc's answer for a path that is not there.
-        fn __busty_path_exists(path: &str) -> bool {
-            loop {}
-        }
-
-        fn __busty_path_is_dir(path: &str) -> bool {
-            loop {}
-        }
-
-        fn __busty_path_is_file(path: &str) -> bool {
-            loop {}
-        }
-    }
-
+    ("path", r#"pub mod path {
+use crate::core::fmt;
+use crate::core::fmt::Debug;
+use crate::core::fmt::Display;
+use crate::std::ffi::OsString;
+/// A path, as `std::path::Path` is: a sequence of components over an OS
+/// string.
+///
+/// **The divergence, the same one `std::ffi` carries.** rustc's `Path` is
+/// unsized and `&Path` borrows someone else's bytes; here `Path` is a
+/// sized value holding its own, so `Path::new` copies and `parent` answers
+/// a value instead of a borrow. Every answer below is rustc's for a UTF-8
+/// path — the corpus compares the two compilers' output on a table of edge
+/// cases — and what changes is ownership, not text.
+///
+/// `file_name`, `extension` and `file_stem` are rustc's *borrows*:
+/// `Option<&str>` here, a view into this path's own text, answering
+/// `Option<&OsStr>` there. A name borrowed from the receiver is what lets
+/// `path.file_name().and_then(|s| s.to_str())` hand a `&str` back to the
+/// caller; the copy this build answered with was a value the statement
+/// dropped, so the view read a released block. `&str` is this build's
+/// spelling of a borrowed OS name, the same divergence `DirEntry::file_name`
+/// already carries.
+pub struct Path {
+s: String,
+}
+/// An owned [`Path`]: the same text, held by the value.
+pub struct PathBuf {
+s: String,
+}
+impl Path {
+/// rustc's takes `impl AsRef<OsStr>` behind a reference; this one takes
+/// the text, and the compiler reads an `OsString`, an `OsStr`, a
+/// `PathBuf` or a `&str` into it at the call site.
+pub fn new(value: &str) -> Path {
+Path { s: String::from(value) }
+}
+pub fn join(&self, other: &str) -> PathBuf {
+PathBuf { s: joined(self.s.as_str(), other) }
+}
+pub fn parent(&self) -> Option<Path> {
+match parent_end(self.s.as_str()) {
+Some(end) => Some(Path { s: segment(self.s.as_str(), 0, end) }),
+None => None,
+}
+}
+/// rustc's `Option<&OsStr>`, borrowed from this path: the text of the
+/// last component, or nothing for `..`, `.` and `/`, whose last
+/// component is not a file name.
+pub fn file_name(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => Some(text_between(text, part.start, part.end)),
+false => None,
+},
+None => None,
+}
+}
+/// rustc's `Option<&OsStr>`, borrowed: the text after the last `.` of
+/// the file name, nothing when there is no `.` or the only one is the
+/// name's first byte (`.hidden`), and nothing when the name is empty
+/// after the dot (`a.`) — which answers `Some("")`, as rustc does.
+pub fn extension(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, dot + 1, part.end)),
+None => None,
+},
+false => None,
+},
+None => None,
+}
+}
+/// rustc's `Option<&OsStr>`, borrowed: the file name without its
+/// extension, and the whole name when `extension` answers nothing —
+/// `.hidden` is its own stem.
+pub fn file_stem(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, part.start, dot)),
+None => Some(text_between(text, part.start, part.end)),
+},
+false => None,
+},
+None => None,
+}
+}
+/// What `{}` prints. rustc answers a `Display` adapter that borrows the
+/// path; here it is the path itself, whose `Display` impl below writes
+/// the same bytes.
+pub fn display(&self) -> Path {
+Path { s: String::from(self.s.as_str()) }
+}
+/// rustc's rule, which this build copies byte for byte: the file
+/// name's extension is replaced, a path with no file name (`/`, `..`,
+/// `.`, the empty path) is answered unchanged, the separators after
+/// the last component are dropped, and an empty `extension` takes the
+/// dot with it (`foo.rs` → `foo`).
+pub fn with_extension(&self, extension: &str) -> PathBuf {
+PathBuf { s: with_extension(self.s.as_str(), extension) }
+}
+pub fn to_str(&self) -> Option<&str> {
+Some(self.s.as_str())
+}
+pub fn exists(&self) -> bool {
+__busty_path_exists(self.s.as_str())
+}
+pub fn is_dir(&self) -> bool {
+__busty_path_is_dir(self.s.as_str())
+}
+pub fn is_file(&self) -> bool {
+__busty_path_is_file(self.s.as_str())
+}
+}
+impl PathBuf {
+pub fn new() -> PathBuf {
+PathBuf { s: String::new() }
+}
+/// rustc's takes `impl AsRef<Path>` and appends it the way `join`
+/// does, in place: `b` absolute replaces the path, a separator goes
+/// between them when there is none, and nothing is trimmed.
+pub fn push(&mut self, other: &str) {
+self.s = joined(self.s.as_str(), other);
+}
+pub fn join(&self, other: &str) -> PathBuf {
+PathBuf { s: joined(self.s.as_str(), other) }
+}
+pub fn parent(&self) -> Option<PathBuf> {
+match parent_end(self.s.as_str()) {
+Some(end) => Some(PathBuf { s: segment(self.s.as_str(), 0, end) }),
+None => None,
+}
+}
+/// See [`Path::file_name`]: the same view, borrowed from this buffer.
+pub fn file_name(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => Some(text_between(text, part.start, part.end)),
+false => None,
+},
+None => None,
+}
+}
+/// See [`Path::extension`]: the same view, borrowed from this buffer.
+pub fn extension(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, dot + 1, part.end)),
+None => None,
+},
+false => None,
+},
+None => None,
+}
+}
+/// See [`Path::file_stem`]: the same view, borrowed from this buffer.
+pub fn file_stem(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, part.start, dot)),
+None => Some(text_between(text, part.start, part.end)),
+},
+false => None,
+},
+None => None,
+}
+}
+pub fn display(&self) -> Path {
+Path { s: String::from(self.s.as_str()) }
+}
+/// See [`Path::with_extension`]: the same rule over the same text.
+pub fn with_extension(&self, extension: &str) -> PathBuf {
+PathBuf { s: with_extension(self.s.as_str(), extension) }
+}
+pub fn to_str(&self) -> Option<&str> {
+Some(self.s.as_str())
+}
+pub fn exists(&self) -> bool {
+__busty_path_exists(self.s.as_str())
+}
+pub fn is_dir(&self) -> bool {
+__busty_path_is_dir(self.s.as_str())
+}
+pub fn is_file(&self) -> bool {
+__busty_path_is_file(self.s.as_str())
+}
+}
+impl PartialEq for Path {
+pub fn eq(&self, other: &Path) -> bool {
+crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
+}
+}
+impl Eq for Path {}
+impl PartialEq for PathBuf {
+pub fn eq(&self, other: &PathBuf) -> bool {
+crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
+}
+}
+impl Eq for PathBuf {}
+impl Debug for Path {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str_debug(self.s.as_bytes());
+fmt::Result::Ok(())
+}
+}
+impl Debug for PathBuf {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str_debug(self.s.as_bytes());
+fmt::Result::Ok(())
+}
+}
+impl Display for Path {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str(self.s.as_str());
+fmt::Result::Ok(())
+}
+}
+impl Display for PathBuf {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str(self.s.as_str());
+fmt::Result::Ok(())
+}
+}
+impl From<&str> for PathBuf {
+pub fn from(value: &str) -> PathBuf {
+PathBuf { s: String::from(value) }
+}
+}
+/// The path `a` with `b` appended, as `PathBuf::push` appends it: `b`
+/// absolute replaces `a`, a separator goes between them when `a` does not
+/// already end in one, and nothing is trimmed.
+fn joined(a: &str, b: &str) -> String {
+let bytes = b.as_bytes();
+if bytes.len() > 0 && bytes[0] == 47 {
+return String::from(b);
+}
+let mut out = String::new();
+out.push_str(a);
+if needs_separator(a) {
+out.push('/');
+}
+out.push_str(b);
+out
+}
+fn needs_separator(text: &str) -> bool {
+let bytes = text.as_bytes();
+bytes.len() > 0 && bytes[bytes.len() - 1] != 47
+}
+/// The bytes `text[start..end]` as a string. Every path this build carries
+/// is UTF-8, so the error arm is unreachable — it is written rather than
+/// unwrapped because `from_utf8` is the only way to build a `&str` from a
+/// slice here.
+fn segment(text: &str, start: usize, end: usize) -> String {
+let bytes = text.as_bytes();
+match crate::std::str::from_utf8(&bytes[start..end]) {
+Ok(view) => String::from(view),
+Err(_) => String::new(),
+}
+}
+/// The text `text[start..end]` itself, borrowed from `text`: the view
+/// `Path::file_name` and its two siblings answer. `from_utf8` hands back
+/// the slice's own pointer and length, so this points into `text`'s buffer
+/// and copies nothing — which is what makes the answer outlive the call.
+fn text_between(text: &str, start: usize, end: usize) -> &str {
+let bytes = text.as_bytes();
+match crate::std::str::from_utf8(&bytes[start..end]) {
+Ok(view) => view,
+Err(_) => "",
+}
+}
+/// One component of a path: which kind it is, and where its text is. A
+/// struct rather than a tuple because this build has no tuples.
+struct Component {
+/// `0` normal, `1` `..`, `2` the root.
+kind: u8,
+start: usize,
+end: usize,
+}
+/// The last component in `Components`' sense: separators are skipped, a
+/// `.` component is not a component at all, and the root of a rooted path
+/// is one.
+///
+/// `None` when the path is empty or holds only `.` components, which is
+/// where `Path::new(".").file_name()` answering nothing comes from.
+fn last_component(text: &str) -> Option<Component> {
+let bytes = text.as_bytes();
+let mut index = 0;
+let mut last: Option<Component> = None;
+if bytes.len() > 0 && bytes[0] == 47 {
+last = Some(Component { kind: 2, start: 0, end: 1 });
+while index < bytes.len() && bytes[index] == 47 {
+index = index + 1;
+}
+}
+while index < bytes.len() {
+let start = index;
+while index < bytes.len() && bytes[index] != 47 {
+index = index + 1;
+}
+let end = index;
+while index < bytes.len() && bytes[index] == 47 {
+index = index + 1;
+}
+if end - start == 1 && bytes[start] == 46 {
+continue;
+}
+let kind = match end - start == 2 && bytes[start] == 46 && bytes[start + 1] == 46 {
+true => 1,
+false => 0,
+};
+last = Some(Component { kind, start, end });
+}
+last
+}
+/// Where the parent's text ends, or `None` when there is no parent: the
+/// text before the last component, trimmed back over its own separators,
+/// and `/` when that leaves nothing on a rooted path. The root is the one
+/// component whose parent does not exist, and an empty path has none
+/// either.
+fn parent_end(text: &str) -> Option<usize> {
+let bytes = text.as_bytes();
+if bytes.len() == 0 {
+return None;
+}
+let rooted = bytes[0] == 47;
+match last_component(text) {
+None => match rooted {
+true => None,
+false => Some(0),
+},
+Some(part) => match part.kind == 2 {
+true => None,
+false => {
+let mut end = part.start;
+while end > 0 && bytes[end - 1] == 47 {
+end = end - 1;
+}
+if end == 0 && rooted {
+return Some(1);
+}
+Some(end)
+}
+},
+}
+}
+/// `text` with the last component's extension replaced, which is
+/// `Path::with_extension`. A path whose last component is not a file name
+/// (`/`, `..`, `.`, the empty path) has no extension to replace and is
+/// answered as written; otherwise everything up to the component, its
+/// stem, and `.` + `extension` when that is not empty — the separators
+/// after the component are dropped, so `foo/` becomes `foo.rs`.
+fn with_extension(text: &str, extension: &str) -> String {
+let part = match last_component(text) {
+Some(part) => part,
+None => return String::from(text),
+};
+if part.kind != 0 {
+return String::from(text);
+}
+let stem_end = match dot_in(text, part.start, part.end) {
+Some(dot) => dot,
+None => part.end,
+};
+let mut out = String::new();
+let prefix = segment(text, 0, part.start);
+out.push_str(prefix.as_str());
+let stem = segment(text, part.start, stem_end);
+out.push_str(stem.as_str());
+if extension.as_bytes().len() > 0 {
+out.push('.');
+out.push_str(extension);
+}
+out
+}
+/// The last `.` inside `text[start..end]`, or `None` when there is none or
+/// the only one is the component's first byte — which is what makes
+/// `.hidden` have no extension.
+fn dot_in(text: &str, start: usize, end: usize) -> Option<usize> {
+let bytes = text.as_bytes();
+let mut at = end;
+while at > start {
+at = at - 1;
+if bytes[at] == 46 {
+if at == start {
+return None;
+}
+return Some(at);
+}
+}
+None
+}
+// The three questions a path asks the file system, as `stat` answers them:
+// `exists` is "anything is there", and the other two read its `S_IFDIR`
+// and `S_IFREG` bits. A failing `stat` is `false` in all three, which is
+// rustc's answer for a path that is not there.
+fn __busty_path_exists(path: &str) -> bool {
+loop {}
+}
+fn __busty_path_is_dir(path: &str) -> bool {
+loop {}
+}
+fn __busty_path_is_file(path: &str) -> bool {
+loop {}
+}
+}
 "#),
     // os
-    ("os", r#"    /// `std::os`: the platform's own surface.
-    ///
-    /// What is here is `unix`'s `OsStrExt`, and it is the one method a slice
-    /// return has a source for: `fn as_bytes(&self) -> &[u8]` views the receiver,
-    /// which is the shape registration accepts and the body's tail proves — the
-    /// `OsStr` this build carries is a `String`, and `as_encoded_bytes` is
-    /// already the byte view of it (`clap_lex` writes its own `OsStrExt` over the
-    /// same view). `OsStringExt`, `std::os::windows` and the raw-handle surfaces
-    /// are absent: each needs a type this build does not have.
-    pub mod os {
-        pub mod unix {
-            pub mod ffi {
-                use crate::std::ffi::OsStr;
-
-                /// `std::os::unix::ffi::OsStrExt`: an `OsStr` read as the bytes it
-                /// is. rustc's parameter is `&self` and its answer a `&[u8]`; both
-                /// are the shapes this build now registers, so the declaration is
-                /// source rather than a plate of the checker's by-name rules.
-                pub trait OsStrExt {
-                    fn as_bytes(&self) -> &[u8];
-                }
-
-                impl OsStrExt for OsStr {
-                    fn as_bytes(&self) -> &[u8] {
-                        self.as_encoded_bytes()
-                    }
-                }
-            }
-
-            /// rustc re-exports the trait one module up, and a crate writes
-            /// either path.
-            pub use crate::std::os::unix::ffi::OsStrExt;
-        }
-    }
-
+    ("os", r#"/// `std::os`: the platform's own surface.
+///
+/// What is here is `unix`'s `OsStrExt`, and it is the one method a slice
+/// return has a source for: `fn as_bytes(&self) -> &[u8]` views the receiver,
+/// which is the shape registration accepts and the body's tail proves — the
+/// `OsStr` this build carries is a `String`, and `as_encoded_bytes` is
+/// already the byte view of it (`clap_lex` writes its own `OsStrExt` over the
+/// same view). `OsStringExt`, `std::os::windows` and the raw-handle surfaces
+/// are absent: each needs a type this build does not have.
+pub mod os {
+pub mod unix {
+pub mod ffi {
+use crate::std::ffi::OsStr;
+/// `std::os::unix::ffi::OsStrExt`: an `OsStr` read as the bytes it
+/// is. rustc's parameter is `&self` and its answer a `&[u8]`; both
+/// are the shapes this build now registers, so the declaration is
+/// source rather than a plate of the checker's by-name rules.
+pub trait OsStrExt {
+fn as_bytes(&self) -> &[u8];
+}
+impl OsStrExt for OsStr {
+fn as_bytes(&self) -> &[u8] {
+self.as_encoded_bytes()
+}
+}
+}
+/// rustc re-exports the trait one module up, and a crate writes
+/// either path.
+pub use crate::std::os::unix::ffi::OsStrExt;
+}
+}
 "#),
     // text
     //
@@ -3706,254 +3218,221 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     // both are spliced together or not at all, so the demand name is one flag rather than
     // the word `str` — every crate writes `&str`, which is why a word scan cannot decide it
     // and [`names_text`] reads a crate's own names instead.
-    ("text", r#"    pub mod str {
-        // The trait `str::FromStr` is the floor's; `String` implements it, and a
-        // crate that imports the trait by name is how it reaches `parse`.
-        pub use crate::core::str::{Bytes, CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
-
-        pub use crate::std::io::Utf8Error;
-        use crate::std::result::Result;
-
-        pub fn from_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
-            loop {}
-        }
-
-        /// The unchecked sibling: the caller has already vouched that the
-        /// bytes are text, so this build reads the same pair of words it
-        /// would have validated and hands them back as `[&str]`.
-        pub unsafe fn from_utf8_unchecked(bytes: &[u8]) -> &str {
-            loop {}
-        }
-
-        /// The segments of a string between occurrences of one `char`, in order,
-        /// with the empty string where two separators are adjacent and one more
-        /// after a final separator. rustc's `Split` is an `Iterator`; this build
-        /// has no iterator protocol, so the two methods a caller uses are its own.
-        pub struct Split {
-            text: &'static str,
-            at: usize,
-            sep: u32,
-        }
-
-        impl Split {
-            /// The next segment, or `None` once the string is walked. `at` is left
-            /// one past the end when the last segment has been answered.
-            pub fn next(&mut self) -> Option<&'static str> {
-                loop {}
-            }
-        }
-
-        /// The segments of a string between chars a predicate accepts, in
-        /// order, with the empty string where two separators are adjacent.
-        /// The predicate is a plain function pointer — a closure that
-        /// captured its environment cannot be one, and the checker refuses
-        /// that spelling rather than dropping the environment.
-        pub struct SplitBy {
-            text: &'static str,
-            at: usize,
-            pred: fn(char) -> bool,
-        }
-
-        impl SplitBy {
-            pub fn next(&mut self) -> Option<&'static str> {
-                loop {}
-            }
-        }
-
-        /// What an integer `parse` answers when the digits are not one, or not one
-        /// of that width. rustc names the reason in a private field; this build
-        /// carries a kind byte and the corpus reads only `is_err`.
-        pub struct ParseIntError {
-            kind: u8,
-        }
-
-        impl ParseIntError {
-            /// The error a radix parse answers: the same kind byte an integer
-            /// `parse` writes, because the field is this module's and the twelve
-            /// `core::num` radix parsers are not. rustc builds these inside
-            /// `core::num::from_str_radix`, whose signature this build cannot
-            /// spell — a `Result<T, ParseIntError>` over a type parameter — so the
-            /// constructor is here and those bodies call it.
-            pub fn radix_error() -> ParseIntError {
-                ParseIntError { kind: 1 }
-            }
-        }
-    }
-
+    ("text", r#"pub mod str {
+// The trait `str::FromStr` is the floor's; `String` implements it, and a
+// crate that imports the trait by name is how it reaches `parse`.
+pub use crate::core::str::{Bytes, CharIndices, Chars, FromStr, ParseError, PeekableCharIndices, PeekableChars};
+pub use crate::std::io::Utf8Error;
+use crate::std::result::Result;
+pub fn from_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
+loop {}
+}
+/// The unchecked sibling: the caller has already vouched that the
+/// bytes are text, so this build reads the same pair of words it
+/// would have validated and hands them back as `[&str]`.
+pub unsafe fn from_utf8_unchecked(bytes: &[u8]) -> &str {
+loop {}
+}
+/// The segments of a string between occurrences of one `char`, in order,
+/// with the empty string where two separators are adjacent and one more
+/// after a final separator. rustc's `Split` is an `Iterator`; this build
+/// has no iterator protocol, so the two methods a caller uses are its own.
+pub struct Split {
+text: &'static str,
+at: usize,
+sep: u32,
+}
+impl Split {
+/// The next segment, or `None` once the string is walked. `at` is left
+/// one past the end when the last segment has been answered.
+pub fn next(&mut self) -> Option<&'static str> {
+loop {}
+}
+}
+/// The segments of a string between chars a predicate accepts, in
+/// order, with the empty string where two separators are adjacent.
+/// The predicate is a plain function pointer — a closure that
+/// captured its environment cannot be one, and the checker refuses
+/// that spelling rather than dropping the environment.
+pub struct SplitBy {
+text: &'static str,
+at: usize,
+pred: fn(char) -> bool,
+}
+impl SplitBy {
+pub fn next(&mut self) -> Option<&'static str> {
+loop {}
+}
+}
+/// What an integer `parse` answers when the digits are not one, or not one
+/// of that width. rustc names the reason in a private field; this build
+/// carries a kind byte and the corpus reads only `is_err`.
+pub struct ParseIntError {
+kind: u8,
+}
+impl ParseIntError {
+/// The error a radix parse answers: the same kind byte an integer
+/// `parse` writes, because the field is this module's and the twelve
+/// `core::num` radix parsers are not. rustc builds these inside
+/// `core::num::from_str_radix`, whose signature this build cannot
+/// spell — a `Result<T, ParseIntError>` over a type parameter — so the
+/// constructor is here and those bodies call it.
+pub fn radix_error() -> ParseIntError {
+ParseIntError { kind: 1 }
+}
+}
+}
 "#),
     // process
-        ("process", r#"    pub mod process {
-        use crate::std::ffi::OsString;
-        use crate::std::io::Error;
-        use crate::std::result::Result;
-
-        /// A child process, described before it is run: the program, its
-        /// arguments and the environment variables it is given on top of the
-        /// inherited one.
-        ///
-        /// **What a failing spawn does here.** `output` cannot report a failure
-        /// back from the child, because this build has no unwinding and no way to
-        /// hand a value from the forked child to its parent: a program that cannot be
-        /// executed — a path that is not there, a file that is not executable —
-        /// ends the *child* with status 127 and empty streams, and `output`
-        /// answers `Ok` with that status. rustc answers `Err` with the `ENOENT`
-        /// and the caller never sees a child at all, so there is no status there to
-        /// read. A build script that checks `output().is_ok()` therefore passes
-        /// here where rustc fails, and one that only reads the exit code sees 127
-        /// against rustc's panic on the `Err`.
-        ///
-        /// An argument containing a NUL byte is another the two compilers answer
-        /// differently: rustc refuses the call with `InvalidInput` and no child
-        /// exists, and here the word is cut at its NUL and the child runs — the
-        /// description is a C string, so the byte ends it. A build script that
-        /// passes a path or a fragment it did not build itself should not.
-        pub struct Command {
-            spec: __ptr<Command>,
-        }
-
-        impl Command {
-            pub fn new(program: &str) -> Command {
-                loop {}
-            }
-
-            /// One argument. rustc's takes `&mut self` and answers `&mut Command`;
-            /// this one does too, so `Command::new(p).arg(a).output()` and a
-            /// statement-by-statement build both work.
-            pub fn arg(&mut self, arg: &str) -> &mut Command {
-                loop {}
-            }
-
-            /// Every argument in `args`, in order.
-            ///
-            /// rustc's takes `I: IntoIterator<Item = S>` for any `S: AsRef<OsStr>`,
-            /// which admits a borrowed slice of `&str` and an owned vector alike.
-            /// This build lays a `&str` and an `OsString` out at different widths
-            /// and has no `AsRef` dispatch to read an item with, so it declares the
-            /// owned form: a `Vec<OsString>` or an array of them, consumed by value.
-            /// A borrowed slice of `&str` is refused by name rather than answered
-            /// with the wrong stride.
-            pub fn args<I>(&mut self, args: I) -> &mut Command
-            where
-                I: IntoIterator<Item = OsString>,
-            {
-                loop {}
-            }
-
-            /// One environment variable, replacing any inherited value of that
-            /// name. The child inherits everything else, which is what lets it
-            /// find its own libraries and `PATH`.
-            pub fn env(&mut self, key: &str, value: &str) -> &mut Command {
-                loop {}
-            }
-
-            /// One variable the child must not inherit. Everything else is still
-            /// inherited — `env_remove`'s own contract, and the one a build script
-            /// clearing `RUSTC_BOOTSTRAP` for a probe relies on.
-            pub fn env_remove(&mut self, key: &str) -> &mut Command {
-                loop {}
-            }
-
-            /// Where the child's standard input comes from. rustc's takes
-            /// `impl Into<Stdio>`; this build takes the [`Stdio`] value the three
-            /// constructors answer.
-            pub fn stdin(&mut self, cfg: Stdio) -> &mut Command {
-                loop {}
-            }
-
-            /// Where the child's standard output goes.
-            pub fn stdout(&mut self, cfg: Stdio) -> &mut Command {
-                loop {}
-            }
-
-            /// Where the child's standard error goes.
-            pub fn stderr(&mut self, cfg: Stdio) -> &mut Command {
-                loop {}
-            }
-
-            /// Run the child, wait for it, and answer how it ended — without
-            /// reading a stream, so a `piped()` stream a program set and `.status()`
-            /// never drains is the same hazard here as rustc's: a child that fills
-            /// the pipe waits.
-            pub fn status(&mut self) -> Result<ExitStatus, Error> {
-                loop {}
-            }
-
-            /// Run the child with stdout and stderr on pipes, read both to their
-            /// end, reap it, and answer what it wrote and how it ended. Its stdin
-            /// is `/dev/null`, as `std`'s `output` does, so a child that reads
-            /// gets nothing rather than this process's own input.
-            pub fn output(&mut self) -> Result<Output, Error> {
-                loop {}
-            }
-        }
-
-        /// What a child wrote, and how it ended.
-        pub struct Output {
-            pub status: ExitStatus,
-            pub stdout: Vec<u8>,
-            pub stderr: Vec<u8>,
-        }
-
-        /// Where a child's stream goes: `inherit()` leaves it on this process's own
-        /// file descriptor, `null()` opens `/dev/null`, and `piped()` gives the
-        /// child a pipe (see [`Command::status`] for what reading it is worth here).
-        ///
-        /// rustc's `Stdio` also carries a `File` or an existing `ChildStdout`; those
-        /// three shapes are the whole of it in this build.
-        pub enum Stdio {
-            Inherit,
-            Piped,
-            Null,
-        }
-
-        impl Stdio {
-            pub fn inherit() -> Stdio {
-                Stdio::Inherit
-            }
-
-            pub fn piped() -> Stdio {
-                Stdio::Piped
-            }
-
-            pub fn null() -> Stdio {
-                Stdio::Null
-            }
-
-        }
-
-        /// `process::exit`: end this process with `code`, after flushing the bytes
-        /// this build's own sinks are holding. Not a panic's exit — the status is
-        /// the caller's.
-        pub fn exit(code: i32) -> ! {
-            __busty_process_exit(code)
-        }
-
-        fn __busty_process_exit(code: i32) {
-            loop {}
-        }
-
-        /// How a child ended: the wait status the kernel reported, read through
-        /// [`code`] as the number a shell would see.
-        pub struct ExitStatus {
-            raw: i32,
-        }
-
-        impl ExitStatus {
-            /// The code the child exited with, or `None` when a signal ended it —
-            /// the same answer rustc's gives.
-            pub fn code(&self) -> Option<i32> {
-                loop {}
-            }
-
-            /// Whether it exited with 0.
-            pub fn success(&self) -> bool {
-                loop {}
-            }
-        }
-    }
+        ("process", r#"pub mod process {
+use crate::std::ffi::OsString;
+use crate::std::io::Error;
+use crate::std::result::Result;
+/// A child process, described before it is run: the program, its
+/// arguments and the environment variables it is given on top of the
+/// inherited one.
+///
+/// **What a failing spawn does here.** `output` cannot report a failure
+/// back from the child, because this build has no unwinding and no way to
+/// hand a value from the forked child to its parent: a program that cannot be
+/// executed — a path that is not there, a file that is not executable —
+/// ends the *child* with status 127 and empty streams, and `output`
+/// answers `Ok` with that status. rustc answers `Err` with the `ENOENT`
+/// and the caller never sees a child at all, so there is no status there to
+/// read. A build script that checks `output().is_ok()` therefore passes
+/// here where rustc fails, and one that only reads the exit code sees 127
+/// against rustc's panic on the `Err`.
+///
+/// An argument containing a NUL byte is another the two compilers answer
+/// differently: rustc refuses the call with `InvalidInput` and no child
+/// exists, and here the word is cut at its NUL and the child runs — the
+/// description is a C string, so the byte ends it. A build script that
+/// passes a path or a fragment it did not build itself should not.
+pub struct Command {
+spec: __ptr<Command>,
+}
+impl Command {
+pub fn new(program: &str) -> Command {
+loop {}
+}
+/// One argument. rustc's takes `&mut self` and answers `&mut Command`;
+/// this one does too, so `Command::new(p).arg(a).output()` and a
+/// statement-by-statement build both work.
+pub fn arg(&mut self, arg: &str) -> &mut Command {
+loop {}
+}
+/// Every argument in `args`, in order.
+///
+/// rustc's takes `I: IntoIterator<Item = S>` for any `S: AsRef<OsStr>`,
+/// which admits a borrowed slice of `&str` and an owned vector alike.
+/// This build lays a `&str` and an `OsString` out at different widths
+/// and has no `AsRef` dispatch to read an item with, so it declares the
+/// owned form: a `Vec<OsString>` or an array of them, consumed by value.
+/// A borrowed slice of `&str` is refused by name rather than answered
+/// with the wrong stride.
+pub fn args<I>(&mut self, args: I) -> &mut Command
+where
+I: IntoIterator<Item = OsString>,
+{
+loop {}
+}
+/// One environment variable, replacing any inherited value of that
+/// name. The child inherits everything else, which is what lets it
+/// find its own libraries and `PATH`.
+pub fn env(&mut self, key: &str, value: &str) -> &mut Command {
+loop {}
+}
+/// One variable the child must not inherit. Everything else is still
+/// inherited — `env_remove`'s own contract, and the one a build script
+/// clearing `RUSTC_BOOTSTRAP` for a probe relies on.
+pub fn env_remove(&mut self, key: &str) -> &mut Command {
+loop {}
+}
+/// Where the child's standard input comes from. rustc's takes
+/// `impl Into<Stdio>`; this build takes the [`Stdio`] value the three
+/// constructors answer.
+pub fn stdin(&mut self, cfg: Stdio) -> &mut Command {
+loop {}
+}
+/// Where the child's standard output goes.
+pub fn stdout(&mut self, cfg: Stdio) -> &mut Command {
+loop {}
+}
+/// Where the child's standard error goes.
+pub fn stderr(&mut self, cfg: Stdio) -> &mut Command {
+loop {}
+}
+/// Run the child, wait for it, and answer how it ended — without
+/// reading a stream, so a `piped()` stream a program set and `.status()`
+/// never drains is the same hazard here as rustc's: a child that fills
+/// the pipe waits.
+pub fn status(&mut self) -> Result<ExitStatus, Error> {
+loop {}
+}
+/// Run the child with stdout and stderr on pipes, read both to their
+/// end, reap it, and answer what it wrote and how it ended. Its stdin
+/// is `/dev/null`, as `std`'s `output` does, so a child that reads
+/// gets nothing rather than this process's own input.
+pub fn output(&mut self) -> Result<Output, Error> {
+loop {}
+}
+}
+/// What a child wrote, and how it ended.
+pub struct Output {
+pub status: ExitStatus,
+pub stdout: Vec<u8>,
+pub stderr: Vec<u8>,
+}
+/// Where a child's stream goes: `inherit()` leaves it on this process's own
+/// file descriptor, `null()` opens `/dev/null`, and `piped()` gives the
+/// child a pipe (see [`Command::status`] for what reading it is worth here).
+///
+/// rustc's `Stdio` also carries a `File` or an existing `ChildStdout`; those
+/// three shapes are the whole of it in this build.
+pub enum Stdio {
+Inherit,
+Piped,
+Null,
+}
+impl Stdio {
+pub fn inherit() -> Stdio {
+Stdio::Inherit
+}
+pub fn piped() -> Stdio {
+Stdio::Piped
+}
+pub fn null() -> Stdio {
+Stdio::Null
+}
+}
+/// `process::exit`: end this process with `code`, after flushing the bytes
+/// this build's own sinks are holding. Not a panic's exit — the status is
+/// the caller's.
+pub fn exit(code: i32) -> ! {
+__busty_process_exit(code)
+}
+fn __busty_process_exit(code: i32) {
+loop {}
+}
+/// How a child ended: the wait status the kernel reported, read through
+/// [`code`] as the number a shell would see.
+pub struct ExitStatus {
+raw: i32,
+}
+impl ExitStatus {
+/// The code the child exited with, or `None` when a signal ended it —
+/// the same answer rustc's gives.
+pub fn code(&self) -> Option<i32> {
+loop {}
+}
+/// Whether it exited with 0.
+pub fn success(&self) -> bool {
+loop {}
+}
+}
+}
 "#),
-    ("time", r#"
-/// `core::time::Duration`: rustc's is `{ secs: u64, nanos: u32 }`, which is 16
+    ("time", r#"/// `core::time::Duration`: rustc's is `{ secs: u64, nanos: u32 }`, which is 16
 /// bytes because the `u32` is padded out to the `u64`'s alignment — and that
 /// layout is the reason this type is declared at all rather than left to the
 /// floor's refusal, because a surface built on a widened field compiles and
@@ -3971,1772 +3450,1607 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
 /// from a number this compiler invented. The refusal names the method the
 /// program wrote.
 pub mod time {
-    pub struct Duration {
-        secs: u64,
-        nanos: u32,
-    }
-
-    impl Duration {
-        pub const ZERO: Duration = Duration { secs: 0, nanos: 0 };
-        pub const MAX: Duration = Duration { secs: u64::MAX, nanos: 999_999_999 };
-
-        pub fn new(secs: u64, nanos: u32) -> Duration {
-            Duration { secs, nanos }
-        }
-
-        pub fn from_secs(secs: u64) -> Duration {
-            Duration { secs, nanos: 0 }
-        }
-
-        pub fn from_millis(millis: u64) -> Duration {
-            Duration { secs: millis / 1000, nanos: ((millis % 1000) * 1_000_000) as u32 }
-        }
-
-        pub fn from_micros(micros: u64) -> Duration {
-            Duration { secs: micros / 1_000_000, nanos: ((micros % 1_000_000) * 1000) as u32 }
-        }
-
-        pub fn from_nanos(nanos: u64) -> Duration {
-            Duration { secs: nanos / 1_000_000_000, nanos: (nanos % 1_000_000_000) as u32 }
-        }
-
-        pub fn as_secs(&self) -> u64 {
-            self.secs
-        }
-
-        pub fn subsec_nanos(&self) -> u32 {
-            self.nanos
-        }
-
-        pub fn subsec_millis(&self) -> u32 {
-            self.nanos / 1_000_000
-        }
-
-        pub fn subsec_micros(&self) -> u32 {
-            self.nanos / 1000
-        }
-
-        pub fn is_zero(&self) -> bool {
-            self.secs == 0 && self.nanos == 0
-        }
-
-        pub fn checked_add(&self, other: Duration) -> Option<Duration> {
-            __busty_duration_not_built()
-        }
-
-        pub fn checked_sub(&self, other: Duration) -> Option<Duration> {
-            __busty_duration_not_built()
-        }
-
-        pub fn saturating_add(&self, other: Duration) -> Duration {
-            __busty_duration_not_built()
-        }
-
-        pub fn saturating_sub(&self, other: Duration) -> Duration {
-            __busty_duration_not_built()
-        }
-
-        pub fn saturating_mul(&self, n: u32) -> Duration {
-            __busty_duration_not_built()
-        }
-
-        pub fn as_millis(&self) -> u128 {
-            __busty_duration_not_built()
-        }
-
-        pub fn as_micros(&self) -> u128 {
-            __busty_duration_not_built()
-        }
-
-        pub fn as_nanos(&self) -> u128 {
-            __busty_duration_not_built()
-        }
-
-        pub fn as_secs_f64(&self) -> f64 {
-            __busty_duration_not_built()
-        }
-
-        pub fn as_secs_f32(&self) -> f32 {
-            __busty_duration_not_built()
-        }
-    }
-
-    impl PartialEq for Duration {
-        pub fn eq(&self, other: &Duration) -> bool {
-            self.secs == other.secs && self.nanos == other.nanos
-        }
-        pub fn ne(&self, other: &Duration) -> bool {
-            !(self.secs == other.secs && self.nanos == other.nanos)
-        }
-    }
-
-    impl Eq for Duration {}
-
-    // `(secs, nanos)` lexicographic, which is rustc's order: a `u32` of nanos
-    // never reaches a whole second here, so the seconds decide first.
-    impl PartialOrd for Duration {
-        pub fn lt(&self, other: &Duration) -> bool {
-            self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos)
-        }
-        pub fn le(&self, other: &Duration) -> bool {
-            self.secs < other.secs || (self.secs == other.secs && self.nanos <= other.nanos)
-        }
-        pub fn gt(&self, other: &Duration) -> bool {
-            self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos)
-        }
-        pub fn ge(&self, other: &Duration) -> bool {
-            self.secs > other.secs || (self.secs == other.secs && self.nanos >= other.nanos)
-        }
-    }
-
-    impl Ord for Duration {
-        pub fn cmp(&self, other: &Duration) -> crate::core::cmp::Ordering {
-            if self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos) {
-                crate::core::cmp::Ordering::Less
-            } else if self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos) {
-                crate::core::cmp::Ordering::Greater
-            } else {
-                crate::core::cmp::Ordering::Equal
-            }
-        }
-    }
-
-    fn __busty_duration_not_built<T>() -> T {
-        loop {}
-    }
-
-    /// `core::time::SystemTime`: a reading of the machine's clock. rustc's is its
-    /// inner `Timespec` — 16 bytes, a `Duration` here — and the surface a crate
-    /// reaches is the epoch constant, the distance between two readings, and an
-    /// addition that answers `None` rather than wrapping.
-    ///
-    /// **No call here reads the clock.** `now`, `elapsed` and `checked_sub` are
-    /// declared and refused by name: a clock this build cannot read is not a number
-    /// to invent, and a program that met a made-up reading would be a program built
-    /// from an answer rustc never gives.
-    pub struct SystemTime {
-        dur: Duration,
-    }
-
-    pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
-
-    /// What `duration_since` answers when its argument is later than the receiver.
-    /// rustc's carries the negative offset; this carries the distance, which is the
-    /// only part a program can read back through `duration`.
-    pub struct SystemTimeError {
-        dur: Duration,
-    }
-
-    impl SystemTimeError {
-        pub fn duration(&self) -> Duration {
-            self.dur
-        }
-    }
-
-    impl SystemTime {
-        /// rustc's `SystemTime::UNIX_EPOCH`, the same value the module-level
-        /// `UNIX_EPOCH` re-exports: a crate writes whichever of the two spellings.
-        pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
-
-        pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
-            if self.dur.secs < earlier.dur.secs
-                || (self.dur.secs == earlier.dur.secs && self.dur.nanos < earlier.dur.nanos)
-            {
-                return Err(SystemTimeError { dur: time_between_below(earlier.dur, self.dur) });
-            }
-            Ok(time_between_below(self.dur, earlier.dur))
-        }
-
-        pub fn checked_add(&self, dur: Duration) -> Option<SystemTime> {
-            // The overflow question asked before any add can wrap: `u64::MAX` minus
-            // a `u64` cannot underflow, and the carry is the only other way past it.
-            if dur.secs > u64::MAX - self.dur.secs {
-                return None;
-            }
-            let secs = self.dur.secs + dur.secs;
-            let nanos = self.dur.nanos + dur.nanos;
-            if nanos < 1_000_000_000 {
-                return Some(SystemTime { dur: Duration { secs, nanos } });
-            }
-            if secs == u64::MAX {
-                return None;
-            }
-            Some(SystemTime { dur: Duration { secs: secs + 1, nanos: nanos - 1_000_000_000 } })
-        }
-
-        pub fn now() -> SystemTime {
-            __busty_duration_not_built()
-        }
-
-        pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
-            __busty_duration_not_built()
-        }
-
-        pub fn checked_sub(&self, dur: Duration) -> Option<SystemTime> {
-            __busty_duration_not_built()
-        }
-    }
-
-    impl PartialEq for SystemTime {
-        pub fn eq(&self, other: &SystemTime) -> bool {
-            self.dur == other.dur
-        }
-        pub fn ne(&self, other: &SystemTime) -> bool {
-            self.dur != other.dur
-        }
-    }
-
-    impl Eq for SystemTime {}
-
-    impl PartialOrd for SystemTime {
-        pub fn lt(&self, other: &SystemTime) -> bool {
-            self.dur < other.dur
-        }
-        pub fn le(&self, other: &SystemTime) -> bool {
-            self.dur <= other.dur
-        }
-        pub fn gt(&self, other: &SystemTime) -> bool {
-            self.dur > other.dur
-        }
-        pub fn ge(&self, other: &SystemTime) -> bool {
-            self.dur >= other.dur
-        }
-    }
-
-    /// The distance from `earlier` to `later`, which the callers only ask for when
-    /// `later` is the later of the two: the borrow is the one a `Duration`
-    /// subtraction needs beyond a `u32` of nanos.
-    fn time_between_below(later: Duration, earlier: Duration) -> Duration {
-        if later.nanos >= earlier.nanos {
-            Duration { secs: later.secs - earlier.secs, nanos: later.nanos - earlier.nanos }
-        } else {
-            Duration { secs: later.secs - earlier.secs - 1, nanos: later.nanos + 1_000_000_000 - earlier.nanos }
-        }
-    }
+pub struct Duration {
+secs: u64,
+nanos: u32,
+}
+impl Duration {
+pub const ZERO: Duration = Duration { secs: 0, nanos: 0 };
+pub const MAX: Duration = Duration { secs: u64::MAX, nanos: 999_999_999 };
+pub fn new(secs: u64, nanos: u32) -> Duration {
+Duration { secs, nanos }
+}
+pub fn from_secs(secs: u64) -> Duration {
+Duration { secs, nanos: 0 }
+}
+pub fn from_millis(millis: u64) -> Duration {
+Duration { secs: millis / 1000, nanos: ((millis % 1000) * 1_000_000) as u32 }
+}
+pub fn from_micros(micros: u64) -> Duration {
+Duration { secs: micros / 1_000_000, nanos: ((micros % 1_000_000) * 1000) as u32 }
+}
+pub fn from_nanos(nanos: u64) -> Duration {
+Duration { secs: nanos / 1_000_000_000, nanos: (nanos % 1_000_000_000) as u32 }
+}
+pub fn as_secs(&self) -> u64 {
+self.secs
+}
+pub fn subsec_nanos(&self) -> u32 {
+self.nanos
+}
+pub fn subsec_millis(&self) -> u32 {
+self.nanos / 1_000_000
+}
+pub fn subsec_micros(&self) -> u32 {
+self.nanos / 1000
+}
+pub fn is_zero(&self) -> bool {
+self.secs == 0 && self.nanos == 0
+}
+pub fn checked_add(&self, other: Duration) -> Option<Duration> {
+__busty_duration_not_built()
+}
+pub fn checked_sub(&self, other: Duration) -> Option<Duration> {
+__busty_duration_not_built()
+}
+pub fn saturating_add(&self, other: Duration) -> Duration {
+__busty_duration_not_built()
+}
+pub fn saturating_sub(&self, other: Duration) -> Duration {
+__busty_duration_not_built()
+}
+pub fn saturating_mul(&self, n: u32) -> Duration {
+__busty_duration_not_built()
+}
+pub fn as_millis(&self) -> u128 {
+__busty_duration_not_built()
+}
+pub fn as_micros(&self) -> u128 {
+__busty_duration_not_built()
+}
+pub fn as_nanos(&self) -> u128 {
+__busty_duration_not_built()
+}
+pub fn as_secs_f64(&self) -> f64 {
+__busty_duration_not_built()
+}
+pub fn as_secs_f32(&self) -> f32 {
+__busty_duration_not_built()
+}
+}
+impl PartialEq for Duration {
+pub fn eq(&self, other: &Duration) -> bool {
+self.secs == other.secs && self.nanos == other.nanos
+}
+pub fn ne(&self, other: &Duration) -> bool {
+!(self.secs == other.secs && self.nanos == other.nanos)
+}
+}
+impl Eq for Duration {}
+// `(secs, nanos)` lexicographic, which is rustc's order: a `u32` of nanos
+// never reaches a whole second here, so the seconds decide first.
+impl PartialOrd for Duration {
+pub fn lt(&self, other: &Duration) -> bool {
+self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos)
+}
+pub fn le(&self, other: &Duration) -> bool {
+self.secs < other.secs || (self.secs == other.secs && self.nanos <= other.nanos)
+}
+pub fn gt(&self, other: &Duration) -> bool {
+self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos)
+}
+pub fn ge(&self, other: &Duration) -> bool {
+self.secs > other.secs || (self.secs == other.secs && self.nanos >= other.nanos)
+}
+}
+impl Ord for Duration {
+pub fn cmp(&self, other: &Duration) -> crate::core::cmp::Ordering {
+if self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos) {
+crate::core::cmp::Ordering::Less
+} else if self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos) {
+crate::core::cmp::Ordering::Greater
+} else {
+crate::core::cmp::Ordering::Equal
+}
+}
+}
+fn __busty_duration_not_built<T>() -> T {
+loop {}
+}
+/// `core::time::SystemTime`: a reading of the machine's clock. rustc's is its
+/// inner `Timespec` — 16 bytes, a `Duration` here — and the surface a crate
+/// reaches is the epoch constant, the distance between two readings, and an
+/// addition that answers `None` rather than wrapping.
+///
+/// **No call here reads the clock.** `now`, `elapsed` and `checked_sub` are
+/// declared and refused by name: a clock this build cannot read is not a number
+/// to invent, and a program that met a made-up reading would be a program built
+/// from an answer rustc never gives.
+pub struct SystemTime {
+dur: Duration,
+}
+pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+/// What `duration_since` answers when its argument is later than the receiver.
+/// rustc's carries the negative offset; this carries the distance, which is the
+/// only part a program can read back through `duration`.
+pub struct SystemTimeError {
+dur: Duration,
+}
+impl SystemTimeError {
+pub fn duration(&self) -> Duration {
+self.dur
+}
+}
+impl SystemTime {
+/// rustc's `SystemTime::UNIX_EPOCH`, the same value the module-level
+/// `UNIX_EPOCH` re-exports: a crate writes whichever of the two spellings.
+pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
+if self.dur.secs < earlier.dur.secs
+|| (self.dur.secs == earlier.dur.secs && self.dur.nanos < earlier.dur.nanos)
+{
+return Err(SystemTimeError { dur: time_between_below(earlier.dur, self.dur) });
+}
+Ok(time_between_below(self.dur, earlier.dur))
+}
+pub fn checked_add(&self, dur: Duration) -> Option<SystemTime> {
+// The overflow question asked before any add can wrap: `u64::MAX` minus
+// a `u64` cannot underflow, and the carry is the only other way past it.
+if dur.secs > u64::MAX - self.dur.secs {
+return None;
+}
+let secs = self.dur.secs + dur.secs;
+let nanos = self.dur.nanos + dur.nanos;
+if nanos < 1_000_000_000 {
+return Some(SystemTime { dur: Duration { secs, nanos } });
+}
+if secs == u64::MAX {
+return None;
+}
+Some(SystemTime { dur: Duration { secs: secs + 1, nanos: nanos - 1_000_000_000 } })
+}
+pub fn now() -> SystemTime {
+__busty_duration_not_built()
+}
+pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
+__busty_duration_not_built()
+}
+pub fn checked_sub(&self, dur: Duration) -> Option<SystemTime> {
+__busty_duration_not_built()
+}
+}
+impl PartialEq for SystemTime {
+pub fn eq(&self, other: &SystemTime) -> bool {
+self.dur == other.dur
+}
+pub fn ne(&self, other: &SystemTime) -> bool {
+self.dur != other.dur
+}
+}
+impl Eq for SystemTime {}
+impl PartialOrd for SystemTime {
+pub fn lt(&self, other: &SystemTime) -> bool {
+self.dur < other.dur
+}
+pub fn le(&self, other: &SystemTime) -> bool {
+self.dur <= other.dur
+}
+pub fn gt(&self, other: &SystemTime) -> bool {
+self.dur > other.dur
+}
+pub fn ge(&self, other: &SystemTime) -> bool {
+self.dur >= other.dur
+}
+}
+/// The distance from `earlier` to `later`, which the callers only ask for when
+/// `later` is the later of the two: the borrow is the one a `Duration`
+/// subtraction needs beyond a `u32` of nanos.
+fn time_between_below(later: Duration, earlier: Duration) -> Duration {
+if later.nanos >= earlier.nanos {
+Duration { secs: later.secs - earlier.secs, nanos: later.nanos - earlier.nanos }
+} else {
+Duration { secs: later.secs - earlier.secs - 1, nanos: later.nanos + 1_000_000_000 - earlier.nanos }
+}
+}
 }
 "#),
     // backtrace
-    ("backtrace", r#"    /// `std::backtrace`: the handle rustc hands out for a call stack, declared here
-    /// and never captured.
-    ///
-    /// The handle is honest about it rather than empty. `status()` answers
-    /// `Disabled` for every one this build hands out, which is rustc's own answer
-    /// when neither `RUST_BACKTRACE` nor `RUST_LIB_BACKTRACE` is set, and `Display`
-    /// and `Debug` print rustc's placeholders for that state. A formatter that
-    /// prints a backtrace only when the status is `Captured` — anyhow's `Debug` for
-    /// its error is — therefore prints nothing, which is byte-identical to a build
-    /// with no backtrace at all.
-    ///
-    /// Two divergences are stated rather than papered over. A program that sets
-    /// `RUST_BACKTRACE=1` gets frames from rustc and `Disabled` here; and
-    /// `force_capture` asks for frames this build cannot walk, so it answers the
-    /// same `Disabled` handle instead of a `Captured` status it did not earn.
-    pub mod backtrace {
-        use crate::core::fmt::{Debug, Display};
-
-        pub enum BacktraceStatus {
-            Unsupported,
-            Disabled,
-            Captured,
-        }
-
-        // A status is a tag and nothing else, which is what rustc's is too.
-        impl Copy for BacktraceStatus {}
-
-        impl Clone for BacktraceStatus {
-            fn clone(&self) -> BacktraceStatus {
-                *self
-            }
-        }
-
-        impl Debug for BacktraceStatus {
-            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
-                match *self {
-                    BacktraceStatus::Unsupported => f.write_str("Unsupported"),
-                    BacktraceStatus::Disabled => f.write_str("Disabled"),
-                    BacktraceStatus::Captured => f.write_str("Captured"),
-                }
-            }
-        }
-
-        /// A handle with nothing behind it: the frames rustc would walk are the
-        /// operating system's stack and this build's own, and a walk of them is a
-        /// table lookup through a symbol map nothing here carries.
-        pub struct Backtrace;
-
-        impl Backtrace {
-            pub fn capture() -> Backtrace {
-                Backtrace
-            }
-
-            pub fn force_capture() -> Backtrace {
-                Backtrace
-            }
-
-            pub fn disabled() -> Backtrace {
-                Backtrace
-            }
-
-            pub fn status(&self) -> BacktraceStatus {
-                BacktraceStatus::Disabled
-            }
-        }
-
-        impl Debug for Backtrace {
-            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
-                f.write_str("<disabled>")
-            }
-        }
-
-        impl Display for Backtrace {
-            fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
-                f.write_str("disabled backtrace")
-            }
-        }
-    }
+    ("backtrace", r#"/// `std::backtrace`: the handle rustc hands out for a call stack, declared here
+/// and never captured.
+///
+/// The handle is honest about it rather than empty. `status()` answers
+/// `Disabled` for every one this build hands out, which is rustc's own answer
+/// when neither `RUST_BACKTRACE` nor `RUST_LIB_BACKTRACE` is set, and `Display`
+/// and `Debug` print rustc's placeholders for that state. A formatter that
+/// prints a backtrace only when the status is `Captured` — anyhow's `Debug` for
+/// its error is — therefore prints nothing, which is byte-identical to a build
+/// with no backtrace at all.
+///
+/// Two divergences are stated rather than papered over. A program that sets
+/// `RUST_BACKTRACE=1` gets frames from rustc and `Disabled` here; and
+/// `force_capture` asks for frames this build cannot walk, so it answers the
+/// same `Disabled` handle instead of a `Captured` status it did not earn.
+pub mod backtrace {
+use crate::core::fmt::{Debug, Display};
+pub enum BacktraceStatus {
+Unsupported,
+Disabled,
+Captured,
+}
+// A status is a tag and nothing else, which is what rustc's is too.
+impl Copy for BacktraceStatus {}
+impl Clone for BacktraceStatus {
+fn clone(&self) -> BacktraceStatus {
+*self
+}
+}
+impl Debug for BacktraceStatus {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match *self {
+BacktraceStatus::Unsupported => f.write_str("Unsupported"),
+BacktraceStatus::Disabled => f.write_str("Disabled"),
+BacktraceStatus::Captured => f.write_str("Captured"),
+}
+}
+}
+/// A handle with nothing behind it: the frames rustc would walk are the
+/// operating system's stack and this build's own, and a walk of them is a
+/// table lookup through a symbol map nothing here carries.
+pub struct Backtrace;
+impl Backtrace {
+pub fn capture() -> Backtrace {
+Backtrace
+}
+pub fn force_capture() -> Backtrace {
+Backtrace
+}
+pub fn disabled() -> Backtrace {
+Backtrace
+}
+pub fn status(&self) -> BacktraceStatus {
+BacktraceStatus::Disabled
+}
+}
+impl Debug for Backtrace {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("<disabled>")
+}
+}
+impl Display for Backtrace {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("disabled backtrace")
+}
+}
+}
 "#),
     // thread
-    ("thread", r#"    /// `std::thread`: one OS thread, started on a closure's own environment.
-    ///
-    /// `spawn` copies the closure — its shim's address, and the captures it was
-    /// built over — onto the heap, because the frame it was built in is gone by
-    /// the time `pthread_create`'s thread runs. The thread calls the shim with
-    /// that copy and stores the value it answered where [`JoinHandle::join`]
-    /// reads it, so a thread's result crosses back the way rustc's does.
-    ///
-    /// **What this build does not have, stated rather than implied.**
-    /// - **No `Send`/`Sync` bound.** rustc refuses `spawn` a closure that captures a
-    ///   value which is not `Send`, and this checker has no such bound to apply:
-    ///   nothing here stops a program from sharing an `Rc` between two threads,
-    ///   which is a data race rustc rejects at compile time. A program that only
-    ///   shares plain data — integers, `String`s it cloned, a `Command` — behaves
-    ///   as rustc's does.
-    /// - **`Fn`, not `FnOnce`.** The thread body is called through a shared
-    ///   reference to the copied environment, so a closure that moves a capture out
-    ///   is refused by the ordinary `E0277` (`F: Fn() -> T` is not satisfied) where
-    ///   rustc accepts it.
-    /// - **A panic in a thread ends the process.** This build does not unwind, so
-    ///   there is nothing for `join` to catch: the panic path calls `exit`, and
-    ///   `join`'s error arm is unreachable. rustc resumes the panic in the joining
-    ///   thread.
-    /// - **`join`'s error type is [`JoinError`], not `Box<dyn Any + Send>`**, which
-    ///   carries no payload for the same reason: there is no `Any` here to hold one.
-    pub mod thread {
-        use crate::core::fmt;
-        use crate::core::fmt::Debug;
-        use crate::core::fmt::Display;
-        use crate::core::time::Duration;
-        use crate::std::io::Error;
-        use crate::std::num::NonZeroUsize;
-        use crate::std::result::Result;
-
-        /// Why a thread did not answer a value: rustc's is `Box<dyn Any + Send>`
-        /// carrying the panic, and this build cannot receive one — a panicking
-        /// thread ends the process — so it is an empty type, and `is_panic` is
-        /// unreachable in both.
-        pub struct JoinError;
-
-        impl JoinError {
-            pub fn is_panic(&self) -> bool {
-                false
-            }
-        }
-
-        impl Debug for JoinError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("JoinError")
-            }
-        }
-
-        impl Display for JoinError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a thread failed to join")
-            }
-        }
-
-        /// One running thread: the kernel's handle, the block its environment lives
-        /// in, and the block its answer is written to.
-        pub struct JoinHandle<T> {
-            tid: usize,
-            job: __ptr<u8>,
-            slot: __ptr<T>,
-        }
-
-        impl<T> JoinHandle<T> {
-            /// Wait for the thread and answer what it answered. `self` is consumed,
-            /// as rustc's is: the two blocks are given back here, and the value is
-            /// moved out of the slot before it is.
-            pub fn join(self) -> Result<T, JoinError> {
-                Result::Ok(__busty_thread_join(&self))
-            }
-        }
-
-        fn __busty_thread_join<T>(handle: &JoinHandle<T>) -> T {
-            loop {}
-        }
-
-        /// Run `f` on a thread of its own and answer the handle that waits for it.
-        /// The bounds are this build's, not rustc's: see the module.
-        pub fn spawn<F, T>(f: F) -> JoinHandle<T>
-        where
-            F: Fn() -> T,
-        {
-            __busty_thread_start(f)
-        }
-
-        fn __busty_thread_start<F, T>(f: F) -> JoinHandle<T>
-        where
-            F: Fn() -> T,
-        {
-            loop {}
-        }
-
-        /// Sleep for `dur`: one `nanosleep`, and a wake that came early is retried
-        /// by the kernel's own remainder, as `std`'s does.
-        pub fn sleep(dur: Duration) {
-            loop {}
-        }
-
-        /// How many threads can run at once — rustc's `io::Result<NonZeroUsize>`,
-        /// answered from `sysconf(_SC_NPROCESSORS_ONLN)`, which is the count of
-        /// processors `std` asks for on Linux.
-        pub fn available_parallelism() -> Result<NonZeroUsize, Error> {
-            loop {}
-        }
-    }
+    ("thread", r#"/// `std::thread`: one OS thread, started on a closure's own environment.
+///
+/// `spawn` copies the closure — its shim's address, and the captures it was
+/// built over — onto the heap, because the frame it was built in is gone by
+/// the time `pthread_create`'s thread runs. The thread calls the shim with
+/// that copy and stores the value it answered where [`JoinHandle::join`]
+/// reads it, so a thread's result crosses back the way rustc's does.
+///
+/// **What this build does not have, stated rather than implied.**
+/// - **No `Send`/`Sync` bound.** rustc refuses `spawn` a closure that captures a
+///   value which is not `Send`, and this checker has no such bound to apply:
+///   nothing here stops a program from sharing an `Rc` between two threads,
+///   which is a data race rustc rejects at compile time. A program that only
+///   shares plain data — integers, `String`s it cloned, a `Command` — behaves
+///   as rustc's does.
+/// - **`Fn`, not `FnOnce`.** The thread body is called through a shared
+///   reference to the copied environment, so a closure that moves a capture out
+///   is refused by the ordinary `E0277` (`F: Fn() -> T` is not satisfied) where
+///   rustc accepts it.
+/// - **A panic in a thread ends the process.** This build does not unwind, so
+///   there is nothing for `join` to catch: the panic path calls `exit`, and
+///   `join`'s error arm is unreachable. rustc resumes the panic in the joining
+///   thread.
+/// - **`join`'s error type is [`JoinError`], not `Box<dyn Any + Send>`**, which
+///   carries no payload for the same reason: there is no `Any` here to hold one.
+pub mod thread {
+use crate::core::fmt;
+use crate::core::fmt::Debug;
+use crate::core::fmt::Display;
+use crate::core::time::Duration;
+use crate::std::io::Error;
+use crate::std::num::NonZeroUsize;
+use crate::std::result::Result;
+/// Why a thread did not answer a value: rustc's is `Box<dyn Any + Send>`
+/// carrying the panic, and this build cannot receive one — a panicking
+/// thread ends the process — so it is an empty type, and `is_panic` is
+/// unreachable in both.
+pub struct JoinError;
+impl JoinError {
+pub fn is_panic(&self) -> bool {
+false
+}
+}
+impl Debug for JoinError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("JoinError")
+}
+}
+impl Display for JoinError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("a thread failed to join")
+}
+}
+/// One running thread: the kernel's handle, the block its environment lives
+/// in, and the block its answer is written to.
+pub struct JoinHandle<T> {
+tid: usize,
+job: __ptr<u8>,
+slot: __ptr<T>,
+}
+impl<T> JoinHandle<T> {
+/// Wait for the thread and answer what it answered. `self` is consumed,
+/// as rustc's is: the two blocks are given back here, and the value is
+/// moved out of the slot before it is.
+pub fn join(self) -> Result<T, JoinError> {
+Result::Ok(__busty_thread_join(&self))
+}
+}
+fn __busty_thread_join<T>(handle: &JoinHandle<T>) -> T {
+loop {}
+}
+/// Run `f` on a thread of its own and answer the handle that waits for it.
+/// The bounds are this build's, not rustc's: see the module.
+pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+where
+F: Fn() -> T,
+{
+__busty_thread_start(f)
+}
+fn __busty_thread_start<F, T>(f: F) -> JoinHandle<T>
+where
+F: Fn() -> T,
+{
+loop {}
+}
+/// Sleep for `dur`: one `nanosleep`, and a wake that came early is retried
+/// by the kernel's own remainder, as `std`'s does.
+pub fn sleep(dur: Duration) {
+loop {}
+}
+/// How many threads can run at once — rustc's `io::Result<NonZeroUsize>`,
+/// answered from `sysconf(_SC_NPROCESSORS_ONLN)`, which is the count of
+/// processors `std` asks for on Linux.
+pub fn available_parallelism() -> Result<NonZeroUsize, Error> {
+loop {}
+}
+}
 "#),
 
     // core num ops
-    ("core_num_ops", r#"    /// `core::num`'s wrapper arithmetic: `Wrapping` and `Saturating` per width.
-    ///
-    /// Its own fragment because of what an impl set costs rather than what it
-    /// says: `Wrapping` and `Saturating` take `Add`, `Sub`, `Mul`, `Div`, `Rem` and
-    /// a signed `Neg`, and each of those is a width's own — 84 `impl` blocks and
-    /// ~90 method rows. Spliced into the always-on floor they were paid for by
-    /// every program, `fn main() {}` included, which is a cost no program that
-    /// never writes `Wrapping` should carry. The `pub use` below is what the
-    /// demand rule reads for the wrappers and `SERVES` is what it reads for
-    /// `from_str_radix`, whose bodies live here too: a crate that names `Wrapping`,
-    /// `Saturating` or `from_str_radix` keeps this fragment, and no other does.
-    ///
-    /// The operators are the integer's own method of that meaning — `wrapping_add`
-    /// for `Wrapping`, `saturating_add` for `Saturating` — so neither wrapper can
-    /// answer with the other's arithmetic: `Saturating(250u8) + Saturating(10u8)`
-    /// is 255 and `Wrapping(250u8) + Wrapping(10u8)` is 4. They are written per
-    /// width rather than once over `T: Add` because those methods are on the
-    /// widths and a bound cannot name them.
-    mod core_num_ops {
-        pub use crate::core::num::{Saturating, Wrapping};
-        use crate::std::str::ParseIntError;
-        /// `Wrapping<T>`'s unsigned operators: the integer's `wrapping_*` method of
-        /// the same name. There is no `Deref` — rustc 1.99 has none either, and
-        /// `*w` on a `Wrapping` is E0614 there, so adding one would accept a
-        /// program the reference refuses.
-
-        macro_rules! wrapping_unsigned {
-            ($int:ty) => {
-                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
-                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
-                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
-                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
-                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
-            };
-        }
-
-        /// The signed half: the same five operators, whose `wrapping_div` and
-        /// `wrapping_rem` answer `MIN / -1` and `MIN % -1` with `MIN` and `0`
-        /// instead of trapping, plus `Neg`.
-        macro_rules! wrapping_signed {
-            ($int:ty) => {
-                impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
-                impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
-                impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
-                impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
-                impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
-                impl core::ops::Neg for Wrapping<$int> { type Output = Wrapping<$int>; fn neg(self) -> Wrapping<$int> { Wrapping(self.0.wrapping_neg()) } }
-            };
-        }
-
-        /// `Saturating<T>`'s unsigned operators: the integer's `saturating_*`
-        /// method of the same name, which answers `MAX` where a wrapping add would
-        /// answer `4`.
-        macro_rules! saturating_unsigned {
-            ($int:ty) => {
-                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
-                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
-                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
-                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
-                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
-            };
-        }
-
-        /// The signed half, plus `Neg`. Negation is `saturating_mul(-1)`: this
-        /// build's integer surface has no `saturating_neg`, and the two agree on
-        /// every value of a two's-complement width, the one that matters being
-        /// `MIN` — negated `MIN` is `MAX`, not `MIN`.
-        macro_rules! saturating_signed {
-            ($int:ty) => {
-                impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
-                impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
-                impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
-                impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
-                impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
-                impl core::ops::Neg for Saturating<$int> { type Output = Saturating<$int>; fn neg(self) -> Saturating<$int> { Saturating(self.0.saturating_mul(-1)) } }
-            };
-        }
-
-        wrapping_unsigned!(u8);
-        wrapping_unsigned!(u16);
-        wrapping_unsigned!(u32);
-        wrapping_unsigned!(u64);
-        wrapping_unsigned!(u128);
-        wrapping_unsigned!(usize);
-        wrapping_signed!(i8);
-        wrapping_signed!(i16);
-        wrapping_signed!(i32);
-        wrapping_signed!(i64);
-        wrapping_signed!(i128);
-        wrapping_signed!(isize);
-        saturating_unsigned!(u8);
-        saturating_unsigned!(u16);
-        saturating_unsigned!(u32);
-        saturating_unsigned!(u64);
-        saturating_unsigned!(u128);
-        saturating_unsigned!(usize);
-        saturating_signed!(i8);
-        saturating_signed!(i16);
-        saturating_signed!(i32);
-        saturating_signed!(i64);
-        saturating_signed!(i128);
-        saturating_signed!(isize);
-
-        /// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
-        /// byte that is not a digit of `radix`, an empty digit string, or a value
-        /// past `limit`.
-        ///
-        /// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
-        /// below the radix, the accumulator is a `u128` because the widest value a
-        /// parse can read is one, and the width's own limits are the caller's
-        /// `limit`. rustc panics on a radix outside `2..=36`; this answers the
-        /// error, which is what a caller that wrote one meant.
-        fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
-            if radix < 2 || radix > 36 {
-                return None;
-            }
-            let mut acc: u128 = 0;
-            let mut i: usize = from;
-            while i < bytes.len() {
-                let b = bytes[i];
-                let d: u32 = if b >= 48 && b <= 57 {
-                    (b - 48) as u32
-                } else if b >= 65 && b <= 90 {
-                    (b - 65) as u32 + 10
-                } else if b >= 97 && b <= 122 {
-                    (b - 97) as u32 + 10
-                } else {
-                    return None;
-                };
-                if d >= radix {
-                    return None;
-                }
-                let Some(scaled) = acc.checked_mul(radix as u128) else {
-                    return None;
-                };
-                let Some(summed) = scaled.checked_add(d as u128) else {
-                    return None;
-                };
-                if summed > limit {
-                    return None;
-                }
-                acc = summed;
-                i += 1;
-            }
-            if i == from {
-                return None;
-            }
-            Some(acc)
-        }
-
-        /// The twelve `from_str_radix` bodies: one per width, because the limit a
-        /// magnitude is judged against is the width's own, and a negative value's
-        /// magnitude limit is one larger than a positive one's. `$signed` is
-        /// whether the width carries a sign — a `-` read by an unsigned width is
-        /// the error rustc answers.
-        macro_rules! radix_parsers {
-            ($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
-                $(
-                    pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
-                        let bytes = text.as_bytes();
-                        let mut from: usize = 0;
-                        let mut negative = false;
-                        if bytes.len() > 0 {
-                            if bytes[0] == 45 {
-                                negative = true;
-                                from = 1;
-                            } else if bytes[0] == 43 {
-                                from = 1;
-                            }
-                        }
-                        if negative && !$signed {
-                            return Err(ParseIntError::radix_error());
-                        }
-                        let limit: u128 = if negative { $max_neg } else { $max_pos };
-                        let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
-                            return Err(ParseIntError::radix_error());
-                        };
-                        if negative {
-                            Ok((mag as $int).wrapping_neg())
-                        } else {
-                            Ok(mag as $int)
-                        }
-                    }
-                )*
-            };
-        }
-
-        radix_parsers! {
-            radix_u8(u8, false, 255u128, 255u128),
-            radix_u16(u16, false, 65535u128, 65535u128),
-            radix_u32(u32, false, 4294967295u128, 4294967295u128),
-            radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
-            radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
-            radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
-            radix_i8(i8, true, 127u128, 128u128),
-            radix_i16(i16, true, 32767u128, 32768u128),
-            radix_i32(i32, true, 2147483647u128, 2147483648u128),
-            radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
-            radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
-            radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
-        }
-    }
-
+    ("core_num_ops", r#"/// `core::num`'s wrapper arithmetic: `Wrapping` and `Saturating` per width.
+///
+/// Its own fragment because of what an impl set costs rather than what it
+/// says: `Wrapping` and `Saturating` take `Add`, `Sub`, `Mul`, `Div`, `Rem` and
+/// a signed `Neg`, and each of those is a width's own — 84 `impl` blocks and
+/// ~90 method rows. Spliced into the always-on floor they were paid for by
+/// every program, `fn main() {}` included, which is a cost no program that
+/// never writes `Wrapping` should carry. The `pub use` below is what the
+/// demand rule reads for the wrappers and `SERVES` is what it reads for
+/// `from_str_radix`, whose bodies live here too: a crate that names `Wrapping`,
+/// `Saturating` or `from_str_radix` keeps this fragment, and no other does.
+///
+/// The operators are the integer's own method of that meaning — `wrapping_add`
+/// for `Wrapping`, `saturating_add` for `Saturating` — so neither wrapper can
+/// answer with the other's arithmetic: `Saturating(250u8) + Saturating(10u8)`
+/// is 255 and `Wrapping(250u8) + Wrapping(10u8)` is 4. They are written per
+/// width rather than once over `T: Add` because those methods are on the
+/// widths and a bound cannot name them.
+mod core_num_ops {
+pub use crate::core::num::{Saturating, Wrapping};
+use crate::std::str::ParseIntError;
+/// `Wrapping<T>`'s unsigned operators: the integer's `wrapping_*` method of
+/// the same name. There is no `Deref` — rustc 1.99 has none either, and
+/// `*w` on a `Wrapping` is E0614 there, so adding one would accept a
+/// program the reference refuses.
+macro_rules! wrapping_unsigned {
+($int:ty) => {
+impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+};
+}
+/// The signed half: the same five operators, whose `wrapping_div` and
+/// `wrapping_rem` answer `MIN / -1` and `MIN % -1` with `MIN` and `0`
+/// instead of trapping, plus `Neg`.
+macro_rules! wrapping_signed {
+($int:ty) => {
+impl core::ops::Add for Wrapping<$int> { type Output = Wrapping<$int>; fn add(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_add(other.0)) } }
+impl core::ops::Sub for Wrapping<$int> { type Output = Wrapping<$int>; fn sub(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_sub(other.0)) } }
+impl core::ops::Mul for Wrapping<$int> { type Output = Wrapping<$int>; fn mul(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_mul(other.0)) } }
+impl core::ops::Div for Wrapping<$int> { type Output = Wrapping<$int>; fn div(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_div(other.0)) } }
+impl core::ops::Rem for Wrapping<$int> { type Output = Wrapping<$int>; fn rem(self, other: Wrapping<$int>) -> Wrapping<$int> { Wrapping(self.0.wrapping_rem(other.0)) } }
+impl core::ops::Neg for Wrapping<$int> { type Output = Wrapping<$int>; fn neg(self) -> Wrapping<$int> { Wrapping(self.0.wrapping_neg()) } }
+};
+}
+/// `Saturating<T>`'s unsigned operators: the integer's `saturating_*`
+/// method of the same name, which answers `MAX` where a wrapping add would
+/// answer `4`.
+macro_rules! saturating_unsigned {
+($int:ty) => {
+impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+};
+}
+/// The signed half, plus `Neg`. Negation is `saturating_mul(-1)`: this
+/// build's integer surface has no `saturating_neg`, and the two agree on
+/// every value of a two's-complement width, the one that matters being
+/// `MIN` — negated `MIN` is `MAX`, not `MIN`.
+macro_rules! saturating_signed {
+($int:ty) => {
+impl core::ops::Add for Saturating<$int> { type Output = Saturating<$int>; fn add(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_add(other.0)) } }
+impl core::ops::Sub for Saturating<$int> { type Output = Saturating<$int>; fn sub(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_sub(other.0)) } }
+impl core::ops::Mul for Saturating<$int> { type Output = Saturating<$int>; fn mul(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_mul(other.0)) } }
+impl core::ops::Div for Saturating<$int> { type Output = Saturating<$int>; fn div(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0.saturating_div(other.0)) } }
+impl core::ops::Rem for Saturating<$int> { type Output = Saturating<$int>; fn rem(self, other: Saturating<$int>) -> Saturating<$int> { Saturating(self.0 % other.0) } }
+impl core::ops::Neg for Saturating<$int> { type Output = Saturating<$int>; fn neg(self) -> Saturating<$int> { Saturating(self.0.saturating_mul(-1)) } }
+};
+}
+wrapping_unsigned!(u8);
+wrapping_unsigned!(u16);
+wrapping_unsigned!(u32);
+wrapping_unsigned!(u64);
+wrapping_unsigned!(u128);
+wrapping_unsigned!(usize);
+wrapping_signed!(i8);
+wrapping_signed!(i16);
+wrapping_signed!(i32);
+wrapping_signed!(i64);
+wrapping_signed!(i128);
+wrapping_signed!(isize);
+saturating_unsigned!(u8);
+saturating_unsigned!(u16);
+saturating_unsigned!(u32);
+saturating_unsigned!(u64);
+saturating_unsigned!(u128);
+saturating_unsigned!(usize);
+saturating_signed!(i8);
+saturating_signed!(i16);
+saturating_signed!(i32);
+saturating_signed!(i64);
+saturating_signed!(i128);
+saturating_signed!(isize);
+/// The magnitude a radix parse reads from `bytes[from..]`, or `None` for a
+/// byte that is not a digit of `radix`, an empty digit string, or a value
+/// past `limit`.
+///
+/// One digit loop for all twelve widths: a digit is `0-9`, `a-z` or `A-Z`
+/// below the radix, the accumulator is a `u128` because the widest value a
+/// parse can read is one, and the width's own limits are the caller's
+/// `limit`. rustc panics on a radix outside `2..=36`; this answers the
+/// error, which is what a caller that wrote one meant.
+fn radix_magnitude(bytes: &[u8], from: usize, radix: u32, limit: u128) -> Option<u128> {
+if radix < 2 || radix > 36 {
+return None;
+}
+let mut acc: u128 = 0;
+let mut i: usize = from;
+while i < bytes.len() {
+let b = bytes[i];
+let d: u32 = if b >= 48 && b <= 57 {
+(b - 48) as u32
+} else if b >= 65 && b <= 90 {
+(b - 65) as u32 + 10
+} else if b >= 97 && b <= 122 {
+(b - 97) as u32 + 10
+} else {
+return None;
+};
+if d >= radix {
+return None;
+}
+let Some(scaled) = acc.checked_mul(radix as u128) else {
+return None;
+};
+let Some(summed) = scaled.checked_add(d as u128) else {
+return None;
+};
+if summed > limit {
+return None;
+}
+acc = summed;
+i += 1;
+}
+if i == from {
+return None;
+}
+Some(acc)
+}
+/// The twelve `from_str_radix` bodies: one per width, because the limit a
+/// magnitude is judged against is the width's own, and a negative value's
+/// magnitude limit is one larger than a positive one's. `$signed` is
+/// whether the width carries a sign — a `-` read by an unsigned width is
+/// the error rustc answers.
+macro_rules! radix_parsers {
+($($name:ident($int:ty, $signed:expr, $max_pos:expr, $max_neg:expr)),* $(,)?) => {
+$(
+pub fn $name(text: &str, radix: u32) -> Result<$int, ParseIntError> {
+let bytes = text.as_bytes();
+let mut from: usize = 0;
+let mut negative = false;
+if bytes.len() > 0 {
+if bytes[0] == 45 {
+negative = true;
+from = 1;
+} else if bytes[0] == 43 {
+from = 1;
+}
+}
+if negative && !$signed {
+return Err(ParseIntError::radix_error());
+}
+let limit: u128 = if negative { $max_neg } else { $max_pos };
+let Some(mag) = radix_magnitude(bytes, from, radix, limit) else {
+return Err(ParseIntError::radix_error());
+};
+if negative {
+Ok((mag as $int).wrapping_neg())
+} else {
+Ok(mag as $int)
+}
+}
+)*
+};
+}
+radix_parsers! {
+radix_u8(u8, false, 255u128, 255u128),
+radix_u16(u16, false, 65535u128, 65535u128),
+radix_u32(u32, false, 4294967295u128, 4294967295u128),
+radix_u64(u64, false, 18446744073709551615u128, 18446744073709551615u128),
+radix_u128(u128, false, 340282366920938463463374607431768211455u128, 340282366920938463463374607431768211455u128),
+radix_usize(usize, false, 18446744073709551615u128, 18446744073709551615u128),
+radix_i8(i8, true, 127u128, 128u128),
+radix_i16(i16, true, 32767u128, 32768u128),
+radix_i32(i32, true, 2147483647u128, 2147483648u128),
+radix_i64(i64, true, 9223372036854775807u128, 9223372036854775808u128),
+radix_i128(i128, true, 170141183460469231731687303715884105727u128, 170141183460469231731687303715884105728u128),
+radix_isize(isize, true, 9223372036854775807u128, 9223372036854775808u128),
+}
+}
 "#),
-    ("net", r#"
-    /// `std::net`: the address types, their parsers and their printing.
-    ///
-    /// rustc's `Ipv4Addr` is four octets and its `Ipv6Addr` eight big-endian
-    /// groups; so are these, because `serde_core` reads `octets()` and writes
-    /// `segments()` and a layout invented here would print a plausible address
-    /// that is not the one a crate wrote. `AddrParseError` carries the same six
-    /// families rustc's does, and its `Debug` prints them, because a test that
-    /// unwraps a failed parse prints the error.
-    ///
-    /// Every answer below is rustc's, and the corpus compares the two compilers
-    /// on a table of edge cases (`conformance/corpus/net/`): a leading zero in an
-    /// IPv4 field is refused, `::` may elide one run of zero groups and no more,
-    /// an embedded IPv4 tail fills the last two groups, a scope id is decimal and
-    /// only inside brackets, and printing compresses the longest run of zero
-    /// groups (two or more) while an IPv4-mapped address prints in dotted form.
-    pub mod net {
-        use crate::core::fmt;
-        use crate::core::fmt::Debug;
-        use crate::core::fmt::Display;
-        use crate::core::str::FromStr;
-
-        /// The digits and separators the text parsers read, named once.
-        const COLON: u8 = 58;
-        const DOT: u8 = 46;
-        const PERCENT: u8 = 37;
-        const OPEN_BRACKET: u8 = 91;
-        const CLOSE_BRACKET: u8 = 93;
-        const DIGIT_ZERO: u8 = 48;
-        const DIGIT_NINE: u8 = 57;
-
-        /// Which family of address a parse refused: rustc's `AddrParseError` carries
-        /// the same fact, and its `Debug` prints it.
-        pub struct AddrParseError {
-            kind: u8,
-        }
-
-        const KIND_IPV4: u8 = 0;
-        const KIND_IPV6: u8 = 1;
-        const KIND_IP: u8 = 2;
-        const KIND_SOCKET: u8 = 3;
-        const KIND_SOCKET_V4: u8 = 4;
-        const KIND_SOCKET_V6: u8 = 5;
-
-        /// The sentence a failed parse prints. Written into the formatter rather
-        /// than returned: a function whose answer is a borrowed text is refused by
-        /// name in this build, and `AddrParseError` is printed far more often than
-        /// it is stored.
-        fn write_kind_text(f: &mut fmt::Formatter, kind: u8) {
-            if kind == KIND_IPV4 {
-                f.write_str("invalid IPv4 address syntax");
-            } else if kind == KIND_IPV6 {
-                f.write_str("invalid IPv6 address syntax");
-            } else if kind == KIND_IP {
-                f.write_str("invalid IP address syntax");
-            } else if kind == KIND_SOCKET {
-                f.write_str("invalid socket address syntax");
-            } else if kind == KIND_SOCKET_V4 {
-                f.write_str("invalid IPv4 socket address syntax");
-            } else {
-                f.write_str("invalid IPv6 socket address syntax");
-            }
-        }
-
-        /// rustc's `Debug` for the error names the family, so this does too.
-        fn write_kind_debug(f: &mut fmt::Formatter, kind: u8) {
-            if kind == KIND_IPV4 {
-                f.write_str("AddrParseError(Ipv4)");
-            } else if kind == KIND_IPV6 {
-                f.write_str("AddrParseError(Ipv6)");
-            } else if kind == KIND_IP {
-                f.write_str("AddrParseError(Ip)");
-            } else if kind == KIND_SOCKET {
-                f.write_str("AddrParseError(Socket)");
-            } else if kind == KIND_SOCKET_V4 {
-                f.write_str("AddrParseError(SocketV4)");
-            } else {
-                f.write_str("AddrParseError(SocketV6)");
-            }
-        }
-
-        impl Display for AddrParseError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write_kind_text(f, self.kind);
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Debug for AddrParseError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write_kind_debug(f, self.kind);
-                fmt::Result::Ok(())
-            }
-        }
-
-        /// An IPv4 address: rustc's four octets, network order.
-        pub struct Ipv4Addr {
-            octets: [u8; 4],
-        }
-
-        /// An IPv6 address: rustc's eight groups, network order.
-        pub struct Ipv6Addr {
-            segments: [u16; 8],
-        }
-
-        /// Either family, as rustc's enum.
-        pub enum IpAddr {
-            V4(Ipv4Addr),
-            V6(Ipv6Addr),
-        }
-
-        /// An IPv4 address and a port.
-        pub struct SocketAddrV4 {
-            ip: Ipv4Addr,
-            port: u16,
-        }
-
-        /// An IPv6 address, a port, a flow label and a scope: rustc's four fields.
-        pub struct SocketAddrV6 {
-            ip: Ipv6Addr,
-            port: u16,
-            flowinfo: u32,
-            scope_id: u32,
-        }
-
-        /// Either socket family, as rustc's enum.
-        pub enum SocketAddr {
-            V4(SocketAddrV4),
-            V6(SocketAddrV6),
-        }
-
-        impl Copy for Ipv4Addr {}
-        impl Copy for Ipv6Addr {}
-        impl Copy for IpAddr {}
-        impl Copy for SocketAddrV4 {}
-        impl Copy for SocketAddrV6 {}
-        impl Copy for SocketAddr {}
-
-        impl Clone for Ipv4Addr {
-            fn clone(&self) -> Ipv4Addr {
-                Ipv4Addr { octets: self.octets() }
-            }
-        }
-
-        impl Clone for Ipv6Addr {
-            fn clone(&self) -> Ipv6Addr {
-                Ipv6Addr { segments: self.segments() }
-            }
-        }
-
-        impl Clone for IpAddr {
-            fn clone(&self) -> IpAddr {
-                match *self {
-                    IpAddr::V4(ref a) => IpAddr::V4(a.clone()),
-                    IpAddr::V6(ref a) => IpAddr::V6(a.clone()),
-                }
-            }
-        }
-
-        impl Clone for SocketAddrV4 {
-            fn clone(&self) -> SocketAddrV4 {
-                SocketAddrV4 { ip: self.ip.clone(), port: self.port }
-            }
-        }
-
-        impl Clone for SocketAddrV6 {
-            fn clone(&self) -> SocketAddrV6 {
-                SocketAddrV6 { ip: self.ip.clone(), port: self.port, flowinfo: self.flowinfo, scope_id: self.scope_id }
-            }
-        }
-
-        impl Clone for SocketAddr {
-            fn clone(&self) -> SocketAddr {
-                match *self {
-                    SocketAddr::V4(ref a) => SocketAddr::V4(a.clone()),
-                    SocketAddr::V6(ref a) => SocketAddr::V6(a.clone()),
-                }
-            }
-        }
-
-        impl Ipv4Addr {
-            pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { octets: [0, 0, 0, 0] };
-            pub const LOCALHOST: Ipv4Addr = Ipv4Addr { octets: [127, 0, 0, 1] };
-            pub const BROADCAST: Ipv4Addr = Ipv4Addr { octets: [255, 255, 255, 255] };
-
-            pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
-                Ipv4Addr { octets: [a, b, c, d] }
-            }
-
-            pub fn octets(&self) -> [u8; 4] {
-                [self.octets[0], self.octets[1], self.octets[2], self.octets[3]]
-            }
-
-            pub fn is_unspecified(&self) -> bool {
-                self.octets[0] == 0 && self.octets[1] == 0 && self.octets[2] == 0 && self.octets[3] == 0
-            }
-
-            pub fn is_loopback(&self) -> bool {
-                self.octets[0] == 127
-            }
-
-            pub fn is_broadcast(&self) -> bool {
-                self.octets[0] == 255 && self.octets[1] == 255 && self.octets[2] == 255 && self.octets[3] == 255
-            }
-        }
-
-        impl Ipv6Addr {
-            pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 0] };
-            pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
-
-            pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
-                Ipv6Addr { segments: [a, b, c, d, e, f, g, h] }
-            }
-
-            pub fn segments(&self) -> [u16; 8] {
-                [
-                    self.segments[0], self.segments[1], self.segments[2], self.segments[3],
-                    self.segments[4], self.segments[5], self.segments[6], self.segments[7],
-                ]
-            }
-
-            pub fn octets(&self) -> [u8; 16] {
-                let mut out: [u8; 16] = [0; 16];
-                let mut i = 0;
-                while i < 8 {
-                    out[i * 2] = (self.segments[i] / 256) as u8;
-                    out[i * 2 + 1] = (self.segments[i] % 256) as u8;
-                    i = i + 1;
-                }
-                out
-            }
-
-            pub fn is_unspecified(&self) -> bool {
-                let mut i = 0;
-                while i < 8 {
-                    if self.segments[i] != 0 {
-                        return false;
-                    }
-                    i = i + 1;
-                }
-                true
-            }
-
-            pub fn is_loopback(&self) -> bool {
-                let mut i = 0;
-                while i < 7 {
-                    if self.segments[i] != 0 {
-                        return false;
-                    }
-                    i = i + 1;
-                }
-                self.segments[7] == 1
-            }
-
-            /// rustc's `to_ipv4_mapped`: an IPv4-mapped address as its IPv4 form.
-            pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
-                let mut i = 0;
-                while i < 5 {
-                    if self.segments[i] != 0 {
-                        return None;
-                    }
-                    i = i + 1;
-                }
-                if self.segments[5] != 0xffff {
-                    return None;
-                }
-                Some(Ipv4Addr {
-                    octets: [
-                        (self.segments[6] / 256) as u8,
-                        (self.segments[6] % 256) as u8,
-                        (self.segments[7] / 256) as u8,
-                        (self.segments[7] % 256) as u8,
-                    ],
-                })
-            }
-        }
-
-        impl SocketAddrV4 {
-            pub fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 {
-                SocketAddrV4 { ip: ip, port: port }
-            }
-
-            pub fn ip(&self) -> Ipv4Addr {
-                self.ip
-            }
-
-            pub fn port(&self) -> u16 {
-                self.port
-            }
-        }
-
-        impl SocketAddrV6 {
-            pub fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 {
-                SocketAddrV6 { ip: ip, port: port, flowinfo: flowinfo, scope_id: scope_id }
-            }
-
-            pub fn ip(&self) -> Ipv6Addr {
-                self.ip
-            }
-
-            pub fn port(&self) -> u16 {
-                self.port
-            }
-
-            pub fn flowinfo(&self) -> u32 {
-                self.flowinfo
-            }
-
-            pub fn scope_id(&self) -> u32 {
-                self.scope_id
-            }
-        }
-
-        impl IpAddr {
-            pub fn is_ipv4(&self) -> bool {
-                match *self {
-                    IpAddr::V4(_) => true,
-                    IpAddr::V6(_) => false,
-                }
-            }
-
-            pub fn is_ipv6(&self) -> bool {
-                match *self {
-                    IpAddr::V4(_) => false,
-                    IpAddr::V6(_) => true,
-                }
-            }
-        }
-
-        impl SocketAddr {
-            pub fn is_ipv4(&self) -> bool {
-                match *self {
-                    SocketAddr::V4(_) => true,
-                    SocketAddr::V6(_) => false,
-                }
-            }
-
-            pub fn is_ipv6(&self) -> bool {
-                match *self {
-                    SocketAddr::V4(_) => false,
-                    SocketAddr::V6(_) => true,
-                }
-            }
-        }
-
-        impl PartialEq for Ipv4Addr {
-            fn eq(&self, other: &Ipv4Addr) -> bool {
-                self.octets[0] == other.octets[0]
-                    && self.octets[1] == other.octets[1]
-                    && self.octets[2] == other.octets[2]
-                    && self.octets[3] == other.octets[3]
-            }
-        }
-
-        impl Eq for Ipv4Addr {}
-
-        impl PartialEq for Ipv6Addr {
-            fn eq(&self, other: &Ipv6Addr) -> bool {
-                let mut i = 0;
-                while i < 8 {
-                    if self.segments[i] != other.segments[i] {
-                        return false;
-                    }
-                    i = i + 1;
-                }
-                true
-            }
-        }
-
-        impl Eq for Ipv6Addr {}
-
-        impl PartialEq for SocketAddrV4 {
-            fn eq(&self, other: &SocketAddrV4) -> bool {
-                self.ip == other.ip && self.port == other.port
-            }
-        }
-
-        impl Eq for SocketAddrV4 {}
-
-        impl PartialEq for SocketAddrV6 {
-            fn eq(&self, other: &SocketAddrV6) -> bool {
-                self.ip == other.ip && self.port == other.port && self.flowinfo == other.flowinfo
-                    && self.scope_id == other.scope_id
-            }
-        }
-
-        impl Eq for SocketAddrV6 {}
-
-        impl PartialEq for IpAddr {
-            fn eq(&self, other: &IpAddr) -> bool {
-                match *self {
-                    IpAddr::V4(ref a) => match *other {
-                        IpAddr::V4(ref b) => a == b,
-                        IpAddr::V6(_) => false,
-                    },
-                    IpAddr::V6(ref a) => match *other {
-                        IpAddr::V4(_) => false,
-                        IpAddr::V6(ref b) => a == b,
-                    },
-                }
-            }
-        }
-
-        impl Eq for IpAddr {}
-
-        impl PartialEq for SocketAddr {
-            fn eq(&self, other: &SocketAddr) -> bool {
-                match *self {
-                    SocketAddr::V4(ref a) => match *other {
-                        SocketAddr::V4(ref b) => a == b,
-                        SocketAddr::V6(_) => false,
-                    },
-                    SocketAddr::V6(ref a) => match *other {
-                        SocketAddr::V4(_) => false,
-                        SocketAddr::V6(ref b) => a == b,
-                    },
-                }
-            }
-        }
-
-        impl Eq for SocketAddr {}
-
-        fn write_dec(f: &mut fmt::Formatter, value: u8) -> fmt::Result {
-            if value >= 100 {
-                f.write_uint((value / 100) as u64);
-                f.write_uint(((value / 10) % 10) as u64);
-                f.write_uint((value % 10) as u64);
-                fmt::Result::Ok(())
-            } else if value >= 10 {
-                f.write_uint((value / 10) as u64);
-                f.write_uint((value % 10) as u64);
-                fmt::Result::Ok(())
-            } else {
-                f.write_uint(value as u64);
-                fmt::Result::Ok(())
-            }
-        }
-
-        fn write_v4_octets(f: &mut fmt::Formatter, octets: [u8; 4]) -> fmt::Result {
-            write_dec(f, octets[0]);
-            f.write_str(".");
-            write_dec(f, octets[1]);
-            f.write_str(".");
-            write_dec(f, octets[2]);
-            f.write_str(".");
-            write_dec(f, octets[3]);
-            fmt::Result::Ok(())
-        }
-
-        fn write_hex_char(f: &mut fmt::Formatter, d: u16) {
-            if d == 0 {
-                f.write_str("0");
-            } else if d == 1 {
-                f.write_str("1");
-            } else if d == 2 {
-                f.write_str("2");
-            } else if d == 3 {
-                f.write_str("3");
-            } else if d == 4 {
-                f.write_str("4");
-            } else if d == 5 {
-                f.write_str("5");
-            } else if d == 6 {
-                f.write_str("6");
-            } else if d == 7 {
-                f.write_str("7");
-            } else if d == 8 {
-                f.write_str("8");
-            } else if d == 9 {
-                f.write_str("9");
-            } else if d == 10 {
-                f.write_str("a");
-            } else if d == 11 {
-                f.write_str("b");
-            } else if d == 12 {
-                f.write_str("c");
-            } else if d == 13 {
-                f.write_str("d");
-            } else if d == 14 {
-                f.write_str("e");
-            } else {
-                f.write_str("f");
-            }
-        }
-
-        fn hex_nibble(value: u16, at: u32) -> u16 {
-            let mut v: u32 = value as u32;
-            let mut i = at;
-            while i > 0 {
-                v = v / 16;
-                i = i - 1;
-            }
-            (v % 16) as u16
-        }
-
-        fn write_hex_group(f: &mut fmt::Formatter, value: u16) -> fmt::Result {
-            let mut at = 3;
-            while at > 0 && hex_nibble(value, at) == 0 {
-                at = at - 1;
-            }
-            while at > 0 {
-                write_hex_char(f, hex_nibble(value, at));
-                at = at - 1;
-            }
-            write_hex_char(f, hex_nibble(value, 0));
-            fmt::Result::Ok(())
-        }
-
-        fn write_v6_segments(f: &mut fmt::Formatter, segments: [u16; 8]) -> fmt::Result {
-            let mut best_start = 8;
-            let mut best_len = 0;
-            let mut i = 0;
-            while i < 8 {
-                if segments[i] == 0 {
-                    let start = i;
-                    let mut j = i;
-                    while j < 8 && segments[j] == 0 {
-                        j = j + 1;
-                    }
-                    if j - start > best_len {
-                        best_len = j - start;
-                        best_start = start;
-                    }
-                    i = j;
-                } else {
-                    i = i + 1;
-                }
-            }
-            if best_len < 2 {
-                best_start = 8;
-            }
-            let mut i = 0;
-            let mut wrote = false;
-            while i < 8 {
-                if i == best_start {
-                    f.write_str("::");
-                    i = best_start + best_len;
-                    wrote = false;
-                } else {
-                    if wrote {
-                        f.write_str(":");
-                    }
-                    write_hex_group(f, segments[i]);
-                    wrote = true;
-                    i = i + 1;
-                }
-            }
-            fmt::Result::Ok(())
-        }
-
-        impl Display for Ipv4Addr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write_v4_octets(f, self.octets)
-            }
-        }
-
-        impl Debug for Ipv4Addr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write_v4_octets(f, self.octets)
-            }
-        }
-
-        impl Display for Ipv6Addr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match self.to_ipv4_mapped() {
-                    Some(v4) => {
-                        f.write_str("::ffff:");
-                        write_v4_octets(f, v4.octets)
-                    }
-                    None => write_v6_segments(f, self.segments),
-                }
-            }
-        }
-
-        impl Debug for Ipv6Addr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match self.to_ipv4_mapped() {
-                    Some(v4) => {
-                        f.write_str("::ffff:");
-                        write_v4_octets(f, v4.octets)
-                    }
-                    None => write_v6_segments(f, self.segments),
-                }
-            }
-        }
-
-        impl Display for IpAddr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match *self {
-                    IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
-                    IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
-                }
-            }
-        }
-
-        impl Debug for IpAddr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match *self {
-                    IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
-                    IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
-                }
-            }
-        }
-
-        impl Display for SocketAddrV4 {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write_v4_octets(f, self.ip.octets);
-                f.write_str(":");
-                f.write_uint(self.port as u64);
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Debug for SocketAddrV4 {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write_v4_octets(f, self.ip.octets);
-                f.write_str(":");
-                f.write_uint(self.port as u64);
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Display for SocketAddrV6 {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("[");
-                match self.ip.to_ipv4_mapped() {
-                    Some(v4) => {
-                        f.write_str("::ffff:");
-                        write_v4_octets(f, v4.octets);
-                    }
-                    None => { write_v6_segments(f, self.ip.segments); }
-                }
-                if self.scope_id != 0 {
-                    f.write_str("%");
-                    f.write_uint(self.scope_id as u64);
-                }
-                f.write_str("]:");
-                f.write_uint(self.port as u64);
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Debug for SocketAddrV6 {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("[");
-                match self.ip.to_ipv4_mapped() {
-                    Some(v4) => {
-                        f.write_str("::ffff:");
-                        write_v4_octets(f, v4.octets);
-                    }
-                    None => { write_v6_segments(f, self.ip.segments); }
-                }
-                if self.scope_id != 0 {
-                    f.write_str("%");
-                    f.write_uint(self.scope_id as u64);
-                }
-                f.write_str("]:");
-                f.write_uint(self.port as u64);
-                fmt::Result::Ok(())
-            }
-        }
-
-        impl Display for SocketAddr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match *self {
-                    SocketAddr::V4(ref a) => {
-                        write_v4_octets(f, a.ip.octets);
-                        f.write_str(":");
-                        f.write_uint(a.port as u64);
-                        fmt::Result::Ok(())
-                    }
-                    SocketAddr::V6(ref a) => {
-                        f.write_str("[");
-                        match a.ip.to_ipv4_mapped() {
-                            Some(v4) => {
-                                f.write_str("::ffff:");
-                                write_v4_octets(f, v4.octets);
-                            }
-                            None => { write_v6_segments(f, a.ip.segments); }
-                        }
-                        if a.scope_id != 0 {
-                            f.write_str("%");
-                            f.write_uint(a.scope_id as u64);
-                        }
-                        f.write_str("]:");
-                        f.write_uint(a.port as u64);
-                        fmt::Result::Ok(())
-                    }
-                }
-            }
-        }
-
-        impl Debug for SocketAddr {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match *self {
-                    SocketAddr::V4(ref a) => {
-                        write_v4_octets(f, a.ip.octets);
-                        f.write_str(":");
-                        f.write_uint(a.port as u64);
-                        fmt::Result::Ok(())
-                    }
-                    SocketAddr::V6(ref a) => {
-                        f.write_str("[");
-                        match a.ip.to_ipv4_mapped() {
-                            Some(v4) => {
-                                f.write_str("::ffff:");
-                                write_v4_octets(f, v4.octets);
-                            }
-                            None => { write_v6_segments(f, a.ip.segments); }
-                        }
-                        if a.scope_id != 0 {
-                            f.write_str("%");
-                            f.write_uint(a.scope_id as u64);
-                        }
-                        f.write_str("]:");
-                        f.write_uint(a.port as u64);
-                        fmt::Result::Ok(())
-                    }
-                }
-            }
-        }
-
-        fn hex_value(c: u8) -> u32 {
-            if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-                (c - DIGIT_ZERO) as u32
-            } else if c >= 97 && c <= 102 {
-                ((c - 97) as u32) + 10
-            } else if c >= 65 && c <= 70 {
-                ((c - 65) as u32) + 10
-            } else {
-                99
-            }
-        }
-
-        fn parse_v4_at(b: &[u8], start: usize, end: usize) -> Option<Ipv4Addr> {
-            let mut out: [u8; 4] = [0; 4];
-            let mut field = 0;
-            let mut value: u32 = 0;
-            let mut digits = 0;
-            let mut i = start;
-            while i < end {
-                let c = b[i];
-                if c == DOT {
-                    if digits == 0 {
-                        return None;
-                    }
-                    out[field] = value as u8;
-                    field = field + 1;
-                    if field > 3 {
-                        return None;
-                    }
-                    value = 0;
-                    digits = 0;
-                } else if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-                    if digits == 3 {
-                        return None;
-                    }
-                    if digits == 1 && value == 0 {
-                        return None;
-                    }
-                    value = value * 10 + ((c - DIGIT_ZERO) as u32);
-                    if value > 255 {
-                        return None;
-                    }
-                    digits = digits + 1;
-                } else {
-                    return None;
-                }
-                i = i + 1;
-            }
-            if digits == 0 || field != 3 {
-                return None;
-            }
-            out[3] = value as u8;
-            Some(Ipv4Addr { octets: out })
-        }
-
-        fn parse_port(b: &[u8], start: usize, end: usize) -> Option<u16> {
-            if start >= end {
-                return None;
-            }
-            let mut value: u32 = 0;
-            let mut i = start;
-            while i < end {
-                let c = b[i];
-                if c < DIGIT_ZERO || c > DIGIT_NINE {
-                    return None;
-                }
-                value = value * 10 + ((c - DIGIT_ZERO) as u32);
-                if value > 65535 {
-                    return None;
-                }
-                i = i + 1;
-            }
-            Some(value as u16)
-        }
-
-        fn parse_v6_at(b: &[u8], start: usize, end: usize) -> Option<Ipv6Addr> {
-            if start >= end {
-                return None;
-            }
-            let mut front: [u16; 8] = [0; 8];
-            let mut back: [u16; 8] = [0; 8];
-            let mut front_n = 0;
-            let mut back_n = 0;
-            let mut in_back = false;
-            let mut saw_double = false;
-            let mut need_piece = false;
-            let mut i = start;
-            while i < end {
-                if b[i] == COLON {
-                    if i + 1 < end && b[i + 1] == COLON {
-                        if saw_double {
-                            return None;
-                        }
-                        saw_double = true;
-                        in_back = true;
-                        i = i + 2;
-                        need_piece = false;
-                    } else {
-                        return None;
-                    }
-                } else {
-                    let piece_start = i;
-                    let mut dots = 0;
-                    let mut value: u32 = 0;
-                    let mut digits = 0;
-                    while i < end && b[i] != COLON {
-                        let c = b[i];
-                        if c == DOT {
-                            dots = dots + 1;
-                        } else {
-                            let d = hex_value(c);
-                            if d > 15 {
-                                return None;
-                            }
-                            value = value * 16 + d;
-                            digits = digits + 1;
-                        }
-                        i = i + 1;
-                    }
-                    if dots > 0 {
-                        if i < end {
-                            return None;
-                        }
-                        let addr = match parse_v4_at(b, piece_start, i) {
-                            Some(v4) => v4,
-                            None => return None,
-                        };
-                        let o = addr.octets;
-                        let hi = ((o[0] as u16) * 256) + (o[1] as u16);
-                        let lo = ((o[2] as u16) * 256) + (o[3] as u16);
-                        if in_back {
-                            if back_n + 2 > 8 {
-                                return None;
-                            }
-                            back[back_n] = hi;
-                            back[back_n + 1] = lo;
-                            back_n = back_n + 2;
-                        } else {
-                            if front_n + 2 > 8 {
-                                return None;
-                            }
-                            front[front_n] = hi;
-                            front[front_n + 1] = lo;
-                            front_n = front_n + 2;
-                        }
-                    } else {
-                        if digits == 0 || digits > 4 {
-                            return None;
-                        }
-                        let group = value as u16;
-                        if in_back {
-                            if back_n + 1 > 8 {
-                                return None;
-                            }
-                            back[back_n] = group;
-                            back_n = back_n + 1;
-                        } else {
-                            if front_n + 1 > 8 {
-                                return None;
-                            }
-                            front[front_n] = group;
-                            front_n = front_n + 1;
-                        }
-                    }
-                    need_piece = false;
-                    if i < end {
-                        if i + 1 < end && b[i + 1] == COLON {
-                            if saw_double {
-                                return None;
-                            }
-                            saw_double = true;
-                            in_back = true;
-                            i = i + 2;
-                            need_piece = false;
-                        } else {
-                            i = i + 1;
-                            need_piece = true;
-                        }
-                    }
-                }
-            }
-            if need_piece {
-                return None;
-            }
-            let total = front_n + back_n;
-            if saw_double {
-                if total > 7 {
-                    return None;
-                }
-            } else if total != 8 {
-                return None;
-            }
-            let mut segments: [u16; 8] = [0; 8];
-            let mut k = 0;
-            while k < front_n {
-                segments[k] = front[k];
-                k = k + 1;
-            }
-            let back_at = 8 - back_n;
-            let mut k = 0;
-            while k < back_n {
-                segments[back_at + k] = back[k];
-                k = k + 1;
-            }
-            Some(Ipv6Addr { segments: segments })
-        }
-
-        fn close_bracket(b: &[u8], start: usize, end: usize) -> Option<usize> {
-            if start >= end || b[start] != OPEN_BRACKET {
-                return None;
-            }
-            let mut i = start + 1;
-            while i < end {
-                if b[i] == CLOSE_BRACKET {
-                    return Some(i);
-                }
-                i = i + 1;
-            }
-            None
-        }
-
-        fn parse_v6_bracketed(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV6> {
-            let close = match close_bracket(b, start, end) {
-                Some(at) => at,
-                None => return None,
-            };
-            if close + 1 >= end || b[close + 1] != COLON {
-                return None;
-            }
-            let port = match parse_port(b, close + 2, end) {
-                Some(p) => p,
-                None => return None,
-            };
-            let mut percent = close;
-            let mut i = start + 1;
-            while i < close {
-                if b[i] == PERCENT {
-                    percent = i;
-                    break;
-                }
-                i = i + 1;
-            }
-            let addr = match parse_v6_at(b, start + 1, percent) {
-                Some(a) => a,
-                None => return None,
-            };
-            let mut scope: u32 = 0;
-            if percent < close {
-                let digits = match parse_scope(b, percent + 1, close) {
-                    Some(s) => s,
-                    None => return None,
-                };
-                scope = digits;
-            }
-            Some(SocketAddrV6 { ip: addr, port: port, flowinfo: 0, scope_id: scope })
-        }
-
-        fn parse_scope(b: &[u8], start: usize, end: usize) -> Option<u32> {
-            if start >= end {
-                return None;
-            }
-            let mut value: u32 = 0;
-            let mut i = start;
-            while i < end {
-                let c = b[i];
-                if c < DIGIT_ZERO || c > DIGIT_NINE {
-                    return None;
-                }
-                if value > 429496728 {
-                    return None;
-                }
-                value = value * 10 + ((c - DIGIT_ZERO) as u32);
-                i = i + 1;
-            }
-            Some(value)
-        }
-
-        fn parse_socket_v4_at(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV4> {
-            let mut at = end;
-            let mut found = false;
-            let mut i = start;
-            while i < end {
-                if b[i] == COLON {
-                    at = i;
-                    found = true;
-                }
-                i = i + 1;
-            }
-            if !found || at + 1 >= end {
-                return None;
-            }
-            let ip = match parse_v4_at(b, start, at) {
-                Some(a) => a,
-                None => return None,
-            };
-            let port = match parse_port(b, at + 1, end) {
-                Some(p) => p,
-                None => return None,
-            };
-            Some(SocketAddrV4 { ip: ip, port: port })
-        }
-
-        impl FromStr for Ipv4Addr {
-            type Err = AddrParseError;
-            fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> {
-                match parse_v4_at(s.as_bytes(), 0, s.len()) {
-                    Some(addr) => Ok(addr),
-                    None => Err(AddrParseError { kind: KIND_IPV4 }),
-                }
-            }
-        }
-
-        impl FromStr for Ipv6Addr {
-            type Err = AddrParseError;
-            fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> {
-                match parse_v6_at(s.as_bytes(), 0, s.len()) {
-                    Some(addr) => Ok(addr),
-                    None => Err(AddrParseError { kind: KIND_IPV6 }),
-                }
-            }
-        }
-
-        impl FromStr for IpAddr {
-            type Err = AddrParseError;
-            fn from_str(s: &str) -> Result<IpAddr, AddrParseError> {
-                let b = s.as_bytes();
-                match parse_v4_at(b, 0, b.len()) {
-                    Some(addr) => Ok(IpAddr::V4(addr)),
-                    None => match parse_v6_at(b, 0, b.len()) {
-                        Some(addr) => Ok(IpAddr::V6(addr)),
-                        None => Err(AddrParseError { kind: KIND_IP }),
-                    },
-                }
-            }
-        }
-
-        impl FromStr for SocketAddrV4 {
-            type Err = AddrParseError;
-            fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> {
-                match parse_socket_v4_at(s.as_bytes(), 0, s.len()) {
-                    Some(addr) => Ok(addr),
-                    None => Err(AddrParseError { kind: KIND_SOCKET_V4 }),
-                }
-            }
-        }
-
-        impl FromStr for SocketAddrV6 {
-            type Err = AddrParseError;
-            fn from_str(s: &str) -> Result<SocketAddrV6, AddrParseError> {
-                match parse_v6_bracketed(s.as_bytes(), 0, s.len()) {
-                    Some(addr) => Ok(addr),
-                    None => Err(AddrParseError { kind: KIND_SOCKET_V6 }),
-                }
-            }
-        }
-
-        impl FromStr for SocketAddr {
-            type Err = AddrParseError;
-            fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
-                let b = s.as_bytes();
-                if b.len() > 0 && b[0] == OPEN_BRACKET {
-                    match parse_v6_bracketed(b, 0, b.len()) {
-                        Some(addr) => Ok(SocketAddr::V6(addr)),
-                        None => Err(AddrParseError { kind: KIND_SOCKET }),
-                    }
-                } else {
-                    match parse_socket_v4_at(b, 0, b.len()) {
-                        Some(addr) => Ok(SocketAddr::V4(addr)),
-                        None => Err(AddrParseError { kind: KIND_SOCKET }),
-                    }
-                }
-            }
-        }
-
-        impl From<[u8; 4]> for Ipv4Addr {
-            fn from(octets: [u8; 4]) -> Ipv4Addr {
-                Ipv4Addr { octets: octets }
-            }
-        }
-
-        impl From<[u8; 16]> for Ipv6Addr {
-            fn from(octets: [u8; 16]) -> Ipv6Addr {
-                let mut segments: [u16; 8] = [0; 8];
-                let mut i = 0;
-                while i < 8 {
-                    segments[i] = ((octets[i * 2] as u16) * 256) + (octets[i * 2 + 1] as u16);
-                    i = i + 1;
-                }
-                Ipv6Addr { segments: segments }
-            }
-        }
-
-        impl From<Ipv4Addr> for IpAddr {
-            fn from(addr: Ipv4Addr) -> IpAddr {
-                IpAddr::V4(addr)
-            }
-        }
-
-        impl From<Ipv6Addr> for IpAddr {
-            fn from(addr: Ipv6Addr) -> IpAddr {
-                IpAddr::V6(addr)
-            }
-        }
-    }
+    ("net", r#"/// `std::net`: the address types, their parsers and their printing.
+///
+/// rustc's `Ipv4Addr` is four octets and its `Ipv6Addr` eight big-endian
+/// groups; so are these, because `serde_core` reads `octets()` and writes
+/// `segments()` and a layout invented here would print a plausible address
+/// that is not the one a crate wrote. `AddrParseError` carries the same six
+/// families rustc's does, and its `Debug` prints them, because a test that
+/// unwraps a failed parse prints the error.
+///
+/// Every answer below is rustc's, and the corpus compares the two compilers
+/// on a table of edge cases (`conformance/corpus/net/`): a leading zero in an
+/// IPv4 field is refused, `::` may elide one run of zero groups and no more,
+/// an embedded IPv4 tail fills the last two groups, a scope id is decimal and
+/// only inside brackets, and printing compresses the longest run of zero
+/// groups (two or more) while an IPv4-mapped address prints in dotted form.
+pub mod net {
+use crate::core::fmt;
+use crate::core::fmt::Debug;
+use crate::core::fmt::Display;
+use crate::core::str::FromStr;
+/// The digits and separators the text parsers read, named once.
+const COLON: u8 = 58;
+const DOT: u8 = 46;
+const PERCENT: u8 = 37;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+/// Which family of address a parse refused: rustc's `AddrParseError` carries
+/// the same fact, and its `Debug` prints it.
+pub struct AddrParseError {
+kind: u8,
+}
+const KIND_IPV4: u8 = 0;
+const KIND_IPV6: u8 = 1;
+const KIND_IP: u8 = 2;
+const KIND_SOCKET: u8 = 3;
+const KIND_SOCKET_V4: u8 = 4;
+const KIND_SOCKET_V6: u8 = 5;
+/// The sentence a failed parse prints. Written into the formatter rather
+/// than returned: a function whose answer is a borrowed text is refused by
+/// name in this build, and `AddrParseError` is printed far more often than
+/// it is stored.
+fn write_kind_text(f: &mut fmt::Formatter, kind: u8) {
+if kind == KIND_IPV4 {
+f.write_str("invalid IPv4 address syntax");
+} else if kind == KIND_IPV6 {
+f.write_str("invalid IPv6 address syntax");
+} else if kind == KIND_IP {
+f.write_str("invalid IP address syntax");
+} else if kind == KIND_SOCKET {
+f.write_str("invalid socket address syntax");
+} else if kind == KIND_SOCKET_V4 {
+f.write_str("invalid IPv4 socket address syntax");
+} else {
+f.write_str("invalid IPv6 socket address syntax");
+}
+}
+/// rustc's `Debug` for the error names the family, so this does too.
+fn write_kind_debug(f: &mut fmt::Formatter, kind: u8) {
+if kind == KIND_IPV4 {
+f.write_str("AddrParseError(Ipv4)");
+} else if kind == KIND_IPV6 {
+f.write_str("AddrParseError(Ipv6)");
+} else if kind == KIND_IP {
+f.write_str("AddrParseError(Ip)");
+} else if kind == KIND_SOCKET {
+f.write_str("AddrParseError(Socket)");
+} else if kind == KIND_SOCKET_V4 {
+f.write_str("AddrParseError(SocketV4)");
+} else {
+f.write_str("AddrParseError(SocketV6)");
+}
+}
+impl Display for AddrParseError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+write_kind_text(f, self.kind);
+fmt::Result::Ok(())
+}
+}
+impl Debug for AddrParseError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+write_kind_debug(f, self.kind);
+fmt::Result::Ok(())
+}
+}
+/// An IPv4 address: rustc's four octets, network order.
+pub struct Ipv4Addr {
+octets: [u8; 4],
+}
+/// An IPv6 address: rustc's eight groups, network order.
+pub struct Ipv6Addr {
+segments: [u16; 8],
+}
+/// Either family, as rustc's enum.
+pub enum IpAddr {
+V4(Ipv4Addr),
+V6(Ipv6Addr),
+}
+/// An IPv4 address and a port.
+pub struct SocketAddrV4 {
+ip: Ipv4Addr,
+port: u16,
+}
+/// An IPv6 address, a port, a flow label and a scope: rustc's four fields.
+pub struct SocketAddrV6 {
+ip: Ipv6Addr,
+port: u16,
+flowinfo: u32,
+scope_id: u32,
+}
+/// Either socket family, as rustc's enum.
+pub enum SocketAddr {
+V4(SocketAddrV4),
+V6(SocketAddrV6),
+}
+impl Copy for Ipv4Addr {}
+impl Copy for Ipv6Addr {}
+impl Copy for IpAddr {}
+impl Copy for SocketAddrV4 {}
+impl Copy for SocketAddrV6 {}
+impl Copy for SocketAddr {}
+impl Clone for Ipv4Addr {
+fn clone(&self) -> Ipv4Addr {
+Ipv4Addr { octets: self.octets() }
+}
+}
+impl Clone for Ipv6Addr {
+fn clone(&self) -> Ipv6Addr {
+Ipv6Addr { segments: self.segments() }
+}
+}
+impl Clone for IpAddr {
+fn clone(&self) -> IpAddr {
+match *self {
+IpAddr::V4(ref a) => IpAddr::V4(a.clone()),
+IpAddr::V6(ref a) => IpAddr::V6(a.clone()),
+}
+}
+}
+impl Clone for SocketAddrV4 {
+fn clone(&self) -> SocketAddrV4 {
+SocketAddrV4 { ip: self.ip.clone(), port: self.port }
+}
+}
+impl Clone for SocketAddrV6 {
+fn clone(&self) -> SocketAddrV6 {
+SocketAddrV6 { ip: self.ip.clone(), port: self.port, flowinfo: self.flowinfo, scope_id: self.scope_id }
+}
+}
+impl Clone for SocketAddr {
+fn clone(&self) -> SocketAddr {
+match *self {
+SocketAddr::V4(ref a) => SocketAddr::V4(a.clone()),
+SocketAddr::V6(ref a) => SocketAddr::V6(a.clone()),
+}
+}
+}
+impl Ipv4Addr {
+pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { octets: [0, 0, 0, 0] };
+pub const LOCALHOST: Ipv4Addr = Ipv4Addr { octets: [127, 0, 0, 1] };
+pub const BROADCAST: Ipv4Addr = Ipv4Addr { octets: [255, 255, 255, 255] };
+pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+Ipv4Addr { octets: [a, b, c, d] }
+}
+pub fn octets(&self) -> [u8; 4] {
+[self.octets[0], self.octets[1], self.octets[2], self.octets[3]]
+}
+pub fn is_unspecified(&self) -> bool {
+self.octets[0] == 0 && self.octets[1] == 0 && self.octets[2] == 0 && self.octets[3] == 0
+}
+pub fn is_loopback(&self) -> bool {
+self.octets[0] == 127
+}
+pub fn is_broadcast(&self) -> bool {
+self.octets[0] == 255 && self.octets[1] == 255 && self.octets[2] == 255 && self.octets[3] == 255
+}
+}
+impl Ipv6Addr {
+pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 0] };
+pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
+pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+Ipv6Addr { segments: [a, b, c, d, e, f, g, h] }
+}
+pub fn segments(&self) -> [u16; 8] {
+[
+self.segments[0], self.segments[1], self.segments[2], self.segments[3],
+self.segments[4], self.segments[5], self.segments[6], self.segments[7],
+]
+}
+pub fn octets(&self) -> [u8; 16] {
+let mut out: [u8; 16] = [0; 16];
+let mut i = 0;
+while i < 8 {
+out[i * 2] = (self.segments[i] / 256) as u8;
+out[i * 2 + 1] = (self.segments[i] % 256) as u8;
+i = i + 1;
+}
+out
+}
+pub fn is_unspecified(&self) -> bool {
+let mut i = 0;
+while i < 8 {
+if self.segments[i] != 0 {
+return false;
+}
+i = i + 1;
+}
+true
+}
+pub fn is_loopback(&self) -> bool {
+let mut i = 0;
+while i < 7 {
+if self.segments[i] != 0 {
+return false;
+}
+i = i + 1;
+}
+self.segments[7] == 1
+}
+/// rustc's `to_ipv4_mapped`: an IPv4-mapped address as its IPv4 form.
+pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+let mut i = 0;
+while i < 5 {
+if self.segments[i] != 0 {
+return None;
+}
+i = i + 1;
+}
+if self.segments[5] != 0xffff {
+return None;
+}
+Some(Ipv4Addr {
+octets: [
+(self.segments[6] / 256) as u8,
+(self.segments[6] % 256) as u8,
+(self.segments[7] / 256) as u8,
+(self.segments[7] % 256) as u8,
+],
+})
+}
+}
+impl SocketAddrV4 {
+pub fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 {
+SocketAddrV4 { ip: ip, port: port }
+}
+pub fn ip(&self) -> Ipv4Addr {
+self.ip
+}
+pub fn port(&self) -> u16 {
+self.port
+}
+}
+impl SocketAddrV6 {
+pub fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 {
+SocketAddrV6 { ip: ip, port: port, flowinfo: flowinfo, scope_id: scope_id }
+}
+pub fn ip(&self) -> Ipv6Addr {
+self.ip
+}
+pub fn port(&self) -> u16 {
+self.port
+}
+pub fn flowinfo(&self) -> u32 {
+self.flowinfo
+}
+pub fn scope_id(&self) -> u32 {
+self.scope_id
+}
+}
+impl IpAddr {
+pub fn is_ipv4(&self) -> bool {
+match *self {
+IpAddr::V4(_) => true,
+IpAddr::V6(_) => false,
+}
+}
+pub fn is_ipv6(&self) -> bool {
+match *self {
+IpAddr::V4(_) => false,
+IpAddr::V6(_) => true,
+}
+}
+}
+impl SocketAddr {
+pub fn is_ipv4(&self) -> bool {
+match *self {
+SocketAddr::V4(_) => true,
+SocketAddr::V6(_) => false,
+}
+}
+pub fn is_ipv6(&self) -> bool {
+match *self {
+SocketAddr::V4(_) => false,
+SocketAddr::V6(_) => true,
+}
+}
+}
+impl PartialEq for Ipv4Addr {
+fn eq(&self, other: &Ipv4Addr) -> bool {
+self.octets[0] == other.octets[0]
+&& self.octets[1] == other.octets[1]
+&& self.octets[2] == other.octets[2]
+&& self.octets[3] == other.octets[3]
+}
+}
+impl Eq for Ipv4Addr {}
+impl PartialEq for Ipv6Addr {
+fn eq(&self, other: &Ipv6Addr) -> bool {
+let mut i = 0;
+while i < 8 {
+if self.segments[i] != other.segments[i] {
+return false;
+}
+i = i + 1;
+}
+true
+}
+}
+impl Eq for Ipv6Addr {}
+impl PartialEq for SocketAddrV4 {
+fn eq(&self, other: &SocketAddrV4) -> bool {
+self.ip == other.ip && self.port == other.port
+}
+}
+impl Eq for SocketAddrV4 {}
+impl PartialEq for SocketAddrV6 {
+fn eq(&self, other: &SocketAddrV6) -> bool {
+self.ip == other.ip && self.port == other.port && self.flowinfo == other.flowinfo
+&& self.scope_id == other.scope_id
+}
+}
+impl Eq for SocketAddrV6 {}
+impl PartialEq for IpAddr {
+fn eq(&self, other: &IpAddr) -> bool {
+match *self {
+IpAddr::V4(ref a) => match *other {
+IpAddr::V4(ref b) => a == b,
+IpAddr::V6(_) => false,
+},
+IpAddr::V6(ref a) => match *other {
+IpAddr::V4(_) => false,
+IpAddr::V6(ref b) => a == b,
+},
+}
+}
+}
+impl Eq for IpAddr {}
+impl PartialEq for SocketAddr {
+fn eq(&self, other: &SocketAddr) -> bool {
+match *self {
+SocketAddr::V4(ref a) => match *other {
+SocketAddr::V4(ref b) => a == b,
+SocketAddr::V6(_) => false,
+},
+SocketAddr::V6(ref a) => match *other {
+SocketAddr::V4(_) => false,
+SocketAddr::V6(ref b) => a == b,
+},
+}
+}
+}
+impl Eq for SocketAddr {}
+fn write_dec(f: &mut fmt::Formatter, value: u8) -> fmt::Result {
+if value >= 100 {
+f.write_uint((value / 100) as u64);
+f.write_uint(((value / 10) % 10) as u64);
+f.write_uint((value % 10) as u64);
+fmt::Result::Ok(())
+} else if value >= 10 {
+f.write_uint((value / 10) as u64);
+f.write_uint((value % 10) as u64);
+fmt::Result::Ok(())
+} else {
+f.write_uint(value as u64);
+fmt::Result::Ok(())
+}
+}
+fn write_v4_octets(f: &mut fmt::Formatter, octets: [u8; 4]) -> fmt::Result {
+write_dec(f, octets[0]);
+f.write_str(".");
+write_dec(f, octets[1]);
+f.write_str(".");
+write_dec(f, octets[2]);
+f.write_str(".");
+write_dec(f, octets[3]);
+fmt::Result::Ok(())
+}
+fn write_hex_char(f: &mut fmt::Formatter, d: u16) {
+if d == 0 {
+f.write_str("0");
+} else if d == 1 {
+f.write_str("1");
+} else if d == 2 {
+f.write_str("2");
+} else if d == 3 {
+f.write_str("3");
+} else if d == 4 {
+f.write_str("4");
+} else if d == 5 {
+f.write_str("5");
+} else if d == 6 {
+f.write_str("6");
+} else if d == 7 {
+f.write_str("7");
+} else if d == 8 {
+f.write_str("8");
+} else if d == 9 {
+f.write_str("9");
+} else if d == 10 {
+f.write_str("a");
+} else if d == 11 {
+f.write_str("b");
+} else if d == 12 {
+f.write_str("c");
+} else if d == 13 {
+f.write_str("d");
+} else if d == 14 {
+f.write_str("e");
+} else {
+f.write_str("f");
+}
+}
+fn hex_nibble(value: u16, at: u32) -> u16 {
+let mut v: u32 = value as u32;
+let mut i = at;
+while i > 0 {
+v = v / 16;
+i = i - 1;
+}
+(v % 16) as u16
+}
+fn write_hex_group(f: &mut fmt::Formatter, value: u16) -> fmt::Result {
+let mut at = 3;
+while at > 0 && hex_nibble(value, at) == 0 {
+at = at - 1;
+}
+while at > 0 {
+write_hex_char(f, hex_nibble(value, at));
+at = at - 1;
+}
+write_hex_char(f, hex_nibble(value, 0));
+fmt::Result::Ok(())
+}
+fn write_v6_segments(f: &mut fmt::Formatter, segments: [u16; 8]) -> fmt::Result {
+let mut best_start = 8;
+let mut best_len = 0;
+let mut i = 0;
+while i < 8 {
+if segments[i] == 0 {
+let start = i;
+let mut j = i;
+while j < 8 && segments[j] == 0 {
+j = j + 1;
+}
+if j - start > best_len {
+best_len = j - start;
+best_start = start;
+}
+i = j;
+} else {
+i = i + 1;
+}
+}
+if best_len < 2 {
+best_start = 8;
+}
+let mut i = 0;
+let mut wrote = false;
+while i < 8 {
+if i == best_start {
+f.write_str("::");
+i = best_start + best_len;
+wrote = false;
+} else {
+if wrote {
+f.write_str(":");
+}
+write_hex_group(f, segments[i]);
+wrote = true;
+i = i + 1;
+}
+}
+fmt::Result::Ok(())
+}
+impl Display for Ipv4Addr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+write_v4_octets(f, self.octets)
+}
+}
+impl Debug for Ipv4Addr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+write_v4_octets(f, self.octets)
+}
+}
+impl Display for Ipv6Addr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match self.to_ipv4_mapped() {
+Some(v4) => {
+f.write_str("::ffff:");
+write_v4_octets(f, v4.octets)
+}
+None => write_v6_segments(f, self.segments),
+}
+}
+}
+impl Debug for Ipv6Addr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match self.to_ipv4_mapped() {
+Some(v4) => {
+f.write_str("::ffff:");
+write_v4_octets(f, v4.octets)
+}
+None => write_v6_segments(f, self.segments),
+}
+}
+}
+impl Display for IpAddr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match *self {
+IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
+IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
+}
+}
+}
+impl Debug for IpAddr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match *self {
+IpAddr::V4(ref a) => write_v4_octets(f, a.octets),
+IpAddr::V6(ref a) => write_v6_segments(f, a.segments),
+}
+}
+}
+impl Display for SocketAddrV4 {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+write_v4_octets(f, self.ip.octets);
+f.write_str(":");
+f.write_uint(self.port as u64);
+fmt::Result::Ok(())
+}
+}
+impl Debug for SocketAddrV4 {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+write_v4_octets(f, self.ip.octets);
+f.write_str(":");
+f.write_uint(self.port as u64);
+fmt::Result::Ok(())
+}
+}
+impl Display for SocketAddrV6 {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("[");
+match self.ip.to_ipv4_mapped() {
+Some(v4) => {
+f.write_str("::ffff:");
+write_v4_octets(f, v4.octets);
+}
+None => { write_v6_segments(f, self.ip.segments); }
+}
+if self.scope_id != 0 {
+f.write_str("%");
+f.write_uint(self.scope_id as u64);
+}
+f.write_str("]:");
+f.write_uint(self.port as u64);
+fmt::Result::Ok(())
+}
+}
+impl Debug for SocketAddrV6 {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("[");
+match self.ip.to_ipv4_mapped() {
+Some(v4) => {
+f.write_str("::ffff:");
+write_v4_octets(f, v4.octets);
+}
+None => { write_v6_segments(f, self.ip.segments); }
+}
+if self.scope_id != 0 {
+f.write_str("%");
+f.write_uint(self.scope_id as u64);
+}
+f.write_str("]:");
+f.write_uint(self.port as u64);
+fmt::Result::Ok(())
+}
+}
+impl Display for SocketAddr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match *self {
+SocketAddr::V4(ref a) => {
+write_v4_octets(f, a.ip.octets);
+f.write_str(":");
+f.write_uint(a.port as u64);
+fmt::Result::Ok(())
+}
+SocketAddr::V6(ref a) => {
+f.write_str("[");
+match a.ip.to_ipv4_mapped() {
+Some(v4) => {
+f.write_str("::ffff:");
+write_v4_octets(f, v4.octets);
+}
+None => { write_v6_segments(f, a.ip.segments); }
+}
+if a.scope_id != 0 {
+f.write_str("%");
+f.write_uint(a.scope_id as u64);
+}
+f.write_str("]:");
+f.write_uint(a.port as u64);
+fmt::Result::Ok(())
+}
+}
+}
+}
+impl Debug for SocketAddr {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+match *self {
+SocketAddr::V4(ref a) => {
+write_v4_octets(f, a.ip.octets);
+f.write_str(":");
+f.write_uint(a.port as u64);
+fmt::Result::Ok(())
+}
+SocketAddr::V6(ref a) => {
+f.write_str("[");
+match a.ip.to_ipv4_mapped() {
+Some(v4) => {
+f.write_str("::ffff:");
+write_v4_octets(f, v4.octets);
+}
+None => { write_v6_segments(f, a.ip.segments); }
+}
+if a.scope_id != 0 {
+f.write_str("%");
+f.write_uint(a.scope_id as u64);
+}
+f.write_str("]:");
+f.write_uint(a.port as u64);
+fmt::Result::Ok(())
+}
+}
+}
+}
+fn hex_value(c: u8) -> u32 {
+if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+(c - DIGIT_ZERO) as u32
+} else if c >= 97 && c <= 102 {
+((c - 97) as u32) + 10
+} else if c >= 65 && c <= 70 {
+((c - 65) as u32) + 10
+} else {
+99
+}
+}
+fn parse_v4_at(b: &[u8], start: usize, end: usize) -> Option<Ipv4Addr> {
+let mut out: [u8; 4] = [0; 4];
+let mut field = 0;
+let mut value: u32 = 0;
+let mut digits = 0;
+let mut i = start;
+while i < end {
+let c = b[i];
+if c == DOT {
+if digits == 0 {
+return None;
+}
+out[field] = value as u8;
+field = field + 1;
+if field > 3 {
+return None;
+}
+value = 0;
+digits = 0;
+} else if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+if digits == 3 {
+return None;
+}
+if digits == 1 && value == 0 {
+return None;
+}
+value = value * 10 + ((c - DIGIT_ZERO) as u32);
+if value > 255 {
+return None;
+}
+digits = digits + 1;
+} else {
+return None;
+}
+i = i + 1;
+}
+if digits == 0 || field != 3 {
+return None;
+}
+out[3] = value as u8;
+Some(Ipv4Addr { octets: out })
+}
+fn parse_port(b: &[u8], start: usize, end: usize) -> Option<u16> {
+if start >= end {
+return None;
+}
+let mut value: u32 = 0;
+let mut i = start;
+while i < end {
+let c = b[i];
+if c < DIGIT_ZERO || c > DIGIT_NINE {
+return None;
+}
+value = value * 10 + ((c - DIGIT_ZERO) as u32);
+if value > 65535 {
+return None;
+}
+i = i + 1;
+}
+Some(value as u16)
+}
+fn parse_v6_at(b: &[u8], start: usize, end: usize) -> Option<Ipv6Addr> {
+if start >= end {
+return None;
+}
+let mut front: [u16; 8] = [0; 8];
+let mut back: [u16; 8] = [0; 8];
+let mut front_n = 0;
+let mut back_n = 0;
+let mut in_back = false;
+let mut saw_double = false;
+let mut need_piece = false;
+let mut i = start;
+while i < end {
+if b[i] == COLON {
+if i + 1 < end && b[i + 1] == COLON {
+if saw_double {
+return None;
+}
+saw_double = true;
+in_back = true;
+i = i + 2;
+need_piece = false;
+} else {
+return None;
+}
+} else {
+let piece_start = i;
+let mut dots = 0;
+let mut value: u32 = 0;
+let mut digits = 0;
+while i < end && b[i] != COLON {
+let c = b[i];
+if c == DOT {
+dots = dots + 1;
+} else {
+let d = hex_value(c);
+if d > 15 {
+return None;
+}
+value = value * 16 + d;
+digits = digits + 1;
+}
+i = i + 1;
+}
+if dots > 0 {
+if i < end {
+return None;
+}
+let addr = match parse_v4_at(b, piece_start, i) {
+Some(v4) => v4,
+None => return None,
+};
+let o = addr.octets;
+let hi = ((o[0] as u16) * 256) + (o[1] as u16);
+let lo = ((o[2] as u16) * 256) + (o[3] as u16);
+if in_back {
+if back_n + 2 > 8 {
+return None;
+}
+back[back_n] = hi;
+back[back_n + 1] = lo;
+back_n = back_n + 2;
+} else {
+if front_n + 2 > 8 {
+return None;
+}
+front[front_n] = hi;
+front[front_n + 1] = lo;
+front_n = front_n + 2;
+}
+} else {
+if digits == 0 || digits > 4 {
+return None;
+}
+let group = value as u16;
+if in_back {
+if back_n + 1 > 8 {
+return None;
+}
+back[back_n] = group;
+back_n = back_n + 1;
+} else {
+if front_n + 1 > 8 {
+return None;
+}
+front[front_n] = group;
+front_n = front_n + 1;
+}
+}
+need_piece = false;
+if i < end {
+if i + 1 < end && b[i + 1] == COLON {
+if saw_double {
+return None;
+}
+saw_double = true;
+in_back = true;
+i = i + 2;
+need_piece = false;
+} else {
+i = i + 1;
+need_piece = true;
+}
+}
+}
+}
+if need_piece {
+return None;
+}
+let total = front_n + back_n;
+if saw_double {
+if total > 7 {
+return None;
+}
+} else if total != 8 {
+return None;
+}
+let mut segments: [u16; 8] = [0; 8];
+let mut k = 0;
+while k < front_n {
+segments[k] = front[k];
+k = k + 1;
+}
+let back_at = 8 - back_n;
+let mut k = 0;
+while k < back_n {
+segments[back_at + k] = back[k];
+k = k + 1;
+}
+Some(Ipv6Addr { segments: segments })
+}
+fn close_bracket(b: &[u8], start: usize, end: usize) -> Option<usize> {
+if start >= end || b[start] != OPEN_BRACKET {
+return None;
+}
+let mut i = start + 1;
+while i < end {
+if b[i] == CLOSE_BRACKET {
+return Some(i);
+}
+i = i + 1;
+}
+None
+}
+fn parse_v6_bracketed(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV6> {
+let close = match close_bracket(b, start, end) {
+Some(at) => at,
+None => return None,
+};
+if close + 1 >= end || b[close + 1] != COLON {
+return None;
+}
+let port = match parse_port(b, close + 2, end) {
+Some(p) => p,
+None => return None,
+};
+let mut percent = close;
+let mut i = start + 1;
+while i < close {
+if b[i] == PERCENT {
+percent = i;
+break;
+}
+i = i + 1;
+}
+let addr = match parse_v6_at(b, start + 1, percent) {
+Some(a) => a,
+None => return None,
+};
+let mut scope: u32 = 0;
+if percent < close {
+let digits = match parse_scope(b, percent + 1, close) {
+Some(s) => s,
+None => return None,
+};
+scope = digits;
+}
+Some(SocketAddrV6 { ip: addr, port: port, flowinfo: 0, scope_id: scope })
+}
+fn parse_scope(b: &[u8], start: usize, end: usize) -> Option<u32> {
+if start >= end {
+return None;
+}
+let mut value: u32 = 0;
+let mut i = start;
+while i < end {
+let c = b[i];
+if c < DIGIT_ZERO || c > DIGIT_NINE {
+return None;
+}
+if value > 429496728 {
+return None;
+}
+value = value * 10 + ((c - DIGIT_ZERO) as u32);
+i = i + 1;
+}
+Some(value)
+}
+fn parse_socket_v4_at(b: &[u8], start: usize, end: usize) -> Option<SocketAddrV4> {
+let mut at = end;
+let mut found = false;
+let mut i = start;
+while i < end {
+if b[i] == COLON {
+at = i;
+found = true;
+}
+i = i + 1;
+}
+if !found || at + 1 >= end {
+return None;
+}
+let ip = match parse_v4_at(b, start, at) {
+Some(a) => a,
+None => return None,
+};
+let port = match parse_port(b, at + 1, end) {
+Some(p) => p,
+None => return None,
+};
+Some(SocketAddrV4 { ip: ip, port: port })
+}
+impl FromStr for Ipv4Addr {
+type Err = AddrParseError;
+fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> {
+match parse_v4_at(s.as_bytes(), 0, s.len()) {
+Some(addr) => Ok(addr),
+None => Err(AddrParseError { kind: KIND_IPV4 }),
+}
+}
+}
+impl FromStr for Ipv6Addr {
+type Err = AddrParseError;
+fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> {
+match parse_v6_at(s.as_bytes(), 0, s.len()) {
+Some(addr) => Ok(addr),
+None => Err(AddrParseError { kind: KIND_IPV6 }),
+}
+}
+}
+impl FromStr for IpAddr {
+type Err = AddrParseError;
+fn from_str(s: &str) -> Result<IpAddr, AddrParseError> {
+let b = s.as_bytes();
+match parse_v4_at(b, 0, b.len()) {
+Some(addr) => Ok(IpAddr::V4(addr)),
+None => match parse_v6_at(b, 0, b.len()) {
+Some(addr) => Ok(IpAddr::V6(addr)),
+None => Err(AddrParseError { kind: KIND_IP }),
+},
+}
+}
+}
+impl FromStr for SocketAddrV4 {
+type Err = AddrParseError;
+fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> {
+match parse_socket_v4_at(s.as_bytes(), 0, s.len()) {
+Some(addr) => Ok(addr),
+None => Err(AddrParseError { kind: KIND_SOCKET_V4 }),
+}
+}
+}
+impl FromStr for SocketAddrV6 {
+type Err = AddrParseError;
+fn from_str(s: &str) -> Result<SocketAddrV6, AddrParseError> {
+match parse_v6_bracketed(s.as_bytes(), 0, s.len()) {
+Some(addr) => Ok(addr),
+None => Err(AddrParseError { kind: KIND_SOCKET_V6 }),
+}
+}
+}
+impl FromStr for SocketAddr {
+type Err = AddrParseError;
+fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
+let b = s.as_bytes();
+if b.len() > 0 && b[0] == OPEN_BRACKET {
+match parse_v6_bracketed(b, 0, b.len()) {
+Some(addr) => Ok(SocketAddr::V6(addr)),
+None => Err(AddrParseError { kind: KIND_SOCKET }),
+}
+} else {
+match parse_socket_v4_at(b, 0, b.len()) {
+Some(addr) => Ok(SocketAddr::V4(addr)),
+None => Err(AddrParseError { kind: KIND_SOCKET }),
+}
+}
+}
+}
+impl From<[u8; 4]> for Ipv4Addr {
+fn from(octets: [u8; 4]) -> Ipv4Addr {
+Ipv4Addr { octets: octets }
+}
+}
+impl From<[u8; 16]> for Ipv6Addr {
+fn from(octets: [u8; 16]) -> Ipv6Addr {
+let mut segments: [u16; 8] = [0; 8];
+let mut i = 0;
+while i < 8 {
+segments[i] = ((octets[i * 2] as u16) * 256) + (octets[i * 2 + 1] as u16);
+i = i + 1;
+}
+Ipv6Addr { segments: segments }
+}
+}
+impl From<Ipv4Addr> for IpAddr {
+fn from(addr: Ipv4Addr) -> IpAddr {
+IpAddr::V4(addr)
+}
+}
+impl From<Ipv6Addr> for IpAddr {
+fn from(addr: Ipv6Addr) -> IpAddr {
+IpAddr::V6(addr)
+}
+}
+}
 "#),
 
 ];
@@ -5754,14 +5068,14 @@ const STD_CLOSE: &str = "}\n";
 /// import no crate asked for, and it kept 266 lines of vector types and lane
 /// arithmetic in every crate's parse. It declares no item, so the demand rule cannot
 /// answer for it — the driver decides both halves together, as it does for `rc`.
-const STD_ARCH: &str = r#"    pub use crate::core::arch;
+const STD_ARCH: &str = r#"pub use crate::core::arch;
 "#;
 
 /// `std::ptr`'s re-export, spliced exactly when the floor carries `CORE_PTR` (see
 /// [`names_ptr`] and `splice_text`'s `with_ptr`): rustc's `std` carries the module as
 /// a re-export of `core::ptr`, so a crate that names it reaches the same declaration
 /// by either path, and a crate that never does pays for neither.
-const STD_PTR: &str = r#"    pub use crate::core::ptr;
+const STD_PTR: &str = r#"pub use crate::core::ptr;
 "#;
 
 /// Every module a crate may reach without needing: the `std` modules this build
@@ -6916,412 +6230,342 @@ pub fn names_proc_macro<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// bound by `extern crate proc_macro;`, exactly as `__busty_alloc_crate` is bound by
 /// `extern crate alloc;`: a crate that never writes the item cannot reach it, which
 /// is rustc's rule for a sysroot crate outside the extern prelude.
-pub const PROC_MACRO_CRATE: &str = r#"
-    pub mod __busty_proc_macro_crate {
-        use core::fmt;
-
-        /// Every member below that rustc answers from the bridge aborts here the
-        /// same way, with rustc's own message: a program can only reach one from a
-        /// crate that is not a procedural macro, and that is the case rustc panics
-        /// in too. Nothing is fabricated, because a fabricated `TokenStream` would
-        /// be a wrong value in a program that compiled, and a panic is what rustc
-        /// does with the same program.
-        fn outside_a_procedural_macro<T>() -> T {
-            panic!("procedural macro API is used outside of a procedural macro")
-        }
-
-        /// `proc_macro::is_available`: whether the procedural macro API can be used
-        /// *here*. A `bustc` compilation unit is never a running expansion, so this
-        /// is `false`, and it is the value `proc-macro2` gates its whole wrapper on.
-        pub fn is_available() -> bool {
-            false
-        }
-
-        /// `proc_macro::Delimiter`.
-        #[derive(Clone, Copy)]
-        pub enum Delimiter {
-            Parenthesis,
-            Brace,
-            Bracket,
-            None,
-        }
-
-        /// `proc_macro::Spacing`: whether a punctuation character is glued to the
-        /// character after it, which is the whole of what a joint punct means.
-        #[derive(Clone, Copy)]
-        pub enum Spacing {
-            Alone,
-            Joint,
-        }
-
-        /// `proc_macro::TokenStream`: an empty stream, and the only stream a program
-        /// can hold — every producer of a non-empty one crosses the bridge.
-        pub struct TokenStream {
-            _private: u8,
-        }
-
-        impl TokenStream {
-            pub fn new() -> TokenStream {
-                TokenStream { _private: 0 }
-            }
-
-            pub fn is_empty(&self) -> bool {
-                true
-            }
-
-            /// rustc's `TokenStream::from_str_checked`: parse, reporting a lex error
-            /// rather than panicking on bad input. Outside a procedural macro rustc
-            /// does not get that far, and neither does this.
-            pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {
-                let _ = src;
-                outside_a_procedural_macro()
-            }
-
-            pub fn from_str_unchecked(src: &str) -> TokenStream {
-                let _ = src;
-                outside_a_procedural_macro()
-            }
-        }
-
-        impl Clone for TokenStream {
-            fn clone(&self) -> TokenStream {
-                TokenStream { _private: self._private }
-            }
-        }
-
-        impl Default for TokenStream {
-            fn default() -> TokenStream {
-                TokenStream::new()
-            }
-        }
-
-        /// An empty stream prints as nothing, which is rustc's answer for it.
-        impl fmt::Display for TokenStream {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("")
-            }
-        }
-
-        /// rustc's `Debug` for a stream is its name and its trees in brackets, and an
-        /// empty stream has none: `TokenStream []`.
-        impl fmt::Debug for TokenStream {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("TokenStream []")
-            }
-        }
-
-        /// `impl FromStr for TokenStream`: rustc has it on stable, so a bound that
-        /// asks for it — `proc-macro2`'s `trait FromStr2: FromStr<Err = LexError>`
-        /// — is provable here. Calling it goes through `from_str_checked`, which
-        /// outside a procedural macro is the same panic rustc's own bridge gives:
-        /// compiling and panicking, never a fabricated stream.
-        impl core::str::FromStr for TokenStream {
-            type Err = LexError;
-
-            fn from_str(src: &str) -> core::result::Result<TokenStream, LexError> {
-                TokenStream::from_str_checked(src)
-            }
-        }
-
-        #[derive(Clone)]
-        pub enum TokenTree {
-            Group(Group),
-            Ident(Ident),
-            Punct(Punct),
-            Literal(Literal),
-        }
-
-        impl TokenTree {
-            pub fn span(&self) -> Span {
-                match self {
-                    TokenTree::Group(_) => outside_a_procedural_macro(),
-                    TokenTree::Ident(_) => outside_a_procedural_macro(),
-                    TokenTree::Punct(_) => outside_a_procedural_macro(),
-                    TokenTree::Literal(_) => outside_a_procedural_macro(),
-                }
-            }
-        }
-
-        pub struct Group {
-            _private: u8,
-        }
-
-        impl Group {
-            pub fn new(delimiter: Delimiter, stream: TokenStream) -> Group {
-                let _ = delimiter;
-                let _ = stream;
-                outside_a_procedural_macro()
-            }
-
-            pub fn delimiter(&self) -> Delimiter {
-                outside_a_procedural_macro()
-            }
-
-            pub fn stream(&self) -> TokenStream {
-                outside_a_procedural_macro()
-            }
-
-            pub fn span(&self) -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn span_open(&self) -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn span_close(&self) -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn set_span(&mut self, span: Span) {
-                let _ = span;
-                outside_a_procedural_macro::<u8>();
-            }
-        }
-
-        pub struct Ident {
-            _private: u8,
-        }
-
-        impl Ident {
-            pub fn new(string: &str, span: Span) -> Ident {
-                let _ = string;
-                let _ = span;
-                outside_a_procedural_macro()
-            }
-
-            pub fn new_raw(string: &str, span: Span) -> Ident {
-                let _ = string;
-                let _ = span;
-                outside_a_procedural_macro()
-            }
-
-            pub fn span(&self) -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn set_span(&mut self, span: Span) {
-                let _ = span;
-                outside_a_procedural_macro::<u8>();
-            }
-        }
-
-        pub struct Punct {
-            _private: u8,
-        }
-
-        impl Punct {
-            pub fn new(ch: char, spacing: Spacing) -> Punct {
-                let _ = ch;
-                let _ = spacing;
-                outside_a_procedural_macro()
-            }
-
-            pub fn as_char(&self) -> char {
-                outside_a_procedural_macro()
-            }
-
-            pub fn spacing(&self) -> Spacing {
-                outside_a_procedural_macro()
-            }
-
-            pub fn span(&self) -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn set_span(&mut self, span: Span) {
-                let _ = span;
-                outside_a_procedural_macro::<u8>();
-            }
-        }
-
-        pub struct Literal {
-            _private: u8,
-        }
-
-        impl Literal {
-            pub fn from_str_checked(repr: &str) -> core::result::Result<Literal, LexError> {
-                let _ = repr;
-                outside_a_procedural_macro()
-            }
-
-            pub unsafe fn from_str_unchecked(repr: &str) -> Literal {
-                let _ = repr;
-                outside_a_procedural_macro()
-            }
-
-            pub fn string(string: &str) -> Literal {
-                let _ = string;
-                outside_a_procedural_macro()
-            }
-
-            pub fn character(ch: char) -> Literal {
-                let _ = ch;
-                outside_a_procedural_macro()
-            }
-
-            pub fn byte_character(byte: u8) -> Literal {
-                let _ = byte;
-                outside_a_procedural_macro()
-            }
-
-            pub fn byte_string(bytes: &[u8]) -> Literal {
-                let _ = bytes;
-                outside_a_procedural_macro()
-            }
-
-            pub fn c_string(string: &core::ffi::CStr) -> Literal {
-                let _ = string;
-                outside_a_procedural_macro()
-            }
-
-            pub fn f32_unsuffixed(f: f32) -> Literal {
-                let _ = f;
-                outside_a_procedural_macro()
-            }
-
-            pub fn f64_unsuffixed(f: f64) -> Literal {
-                let _ = f;
-                outside_a_procedural_macro()
-            }
-
-            pub fn u8_suffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u16_suffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u32_suffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u64_suffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u128_suffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn usize_suffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i8_suffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i16_suffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i32_suffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i64_suffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i128_suffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn isize_suffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn f32_suffixed(f: f32) -> Literal { let _ = f; outside_a_procedural_macro() }
-            pub fn f64_suffixed(f: f64) -> Literal { let _ = f; outside_a_procedural_macro() }
-
-            pub fn u8_unsuffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u16_unsuffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u32_unsuffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u64_unsuffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn u128_unsuffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn usize_unsuffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i8_unsuffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i16_unsuffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i32_unsuffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i64_unsuffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn i128_unsuffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
-            pub fn isize_unsuffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
-
-            pub fn span(&self) -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn set_span(&mut self, span: Span) {
-                let _ = span;
-                outside_a_procedural_macro::<u8>();
-            }
-        }
-
-        /// `impl FromStr for Literal`, for the same reason as the stream's: rustc
-        /// has it and `proc-macro2`'s `FromStr2` bound requires it. Reaching the
-        /// parse outside a procedural macro is the panic every bridge member gives.
-        impl core::str::FromStr for Literal {
-            type Err = LexError;
-
-            fn from_str(repr: &str) -> core::result::Result<Literal, LexError> {
-                Literal::from_str_checked(repr)
-            }
-        }
-
-        /// `proc_macro::Span`: an opaque token, and `Copy` so the spans of a stream
-        /// can travel with the tokens they belong to.
-        #[derive(Clone, Copy)]
-        pub struct Span {
-            _private: u8,
-        }
-
-        impl Span {
-            pub fn call_site() -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn mixed_site() -> Span {
-                outside_a_procedural_macro()
-            }
-
-            pub fn resolved_at(&self, other: Span) -> Span {
-                let _ = other;
-                outside_a_procedural_macro()
-            }
-
-            pub fn located_at(&self, other: Span) -> Span {
-                let _ = other;
-                outside_a_procedural_macro()
-            }
-
-            pub fn join(&self, other: Span) -> core::option::Option<Span> {
-                let _ = other;
-                outside_a_procedural_macro()
-            }
-        }
-
-        pub struct LexError {
-            _private: u8,
-        }
-
-        impl fmt::Display for LexError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("bad token")
-            }
-        }
-
-        impl fmt::Debug for LexError {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("LexError")
-            }
-        }
-
-        /// `proc_macro::token_stream`: the iterator a stream walks by. Empty, like
-        /// the only stream a program can hold.
-        pub mod token_stream {
-            pub struct IntoIter {
-                _private: u8,
-            }
-
-            impl core::iter::Iterator for IntoIter {
-                type Item = super::TokenTree;
-
-                fn next(&mut self) -> core::option::Option<super::TokenTree> {
-                    core::option::Option::None
-                }
-            }
-
-            impl IntoIter {
-                pub fn size_hint(&self) -> (usize, core::option::Option<usize>) {
-                    (0, Some(0))
-                }
-
-                /// The only iterator this build makes: the walk of an empty stream.
-                /// `pub(crate)` so the `IntoIterator` below can build it without the
-                /// representation becoming part of the surface — rustc's own
-                /// `IntoIter` cannot be constructed by a program either.
-                pub(crate) fn empty() -> IntoIter {
-                    IntoIter { _private: 0 }
-                }
-            }
-        }
-
-        impl core::iter::IntoIterator for TokenStream {
-            type Item = TokenTree;
-            type IntoIter = token_stream::IntoIter;
-
-            fn into_iter(self) -> token_stream::IntoIter {
-                token_stream::IntoIter::empty()
-            }
-        }
-    }
-
+pub const PROC_MACRO_CRATE: &str = r#"pub mod __busty_proc_macro_crate {
+use core::fmt;
+/// Every member below that rustc answers from the bridge aborts here the
+/// same way, with rustc's own message: a program can only reach one from a
+/// crate that is not a procedural macro, and that is the case rustc panics
+/// in too. Nothing is fabricated, because a fabricated `TokenStream` would
+/// be a wrong value in a program that compiled, and a panic is what rustc
+/// does with the same program.
+fn outside_a_procedural_macro<T>() -> T {
+panic!("procedural macro API is used outside of a procedural macro")
+}
+/// `proc_macro::is_available`: whether the procedural macro API can be used
+/// *here*. A `bustc` compilation unit is never a running expansion, so this
+/// is `false`, and it is the value `proc-macro2` gates its whole wrapper on.
+pub fn is_available() -> bool {
+false
+}
+/// `proc_macro::Delimiter`.
+#[derive(Clone, Copy)]
+pub enum Delimiter {
+Parenthesis,
+Brace,
+Bracket,
+None,
+}
+/// `proc_macro::Spacing`: whether a punctuation character is glued to the
+/// character after it, which is the whole of what a joint punct means.
+#[derive(Clone, Copy)]
+pub enum Spacing {
+Alone,
+Joint,
+}
+/// `proc_macro::TokenStream`: an empty stream, and the only stream a program
+/// can hold — every producer of a non-empty one crosses the bridge.
+pub struct TokenStream {
+_private: u8,
+}
+impl TokenStream {
+pub fn new() -> TokenStream {
+TokenStream { _private: 0 }
+}
+pub fn is_empty(&self) -> bool {
+true
+}
+/// rustc's `TokenStream::from_str_checked`: parse, reporting a lex error
+/// rather than panicking on bad input. Outside a procedural macro rustc
+/// does not get that far, and neither does this.
+pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {
+let _ = src;
+outside_a_procedural_macro()
+}
+pub fn from_str_unchecked(src: &str) -> TokenStream {
+let _ = src;
+outside_a_procedural_macro()
+}
+}
+impl Clone for TokenStream {
+fn clone(&self) -> TokenStream {
+TokenStream { _private: self._private }
+}
+}
+impl Default for TokenStream {
+fn default() -> TokenStream {
+TokenStream::new()
+}
+}
+/// An empty stream prints as nothing, which is rustc's answer for it.
+impl fmt::Display for TokenStream {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+/// rustc's `Debug` for a stream is its name and its trees in brackets, and an
+/// empty stream has none: `TokenStream []`.
+impl fmt::Debug for TokenStream {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("TokenStream []")
+}
+}
+/// `impl FromStr for TokenStream`: rustc has it on stable, so a bound that
+/// asks for it — `proc-macro2`'s `trait FromStr2: FromStr<Err = LexError>`
+/// — is provable here. Calling it goes through `from_str_checked`, which
+/// outside a procedural macro is the same panic rustc's own bridge gives:
+/// compiling and panicking, never a fabricated stream.
+impl core::str::FromStr for TokenStream {
+type Err = LexError;
+fn from_str(src: &str) -> core::result::Result<TokenStream, LexError> {
+TokenStream::from_str_checked(src)
+}
+}
+#[derive(Clone)]
+pub enum TokenTree {
+Group(Group),
+Ident(Ident),
+Punct(Punct),
+Literal(Literal),
+}
+impl TokenTree {
+pub fn span(&self) -> Span {
+match self {
+TokenTree::Group(_) => outside_a_procedural_macro(),
+TokenTree::Ident(_) => outside_a_procedural_macro(),
+TokenTree::Punct(_) => outside_a_procedural_macro(),
+TokenTree::Literal(_) => outside_a_procedural_macro(),
+}
+}
+}
+pub struct Group {
+_private: u8,
+}
+impl Group {
+pub fn new(delimiter: Delimiter, stream: TokenStream) -> Group {
+let _ = delimiter;
+let _ = stream;
+outside_a_procedural_macro()
+}
+pub fn delimiter(&self) -> Delimiter {
+outside_a_procedural_macro()
+}
+pub fn stream(&self) -> TokenStream {
+outside_a_procedural_macro()
+}
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn span_open(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn span_close(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
+}
+}
+pub struct Ident {
+_private: u8,
+}
+impl Ident {
+pub fn new(string: &str, span: Span) -> Ident {
+let _ = string;
+let _ = span;
+outside_a_procedural_macro()
+}
+pub fn new_raw(string: &str, span: Span) -> Ident {
+let _ = string;
+let _ = span;
+outside_a_procedural_macro()
+}
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
+}
+}
+pub struct Punct {
+_private: u8,
+}
+impl Punct {
+pub fn new(ch: char, spacing: Spacing) -> Punct {
+let _ = ch;
+let _ = spacing;
+outside_a_procedural_macro()
+}
+pub fn as_char(&self) -> char {
+outside_a_procedural_macro()
+}
+pub fn spacing(&self) -> Spacing {
+outside_a_procedural_macro()
+}
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
+}
+}
+pub struct Literal {
+_private: u8,
+}
+impl Literal {
+pub fn from_str_checked(repr: &str) -> core::result::Result<Literal, LexError> {
+let _ = repr;
+outside_a_procedural_macro()
+}
+pub unsafe fn from_str_unchecked(repr: &str) -> Literal {
+let _ = repr;
+outside_a_procedural_macro()
+}
+pub fn string(string: &str) -> Literal {
+let _ = string;
+outside_a_procedural_macro()
+}
+pub fn character(ch: char) -> Literal {
+let _ = ch;
+outside_a_procedural_macro()
+}
+pub fn byte_character(byte: u8) -> Literal {
+let _ = byte;
+outside_a_procedural_macro()
+}
+pub fn byte_string(bytes: &[u8]) -> Literal {
+let _ = bytes;
+outside_a_procedural_macro()
+}
+pub fn c_string(string: &core::ffi::CStr) -> Literal {
+let _ = string;
+outside_a_procedural_macro()
+}
+pub fn f32_unsuffixed(f: f32) -> Literal {
+let _ = f;
+outside_a_procedural_macro()
+}
+pub fn f64_unsuffixed(f: f64) -> Literal {
+let _ = f;
+outside_a_procedural_macro()
+}
+pub fn u8_suffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u16_suffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u32_suffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u64_suffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u128_suffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn usize_suffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i8_suffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i16_suffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i32_suffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i64_suffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i128_suffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn isize_suffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn f32_suffixed(f: f32) -> Literal { let _ = f; outside_a_procedural_macro() }
+pub fn f64_suffixed(f: f64) -> Literal { let _ = f; outside_a_procedural_macro() }
+pub fn u8_unsuffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u16_unsuffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u32_unsuffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u64_unsuffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u128_unsuffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn usize_unsuffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i8_unsuffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i16_unsuffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i32_unsuffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i64_unsuffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i128_unsuffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn isize_unsuffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
+}
+}
+/// `impl FromStr for Literal`, for the same reason as the stream's: rustc
+/// has it and `proc-macro2`'s `FromStr2` bound requires it. Reaching the
+/// parse outside a procedural macro is the panic every bridge member gives.
+impl core::str::FromStr for Literal {
+type Err = LexError;
+fn from_str(repr: &str) -> core::result::Result<Literal, LexError> {
+Literal::from_str_checked(repr)
+}
+}
+/// `proc_macro::Span`: an opaque token, and `Copy` so the spans of a stream
+/// can travel with the tokens they belong to.
+#[derive(Clone, Copy)]
+pub struct Span {
+_private: u8,
+}
+impl Span {
+pub fn call_site() -> Span {
+outside_a_procedural_macro()
+}
+pub fn mixed_site() -> Span {
+outside_a_procedural_macro()
+}
+pub fn resolved_at(&self, other: Span) -> Span {
+let _ = other;
+outside_a_procedural_macro()
+}
+pub fn located_at(&self, other: Span) -> Span {
+let _ = other;
+outside_a_procedural_macro()
+}
+pub fn join(&self, other: Span) -> core::option::Option<Span> {
+let _ = other;
+outside_a_procedural_macro()
+}
+}
+pub struct LexError {
+_private: u8,
+}
+impl fmt::Display for LexError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("bad token")
+}
+}
+impl fmt::Debug for LexError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("LexError")
+}
+}
+/// `proc_macro::token_stream`: the iterator a stream walks by. Empty, like
+/// the only stream a program can hold.
+pub mod token_stream {
+pub struct IntoIter {
+_private: u8,
+}
+impl core::iter::Iterator for IntoIter {
+type Item = super::TokenTree;
+fn next(&mut self) -> core::option::Option<super::TokenTree> {
+core::option::Option::None
+}
+}
+impl IntoIter {
+pub fn size_hint(&self) -> (usize, core::option::Option<usize>) {
+(0, Some(0))
+}
+/// The only iterator this build makes: the walk of an empty stream.
+/// `pub(crate)` so the `IntoIterator` below can build it without the
+/// representation becoming part of the surface — rustc's own
+/// `IntoIter` cannot be constructed by a program either.
+pub(crate) fn empty() -> IntoIter {
+IntoIter { _private: 0 }
+}
+}
+}
+impl core::iter::IntoIterator for TokenStream {
+type Item = TokenTree;
+type IntoIter = token_stream::IntoIter;
+fn into_iter(self) -> token_stream::IntoIter {
+token_stream::IntoIter::empty()
+}
+}
+}
 "#;
 
 /// Every identifier one file's **code** writes, borrowed from it.
