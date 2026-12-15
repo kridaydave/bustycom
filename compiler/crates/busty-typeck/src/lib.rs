@@ -27829,7 +27829,7 @@ self.is_place(base)
                     return Err(());
                 }
                 let mut bindings = Vec::with_capacity(elems.len());
-                let nested: Vec<VariantField> = Vec::new();
+                let mut nested: Vec<VariantField> = Vec::new();
                 for (index, (element, ty)) in elems.iter().zip(element_tys.iter().copied()).enumerate() {
                     match element {
                         PatTree::Wild => {}
@@ -27851,13 +27851,17 @@ self.is_place(base)
                             let local = (self.locals.len() - 1) as LocalId;
                             bindings.push((index as u32, local, held != BindMode::Value));
                         }
-                        other => {
-                            let (what, span) = match other {
-                                PatTree::Unsupported { what, span } => (what.clone(), *span),
-                                _ => ("a nested pattern".to_owned(), *span),
-                            };
-                            refusal(self.diags, span, &what);
+                        // A structural element — `(i, &b)`, `(x, Some(y))` — is read
+                        // into its own local and the inner pattern matched against
+                        // it, the same edge a variant's field takes. The tuple has no
+                        // tag, so the field's own test is the only test there is.
+                        PatTree::Unsupported { what, span } => {
+                            refusal(self.diags, *span, what);
                             return Err(());
+                        }
+                        other => {
+                            let field = self.nested_field(other, ty, BindMode::Value, index as u32, *span)?;
+                            nested.push(field);
                         }
                     }
                 }
