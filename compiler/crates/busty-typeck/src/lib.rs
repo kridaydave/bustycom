@@ -11243,29 +11243,7 @@ self.is_place(base)
             shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
         }
         shape.ret = self.res.subst_shape(&mut *self.store, sig.ret, &inst);
-        // A parameter whose type is a generic argument with a `Fn(..)` bound tells a
-        // closure written as the argument what its own signature is: that is where
-        // `apply(|x| x * 2, 3)` reads `x`'s type from.
-        let mut hints: Vec<Option<FnSig>> = Vec::with_capacity(sig.params.len());
-        for param in &sig.params {
-            let hint = match self.res.subst_shape(&mut *self.store, *param, &inst) {
-                // The generic argument is found by the position it has in `inst`,
-                // not by its own index: the open arguments are created in template
-                // order, and a closure written earlier in the same body has already
-                // taken the lower indices for its own variables.
-                Ty::GenVar(g) => inst
-                    .iter()
-                    .position(|ty| matches!(ty, Ty::GenVar(other) if *other == g))
-                    .and_then(|index| params.get(index))
-                    .and_then(|param| param.call.as_ref())
-                    .map(|bound| FnSig { unsafety: bound.sig.unsafety,
-                        params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, &inst)).collect(),
-                        ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, &inst),
-                    }),
-                _ => None,
-            };
-            hints.push(hint);
-        }
+        let hints = self.call_hints(&params, &sig.params, &inst);
         // rustc unifies a call's result with the caller's expectation *before* the
         // arguments are checked, and that is what settles a parameter the arguments
         // cannot: in `let s: String = id("x".into())` the `String` reaches `id`'s `T`
@@ -11292,6 +11270,35 @@ self.is_place(base)
         let ret = self.res.subst_shape(&mut *self.store, sig.ret, &settled);
         shape.ret = self.projection(ret);
         Ok((shape, checked, inst))
+    }
+
+    /// What a closure written as an argument may read its own signature from: a
+    /// parameter whose declared type is one of the item's generic arguments with a
+    /// `Fn(..)` bound. That is where `apply(|x| x * 2, 3)` reads `x`'s type from,
+    /// and — since a declaration's provided body is instantiated at the call and its
+    /// arguments are the template's — where `it.any(|x| x > 2)` reads it too.
+    fn call_hints(&mut self, params: &[busty_resolve::GenericParam], sig_params: &[Ty], inst: &[Ty]) -> Vec<Option<FnSig>> {
+        let mut hints: Vec<Option<FnSig>> = Vec::with_capacity(sig_params.len());
+        for param in sig_params {
+            let hint = match self.res.subst_shape(&mut *self.store, *param, inst) {
+                // The generic argument is found by the position it has in `inst`,
+                // not by its own index: the open arguments are created in template
+                // order, and a closure written earlier in the same body has already
+                // taken the lower indices for its own variables.
+                Ty::GenVar(g) => inst
+                    .iter()
+                    .position(|ty| matches!(ty, Ty::GenVar(other) if *other == g))
+                    .and_then(|index| params.get(index))
+                    .and_then(|param| param.call.as_ref())
+                    .map(|bound| FnSig { unsafety: bound.sig.unsafety,
+                        params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, inst)).collect(),
+                        ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, inst),
+                    }),
+                _ => None,
+            };
+            hints.push(hint);
+        }
+        hints
     }
 
     /// A call's arguments against a signature: arity first (rustc's E0061), then
@@ -17000,7 +17007,11 @@ self.is_place(base)
             );
             return Err(());
         }
-        let checked = self.check_args(&args_sig, args, span, &[], None)?;
+        let mut declared: Vec<busty_resolve::GenericParam> = Vec::new();
+        declared.extend_from_slice(method.impl_params());
+        declared.extend_from_slice(method.own_params());
+        let hints = self.call_hints(&declared, &args_sig.params, &inst);
+        let checked = self.check_args(&args_sig, args, span, &hints, None)?;
         // A method that declares its own parameters carries its own bounds, and
         // they are answerable only now that the arguments have settled the types:
         // `format::<I: Integer>(7u8)` asks `u8: Integer`, which is what makes the

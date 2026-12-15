@@ -9682,7 +9682,7 @@ pub fn register(
     //    header written below can name one.
     for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, &[], false, diags) {
+            PendingItem::Fn(f) => match generic_params(store, &mut res, *module, &f.generics, None, None, &[], false, diags) {
                 // A clause this build cannot fold has already been refused by name;
                 // the parameters stay registered so the signature below names the
                 // one mistake rather than adding a second complaint about them.
@@ -9704,7 +9704,10 @@ pub fn register(
             // already been refused by name; `Self` alone still goes in, so the
             // signatures below name one mistake rather than a second one about a
             // type the source did declare.
-            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), &[], true, diags) {
+            // A trait's own list is read before the trait has a def, so a bound
+            // written there that names `Self::Item` inside a `Fn(..)` has no trait
+            // to read the projection from; a method's list, below, has one.
+            PendingItem::Trait(t) => match generic_params(store, &mut res, *module, &t.generics, Some(Ty::Param(0)), None, &[], true, diags) {
                 Some(mut params) => {
                     params.insert(
                         0,
@@ -9755,7 +9758,7 @@ pub fn register(
             // site substitutes by: `type Pair<A, B> = (B, A)` names them at 0 and
             // 1 as written. A default on a trailing parameter is folded here, so
             // a use that omits it (`Result<T>`) takes it at the same pass.
-            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, &[], false, diags) {
+            PendingItem::TypeAlias(a) => match generic_params(store, &mut res, *module, &a.generics, None, None, &[], false, diags) {
                 Some(mut params) => {
                     param_defaults(store, &mut res, *module, &a.generics, &mut params, DefaultSite::Alias, diags);
                     Some(params)
@@ -11375,6 +11378,10 @@ fn generic_params(
     module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     self_ty: Option<Ty>,
+    // The trait whose declaration or `impl` block this list belongs to, when it
+    // has one: a call-trait bound resolves its signature in the item's scope, and
+    // `F: FnMut(B, Self::Item) -> B` is a projection over that trait's `Self`.
+    self_trait: Option<DefId>,
     // The parameters of the item this list is nested in, in their final order —
     // a method's are its trait's or its `impl` block's. A method-generic's bound
     // may name one (`fn extend<T: IntoIterator<Item = A>>` under `trait
@@ -11448,6 +11455,7 @@ fn generic_params(
                 module,
                 &all,
                 self_ty,
+                self_trait,
                 Some(Ty::Param(index as u32 + offset)),
                 param.span,
                 bound,
@@ -11531,6 +11539,7 @@ fn apply_bound(
     module: ModuleId,
     all: &[GenericParam],
     self_ty: Option<Ty>,
+    self_trait: Option<DefId>,
     // The type the bound constrains (`Ty::Param` of the parameter it was written
     // on), which is what a bare bound's parameter defaults stand `Self` for.
     // `None` where a written bound is not about one type (`-> impl Trait`).
@@ -11557,7 +11566,7 @@ fn apply_bound(
             let Some(plain) = strip_binder(bound) else { return None };
             let before = bounds.len();
             apply_bound(
-                store, res, module, all, self_ty, subject, span, &plain, bounds, markers, call, assoc, applied, higher_ranked, diags,
+                store, res, module, all, self_ty, self_trait, subject, span, &plain, bounds, markers, call, assoc, applied, higher_ranked, diags,
             )?;
             if let Some(def) = bounds.get(before) {
                 higher_ranked.push(*def);
@@ -11624,7 +11633,7 @@ fn apply_bound(
                 "FnMut" => CallKind::FnMut,
                 _ => CallKind::FnOnce,
             };
-            let scope = Scope::plain(all, self_ty);
+            let scope = Scope { params: all, self_ty, self_trait, bindings: &[], owner: None };
             let mut sig = FnSig { unsafety: false, params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
             let mut resolved = true;
             for input in inputs {
@@ -11650,7 +11659,7 @@ fn apply_bound(
             None if materialisable_builtin_bound(name) => {
                 let bare = name.rsplit("::").next().unwrap_or(name.as_str());
                 ensure_builtin_trait(store, res, bare);
-                return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
+                return apply_bound(store, res, module, all, self_ty, self_trait, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
                 // `T: Foo<Item = u8>` under `trait Foo<A>` binds an associated type
@@ -11699,7 +11708,7 @@ fn apply_bound(
             None if materialisable_builtin_bound(name) => {
                 let bare = name.rsplit("::").next().unwrap_or(name.as_str());
                 ensure_builtin_trait(store, res, bare);
-                return apply_bound(store, res, module, all, self_ty, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
+                return apply_bound(store, res, module, all, self_ty, self_trait, subject, span, bound, bounds, markers, call, assoc, applied, higher_ranked, diags);
             }
             Some(def) => {
                 // `T: Foo<u8>` under `trait Foo<A, B>` wrote one argument where two
@@ -11853,6 +11862,7 @@ fn where_bounds(
                 module,
                 &all,
                 self_ty,
+                self_trait,
                 Some(Ty::Param(index as u32)),
                 *span,
                 bound,
@@ -11950,6 +11960,7 @@ fn where_subject_bound(
             module,
             &all,
             self_ty,
+            self_trait,
             Some(subject),
             span,
             bound,
@@ -12096,7 +12107,7 @@ fn adt_params(
     generics: &busty_syntax::GenericsTree,
     diags: &mut Diags,
 ) -> Option<Vec<GenericParam>> {
-    let mut params = generic_params(store, res, module, generics, None, &[], false, diags)?;
+    let mut params = generic_params(store, res, module, generics, None, None, &[], false, diags)?;
     where_bounds(store, res, module, generics, &mut params, None, None, &[], diags);
     // `struct Set<T, S = Mark>`: the default is a type the declaration names, read
     // in the parameter scope the list just built. A default that names an *earlier*
@@ -15228,7 +15239,7 @@ fn signature_of(
                         let mut assoc: Vec<AssocBound> = Vec::new();
                         let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
                         let mut higher_ranked: Vec<DefId> = Vec::new();
-                        apply_bound(store, res, module, scope.params, scope.self_ty, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, &mut higher_ranked, diags);
+                        apply_bound(store, res, module, scope.params, scope.self_ty, scope.self_trait, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, &mut higher_ranked, diags);
                         if let Some(call) = call {
                             resolved.push(OpaqueBound { trait_def: 0, assoc: Vec::new(), args: Vec::new(), call: Some(call) });
                         }
@@ -15240,7 +15251,7 @@ fn signature_of(
                         let mut assoc: Vec<AssocBound> = Vec::new();
                         let mut applied: Vec<(DefId, Vec<Ty>)> = Vec::new();
                         let mut higher_ranked: Vec<DefId> = Vec::new();
-                        apply_bound(store, res, module, scope.params, scope.self_ty, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, &mut higher_ranked, diags);
+                        apply_bound(store, res, module, scope.params, scope.self_ty, scope.self_trait, None, f.name_span, bound, &mut plain, &mut markers, &mut call, &mut assoc, &mut applied, &mut higher_ranked, diags);
                         for def in plain {
                             resolved.push(OpaqueBound {
                                 trait_def: def,
@@ -15919,7 +15930,7 @@ fn register_trait(
             // `A` from inside the method's list, at the position it holds in the
             // call's list.
             let enclosing = method_params.clone();
-            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), &enclosing, false, diags) else { return };
+            let Some(own) = generic_params(store, res, module, &method.f.generics, Some(self_ty), Some(def), &enclosing, false, diags) else { return };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the
@@ -16075,7 +16086,7 @@ fn register_impl(
         refusal(diags, span, "a macro item inside an `impl` block this build did not expand");
         return;
     }
-    let mut params = match generic_params(store, res, module, &tree.generics, None, &[], false, diags) {
+    let mut params = match generic_params(store, res, module, &tree.generics, None, None, &[], false, diags) {
         Some(params) => params,
         None => return,
     };
@@ -16927,7 +16938,7 @@ fn register_impl(
             // the positions they hold in the call's list: `impl<T> Rc<T> { fn
             // extend<I: IntoIterator<Item = T>>(…) }` names `T`.
             let enclosing = method_params.clone();
-            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), &enclosing, false, diags) else { continue };
+            let Some(own) = generic_params(store, res, module, &f.generics, Some(self_ty), trait_def, &enclosing, false, diags) else { continue };
             method_params.extend(own);
         }
         // A method's `where` clause constrains its own parameters and the impl's
