@@ -4774,8 +4774,8 @@ impl<'a> Checker<'a> {
                 Some(elem) => Ty::PrimRef { elem, mutable },
                 None => ty,
             },
-            Ty::OptRef { elem, mutable } => match self.slot_now(elem) {
-                Some(elem) => Ty::OptRef { elem, mutable },
+            Ty::OptRef { elem, mutable, raw } => match self.slot_now(elem) {
+                Some(elem) => Ty::OptRef { elem, mutable, raw },
                 None => ty,
             },
             Ty::Option { elem } => match self.slot_now(elem) {
