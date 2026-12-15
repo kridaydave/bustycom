@@ -7,9 +7,10 @@
 // the string's header — and the element is one byte by the string's definition, never
 // the count's width. The capacity assertion is what makes the case a test of the
 // reservation rather than of `push_str`: `abcd 4` prints whether `reserve(100)`
-// allocated nothing, allocated a quarter of the ask as if the element were a `usize`,
-// or allocated an eighth, so only the capacity can see the difference — and rustc
-// answers true for it, which is what makes the row comparable at all. The text after
+// allocated anything at all, and only the capacity can see that — rustc answers true
+// for it on this program, which is what makes the row comparable. It does not bound
+// the ask from above: a reservation eight times the ask still reads true here, and
+// no portable assertion separates that from rustc's own growth policy. The text after
 // both reservations is printed because a reservation that lost the buffer's contents
 // or its length prints a shorter string rather than a wrong capacity. The second line
 // is the same call on a `Vec<u8>`: the two must stay one mechanism.
