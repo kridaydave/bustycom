@@ -619,8 +619,9 @@ fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
     }
     let mut lines = Vec::new();
     let mut names = Names::default();
+    let params: Vec<String> = shape.generics().params.iter().filter(|param| !param.is_const).map(|param| param.name.clone()).collect();
     for field in struct_fields(shape) {
-        eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names)?;
+        eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names, &params)?;
     }
     let body = match lines.is_empty() {
         true => "        true".to_owned(),
@@ -637,13 +638,18 @@ fn is_text(ty: &TySrc) -> bool {
     matches!(ty, TySrc::Str) || is_string(ty)
 }
 
-/// The two operand expressions for one element of a container.
+/// The two operand expressions for one text element of a container.
 ///
-/// A text element is borrowed into a local and compared as its `&str` view: a
+/// A text element is borrowed into a local and read as its `&str` view: a
 /// `String` read out of an index by value is a move out of the container
 /// (`E0507`), and `as_str` on a read that is not a place is refused by name, so
-/// the borrow is what makes the element a place the view can be taken of. Every
-/// other element is compared where it already sits.
+/// the borrow is what makes the element a place the view can be taken of. The
+/// view is also what a pair of texts compares and orders by — a `&String` pair is
+/// not a text pair to the operator table.
+///
+/// Only text takes this route: every other element is handed on as it sits. A
+/// named element that owns something is compared through its place by
+/// `eq_value`'s leaf, and ordered as the element's own `<`.
 fn element_operands(
     pad: &str,
     ty: &TySrc,
@@ -688,6 +694,7 @@ fn eq_value(
     lines: &mut Vec<String>,
     depth: usize,
     names: &mut Names,
+    params: &[String],
 ) -> Result<(), Refusal> {
     let pad = " ".repeat(8 + depth * 4);
     if let Some(container) = container_of(ty) {
@@ -711,7 +718,7 @@ fn eq_value(
                     lines,
                     names,
                 );
-                eq_value(holder, inner, &element_left, &element_right, lines, depth + 1, names)?;
+                eq_value(holder, inner, &element_left, &element_right, lines, depth + 1, names, params)?;
                 lines.push(format!("{pad}    {index} = {index} + 1;"));
                 lines.push(format!("{pad}}}"));
             }
@@ -726,7 +733,7 @@ fn eq_value(
                         lines,
                         names,
                     );
-                    eq_value(holder, inner, &element_left, &element_right, lines, depth, names)?;
+                    eq_value(holder, inner, &element_left, &element_right, lines, depth, names, params)?;
                 }
             }
             Container::Option(_) => {
@@ -747,7 +754,7 @@ fn eq_value(
                 lines.push(format!("{pad}match {left_ref} {{"));
                 lines.push(format!("{pad}    Some({a}) => match {right_ref} {{"));
                 lines.push(format!("{pad}        Some({b}) => {{"));
-                eq_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                eq_value(holder, inner, &payload_operand(inner, &a), &payload_operand(inner, &b), lines, depth + 2, names, params)?;
                 lines.push(format!("{pad}        }}"));
                 lines.push(format!("{pad}        None => {{}}"));
                 lines.push(format!("{pad}    }},"));
@@ -755,7 +762,7 @@ fn eq_value(
                 lines.push(format!("{pad}}}"));
             }
             Container::Boxed(_) => {
-                eq_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)?;
+                eq_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names, params)?;
             }
         }
         return Ok(());
@@ -772,8 +779,26 @@ fn eq_value(
             Ok(())
         }
         TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
-            eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
+            eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names, params)
         }
+        // A named type's value is compared through its place, not out of it:
+        // `self.items[i]` is behind `&self`, and an element that owns a buffer
+        // cannot be read out of an index at all (`E0507`), while `&a != &b` is the
+        // element's own `PartialEq` forwarded — the same shape the reference arm
+        // above writes. A scalar, a reference and a type parameter keep the direct
+        // spelling: a parameter's `==` is its bound's, and a borrow of it is not the
+        // same comparison.
+        TySrc::Named(name) if !params.contains(name) && !is_text(ty) => {
+            lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
+            Ok(())
+        }
+        TySrc::Path(_) if !is_text(ty) => {
+            lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
+            Ok(())
+        }
+        // A text comparison is a comparison of two views: `&a != &b` on a pair of
+        // `&str` views borrows a temporary, and a `&String` pair is not a text
+        // pair to the operator table — while the views themselves are.
         _ => {
             lines.push(format!("{pad}if {left} != {right} {{ return false; }}"));
             Ok(())
