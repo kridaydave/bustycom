@@ -2388,8 +2388,11 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 loop {}
             }
 
+            /// A `File` here holds no userspace buffer: `write` is one `write(2)`
+            /// straight to the descriptor, so there is nothing left to push and
+            /// this answers what rustc's unbuffered file answers.
             pub fn flush(&mut self) -> Result<(), Error> {
-                loop {}
+                Result::Ok(())
             }
         }
 

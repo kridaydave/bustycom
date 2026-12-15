@@ -13,11 +13,7 @@ use elf64::*;
 use lower::*;
 
 pub struct NativeBackend {
-    triple: String,
-    #[allow(dead_code)]
-    opt_level: u8,
-    prefix: String,
-    // The LLVM-text shell `module_text_for_native` reads through, built
+    // The LLVM-text shell this backend reads its module text through, built
     // once: rebuilding it (and cloning the triple/prefix strings) on every
     // item was pure per-item overhead.
     shell: super::LlvmBackend,
@@ -25,20 +21,11 @@ pub struct NativeBackend {
     // `build_object` before the next item overwrites it, so the capacity
     // is allocated once for the whole crate instead of per item.
     buf: String,
-    text: Vec<u8>,
-    rodata: Vec<u8>,
-    data: Vec<u8>,
-    relas_text: Vec<Reloc>,
-    relas_rodata: Vec<Reloc>,
-    relas_data: Vec<Reloc>,
-    syms: Vec<Symbol>,
 }
 impl NativeBackend {
     pub fn new(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend {
-        let triple: String = triple.into();
-        let prefix: String = prefix.into();
-        let shell = super::LlvmBackend::new(triple.clone(), opt_level, prefix.clone());
-        NativeBackend { triple, opt_level, prefix, shell, buf: String::new(), text: Vec::new(), rodata: Vec::new(), data: Vec::new(), relas_text: Vec::new(), relas_rodata: Vec::new(), relas_data: Vec::new(), syms: Vec::new() }
+        let shell = super::LlvmBackend::new(triple.into(), opt_level, prefix.into());
+        NativeBackend { shell, buf: String::new() }
     }
     pub fn with_llvm(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> NativeBackend { Self::new(triple, opt_level, prefix) }
 }
@@ -96,7 +83,6 @@ pub fn build_object_from_module(mut module: Module) -> Result<Vec<u8>, String> {
 
     let mut text: Vec<u8> = Vec::new();
     let mut rodata: Vec<u8> = Vec::new();
-    let mut data: Vec<u8> = Vec::new();
     let mut relas_text: Vec<Reloc> = Vec::new();
     let mut relas_rodata: Vec<Reloc> = Vec::new();
     let mut relas_data: Vec<Reloc> = Vec::new();

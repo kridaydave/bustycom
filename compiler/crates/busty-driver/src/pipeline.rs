@@ -7866,6 +7866,10 @@ fn ty_to_meta(
             // private field of one is carried by its size and alignment like every
             // other opaque field.
             ElemTy::Dyn { .. } => None,
+            // Nor does the image spell a function pointer — the same gap a
+            // `fn(..)` in a signature has — so a signature holding one as an
+            // element stays out of the public surface.
+            ElemTy::FnPtr(_) => None,
         }
     };
     match ty {
