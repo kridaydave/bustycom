@@ -1153,8 +1153,17 @@ pub enum TySrc {
     /// this build does not do, and it is refused by name rather than folded
     /// optimistically.
     Array { elem: Box<TySrc>, len: ArrayLen },
-    /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
-    Slice { mutable: bool, of: Box<TySrc> },
+    /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name — and
+    /// the bare `[T]`, which is not.
+    ///
+    /// `bare` is whether the `&` was left off. The two are one *shape* in this
+    /// build (the slice type is the fat pointer itself, so `&[T]` and `[T]` are
+    /// read through the same pair of words), but they are not one *type*: rustc
+    /// sizes `&[T]` at two words and refuses a slot for `[T]`, which has no size
+    /// at all. Keeping the spelling means a position that needs a size asks the
+    /// question rustc asks — `size_of::<[u8]>()` is `E0277`, not the 16 the
+    /// reference would answer.
+    Slice { mutable: bool, bare: bool, of: Box<TySrc> },
     /// `*const T` / `*mut T`. Only an element, a struct or an enum is a pointee:
     /// a pointer to a pointer is a shape this build does not lay out.
     Ptr { mutable: bool, of: Box<TySrc> },
@@ -1285,8 +1294,9 @@ impl TySrc {
                 format!("the type `<{} as {}{}>::{name}`", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.spelling(), len.describe()),
-            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
-            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
+            TySrc::Slice { bare: true, of, .. } => format!("the type `[{}]`", of.spelling()),
+            TySrc::Slice { bare: false, mutable: false, of } => format!("the type `&[{}]`", of.spelling()),
+            TySrc::Slice { bare: false, mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
             TySrc::Dyn { path, bounds } => format!("the type `{}`", dyn_spelling(path, bounds)),
@@ -1454,8 +1464,9 @@ impl TySrc {
             }
             TySrc::Ref { mutable: false, of } => format!("&{}", of.spelling()),
             TySrc::Ref { mutable: true, of } => format!("&mut {}", of.spelling()),
-            TySrc::Slice { mutable: false, of } => format!("&[{}]", of.spelling()),
-            TySrc::Slice { mutable: true, of } => format!("&mut [{}]", of.spelling()),
+            TySrc::Slice { bare: true, of, .. } => format!("[{}]", of.spelling()),
+            TySrc::Slice { bare: false, mutable: false, of } => format!("&[{}]", of.spelling()),
+            TySrc::Slice { bare: false, mutable: true, of } => format!("&mut [{}]", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("*const {}", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("*mut {}", of.spelling()),
             TySrc::Fn { unsafety, params, ret } => {
@@ -7282,6 +7293,7 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
             if let syn::Type::Slice(slice) = &*reference.elem {
                 return TySrc::Slice {
                     mutable: reference.mutability.is_some(),
+                    bare: false,
                     of: Box::new(ty_src(&slice.elem, cfg)),
                 };
             }
@@ -7290,12 +7302,12 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                 of: Box::new(ty_src(&reference.elem, cfg)),
             }
         }
-        // A bare `[T]`: only nameable behind a pointer or reference, and under
-        // either this build reads it through the slice's own fat-pointer pair,
-        // so the slice spelling is its type here (`*const [T]` is that pair,
-        // `&[T]` the same words). A binding of it is still refused where a
-        // value of the type would have to live.
-        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, of: Box::new(ty_src(&slice.elem, cfg)) },
+        // A bare `[T]`: a value would have no size, so the only places it can
+        // stand are behind a pointer (`*const [T]` is the slice's own pair) or as
+        // a `?Sized` argument. `bare` keeps that apart from `&[T]`, which is a
+        // value of two words: a slot that needs a size refuses one and sizes the
+        // other.
+        syn::Type::Slice(slice) => TySrc::Slice { mutable: false, bare: true, of: Box::new(ty_src(&slice.elem, cfg)) },
         // `*const T` / `*mut T`.
         syn::Type::Ptr(pointer) => TySrc::Ptr {
             mutable: pointer.mutability.is_some(),

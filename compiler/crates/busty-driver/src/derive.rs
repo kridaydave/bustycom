@@ -255,7 +255,7 @@ fn copied(ty: &TySrc) -> bool {
         TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char => true,
         TySrc::Str => true,
         TySrc::Ref { mutable: false, .. } => true,
-        TySrc::Slice { mutable: false, .. } => true,
+        TySrc::Slice { mutable: false, bare: false, .. } => true,
         TySrc::Ptr { .. } => true,
         TySrc::Fn { .. } => true,
         TySrc::Array { elem, .. } => copied(elem),
@@ -1478,9 +1478,10 @@ fn type_name_text(ty: &TySrc) -> Option<String> {
         TySrc::Ref { mutable, of } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, type_name_text(of)?)
         }
-        TySrc::Slice { mutable, of } => {
-            format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?)
-        }
+        TySrc::Slice { bare, mutable, of } => match bare {
+            true => format!("[{}]", type_name_text(of)?),
+            false => format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_name_text(of)?),
+        },
         TySrc::Ptr { mutable, of } => {
             format!("*{} {}", if *mutable { "mut" } else { "const" }, type_name_text(of)?)
         }
