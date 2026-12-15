@@ -1226,7 +1226,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         impl Once {
-            pub fn new() -> Once {
+            pub const fn new() -> Once {
                 Once { state: atomic::AtomicU32::new(0) }
             }
 
