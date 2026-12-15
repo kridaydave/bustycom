@@ -357,7 +357,12 @@ impl<'a> Checker<'a> {
                 // owners of one buffer for an element that owns one. One binding,
                 // emptied into the answer, is the move rustc's `IntoIterator for
                 // Vec<T>` makes.
-                Ty::Vec { elem } if name == "collect" => {
+                // The move is for an element that owns a buffer: that is the one
+                // the loop below cannot read out of its slot without a second owner.
+                // Elements that copy are gathered by the ordinary path, which walks
+                // the sequence and keeps its binding, the answer `[1, 2, 3]
+                // .into_iter().collect()` has always had.
+                Ty::Vec { elem } if name == "collect" && self.copy_is_a_second_owner(elem.ty(self.store), 0) => {
                     self.iter_no_args(args, span)?;
                     match &receiver.kind {
                         TExprKind::Local(local) => self.locals[*local as usize].moved = true,
@@ -369,14 +374,11 @@ impl<'a> Checker<'a> {
                         // buffer travels with the value and no frame releases it
                         // twice.
                         TExprKind::Block(_) => {}
-                        _ => {
-                            refusal(
-                                self.diags,
-                                span,
-                                "a `collect` on a sequence that is not a name (bind it to a `let` first, because gathering it moves its buffer)",
-                            );
-                            return Err(());
-                        }
+                        // A sequence with no binding of its own: it is read where it
+                        // sits by the ordinary path, which is the answer for an
+                        // element that copies. An owning element in that shape keeps
+                        // refusing, by name, rather than being copied.
+                        _ => return Ok(None),
                     }
                     let ty = Ty::Vec { elem };
                     return Ok(Some(TExpr { ty, span, kind: receiver.kind }));
