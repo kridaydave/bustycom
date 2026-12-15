@@ -6001,6 +6001,16 @@ pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| code_names(text, "Iter"))
 }
 
+/// Whether the crate names one of `char`'s width or digit answers.
+///
+/// The three names are what a caller writes — `c.len_utf8()`, `ch.len_utf16()`,
+/// `d.to_digit(16)` — and a crate that writes none of them resolves nothing in
+/// the module, so the floor does not carry them.
+pub fn names_char_predicates<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const WORDS: &[&str] = &["len_utf8", "len_utf16", "to_digit"];
+    texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
 /// Whether the crate names `alloc::vec::IntoIter`, the owned walk of a vector.
 ///
 /// The name is rustc's type, which this build states as an alias to the `Vec` it
