@@ -3666,6 +3666,14 @@ impl LlvmBackend {
                             return Err(format!("`unwrap_or` on a `{}`", ty.name()));
                         };
                         let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        // A payload of no bytes has nothing to select between and
+                        // nothing to store: `select i1 …, {} %t, {} 0` is a constant
+                        // of the wrong type, the same shape the array literal's store
+                        // had one layer down. The answer is the value that occupies
+                        // no bytes, which is no instruction at all.
+                        if irwrite::is_void(item, elem_ty(item, elem)) {
+                            continue;
+                        }
                         // The payload slot of an `{ i1, T }` is field 1.
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
