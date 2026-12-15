@@ -1050,9 +1050,24 @@ jobs:
             esac
           fi
           # The run's own job list, as a second witness to the `needs` results above.
-          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | "\(.name)=\(.conclusion)"' 2>/dev/null || true)"
+          #
+          # The two variables this reads are the runner's, and this script is also executed
+          # outside one: `harness/tests/test_derived.py` runs it with the results GitHub would
+          # pass, so the skip guard is a guard and not a string match. Absent is therefore the
+          # fallback below and never an abort under `set -u` — a step that dies on an unset
+          # variable fails for a reason that is not the lanes it reports on, which is the one
+          # thing this job must never do. `GITHUB_REPOSITORY` defaults to nothing rather than
+          # to this repository's name so that a fork cannot be answered with another
+          # repository's jobs, and `set +u` is not an option: it hides the next unset one.
+          #
+          # `gh` exiting non-zero answered nothing. Its error body can land on stdout (a 404
+          # from an API that answers unauthenticated), and a verdict that reads that as a job
+          # list reports every lane `absent` — a red run for a reason that is not the tree.
+          if ! jobs="$(gh api "repos/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}/jobs?per_page=100" --jq '.jobs[] | "\(.name)=\(.conclusion)"' 2>/dev/null)"; then
+            jobs=''
+          fi
           if [ -z "$jobs" ]; then
-            echo "::warning::run $GITHUB_RUN_ID's own job list could not be read, so this verdict rests on the \`needs\` results alone; a lane that is absent from the run rather than skipped in it would go unseen on this run"
+            echo "::warning::run ${GITHUB_RUN_ID:-unknown}'s own job list could not be read, so this verdict rests on the \`needs\` results alone; a lane that is absent from the run rather than skipped in it would go unseen on this run"
           else
             for lane in $must; do
               case " $bad " in *" $lane="*) continue ;; esac
@@ -1070,11 +1085,15 @@ jobs:
             # verified somewhere else, and the conclusion is the same either way — a run
             # that measured nothing is not a passing run.
             if [ "$EVENT_NAME" = "push" ] && [ "$SETTLE_VERIFY" = "no" ]; then
-              echo "::error::this landing verified nothing:$bad. It stood down because master's tip moved to ${SUPERSEDED_BY:0:8} while it waited, and that landing's run is the one that verifies the tip. A run that measured nothing is not a passing run, so this one fails."
+              # `settle`'s output is a runner-supplied read like the two above, so it is
+              # defaulted for the same reason: the branch that names the superseding sha
+              # must not be the one that aborts the step.
+              tip="${SUPERSEDED_BY:-none}"
+              echo "::error::this landing verified nothing:$bad. It stood down because master's tip moved to ${tip:0:8} while it waited, and that landing's run is the one that verifies the tip. A run that measured nothing is not a passing run, so this one fails."
               {
                 echo "### this landing verified nothing"
                 echo ""
-                echo "Master's tip moved to \`${SUPERSEDED_BY:0:12}\` while this run waited for it to settle, so this run stood down and \`build\` and \`selftest\` never started. The tip is verified by the landing that superseded this one, not by this run — read that run's conclusion for the trunk's verdict."
+                echo "Master's tip moved to \`${tip:0:12}\` while this run waited for it to settle, so this run stood down and \`build\` and \`selftest\` never started. The tip is verified by the landing that superseded this one, not by this run — read that run's conclusion for the trunk's verdict."
                 echo ""
                 echo "Lanes that did **not** run here:$bad"
                 echo ""
