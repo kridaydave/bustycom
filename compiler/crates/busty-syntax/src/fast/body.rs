@@ -1251,6 +1251,8 @@ impl<'a> Parser<'a> {
                 };
                 Ok(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) })
             }
+            // `'a: loop …`: a label names the loop it opens.
+            Kind::Lifetime => self.labelled_loop(),
             Kind::Ident => self.ident_primary(),
             Kind::Open(Delim::Paren) => self.paren_or_tuple(),
             Kind::Open(Delim::Bracket) => self.array_or_repeat(),
@@ -1275,9 +1277,9 @@ impl<'a> Parser<'a> {
                 return Ok(ExprTree { span: self.tok_span(t), kind: ExprKind::Bool(false) });
             }
             "if" => return self.if_expr(),
-            "while" => return self.while_expr(),
-            "loop" => return self.loop_expr(),
-            "for" => return self.for_expr(),
+            "while" => return self.while_expr(self.pos, None),
+            "loop" => return self.loop_expr(self.pos, None),
+            "for" => return self.for_expr(self.pos, None),
             "match" => return self.match_expr(),
             "unsafe" => return self.unsafe_expr(),
             "return" => return self.return_expr(),
@@ -1308,12 +1310,21 @@ impl<'a> Parser<'a> {
     fn break_expr(&mut self) -> Result<ExprTree, Refusal> {
         let start = self.pos;
         self.bump(); // break
+        // `break 'a`: the label names the loop it leaves, and is resolved to one
+        // by the check.
         if self.cur().kind == Kind::Lifetime {
             let label = self.bump();
-            return Ok(ExprTree {
-                span: self.span_from(start),
-                kind: ExprKind::Unsupported(format!("a labelled `break` (`break {}`)", self.text(label))),
-            });
+            let name = self.text(label).trim_start_matches('\'').to_owned();
+            if self.starts_value() {
+                let vstart = self.pos;
+                let _value = self.expr()?;
+                let text = self.slice_between(self.tokens[vstart].lo, self.tokens[self.pos - 1].hi).to_owned();
+                return Ok(ExprTree {
+                    span: self.span_from(start),
+                    kind: ExprKind::Unsupported(format!("a labelled `break` with a value (`break '{name} {text}`)")),
+                });
+            }
+            return Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Break { label: Some(name) } });
         }
         if self.starts_value() {
             let vstart = self.pos;
@@ -1324,7 +1335,7 @@ impl<'a> Parser<'a> {
                 kind: ExprKind::Unsupported(format!("a `break` with a value (`break {text}`)")),
             });
         }
-        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Break })
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Break { label: None } })
     }
 
     fn continue_expr(&mut self) -> Result<ExprTree, Refusal> {
@@ -1332,12 +1343,10 @@ impl<'a> Parser<'a> {
         self.bump(); // continue
         if self.cur().kind == Kind::Lifetime {
             let label = self.bump();
-            return Ok(ExprTree {
-                span: self.span_from(start),
-                kind: ExprKind::Unsupported(format!("a labelled `continue` (`continue {}`)", self.text(label))),
-            });
+            let name = self.text(label).trim_start_matches('\'').to_owned();
+            return Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Continue { label: Some(name) } });
         }
-        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Continue })
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Continue { label: None } })
     }
 
     /// Whether the current token can begin a value (a `return`/`break` operand).
@@ -1606,24 +1615,47 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn while_expr(&mut self) -> Result<ExprTree, Refusal> {
+    /// `'a: loop …`, `'a: while …`, `'a: for … in …`: the label is read here and
+    /// given to the loop head it opens. A label on anything else — rustc's
+    /// labelled block — is refused by name.
+    fn labelled_loop(&mut self) -> Result<ExprTree, Refusal> {
+        // The loop's span starts at its label, which is the span `syn` gives a
+        // labelled loop and the one a reader of a diagnostic expects.
         let start = self.pos;
+        let label_tok = self.bump();
+        let label = self.text(label_tok).trim_start_matches('\'').to_owned();
+        if !self.eat_punct(":") {
+            return Err(self.unexpected("`:` after a label"));
+        }
+        match self.cur_text() {
+            "while" => self.while_expr(start, Some(label)),
+            "loop" => self.loop_expr(start, Some(label)),
+            "for" => self.for_expr(start, Some(label)),
+            _ => Err(Refusal {
+                span: self.tok_span(label_tok),
+                message: format!("a label on anything but a loop (`'{label}: …`)"),
+            }),
+        }
+    }
+
+    fn while_expr(&mut self, start: usize, label: Option<String>) -> Result<ExprTree, Refusal> {
         self.bump(); // while
         let cond = self.without_struct(|p| p.cond())?;
         let body = self.block_as_body()?;
         let span = self.span_from(start);
         if cond.has_let() {
-            let leave = Some(Box::new(ExprTree { span, kind: ExprKind::Break }));
+            let leave = Some(Box::new(ExprTree { span, kind: ExprKind::Break { label: None } }));
             let test = self.condition_tree(cond, body, leave, span);
             return Ok(ExprTree {
                 span,
                 kind: ExprKind::Loop(Box::new(LoopExpr {
+                    label,
                     body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(test) }], tail: None },
                 })),
             });
         }
         let cond = self.cond_leaf(cond);
-        Ok(ExprTree { span, kind: ExprKind::While(Box::new(WhileExpr { cond: Box::new(cond), body })) })
+        Ok(ExprTree { span, kind: ExprKind::While(Box::new(WhileExpr { label, cond: Box::new(cond), body })) })
     }
 
     /// Parse an `if`/`while` condition, folding a `let` (and the `&&` chain it sits
@@ -1723,15 +1755,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn loop_expr(&mut self) -> Result<ExprTree, Refusal> {
-        let start = self.pos;
+    fn loop_expr(&mut self, start: usize, label: Option<String>) -> Result<ExprTree, Refusal> {
         self.bump(); // loop
         let body = self.block_as_body()?;
-        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Loop(Box::new(LoopExpr { body })) })
+        Ok(ExprTree { span: self.span_from(start), kind: ExprKind::Loop(Box::new(LoopExpr { label, body })) })
     }
 
-    fn for_expr(&mut self) -> Result<ExprTree, Refusal> {
-        let start = self.pos;
+    fn for_expr(&mut self, start: usize, label: Option<String>) -> Result<ExprTree, Refusal> {
         self.bump(); // for
         // A `(k, v)` head is a pair binding here, not the tuple-pattern
         // refusal `pattern()` answers elsewhere: read it as the two-binding
@@ -1780,7 +1810,7 @@ impl<'a> Parser<'a> {
                 })
             }
         };
-        Ok(ExprTree { span, kind: ExprKind::For(Box::new(ForExpr { binding, second, iter: Box::new(iter), body })) })
+        Ok(ExprTree { span, kind: ExprKind::For(Box::new(ForExpr { label, binding, second, iter: Box::new(iter), body })) })
     }
 
     /// The `#[…]` run in front of a position an attribute gates — a struct-literal

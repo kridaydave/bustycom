@@ -298,7 +298,7 @@ fn class_of(kind: &ExprKind) -> (&'static str, u64) {
         ExprKind::While { .. } => ("while", 0),
         ExprKind::Loop { .. } => ("loop", 0),
         ExprKind::Return(_) => ("jump", 1),
-        ExprKind::Break | ExprKind::Continue => ("jump", 0),
+        ExprKind::Break { .. } | ExprKind::Continue { .. } => ("jump", 0),
         ExprKind::Try(_) => ("try", 1),
         ExprKind::Assign { .. } => ("assign", 2),
         ExprKind::Macro { .. } => ("macro", 0),

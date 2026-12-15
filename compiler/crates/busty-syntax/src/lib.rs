@@ -1948,8 +1948,11 @@ pub enum ExprKind {
     Loop(Box<LoopExpr>),
     Block(Box<BodyTree>),
     Return(Option<Box<ExprTree>>),
-    Break,
-    Continue,
+    /// `break` / `break 'a`: the label names the loop it leaves, and dropping it
+    /// would leave the innermost one instead — a different program that still
+    /// compiles, which is why the name is carried rather than folded away.
+    Break { label: Option<String> },
+    Continue { label: Option<String> },
     /// `operand?`: unwrap a `Result<T, E>`, returning its `Err` from the enclosing
     /// body when it is one. This build has no `From` conversion, so the error type
     /// must be the enclosing body's own.
@@ -2057,6 +2060,8 @@ pub struct CastExpr {
 /// [`ExprKind::For`]: `for pattern in iter { body }`.
 #[derive(Clone, Debug)]
 pub struct ForExpr {
+    /// The loop's label, `for`'s name without its quote: `'a: for … in …`.
+    pub label: Option<String>,
     pub binding: Option<(String, Span, bool)>,
     pub second: Option<(String, Span, bool)>,
     pub iter: Box<ExprTree>,
@@ -2100,6 +2105,8 @@ pub struct IfExpr {
 /// [`ExprKind::While`]: `while cond { body }`.
 #[derive(Clone, Debug)]
 pub struct WhileExpr {
+    /// The loop's label, if it has one.
+    pub label: Option<String>,
     pub cond: Box<ExprTree>,
     pub body: BodyTree,
 }
@@ -2107,6 +2114,8 @@ pub struct WhileExpr {
 /// [`ExprKind::Loop`]: `loop { body }`.
 #[derive(Clone, Debug)]
 pub struct LoopExpr {
+    /// The loop's label, if it has one.
+    pub label: Option<String>,
     pub body: BodyTree,
 }
 
@@ -7781,6 +7790,20 @@ fn written_in_transcriber(format: &str) -> bool {
 #[cfg(feature = "syn-frontend")]
 const MAX_BLOCK_DEPTH: usize = 12;
 
+/// A loop's label, as the name the program wrote without its quote: `'outer` is
+/// `outer`, which is the name a `break 'outer` matches.
+#[cfg(feature = "syn-frontend")]
+fn label_name(label: Option<&syn::Label>) -> Option<String> {
+    label.map(|label| label.name.ident.to_string())
+}
+
+/// The same name a `break 'a` / `continue 'a` writes, which `syn` reads as a
+/// lifetime rather than a loop head's label.
+#[cfg(feature = "syn-frontend")]
+fn lifetime_name(label: Option<&syn::Lifetime>) -> Option<String> {
+    label.map(|label| label.ident.to_string())
+}
+
 #[cfg(feature = "syn-frontend")]
 fn expr_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
     use syn::spanned::Spanned;
@@ -8326,24 +8349,17 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
         }
         syn::Expr::While(whilst) => {
-            // A label names a loop to break out of. Dropping it retargets
-            // `break 'outer` at the innermost loop, which is a wrong program, so a
-            // labelled loop is refused rather than lowered without its label.
-            if let Some(label) = &whilst.label {
-                let written = label.name.ident.to_string();
-                return ExprTree {
-                    span,
-                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: while …`)")),
-                };
-            }
+            let label = label_name(whilst.label.as_ref());
             // `while let PAT = EXPR { … }` is a `loop` whose body branches on the
             // pattern and `break`s when it does not hold: the desugaring below
-            // leaves the else slot as that `break`.
+            // leaves the else slot as that `break`, which leaves the loop this
+            // label names.
             if condition_has_let(&whilst.cond) {
                 let body = block_tree(&whilst.body, lines, file);
-                let leave = Some(Box::new(ExprTree { span, kind: ExprKind::Break }));
+                let leave = Some(Box::new(ExprTree { span, kind: ExprKind::Break { label: None } }));
                 let test = condition_tree(&whilst.cond, body, leave, span, lines, file);
                 ExprKind::Loop(Box::new(LoopExpr {
+                    label,
                     body: BodyTree {
                         stmts: vec![StmtTree { span, form: StmtForm::Expr(ExprTree { span, kind: test }) }],
                         tail: None,
@@ -8351,40 +8367,40 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 }))
             } else {
                 ExprKind::While(Box::new(WhileExpr {
+                    label,
                     cond: Box::new(expr_tree(&whilst.cond, lines, file)),
                     body: block_tree(&whilst.body, lines, file),
                 }))
             }
         }
-        syn::Expr::Loop(looping) => {
-            if let Some(label) = &looping.label {
-                let written = label.name.ident.to_string();
-                return ExprTree {
-                    span,
-                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: loop …`)")),
-                };
-            }
-            ExprKind::Loop(Box::new(LoopExpr { body: block_tree(&looping.body, lines, file) }))
-        }
-        syn::Expr::Block(block) => ExprKind::Block(Box::new(block_tree(&block.block, lines, file))),
+        syn::Expr::Loop(looping) => ExprKind::Loop(Box::new(LoopExpr {
+            label: label_name(looping.label.as_ref()),
+            body: block_tree(&looping.body, lines, file),
+        })),
+        // A label on a block — `'a: { break 'a; }` — names a break target that is
+        // not a loop, and lowering the block without it would hand that `break` to
+        // the enclosing loop instead. It is refused by name, the one wording the
+        // zero-`syn` parser refuses it with.
+        syn::Expr::Block(block) => match label_name(block.label.as_ref()) {
+            None => ExprKind::Block(Box::new(block_tree(&block.block, lines, file))),
+            Some(written) => ExprKind::Unsupported(format!("a label on anything but a loop (`'{written}: …`)")),
+        },
         syn::Expr::Return(ret) => ExprKind::Return(ret.expr.as_ref().map(|e| Box::new(expr_tree(e, lines, file)))),
         syn::Expr::Break(broken) => match (&broken.label, &broken.expr) {
-            (Some(label), _) => {
-                let written = label.ident.to_string();
-                ExprKind::Unsupported(format!("a labelled `break` (`break {written}`)"))
-            }
+            // A label on a `break` names the loop it leaves. It is kept here and
+            // resolved to a loop by the check, which is the pass that holds the
+            // stack of loops the name can mean.
+            (label, None) => ExprKind::Break { label: lifetime_name(label.as_ref()) },
             (None, Some(value)) => {
                 ExprKind::Unsupported(format!("a `break` with a value (`break {}`)", quote::quote!(#value)))
             }
-            (None, None) => ExprKind::Break,
+            (Some(label), Some(value)) => ExprKind::Unsupported(format!(
+                "a labelled `break` with a value (`break {} {}`)",
+                label.ident,
+                quote::quote!(#value)
+            )),
         },
-        syn::Expr::Continue(went_on) => match &went_on.label {
-            Some(label) => {
-                let written = label.ident.to_string();
-                ExprKind::Unsupported(format!("a labelled `continue` (`continue {written}`)"))
-            }
-            None => ExprKind::Continue,
-        },
+        syn::Expr::Continue(went_on) => ExprKind::Continue { label: lifetime_name(went_on.label.as_ref()) },
         // `a[i] = v` is not a place this build projects into; it is its own shape,
         // because the write goes through a run-time bounds check and a place
         // cannot carry one.
@@ -8438,16 +8454,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             inclusive: matches!(range.limits, syn::RangeLimits::Closed(_)),
         },
         syn::Expr::ForLoop(for_loop) => {
-            // A label names a loop to break out of, and dropping it would retarget
-            // the `break`; the body is refused by name like every other labelled
-            // loop in this build.
-            if let Some(label) = &for_loop.label {
-                let written = label.name.ident.to_string();
-                return ExprTree {
-                    span,
-                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: for … in …`)")),
-                };
-            }
+            // A label names the loop a `break` leaves; it is kept on the head and
+            // resolved by the check.
+            let label = label_name(for_loop.label.as_ref());
             // `for (k, v) in &map`: a pair of plain names. Every other pattern is
             // refused by name, and the pair is refused where the iterable is not a
             // map.
@@ -8495,6 +8504,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 }
             };
             ExprKind::For(Box::new(ForExpr {
+                label,
                 binding,
                 second,
                 iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
@@ -10599,15 +10609,16 @@ impl BuiltinExpansion {
             })))
             }
             ExprKind::While(payload) => {
-                let WhileExpr { cond, body } = &**payload;
+                let WhileExpr { label, cond, body } = &**payload;
                 keep(ExprKind::While(Box::new(WhileExpr {
+                label: label.clone(),
                 cond: Box::new(self.expr(cond, diags, failed, depth)),
                 body: self.block(body, diags, failed, depth),
             })))
             }
             ExprKind::Loop(payload) => {
-                let LoopExpr { body } = &**payload;
-                keep(ExprKind::Loop(Box::new(LoopExpr { body: self.block(body, diags, failed, depth) })))
+                let LoopExpr { label, body } = &**payload;
+                keep(ExprKind::Loop(Box::new(LoopExpr { label: label.clone(), body: self.block(body, diags, failed, depth) })))
             }
             ExprKind::Block(body) => keep(ExprKind::Block(Box::new(self.block(body, diags, failed, depth)))),
             ExprKind::Return(value) => {
@@ -10721,8 +10732,9 @@ impl BuiltinExpansion {
                 inclusive: *inclusive,
             }),
             ExprKind::For(payload) => {
-                let ForExpr { binding, second, iter, body } = &**payload;
+                let ForExpr { label, binding, second, iter, body } = &**payload;
                 keep(ExprKind::For(Box::new(ForExpr {
+                label: label.clone(),
                 binding: binding.clone(),
                 second: second.clone(),
                 iter: Box::new(self.expr(iter, diags, failed, depth)),
@@ -10737,8 +10749,8 @@ impl BuiltinExpansion {
             | ExprKind::Unit
             | ExprKind::Path(_)
             | ExprKind::QualifiedPath(_)
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break { .. }
+            | ExprKind::Continue { .. }
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => keep(expr.kind.clone()),
             // An expansion's arguments were expanded before it was built, so the
