@@ -883,6 +883,12 @@ pub struct VariantTree {
     /// An explicit discriminant (`Red = 3`) changes the tag's value and the
     /// ordering; a `match` over it would be wrong if it were dropped.
     pub discriminant: bool,
+    /// `#[default]` was written on this variant. It is a `#[derive(Default)]`
+    /// helper attribute, so it decides nothing about the variant itself and is
+    /// read only by the derive that answers with it — which is why it is carried
+    /// here as a flag rather than in the item's attribute list, where the
+    /// resolver would judge it as an attribute nobody classified.
+    pub default: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2436,6 +2442,11 @@ pub enum PatTree {
     Struct { path: Vec<String>, path_span: Span, fields: Vec<(String, PatTree)>, rest: bool },
     /// `(a, b)`: a tuple pattern, elements in source order.
     Tuple { elems: Vec<PatTree>, span: Span },
+    /// `&P` / `&mut P`: a reference pattern. The value is a reference and `P`
+    /// matches what it names, so `Some(&byte)` over an `Option<&u8>` binds the
+    /// byte rather than the pointer. `mutable` is the written `mut`, which rustc
+    /// requires to agree with the reference it matches.
+    Reference { pattern: Box<PatTree>, mutable: bool, span: Span },
     /// `A | B`: the value matches when any alternative does. Every alternative
     /// binds the same names, so an arm's body has one set of bindings. `span`
     /// covers the alternatives, which is where a pattern they disagree about is
@@ -4367,6 +4378,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 for a in elems.iter_mut() {
                     pat(a, base);
                 }
+            }
+            PatTree::Reference { pattern, span, .. } => {
+                shift(span, base);
+                pat(pattern, base);
             }
             PatTree::Struct { path_span, fields, .. } => {
                 shift(path_span, base);
@@ -6385,11 +6400,22 @@ fn enum_tree<S: SpanSource>(
     file: FileId,
     cfg: &CfgSet,
 ) -> EnumTree {
+    let derives = derives_of(&e.attrs, lines, file, cfg);
+    let derives_default = derives.iter().any(|derive| derive.name == "Default");
     let mut variants = Vec::new();
     for variant in &e.variants {
         // A `#[cfg]` on a variant decides whether the variant exists, the same
         // decision an item's own predicate makes.
-        let Some(variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        let Some(mut variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        // `#[default]` belongs to the variant, not to the item, so it is carried
+        // as the flag a `#[derive(Default)]` on this enum reads rather than
+        // judged as an item attribute. Beside no such derive nothing reads it,
+        // and rustc calls it an attribute it cannot find; the resolver says that
+        // with a sentence about this spelling instead of "not classified".
+        let default = variant_attrs.list.iter().any(|attr| attr.path == "default");
+        if default && derives_default {
+            variant_attrs.list.retain(|attr| attr.path != "default");
+        }
         attrs.list.extend(variant_attrs.list);
         let (style, fields) = fields_tree(&variant.fields, lines, file, cfg, &mut attrs);
         variants.push(VariantTree {
@@ -6398,9 +6424,9 @@ fn enum_tree<S: SpanSource>(
             style,
             fields,
             discriminant: variant.discriminant.is_some(),
+            default,
         });
     }
-    let derives = derives_of(&e.attrs, lines, file, cfg);
     EnumTree {
         name: e.ident.to_string(),
         name_span: lines.span_of(e.ident.span(), file),
@@ -8716,14 +8742,15 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             alternatives: or.cases.iter().map(|case| pat_tree(case, lines, file)).collect(),
             span: lines.span_of(or.span(), file),
         },
-        // `&(a, b)`: a reference pattern over a tuple. The checker binds
-        // through it only where the payload local it matches against is an
-        // owned copy (an `Option` payload), so the bindings read by value
-        // exactly as rustc's through-reference bindings name the fields;
-        // any other reference pattern keeps its refusal below.
-        syn::Pat::Reference(reference) if matches!(&*reference.pat, syn::Pat::Tuple(_)) => {
-            pat_tree(&reference.pat, lines, file)
-        }
+        // `&P` / `&mut P`: a reference pattern. The inner pattern is matched
+        // against what the reference names, at every depth — `Some(&b)`, a
+        // tuple element (`for (i, &b) in …`) and a bare `&x` on a `match` over a
+        // reference all reach this arm.
+        syn::Pat::Reference(reference) => PatTree::Reference {
+            pattern: Box::new(pat_tree(&reference.pat, lines, file)),
+            mutable: reference.mutability.is_some(),
+            span: lines.span_of(reference.span(), file),
+        },
         // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
         // binding (`rest @ ..`) is a subslice this build has no value for, so it is
         // refused by name rather than read as a plain `..`.
@@ -8766,7 +8793,6 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
                 syn::Pat::Or(_) => "a `|` pattern".to_owned(),
                 syn::Pat::Range(_) => "a range pattern".to_owned(),
                 syn::Pat::Tuple(_) => "a tuple pattern".to_owned(),
-                syn::Pat::Reference(_) => "a reference pattern (`&…`)".to_owned(),
                 other => format!("the pattern `{}`", quote::quote!(#other)),
             };
             PatTree::Unsupported { what, span: lines.span_of(other.span(), file) }

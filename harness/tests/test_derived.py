@@ -1627,27 +1627,30 @@ class DirectRunTest(unittest.TestCase):
 
 
 class SelfHostedLaneTest(unittest.TestCase):
-    """Every pull-request lane runs on a hosted runner, and the worker is one edit away.
+    """A pull-request lane runs on the worker only where the worker can carry it.
 
-    The box was the cheap answer and it became the fragile one: when `poopmachine`'s runner
-    went offline, `build`, `in-process` and the required `memory` went with it, so nothing
-    could merge and the repair could not get its last lane either. A worker lane is a lane
-    the whole repository depends on, so it needs a fallback before it needs to be cheap —
-    and the way back is one anchor (`PR_LANE_RUNNER`), not four selectors to re-derive.
+    Round two of the same question. The first answer was "everything on the box", and when
+    `poopmachine`'s runner went offline `build`, `in-process` and the required `memory` went
+    with it: nothing could merge and the repair could not get its last lane either. The
+    second answer was "nothing on the box", which is safe and pays hosted minutes for a
+    release build and a corpus this machine runs all night. This is the split the box
+    actually supports — and each group is an anchor, so neither can be changed by editing a
+    job and a lane can only join the box by taking the anchor it is about.
 
-    Two lanes were never right for the box on their own merits, and both reasons live in
-    the workflow rather than in a run's history: `selftest` reads the allocator through
-    valgrind and the box has neither valgrind nor passwordless sudo, and `memory` grades the
-    10x block, where a ratio measured on a laptop is a different claim from one measured on
-    the graded class.
+    Off the box, for reasons that live in this workflow rather than in a run's history:
+    `in-process` links LLVM 23's development headers and a `--features llvm` build on the
+    box has never been green, and `memory` grades the 10x block, whose graded row is
+    `cox.local` — a laptop row is a different host class, not a cheaper one.
 
-    What is read out of the workflow here: the lanes point at the one anchor, nothing else
-    names a self-hosted label, and the composite still installs rustup on a box that lacks
-    it — so the way back is honest when someone takes it.
+    What is read out of the workflow here: which lanes take which anchor, that the box
+    anchor cannot resolve to the box off a pull request, that nothing names a self-hosted
+    label inline, and that the composite still installs rustup on a box that lacks it.
     """
 
-    LANES = ("build", "in-process", "memory", "refuse-freshness")
+    LANES = ("build", "selftest", "refuse-freshness")
+    GRADED = ("in-process", "memory")
     ANCHOR = "pr-lane-runner"
+    GRADED_ANCHOR = "graded-runner"
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
@@ -1664,66 +1667,93 @@ class SelfHostedLaneTest(unittest.TestCase):
         found = re.search(r"(?m)^    %s: (.+)$" % key, job)
         return found.group(1).strip() if found else None
 
-    def test_every_pull_request_lane_takes_its_host_from_one_place(self):
-        """One anchor, four aliases. Four copies of a selector is four places to forget.
+    def anchor(self, name):
+        """The value an `env:` anchor holds, folded onto one line the way `runs-on` reads it."""
+        env = self.read(".github/workflows/busty.yml")
+        found = re.search(r"(?ms)^  [A-Z_]+: &%s >-\n((?:    .+\n)+)" % re.escape(name), env)
+        if found:
+            return " ".join(line.strip() for line in found.group(1).splitlines())
+        one = re.search(r"(?m)^  [A-Z_]+: &%s (.+)$" % re.escape(name), env)
+        return one.group(1).strip() if one else None
 
-        `PR_LANE_RUNNER` is where a pull-request lane runs. While it is a hosted image an
-        offline box cannot block a merge; restoring the worker form is one edit to that
-        line, and this test is what keeps it one edit — an inlined selector in a fifth job
-        would put the box back as a dependency without anyone deciding to.
+    def selector(self, job):
+        """A job's `runs-on`, with a `*anchor` resolved to the thing that decides the host."""
+        found = self.value(job, "runs-on") or ""
+        if found.startswith("*"):
+            return self.anchor(found[1:]) or found
+        return found
+
+    def test_every_pull_request_lane_takes_its_host_from_one_of_two_places(self):
+        """Two anchors, two groups. A selector copied into a job is a place to forget.
+
+        `PR_LANE_RUNNER` is where a lane joins the box and `GRADED_RUNNER` is where the two
+        that must not stay. Inlining either one into a job would put a third place in the
+        file, and the failure that comes with it is silent: the next host move edits the
+        anchor, the copied lane keeps reading the old host, and no run says so.
         """
         text = self.read(".github/workflows/busty.yml")
         self.assertIn("PR_LANE_RUNNER: &%s" % self.ANCHOR, text,
                       "the workflow no longer defines the lane-runner anchor, so the host is "
                       "decided in more than one place again")
+        self.assertIn("GRADED_RUNNER: &%s" % self.GRADED_ANCHOR, text,
+                      "the workflow no longer defines the graded anchor, so the two lanes the "
+                      "box is not for are selected inline again")
         jobs = self.jobs()
         for name in self.LANES:
             self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
-            selector = self.value(jobs[name], "runs-on") or ""
-            self.assertEqual(selector, "*%s" % self.ANCHOR,
-                             "`%s` names its runner inline instead of the one anchor, so the next "
-                             "host move is four edits and one of them will be missed" % name)
+            self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.ANCHOR,
+                             "`%s` does not take `PR_LANE_RUNNER`, so it is on a host nobody "
+                             "decided for it" % name)
+        for name in self.GRADED:
+            self.assertIn(name, jobs, "the workflow no longer has a `%s` job" % name)
+            self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.GRADED_ANCHOR,
+                             "`%s` follows the box anchor: it needs something the box does not "
+                             "have, or grades a number a laptop row cannot claim" % name)
         selectors = re.findall(r"(?m)^    runs-on: (.+)$", text.split("jobs:")[1])
         self.assertFalse([s for s in selectors if "self-hosted" in s],
                          "a job still selects a self-hosted label inline: with the box offline that "
                          "lane, or the one that needs it, cannot go green")
 
-    def test_the_anchor_is_a_hosted_image_while_the_box_is_down(self):
-        jobs = self.jobs()
-        for name in self.LANES:
-            self.assertEqual(self.value(jobs[name], "runs-on"), "*%s" % self.ANCHOR)
-        # `selftest` is deliberately not on the anchor: it needs valgrind, so it must never
-        # follow a lane-runner that goes back to the box.
-        self.assertEqual(self.value(jobs["selftest"], "runs-on"), "ubuntu-24.04",
-                         "`selftest` follows the lane-runner anchor, so restoring the worker would "
-                         "put the valgrind lane back on a box that cannot install it")
-        text = self.read(".github/workflows/busty.yml")
-        found = re.search(r"(?m)^  PR_LANE_RUNNER: &%s (.+)$" % self.ANCHOR, text)
-        self.assertIsNotNone(found, "the anchor has no value")
-        self.assertEqual(found.group(1).strip(), "ubuntu-24.04",
-                         "the lanes resolve to something other than the hosted image: a worker "
-                         "lane blocks every merge while its runner is offline, and tonight that "
-                         "was the whole repository")
+    def test_the_box_anchor_cannot_resolve_to_the_box_off_a_pull_request(self):
+        """A landing is the run whose answer is read, and it cannot wait on a sleeping lid."""
+        lanes = self.anchor(self.ANCHOR)
+        self.assertIsNotNone(lanes, "the lane-runner anchor has no value")
+        self.assertIn("poopmachine", lanes,
+                      "the anchor never asks for the box: the runners are selected by their own "
+                      "label, which is what makes a string selector enough")
+        self.assertIn("github.event_name == 'pull_request'", lanes,
+                      "the anchor resolves to the box on an event that is not a pull request: a "
+                      "push lane must not depend on a machine a person turns off")
+        self.assertIn("|| 'ubuntu-24.04'", lanes,
+                      "the anchor has no hosted fallback, so the guard is only half a selector")
+        self.assertEqual(self.anchor(self.GRADED_ANCHOR), "ubuntu-24.04",
+                         "the graded anchor is not the hosted image: `memory` grades a number "
+                         "this machine cannot produce a comparable reading for")
 
     def test_the_two_lanes_the_box_was_never_right_for_are_named(self):
-        """`selftest` needs a root package; `memory` grades a number.
+        """`in-process` needs LLVM 23's headers; `memory` grades a number.
 
-        Both reasons are in the workflow, not in a run's history. `selftest` failed on the box
-        with `valgrind is not on this runner and it has no passwordless sudo to install it`.
-        `memory` ran there — 503-614 s — and the row it produced is the problem: the 10x block
-        is a claim about a host class, and the same binary read 9.82x on a busy box and 10.46x
-        on a quiet one. Those minutes bought a weaker number, which is worse than no number.
+        Both reasons are in the workflow, not in a run's history. The `llvm` feature links
+        LLVM 23's development headers, which the box does not have — no `--features llvm`
+        build there has been green. `memory` ran there — 503-614 s — and the row it produced
+        is the problem: the 10x block is a claim about a host class, and the same binary read
+        9.82x on a busy box and 10.46x on a quiet one. Those minutes bought a weaker number,
+        which is worse than no number.
         """
         text = self.read(".github/workflows/busty.yml")
-        self.assertIn("valgrind", text,
-                      "the workflow no longer says why `selftest` cannot run on a box without "
-                      "valgrind")
+        self.assertIn("development headers", text,
+                      "the workflow no longer says why `in-process` cannot run on the box")
         self.assertIn("graded class", text,
                       "the workflow no longer says why `memory` is not a candidate for the box: "
                       "a ratio measured on a laptop is a different claim")
+        # `selftest` is on the box now, and the one thing that kept it off was valgrind: the
+        # lane has to keep saying so, because the next box without it must fail by naming the
+        # tool rather than by hanging on an `apt-get` password prompt.
+        self.assertIn("valgrind", text,
+                      "the workflow no longer says what `selftest` needs on the host it runs on")
 
     def test_a_landing_and_the_nightly_stay_on_hosted(self):
-        """A landing is two jobs and the worker is not in them: it is a pull-request lane."""
+        """A landing is the run whose answer is read: the worker is not in it."""
         jobs = self.jobs()
         hosted = [name for name, job in jobs.items()
                   if (self.value(job, "runs-on") or "").endswith("ubuntu-24.04")]
@@ -1734,7 +1764,9 @@ class SelfHostedLaneTest(unittest.TestCase):
         # A push lane may name the worker, but only behind the guard that makes a push
         # resolve to hosted: the expression `pull_request && worker || ubuntu-24.04` is
         # the shape, and a selector without both halves is one where a landing can land
-        # on a box that is meant for pull requests.
+        # on a box that is meant for pull requests. The anchor is resolved here rather than
+        # read as `*name`, because the guard lives in the anchor's value and a job that only
+        # names the anchor would otherwise pass this check without being read at all.
         # `build` now asks `settle` whether this landing still owns the tip, so the walk
         # supplies the answer a verified landing gets: the question here is which lanes a
         # push starts at all, not which of them the gate stood down.
@@ -1743,9 +1775,12 @@ class SelfHostedLaneTest(unittest.TestCase):
                 if MergeQueueTest.runs(self, MergeQueueTest.condition(self, job, name), "push",
                                        needs=verified)]
         self.assertIn("build", push)
+        self.assertIn("build", [name for name in push if "poopmachine" in self.selector(jobs[name])],
+                      "`build` runs on a landing and no longer resolves to a selector that can "
+                      "name the worker, so the guard below is not being exercised")
         for name in push:
-            selector = self.value(jobs[name], "runs-on") or ""
-            if "self-hosted" not in selector:
+            selector = self.selector(jobs[name])
+            if "poopmachine" not in selector:
                 continue
             self.assertIn("github.event_name == 'pull_request'", selector,
                           "`%s` runs on a push and can resolve to the worker: the selector is not "
@@ -1768,6 +1803,20 @@ class SelfHostedLaneTest(unittest.TestCase):
         self.assertLessEqual(int(window.group(1)), 300,
                              "the watch window is longer than five minutes, which is not a fast "
                              "failure")
+        # Watching nothing is a diagnostic that always passes: every lane the box anchor
+        # sends out on a pull request has to be in the watch list, or an offline box has one
+        # fewer witness and the run still reads green.
+        watched = re.search(r"(?m)^          WATCHED: '([^']*)'$", preflight)
+        self.assertIsNotNone(watched, "`preflight` watches no named lane")
+        names = set(watched.group(1).split())
+        for name in self.LANES:
+            runs_on_pull_request = MergeQueueTest.runs(
+                self, MergeQueueTest.condition(self, jobs[name], name), "pull_request",
+                needs={"build": {"result": "success"}})
+            if runs_on_pull_request:
+                self.assertIn(name, names,
+                              "`%s` runs on a pull request on the box and `preflight` does not "
+                              "watch it, so an offline box is never named" % name)
         self.assertIn("poopmachine", preflight,
                       "`preflight` does not name the label it is reporting on")
         self.assertIn("$GITHUB_STEP_SUMMARY", preflight,
@@ -1835,7 +1884,7 @@ class SelfHostedLaneTest(unittest.TestCase):
                 os.chmod(os.path.join(bindir, name), 0o755)
             env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": tmp,
                    "FAKE_JOBS": jobs_json, "FAKE_CLOCK": clock, "WATCH_S": "240",
-                   "WATCHED": "build in-process memory refuse-freshness",
+                   "WATCHED": "build selftest refuse-freshness",
                    "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1",
                    "GITHUB_STEP_SUMMARY": os.devnull}
             outcomes = {}
@@ -2455,30 +2504,33 @@ class MergeQueueTest(unittest.TestCase):
                              "`%s` starts on a pull request whose build failed, so it reads an "
                              "artifact that was never made" % name)
 
-    def test_the_llvm_arm_runs_outside_the_default_pull_request(self):
-        """Where `in-process` went, and why the bar it carries did not go with it.
+    def test_the_llvm_arm_runs_on_every_pull_request(self):
+        """`in-process` runs unlabelled, because it is the second encoder's only reader.
 
-        It left the default pull-request path on 14 Dec: over the 20 pull-request runs that
-        measured it, it cost 449-793 s (median 573 s) of a pull request's 1,485
-        runner-seconds — 37% — and it held a third slot at the same time as the required
-        pair. Nothing merges on it: branch protection wants `selftest` and `memory` by name.
-        So the lane moved and did not shrink: two arms, one job, `llvm_arm_verdicts.py`'s
-        two bars, one artifact per arm.
-
-        The half that must not regress silently is the other one: a lane that leaves the
-        pull request and lands nowhere else is a bar nobody reads. So this reads the lane's
-        `if` for each event it is supposed to serve, and reads its steps for the bars.
+        It was off the default path from 14 Dec for a wall argument — 449-793 s of a pull
+        request's 1,485 runner-seconds — and back on it on 15 Dec for a correctness one: it
+        is the only lane where a **new corpus case** is compiled by the LLVM backend, and
+        `heavy` was narrowed to changes that can move the graded row, which a corpus case
+        cannot. Gated on the label, every unlabelled case would have landed read by one
+        encoder and never by the other; #879's zero-byte layer was invisible to the native
+        arm and found only here. So the condition must not mention labels at all, and the
+        bars that made the lane worth its wall stay with it.
         """
         job = self.jobs(self.read("busty.yml"))["in-process"]
         condition = self.condition(job, "in-process")
-        self.assertFalse(
-            self.runs(condition, "pull_request", action="synchronize"),
-            "`in-process` is back on every pull request: it was 573 s of a three-slot pool's "
-            "four per run, and the default pull request is where the queue is")
         self.assertTrue(
-            self.runs(condition, "pull_request", action="synchronize", labels=("heavy",)),
-            "`in-process` no longer answers the `heavy` label, so there is no way to ask for "
-            "the LLVM arm before a merge")
+            self.runs(condition, "pull_request", action="synchronize"),
+            "`in-process` does not run on an unlabelled pull request: the LLVM arm is the only "
+            "lane that compiles a new corpus case with the second encoder, and a case-carrying "
+            "pull request does not carry `heavy`")
+        self.assertNotIn(
+            "labels", condition or "",
+            "`in-process` is gated on a pull request label again, so a case (or a diagnostic "
+            "fix) can land compiled by one encoder and unread by the other")
+        self.assertFalse(
+            self.runs(condition, "push"),
+            "`in-process` runs on every landing: that is 8-12 minutes added to the run the "
+            "trunk's verdict is read from")
         self.assertTrue(
             self.runs(condition, "schedule"),
             "nothing measures the LLVM backend on a scheduled run, so a codegen regression "
@@ -2598,10 +2650,11 @@ class MergeQueueTest(unittest.TestCase):
             "a landing whose memory was skipped by design": (
                 {"EVENT_NAME": "push", "SETTLE_VERIFY": "yes",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "skipped"}, 0),
-            # `in-process` is the LLVM arm and not a required check: it left the default
-            # pull-request path on 14 Dec. Its own conclusion reddens the run; this job's
-            # job is only to name it, so neither a skip nor a failure of it may turn a
-            # green required pair red here, and the next case must still stay green.
+            # `in-process` is the LLVM arm and not a required check: it runs on every pull
+            # request, and on a merge-queue entry and a landing it is legitimately absent.
+            # Its own conclusion reddens the run; this job's job is only to name it, so
+            # neither a skip nor a failure of it may turn a green required pair red here,
+            # and the next case must still stay green.
             "a pull request the LLVM arm measured": (
                 {"EVENT_NAME": "pull_request", "SETTLE_VERIFY": "",
                  "LANE_BUILD": "success", "LANE_SELFTEST": "success", "LANE_MEMORY": "success",
@@ -2612,8 +2665,8 @@ class MergeQueueTest(unittest.TestCase):
                  "LANE_INPROCESS": "failure"}, 0),
         }
         for label, (env, expected) in cases.items():
-            # The LLVM arm's answer, defaulted to the skip a default pull request now gets
-            # and overridden by the two cases that are about it.
+            # The LLVM arm's answer, defaulted to the skip a landing and a merge-queue entry
+            # get (it runs on every pull request) and overridden by the two cases about it.
             given = dict({"LANE_INPROCESS": "skipped"}, **env)
             done = subprocess.run(["bash", "-c", script],
                                   env=dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **given),
