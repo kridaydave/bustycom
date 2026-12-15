@@ -1729,10 +1729,7 @@ fn uncovered_value(
 fn option_payload_ty(store: &busty_store::Store, ty: Ty) -> Option<Ty> {
     match ty {
         Ty::Option { elem } => Some(elem.ty(store)),
-        Ty::OptRef { elem, mutable } => Some(match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-            other => Ty::PrimRef { elem: other, mutable },
-        }),
+        Ty::OptRef { elem, mutable, raw } => Some(Ty::optref_payload(elem, mutable, raw)),
         _ => None,
     }
 }
@@ -1915,7 +1912,7 @@ fn resolve_ty(
         Ty::Slice { elem, mutable } => Ty::Slice { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
         Ty::Array { elem, len } => Ty::Array { elem: resolve_elem_ty(store, res, elem, vars, generic), len },
         Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
-        Ty::OptRef { elem, mutable } => Ty::OptRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable },
+        Ty::OptRef { elem, mutable, raw } => Ty::OptRef { elem: resolve_elem_ty(store, res, elem, vars, generic), mutable, raw },
         Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
             Some(target) => {
                 let settled = resolve_ty(store, res, target, vars, generic);
@@ -2719,6 +2716,31 @@ fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
     }
 }
 
+/// The loop surfaces take a `for` head as the one name (or the two names of a
+/// pair) they bind while they walk. This is the head shape that answers them —
+/// a bare name, a `mut` one, `_`, or a tuple of two bare names — and `None` for
+/// every other head, which is a pattern the binder in `check_pattern` lowers.
+/// A `ref x` head is not one of these, because a binding by reference is a
+/// pattern question and not a name the loop can bind by value.
+fn simple_for_head(
+    head: &PatTree,
+) -> Option<(Option<(String, Span, bool)>, Option<(String, Span, bool)>)> {
+    fn name(pattern: &PatTree) -> Option<(String, Span, bool)> {
+        match pattern {
+            PatTree::Binding { name, mutable, by_ref: None, span } => Some((name.clone(), *span, *mutable)),
+            _ => None,
+        }
+    }
+    match head {
+        PatTree::Wild => Some((None, None)),
+        PatTree::Binding { by_ref: None, .. } => name(head).map(|binding| (Some(binding), None)),
+        PatTree::Tuple { elems, .. } if elems.len() == 2 => {
+            Some((Some(name(&elems[0])?), Some(name(&elems[1])?)))
+        }
+        _ => None,
+    }
+}
+
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -3368,6 +3390,10 @@ struct Checker<'a> {
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
     deferred_none: Vec<u32>,
+    /// The subset of [`Self::generic`] opened by a `Vec::new()` written with
+    /// nothing to expect, so the E0282 a body that never settles one gets names the
+    /// element the vector is waiting for rather than an undetermined call argument.
+    deferred_vec: Vec<u32>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// Whether a borrow of a literal (`&0`) is admitted here. rustc gives a
@@ -3902,6 +3928,7 @@ pub fn check_body(
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
     let deferred_none = std::mem::take(&mut checker.deferred_none);
+    let deferred_vec = std::mem::take(&mut checker.deferred_vec);
     let mut checked = CheckedBody {
         closure: None,
         statics: std::mem::take(&mut checker.statics),
@@ -3938,12 +3965,12 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
             return None;
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, store, res, diags, lints) {
         return None;
     }
     Some(checked)
@@ -3959,6 +3986,7 @@ fn finalize_closure_body(
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
+    deferred_vec: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -3971,7 +3999,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -3995,7 +4023,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, &merged, deferred_none, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, deferred_none, deferred_vec, store, res, diags, lints) {
             return false;
         }
     }
@@ -4181,6 +4209,7 @@ impl<'a> Checker<'a> {
             use_scopes: Vec::new(),
             item_views: Vec::new(),
             deferred_none: Vec::new(),
+            deferred_vec: Vec::new(),
         }
     }
 
@@ -4750,7 +4779,64 @@ impl<'a> Checker<'a> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            // A container whose slot is a variable stands for the container of what
+            // the slot settled on: `Vec<?0>` is a `Vec<u8>` for every question asked
+            // after the `push` that made it one — a method lookup, an index read, a
+            // comparison — and the slot is what the `let` could not name.
+            Ty::Vec { elem } => match self.slot_now(elem) {
+                Some(elem) => Ty::Vec { elem },
+                None => ty,
+            },
+            Ty::Slice { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::Slice { elem, mutable },
+                None => ty,
+            },
+            Ty::Array { elem, len } => match self.slot_now(elem) {
+                Some(elem) => Ty::Array { elem, len },
+                None => ty,
+            },
+            Ty::PrimRef { elem, mutable } => match self.slot_now(elem) {
+                Some(elem) => Ty::PrimRef { elem, mutable },
+                None => ty,
+            },
+            Ty::OptRef { elem, mutable, raw } => match self.slot_now(elem) {
+                Some(elem) => Ty::OptRef { elem, mutable, raw },
+                None => ty,
+            },
+            Ty::Option { elem } => match self.slot_now(elem) {
+                Some(elem) => Ty::Option { elem },
+                None => ty,
+            },
             other => other,
+        }
+    }
+
+    /// The element a variable slot settled on, when the type alone can name it.
+    /// `depth` ends the walk on a slot bound to a container of itself — a shape only
+    /// a body that moves a vector into itself is written in, and one the borrow
+    /// check refuses — so that no reader recurses on it. A slot bound to a container
+    /// is `None` here: an element that is a container is a row in the store, which a
+    /// shape question does not have, and `generic_elem` is the reader with it.
+    fn slot_now(&self, elem: ElemTy) -> Option<ElemTy> {
+        self.slot_within(elem, 0)
+    }
+
+    fn slot_within(&self, elem: ElemTy, depth: usize) -> Option<ElemTy> {
+        if depth > 16 {
+            return None;
+        }
+        let ElemTy::GenVar(index) = elem else { return None };
+        let bound = self.generic.get(index as usize).and_then(|(bound, _)| *bound)?;
+        // A variable bound to another follows the chain to the type at its end,
+        // counting the steps: a slot bound to a container *of itself* is the shape
+        // moving a vector into itself writes, and it answers nothing rather than
+        // recursing on a type that names itself.
+        if let Ty::GenVar(next) = bound {
+            return self.slot_within(ElemTy::GenVar(next), depth + 1);
+        }
+        match ElemTy::inline_of(bound) {
+            Some(settled) if !settled.is_open() => Some(settled),
+            _ => None,
         }
     }
 
@@ -5009,8 +5095,8 @@ impl<'a> Checker<'a> {
     fn option_assoc(&mut self, ty: Ty) -> Ty {
         let Ty::Option { elem: ElemTy::Assoc(id) } = ty else { return ty };
         match self.projection(Ty::Assoc(id)) {
-            Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable },
-            Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable },
+            Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false },
+            Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable, raw: false },
             Ty::Assoc(_) => ty,
             other => ElemTy::of(self.store, other).map(|elem| Ty::Option { elem }).unwrap_or(ty),
         }
@@ -5268,8 +5354,8 @@ impl<'a> Checker<'a> {
             (Ty::PrimRef { elem: a, mutable: m }, Ty::PrimRef { elem: b, mutable: n }) if m == n => {
                 self.unify_elem(a, b).map(|elem| Ty::PrimRef { elem, mutable: m })
             }
-            (Ty::OptRef { elem: a, mutable: m }, Ty::OptRef { elem: b, mutable: n }) if m == n => {
-                self.unify_elem(a, b).map(|elem| Ty::OptRef { elem, mutable: m })
+            (Ty::OptRef { elem: a, mutable: m, raw: r }, Ty::OptRef { elem: b, mutable: n, raw: s }) if m == n && r == s => {
+                self.unify_elem(a, b).map(|elem| Ty::OptRef { elem, mutable: m, raw: r })
             }
             // `Option<T>` against `Option<u32>` settles `T`: that is what makes
             // `fn f() -> Option<u32> { …parse().ok() }` type, where the payload was
@@ -9768,6 +9854,39 @@ self.is_place(base)
         Ok(made)
     }
 
+    /// A `{:?}` of a list or an option whose *element* is a `dyn` object.
+    ///
+    /// An object's own `Debug` is a slot in the table it carries, and this build's
+    /// element printer writes scalars and structs — it has no arm for an object, so
+    /// the backend answered `BUSTY001` on a program a user can write. The two
+    /// directions are told apart here, in the checker, where both are sentences:
+    /// an object with no `Debug` in its table is rustc's E0277, and one that has
+    /// it is a printer this build does not have, refused by name under the code
+    /// for a surface it does not have.
+    fn object_element_fmt(&mut self, elem: ElemTy, whole: Ty, span: Span) -> Result<(), ()> {
+        let ElemTy::Dyn { def: object, .. } = elem else { return Ok(()) };
+        let debug = self.res.builtins.debug;
+        if let Some(debug) = debug {
+            if self.res.vtable_slot_of(object, debug, "fmt").is_some() {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "formatting a `{}` with `{{:?}}` (an object's own `Debug` is written for a bare `&dyn` argument, not for an element this printer walks)",
+                        self.ty_text(whole)
+                    ),
+                );
+                return Err(());
+            }
+        }
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("`dyn {}` doesn't implement `Debug`", self.res.trait_name(self.store, object)),
+        );
+        Err(())
+    }
+
     /// The parts one formatting argument becomes. A tuple is several: its
     /// parentheses and one part per element, which is what rustc's builtin
     /// `Debug` for a tuple writes.
@@ -10077,14 +10196,23 @@ self.is_place(base)
                 }
                 other => other,
             };
+            self.object_element_fmt(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
         }
         // `Vec<T>` Debug: `[a, b, c]` with each element through Debug. Display
         // on a `Vec` has no rustc meaning and falls through to the refusal.
         Ty::Vec { elem } if debug => {
+            self.object_element_fmt(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
+        // `fn(..) -> ..`'s `Debug` is the address rustc's `Pointer` impl writes,
+        // the same one word and the same `0x…` spelling a `*const T` takes above.
+        // A function *item* is a different type in rustc (`fn(u8) -> u8 {one}`,
+        // whose `{:?}` is rustc's `E0277`) and is not admitted here: only the
+        // pointer spelling has the impl. `Display` has none for either, so the
+        // arm is `debug`'s only and `{}` keeps the refusal below.
+        Ty::FnPtr(_) if debug => TFmtPart::Ptr(Box::new(arg)),
         // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
         // payload's own, read through the pointer. A struct payload prints
         // through its own `Debug::fmt` with the address the payload already is,
@@ -15797,7 +15925,7 @@ self.is_place(base)
             let index = self.check_expr(&args[0], Some(usize_ty))?;
             let index = self.coerce(span, usize_ty, index)?;
             let ty = match checked {
-                true => Ty::OptRef { elem, mutable },
+                true => Ty::OptRef { elem, mutable, raw: false },
                 false => Ty::PrimRef { elem, mutable },
             };
             return Ok(TExpr {
@@ -16265,6 +16393,10 @@ self.is_place(base)
         // them and no trait provides them.
         match base_ty {
             Ty::Vec { elem } => {
+                // The slot as the bindings made it: a vector whose element a
+                // constraining use settled answers its methods with that element,
+                // and one nothing has settled yet answers with the open slot.
+                let elem = self.generic_elem(elem);
                 // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
                 // through the same deref `get` and `first` take, so the vector's
                 // buffer is written where it is.
@@ -17520,7 +17652,7 @@ self.is_place(base)
                         return Err(());
                     };
                     return Ok(TExpr {
-                        ty: Ty::OptRef { elem, mutable: false },
+                        ty: Ty::OptRef { elem, mutable: false, raw: false },
                         span,
                         kind: TExprKind::OptionAsRef { place },
                     });
@@ -17540,7 +17672,7 @@ self.is_place(base)
                     };
                     self.check_place_can_write(&place, span, false)?;
                     return Ok(TExpr {
-                        ty: Ty::OptRef { elem, mutable: true },
+                        ty: Ty::OptRef { elem, mutable: true, raw: false },
                         span,
                         kind: TExprKind::OptionAsRef { place },
                     });
@@ -17665,8 +17797,9 @@ self.is_place(base)
                     // shape (`Option<&OsStr>` is a tag beside an address),
                     // as the `OptRef` receiver's own `map` already reads it.
                     let result_ty = match self.representative(out_ty) {
-                        Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable },
-                        Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable },
+                        Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
+                        Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
+                        Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
                         other => match ElemTy::of(self.store, other) {
                             Some(out_elem) => Ty::Option { elem: out_elem },
                             None => {
@@ -17918,7 +18051,7 @@ self.is_place(base)
             // `Option<&T>`: what `get` returns. `unwrap_or` reads the payload or
             // the default, and the two tags are the same question a `pop`'s
             // option asks.
-            Ty::OptRef { elem, mutable } => {
+            Ty::OptRef { elem, mutable, raw } => {
                 match (name, args.len()) {
                     ("is_some" | "is_none", 0) => {
                         return Ok(TExpr {
@@ -17931,10 +18064,7 @@ self.is_place(base)
                     // holds a reference, `d` where it holds none. The default and the
                     // function's answer are one type, settled from whichever names it.
                     ("map_or", 2) => {
-                        let elem_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let elem_ty = Ty::optref_payload(elem, mutable, raw);
                         let fresh = self.fresh_generic(span);
                         let default = self.check_expr_temp_ok(&args[0], Some(fresh))?;
                         let default = self.coerce(span, fresh, default)?;
@@ -17977,10 +18107,7 @@ self.is_place(base)
                     // below, with the reference as the closure's parameter and
                     // the answer's reference (if it is one) as an `OptRef`.
                     ("map", 1) => {
-                        let elem_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let elem_ty = Ty::optref_payload(elem, mutable, raw);
                         let fresh = self.fresh_generic(span);
                         let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
                         let f = match &args[0].kind {
@@ -18007,8 +18134,9 @@ self.is_place(base)
                         }
                         let out_ty = self.expect(span, sig.ret, None)?;
                         let result_ty = match self.representative(out_ty) {
-                            Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable },
-                            Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable },
+                            Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
+                            Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
+                            Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
                             other => match ElemTy::of(self.store, other) {
                                 Some(out_elem) => Ty::Option { elem: out_elem },
                                 None => {
@@ -18027,10 +18155,7 @@ self.is_place(base)
                     // `None` unwinds to. The payload of an `{ i1, ptr }` is the
                     // pointer, so the answer is the reference the pointee names.
                     ("unwrap", 0) => {
-                        let payload_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let payload_ty = Ty::optref_payload(elem, mutable, raw);
                         return Ok(TExpr {
                             ty: payload_ty,
                             span,
@@ -18042,7 +18167,7 @@ self.is_place(base)
                     // The answer is whichever `Option<&T>` holds a payload, so the
                     // tag and the address pass through untouched.
                     ("or_else", 1) => {
-                        let opt_ty = Ty::OptRef { elem, mutable };
+                        let opt_ty = Ty::OptRef { elem, mutable, raw };
                         let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
                         let closure = match &args[0].kind {
                             ExprKind::Closure(payload) => {
@@ -18085,10 +18210,7 @@ self.is_place(base)
                         // and a `bool`'s is the primitive one. `Option<&Point>`'s
                         // default was read as `&{number}` before this, which no
                         // program could write.
-                        let default_ty = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let default_ty = Ty::optref_payload(elem, mutable, raw);
                         let default = self.check_expr_temp_ok(&args[0], Some(default_ty))?;
                         let default = self.coerce(span, default_ty, default)?;
                         return Ok(TExpr {
@@ -18209,6 +18331,30 @@ self.is_place(base)
             // `vtable_methods`, which is the same order the backend emits, so the
             // slot number is the whole contract.
             Ty::Dyn { def: trait_def, mutable, owned, .. } => {
+                // `&dyn` written by hand *is* the two-word object, but a view of
+                // one is a pointer to the pair: `v[0]` read through an address and
+                // the `for x in &v` binding are both `&(&dyn Trait)`, and the
+                // dispatch reads the value's address and its table out of the pair
+                // the pointer names. Handing the pointer itself to the table load
+                // read the slot's address as the object's two words.
+                //
+                // A shared pointer writes nothing through it, whatever the object
+                // in the pair was allowed to be: `for x in &w` over a
+                // `Vec<&mut dyn Trait>` binds `&(&mut dyn Trait)`, and a `&mut
+                // self` method on it is rustc's E0596 — the write permission is
+                // the *view's*, so a `&` layer takes it back.
+                let (receiver_expr, mutable) = match self.representative(receiver_expr.ty) {
+                    Ty::PrimRef { elem, mutable: view } if matches!(elem, ElemTy::Dyn { .. }) => {
+                        let pointee = elem.ty(self.store);
+                        let receiver = TExpr {
+                            ty: pointee,
+                            span: receiver_expr.span,
+                            kind: TExprKind::Deref(Box::new(receiver_expr)),
+                        };
+                        (receiver, mutable && view)
+                    }
+                    _ => (receiver_expr, mutable),
+                };
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             // The same table, reached as the *pointee*: a `Deref` whose `Target`
@@ -19587,6 +19733,23 @@ self.is_place(base)
         self.res.instantiate(self.store, template, &settled).map(Ty::Adt)
     }
 
+    /// The element a container's declared type still names by variable, as the
+    /// bindings have made it: `Vec::new()`'s slot is what the constraining use
+    /// wrote, and a read after that use answers with it. An element nothing has
+    /// settled stays the open slot, which is what a read before the use is owed —
+    /// no fallback is invented here, because E0282 at the vector's line is what
+    /// rustc gives a body that never settles one.
+    fn generic_elem(&mut self, elem: ElemTy) -> ElemTy {
+        if !elem.is_open() {
+            return elem;
+        }
+        let settled = self.representative(elem.ty(self.store));
+        if matches!(settled, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+            return elem;
+        }
+        ElemTy::of(self.store, settled).filter(|settled| !settled.is_open()).unwrap_or(elem)
+    }
+
     /// Unify two array or slice elements, binding an open one to what it meets.
     fn unify_elem(&mut self, a: ElemTy, b: ElemTy) -> Option<ElemTy> {
         if a == b {
@@ -19981,7 +20144,7 @@ self.is_place(base)
         let (mut place, ty) = self.read_through_reference(base)?;
         let sequence = self.representative(ty);
         match sequence {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem, sequence)),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, self.generic_elem(elem), sequence)),
             // `boxed[i]` where the box holds an array: the box's one word is the
             // allocation's address, so this is `(*boxed)[i]` — the star's own
             // dereference and no field in front of it.
@@ -20571,7 +20734,7 @@ self.is_place(base)
         }
         // `Option<&T>` through `?`: the same propagation, with the reference
         // itself as the payload — a `Split`'s `haystack?` is the shape.
-        if let Ty::OptRef { elem, mutable } = ty {
+        if let Ty::OptRef { elem, mutable, raw } = ty {
             let ret = self.representative(self.ret);
             if open_return(ret) {
                 self.open_try_slots.push((self.ret, span));
@@ -20583,10 +20746,7 @@ self.is_place(base)
                 );
                 return Err(());
             }
-            let payload_ty = match elem {
-                ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                other => Ty::PrimRef { elem: other, mutable },
-            };
+            let payload_ty = Ty::optref_payload(elem, mutable, raw);
             let payload = self.expect(span, payload_ty, None)?;
             return Ok(TExpr { ty: payload, span, kind: TExprKind::TryOption { operand: Box::new(operand) } });
         }
@@ -22280,6 +22440,12 @@ self.is_place(base)
         let referenceable = match held {
             Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
             Ty::App(_) => true,
+            // An element the checker has not settled is a hole, not a shape it can
+            // judge: the answer is `Option<&?0>`, the pointer to a slot whose width
+            // the element settles at the constraining use, and a body that never
+            // settles it is E0282 at the vector. Refusing here would name the
+            // reference before the element exists.
+            _ if elem.is_open() => true,
             other => match ElemTy::of(self.store, other) {
                 Some(elem) => !elem.is_open() && !elem.owns_a_block(),
                 None => false,
@@ -22322,7 +22488,7 @@ self.is_place(base)
             },
         };
         let answer = TExpr {
-            ty: Ty::OptRef { elem, mutable: false },
+            ty: Ty::OptRef { elem, mutable: false, raw: false },
             span,
             kind: TExprKind::SliceGet { base: place.clone(), index, elem, checked: true },
         };
@@ -22348,7 +22514,7 @@ self.is_place(base)
         };
         let zero = TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) };
         let cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(sub_len), Box::new(zero)) };
-        let option_ty = Ty::OptRef { elem, mutable: false };
+        let option_ty = Ty::OptRef { elem, mutable: false, raw: false };
         let then = TBlock {
             stmts: Vec::new(),
             tail: Some(Box::new(TExpr { ty: option_ty, span, kind: TExprKind::None { elem } })),
@@ -22953,8 +23119,7 @@ self.is_place(base)
             span,
             kind: ExprKind::For(Box::new(ForExpr {
                 label: None,
-                binding: Some((item.to_owned(), span, false)),
-                second: None,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
                 iter: Box::new(walk.clone()),
                 body: BodyTree {
                     stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
@@ -23697,15 +23862,68 @@ self.is_place(base)
         )))
     }
 
-    fn check_for(
+    /// `for PAT in iter { body }` where the head destructures the item: the loop
+    /// binds the item to a name only the desugaring can write and the head becomes
+    /// a `match` arm over it, which is rustc's own desugaring
+    /// (`loop { match it.next() { Some(PAT) => body, None => break } }`). The
+    /// reference, tuple and struct patterns are therefore `check_pattern`'s work
+    /// once, and nothing about a head is decided twice.
+    fn for_head_pattern(
         &mut self,
         label: Option<String>,
-        binding: &Option<(String, Span, bool)>,
-        second: &Option<(String, Span, bool)>,
+        head: &PatTree,
         iter: &ExprTree,
         body: &BodyTree,
         span: Span,
-    ) -> Result<TExpr, ()> {        // `for (i, x) in it.enumerate()` over a value with its own `impl Iterator`:
+    ) -> Result<TExpr, ()> {
+        let item = "<the item of this for loop>";
+        let read = ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+        };
+        let destructured = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr {
+                scrutinee: Box::new(read),
+                arms: vec![ArmTree {
+                    pattern: head.clone(),
+                    guard: None,
+                    body: ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) },
+                    span,
+                }],
+            })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::For(Box::new(ForExpr {
+                // The label stays on the loop the body still sits inside, so a
+                // `break 'a` reaches the same loop it names.
+                label,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
+                iter: Box::new(iter.clone()),
+                body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(destructured)) },
+            })),
+        };
+        self.check_expr(&desugared, Some(Ty::Unit))
+    }
+
+    fn check_for(
+        &mut self,
+        label: Option<String>,
+        head: &PatTree,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        // A `for` head is a pattern. The shapes below are the loops that bind a
+        // bare name — or a pair of them — while they walk, so they read those names
+        // out of the head; every other head (`for &b in bytes`, `for (i, &b) in
+        // bytes.iter().enumerate()`) is destructured by the binder `match` uses
+        // rather than by a second copy of it here.
+        let Some((binding, second)) = simple_for_head(head) else {
+            return self.for_head_pattern(label, head, iter, body, span);
+        };
+        let (binding, second) = (&binding, &second);
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
@@ -24967,6 +25185,7 @@ self.is_place(base)
             probing_candidates: false,
             bytes_view_param: false,
             deferred_none: Vec::new(),
+            deferred_vec: Vec::new(),
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
@@ -25155,6 +25374,7 @@ self.is_place(base)
         // A `None` the closure's body opened is one the creating body finalises:
         // one index space, and one body's E0282 text.
         self.deferred_none.extend_from_slice(&sub.deferred_none);
+        self.deferred_vec.extend_from_slice(&sub.deferred_vec);
         let locals = std::mem::take(&mut sub.locals);
         drop(sub);
         // What the closure's body settled about the enclosing body's variables is
@@ -26110,8 +26330,8 @@ self.is_place(base)
     /// has no shape for answers `None`, and the caller refuses by name.
     fn option_of_payload(ty: Ty) -> Option<Ty> {
         match ty {
-            Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable }),
-            Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable }),
+            Ty::Ref { def, mutable } => Some(Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false }),
+            Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
             other => ElemTy::inline_of(other).map(|elem| Ty::Option { elem }),
         }
     }
@@ -26170,11 +26390,8 @@ self.is_place(base)
         // An address the prelude spells `__ptr<T>` — `OnceLock::get` — is that
         // same word: it is read as the reference the pointee names, and only
         // when the pointee is the very type the option is over.
-        if let Some(Ty::OptRef { elem, mutable }) = expected.map(|ty| self.representative(ty)) {
-            let payload_ty = match elem {
-                ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                other => Ty::PrimRef { elem: other, mutable },
-            };
+        if let Some(Ty::OptRef { elem, mutable, raw }) = expected.map(|ty| self.representative(ty)) {
+            let payload_ty = Ty::optref_payload(elem, mutable, raw);
             let value = self.check_expr(&args[0], None)?;
             let value = match self.representative(value.ty) {
                 Ty::Ptr(pointee) | Ty::Box(pointee)
@@ -26184,7 +26401,7 @@ self.is_place(base)
                 }
                 _ => self.coerce(span, payload_ty, value)?,
             };
-            return Ok(TExpr { ty: Ty::OptRef { elem, mutable }, span, kind: TExprKind::Some(Box::new(value)) });
+            return Ok(TExpr { ty: Ty::OptRef { elem, mutable, raw }, span, kind: TExprKind::Some(Box::new(value)) });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
             match expected.map(|ty| self.representative(ty)) {
@@ -26269,8 +26486,8 @@ self.is_place(base)
             return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } });
         }
         // `None` where `Option<&T>` (the `OptRef` shape) is wanted.
-        if let Some(Ty::OptRef { elem, mutable }) = expected.map(|ty| self.representative(ty)) {
-            return Ok(TExpr { ty: Ty::OptRef { elem, mutable }, span, kind: TExprKind::None { elem } });
+        if let Some(Ty::OptRef { elem, mutable, raw }) = expected.map(|ty| self.representative(ty)) {
+            return Ok(TExpr { ty: Ty::OptRef { elem, mutable, raw }, span, kind: TExprKind::None { elem } });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
             // Nothing expects a type: rustc's rule is that the value is a fresh
@@ -28075,10 +28292,7 @@ self.is_place(base)
                             return Err(());
                         }
                         let payload = match self.representative(scrutinee_ty) {
-                            Ty::OptRef { mutable, .. } => match elem {
-                                ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                                other => Ty::PrimRef { elem: other, mutable },
-                            },
+                            Ty::OptRef { mutable, raw, .. } => Ty::optref_payload(elem, mutable, raw),
                             _ => elem.ty(self.store),
                         };
                         let (local, by_ref) = match &args[0] {
@@ -29606,12 +29820,12 @@ self.is_place(base)
                         let key_expr = Box::new(key_expr);
                         let made = match name {
                             "get" => TExpr {
-                                ty: Ty::OptRef { elem: value_elem, mutable: false },
+                                ty: Ty::OptRef { elem: value_elem, mutable: false, raw: false },
                                 span,
                                 kind: TExprKind::MapGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false },
                             },
                             "get_mut" => TExpr {
-                                ty: Ty::OptRef { elem: value_elem, mutable: true },
+                                ty: Ty::OptRef { elem: value_elem, mutable: true, raw: false },
                                 span,
                                 kind: TExprKind::MapGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true },
                             },
@@ -30257,8 +30471,8 @@ self.is_place(base)
                 };
                 let key_expr = Box::new(key_expr);
                 let made = match name {
-                    "get" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: false }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false } },
-                    "get_mut" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: true }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true } },
+                    "get" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: false, raw: false }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false } },
+                    "get_mut" => TExpr { ty: Ty::OptRef { elem: value_elem, mutable: true, raw: false }, span, kind: TExprKind::BTreeGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true } },
                     "contains_key" => TExpr { ty: Ty::Bool, span, kind: TExprKind::BTreeContains { map: place, map_ty: Ty::Adt(def), key: key_expr } },
                     "remove" => TExpr { ty: Ty::Option { elem: value_elem }, span, kind: TExprKind::BTreeRemove { map: place, map_ty: Ty::Adt(def), key: key_expr } },
                     _ => unreachable!("guarded by the match above"),
@@ -31112,8 +31326,9 @@ self.is_place(base)
                 return Some(Err(()));
             }
             None => {
-                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
-                return Some(Err(()));
+                let Ty::GenVar(index) = self.fresh_generic(span) else { unreachable!() };
+                self.deferred_vec.push(index);
+                ElemTy::GenVar(index)
             }
         };
         let capacity = match item.as_str() {
@@ -33479,9 +33694,9 @@ self.function_item_of(segments)
                 (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
             }
             ExprKind::For(payload) => {
-                let ForExpr { label, binding, second, iter, body } = &**payload;
+                let ForExpr { label, head, iter, body } = &**payload;
 {
-                return self.check_for(label.clone(), binding, second, iter, body, span)
+                return self.check_for(label.clone(), head, iter, body, span)
             }
             }
             ExprKind::IndexAssign { base, index, value } => {
@@ -33940,7 +34155,17 @@ self.function_item_of(segments)
                 }
             }
             ExprKind::Unary(op, inner) => {
-                let inner = self.check_expr(inner, None)?;
+                // `!a` and `-a` have their operand's type, so the position's
+                // expectation is the operand's too. Without it a shift under the
+                // operator settles its literal on the `i32` fallback — `let m: u16
+                // = 5; m & !(1 << 1)` — where rustc reads the `1` as the `u16` the
+                // value is bound to. A dereference is the pointer's pointee and
+                // takes no expectation from the value's type, so it is left alone.
+                let hint = match (op, expected.map(|ty| self.representative(ty))) {
+                    (UnOp::Not | UnOp::Neg, Some(ty)) if ty.is_numeric() || ty == Ty::Bool => Some(ty),
+                    _ => None,
+                };
+                let inner = self.check_expr(inner, hint)?;
                 let inner_ty = self.representative(inner.ty);
                 // `-a` on a type that implements `Neg` is `Neg::neg(a)`, the same
                 // shape the binary operators take above.
@@ -34654,6 +34879,7 @@ fn finalize_body(
     vars: &[VarCell],
     generic: &[(Option<Ty>, Span)],
     deferred_none: &[u32],
+    deferred_vec: &[u32],
     store: &mut Store,
     res: &mut Resolution,
     diags: &mut Diags,
@@ -34671,6 +34897,7 @@ fn finalize_body(
         vars,
         generic,
         deferred_none,
+        deferred_vec,
         store,
         res,
         diags,
@@ -34745,6 +34972,9 @@ struct Finalize<'a> {
     /// Which of those a `None` opened, for the E0282 text a body that never
     /// settled one is owed.
     deferred_none: &'a [u32],
+    /// Which of those a `Vec::new()` opened, for the E0282 text a body that never
+    /// settled one is owed.
+    deferred_vec: &'a [u32],
     store: &'a mut Store,
     res: &'a mut Resolution,
     /// The generic variables already reported, so one unresolved call is one
@@ -34919,7 +35149,7 @@ impl Finalize<'_> {
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
             Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
-            Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.resolve_elem(elem), mutable },
+            Ty::OptRef { elem, mutable, raw } => Ty::OptRef { elem: self.resolve_elem(elem), mutable, raw },
             Ty::Option { elem } => Ty::Option { elem: self.resolve_elem(elem) },
             // An instance built while one of its arguments was still an inference
             // variable is not the instance the same application names once that
@@ -34972,6 +35202,8 @@ impl Finalize<'_> {
                     // nothing used it at one.
                     let what = if self.deferred_none.contains(&index) {
                         "type annotations needed: `None` takes its payload's type from the place it is used".to_owned()
+                    } else if self.deferred_vec.contains(&index) {
+                        "type annotations needed: `Vec::new()` takes its element type from the place the vector is used".to_owned()
                     } else {
                         "type annotations needed: a generic argument is not determined by this call's arguments or its expected type".to_owned()
                     };

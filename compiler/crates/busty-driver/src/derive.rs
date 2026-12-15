@@ -1548,6 +1548,13 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
         }
         None => match ty {
             TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
+            // A function pointer's `{:?}` is the function's address, which the
+            // formatter writes through the same one-word leaf a `*const T` takes
+            // — clap_builder's `deferred: Option<fn(Self) -> Self>`. Nothing
+            // about the signature has to be read: the address is the value, and
+            // how a caller reads the two ends of it is the type's business, not
+            // the printer's.
+            TySrc::Fn { .. } => Ok(()),
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
@@ -1560,6 +1567,19 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
             // formatter already writes for a byte slice (memchr's `&[u8]`
             // haystack fields): the element check is the array's.
             TySrc::Slice { of, .. } => debug_check(holder, of),
+            // A tuple is its own `Debug` shape — elements between parentheses,
+            // one comma-joined list, a one-element tuple keeping its trailing
+            // comma — which the formatter's lowering already writes for any
+            // arity, so the derive hands the whole tuple to `{:?}` rather than
+            // walking it as an array or naming numeric fields. The elements are
+            // the check, as an array's are: `Str` is clap_builder's
+            // `aliases: Vec<(Str, bool)>`.
+            TySrc::Tuple(items) => {
+                for item in items {
+                    debug_check(holder, item)?;
+                }
+                Ok(())
+            }
             TySrc::Named(_) | TySrc::Path(_) => Ok(()),
             TySrc::App { name, .. } if name == "String" => Ok(()),
             // `PhantomData<T>` prints its own type argument, which the source has

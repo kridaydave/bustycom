@@ -1546,11 +1546,18 @@ impl ElemTy {
             // binds [`Ty::GenVar`], and finalisation replaces it with the argument
             // it settled on.
             Ty::GenVar(index) => Some(ElemTy::GenVar(index)),
-            // An object is not an element: a `Vec`'s or an array's element is a
-            // slot a container walks by `elem_size`, and a `Vec<Box<T>>` is already
-            // refused for the same reason. `ElemTy::Dyn` exists for the one shape
-            // that needs it — an `Option`'s payload — and `option_payload` builds
-            // it from the type it holds.
+            // A *borrowed* object is an element: `Vec<&dyn Trait>`,
+            // `[&dyn Trait; 2]`, `vec::IntoIter<&dyn Trait>`. The slot holds the
+            // two words `Ty::Dyn` already is — the value's address beside its
+            // table's — so the element row is the same row an `Option`'s payload
+            // uses, and `elem_size` reads 16 through it. A sequence of them
+            // releases nothing per element: the object it points at is the
+            // borrower's.
+            Ty::Dyn { def, mutable, owned: false, markers } => Some(ElemTy::Dyn { def, mutable, owned: false, markers }),
+            // An *owning* object (`Box<dyn Trait>`) is still not an element: giving
+            // one up releases the allocation behind it through the vtable, and a
+            // container's element walk has no release to run. `Vec<Box<dyn E>>`
+            // is refused by name rather than copied into two owners.
             _ => None,
         }
     }
@@ -1929,9 +1936,14 @@ pub enum Ty {
     /// aliasing model and no borrow checking, because an `unsafe` block is a
     /// scope this checker does not police rather than a second kind of lowering.
     RawPtr { elem: ElemTy, mutable: bool },
-    /// `Option<&T>`, which is what a slice's `get` returns: an `i1` tag beside a
-    /// pointer. It is the only `Option` here whose payload is an address.
-    OptRef { elem: ElemTy, mutable: bool },
+    /// `Option<&T>` — what a slice's `get` returns — or `Option<*const T>`: an
+    /// `i1` tag beside one word. `raw` says which of the two spellings the
+    /// payload is. The layout is the same either way, and so is every operation
+    /// that reads the tag; what differs is the type the payload reads back out
+    /// as, which `unwrap`, `?` and a `Some(p)` pattern all hand to the body
+    /// afterwards. `*const u8` and `&u8` are two types to a body that then calls
+    /// a method on one, so the spelling has to survive the fold.
+    OptRef { elem: ElemTy, mutable: bool, raw: bool },
     /// `[T; N]`, by value: `N` elements laid out back to back.
     Array { elem: ElemTy, len: u64 },
     /// `[T; N]` where `N` is the const parameter at `param` of the enclosing item.
@@ -2145,8 +2157,10 @@ impl Ty {
             Ty::PrimRef { elem, mutable: true } => format!("&mut {}", elem.name()),
             Ty::RawPtr { elem, mutable: false } => format!("*const {}", elem.name()),
             Ty::RawPtr { elem, mutable: true } => format!("*mut {}", elem.name()),
-            Ty::OptRef { elem, mutable: false } => format!("Option<&{}>", elem.name()),
-            Ty::OptRef { elem, mutable: true } => format!("Option<&mut {}>", elem.name()),
+            Ty::OptRef { elem, mutable: false, raw: false } => format!("Option<&{}>", elem.name()),
+            Ty::OptRef { elem, mutable: true, raw: false } => format!("Option<&mut {}>", elem.name()),
+            Ty::OptRef { elem, mutable: false, raw: true } => format!("Option<*const {}>", elem.name()),
+            Ty::OptRef { elem, mutable: true, raw: true } => format!("Option<*mut {}>", elem.name()),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
             Ty::ArrayParam { elem, .. } => format!("[{}; {{const parameter}}]", elem.name()),
             Ty::Const(value) => format!("const {value}"),
@@ -2191,6 +2205,20 @@ impl Ty {
             Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
             Ty::DynPointee { .. } => "dyn {trait}".to_owned(),
             Ty::Opaque(_) => "impl Trait".to_owned(),
+        }
+    }
+
+    /// The value one payload of an option-shaped type is: the element itself for
+    /// [`Ty::Option`], and here the address the tag sits beside — a `&T`/`&mut T`
+    /// where the source wrote a reference, a `*const T`/`*mut T` where it wrote a
+    /// raw pointer. Every reader of a [`Ty::OptRef`] payload asks this one
+    /// question, so the two spellings answer it in one place instead of each
+    /// deciding for itself that a reference is all an address can be.
+    pub fn optref_payload(elem: ElemTy, mutable: bool, raw: bool) -> Ty {
+        match (raw, elem) {
+            (false, ElemTy::Adt(def)) => Ty::Ref { def, mutable },
+            (false, elem) => Ty::PrimRef { elem, mutable },
+            (true, elem) => Ty::RawPtr { elem, mutable },
         }
     }
 

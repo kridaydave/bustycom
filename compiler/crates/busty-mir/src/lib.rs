@@ -1314,8 +1314,7 @@ impl Builder<'_> {
                     // `Option<&i64>` passed only because the element happened to be
                     // pointer-wide.
                     let (payload_ty, borrowed) = match value.ty {
-                        Ty::OptRef { elem: ElemTy::Adt(def), mutable } => (Ty::Ref { def, mutable }, true),
-                        Ty::OptRef { elem, mutable } => (Ty::PrimRef { elem, mutable }, true),
+                        Ty::OptRef { elem, mutable, raw } => (Ty::optref_payload(elem, mutable, raw), true),
                         _ => (elem.ty(self.store), false),
                     };
                     let payload = self.temp(payload_ty);
@@ -1836,6 +1835,12 @@ impl Builder<'_> {
             // A `char` payload is the scalar's own quoted form, which rustc's
             // `Debug for char` writes itself: `Some('\'')` in a `{:?}`.
             Ty::Char => self.intrinsic(Intrinsic::WriteCharDebug, vec![formatter, operand]),
+            // A pointer payload is the address it is, written by the same word the
+            // formatter's `Ptr` leaf writes: `Some(f)` for a `fn(..)` payload is
+            // rustc's `Some(0x…)`, and the leaf that prints a bare function
+            // pointer has to reach through the container that holds it. There is
+            // one address spelling, not a second one per container.
+            Ty::FnPtr(_) => self.intrinsic(Intrinsic::WritePtr, vec![formatter, operand]),
             Ty::Str => self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]),
             // A payload whose own Debug is a *sequence* — a vector, a slice, an
             // array — prints as the list rustc prints, through the same loop a
@@ -3706,13 +3711,9 @@ impl Builder<'_> {
                 // An `Option<&T>` payload is a reference, and the closure takes the
                 // reference the option holds rather than the pointee: the payload
                 // temp carries that reference's type, as `map`'s does.
-                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
-                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                    other => Ty::PrimRef { elem: other, mutable },
-                };
                 let payload_ty = match option.ty {
                     Ty::Option { elem } => elem.ty(self.store),
-                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
                     _ => return Err(()),
                 };
                 let some_bb = self.new_block();
@@ -5278,19 +5279,15 @@ impl Builder<'_> {
         // back as its payload: both are the `{ i1, ptr }` shape `Option<&T>`
         // already is, so the payload and mapped temps carry the reference
         // types rather than the pointees'.
-        let ref_ty = |elem: ElemTy, mutable: bool| match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-            other => Ty::PrimRef { elem: other, mutable },
-        };
         let (elem, payload_ty) = match option.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let _ = elem;
         let (out_elem, mapped_ty) = match expr.ty {
             Ty::Option { elem } => (elem, elem.ty(self.store)),
-            Ty::OptRef { elem, mutable } => (elem, ref_ty(elem, mutable)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
             _ => return Err(()),
         };
         let some_bb = self.new_block();
