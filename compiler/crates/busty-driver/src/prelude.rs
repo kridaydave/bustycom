@@ -296,7 +296,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicBool {
-                pub fn new(value: bool) -> AtomicBool {
+                pub const fn new(value: bool) -> AtomicBool {
                     AtomicBool { v: value }
                 }
 
@@ -329,7 +329,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicUsize {
-                pub fn new(value: usize) -> AtomicUsize {
+                pub const fn new(value: usize) -> AtomicUsize {
                     AtomicUsize { v: value }
                 }
 
@@ -370,7 +370,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU64 {
-                pub fn new(value: u64) -> AtomicU64 {
+                pub const fn new(value: u64) -> AtomicU64 {
                     AtomicU64 { v: value }
                 }
 
@@ -415,7 +415,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU8 {
-                pub fn new(value: u8) -> AtomicU8 {
+                pub const fn new(value: u8) -> AtomicU8 {
                     AtomicU8 { v: value }
                 }
 
@@ -460,7 +460,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI8 {
-                pub fn new(value: i8) -> AtomicI8 {
+                pub const fn new(value: i8) -> AtomicI8 {
                     AtomicI8 { v: value }
                 }
 
@@ -505,7 +505,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU16 {
-                pub fn new(value: u16) -> AtomicU16 {
+                pub const fn new(value: u16) -> AtomicU16 {
                     AtomicU16 { v: value }
                 }
 
@@ -550,7 +550,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI16 {
-                pub fn new(value: i16) -> AtomicI16 {
+                pub const fn new(value: i16) -> AtomicI16 {
                     AtomicI16 { v: value }
                 }
 
@@ -595,7 +595,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicU32 {
-                pub fn new(value: u32) -> AtomicU32 {
+                pub const fn new(value: u32) -> AtomicU32 {
                     AtomicU32 { v: value }
                 }
 
@@ -640,7 +640,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI32 {
-                pub fn new(value: i32) -> AtomicI32 {
+                pub const fn new(value: i32) -> AtomicI32 {
                     AtomicI32 { v: value }
                 }
 
@@ -748,7 +748,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicIsize {
-                pub fn new(value: isize) -> AtomicIsize {
+                pub const fn new(value: isize) -> AtomicIsize {
                     AtomicIsize { v: value }
                 }
 
@@ -789,7 +789,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
             }
 
             impl AtomicI64 {
-                pub fn new(value: i64) -> AtomicI64 {
+                pub const fn new(value: i64) -> AtomicI64 {
                     AtomicI64 { v: value }
                 }
 
@@ -1381,7 +1381,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         impl<T> UnsafeCell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 UnsafeCell { value }
             }
 
@@ -1400,7 +1400,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         impl<T: Copy> Cell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 Cell { value }
             }
 
@@ -1442,7 +1442,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         }
 
         impl<T> RefCell<T> {
-            pub fn new(value: T) -> Self {
+            pub const fn new(value: T) -> Self {
                 RefCell { borrow: Cell::new(0), value: UnsafeCell::new(value) }
             }
 
@@ -1989,7 +1989,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     // word `num` rather than by every name it serves.
     ("num", r#"    /// wrappers through whichever of the two paths it writes. The items stay
     pub mod num {
-        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
+        pub use crate::core::num::{FpCategory, NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize, Saturating, TryFromIntError, Wrapping};
     }
 "#),
     // alloc
@@ -5894,7 +5894,11 @@ pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
         for name in re_exported_names(line) {
             push(name, &mut out);
         }
-        let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub fn ", "pub const ", "pub mod "]
+        // `pub const fn ` comes before `pub const `: a `const fn` declares the
+        // *function's* name, and reading it under the constant head declares `fn`,
+        // which every crate writes — so one fragment's `const fn` kept every
+        // fragment that has one.
+        let rest = ["pub struct ", "pub enum ", "pub trait ", "pub type ", "pub const fn ", "pub fn ", "pub const ", "pub mod "]
             .iter()
             .find_map(|head| line.strip_prefix(head));
         let Some(rest) = rest else { continue };
@@ -8084,6 +8088,41 @@ mod tests {
         assert!(with.contains("pub use crate::core::num::{Saturating, Wrapping};"), "the fragment does not declare what it serves");
         let without = source(&[]);
         assert!(!without.contains("impl core::ops::Add for Wrapping<$int>"), "the operators spliced for a crate that names nothing");
+    }
+
+    /// `std::num` re-exports `core::num`, and the re-export is one `pub use` line:
+    /// a width the line drops resolves at `core::num` and refuses at `std::num`,
+    /// and a crate that writes the second spelling cannot see the difference until
+    /// it is told the item is not built. `serde_core` writes
+    /// `impl Serialize for num::$T` over all twelve (`src/ser/impls.rs`), so one
+    /// missing name is eight refusals. `NonZeroU8` was the width the line left out.
+    /// Both sides are read from the text that ships — the widths the transcription
+    /// generates and the names the re-export line binds — so a widened family is
+    /// covered the same day rather than by a second transcription in a test.
+    #[test]
+    fn the_std_num_reexport_binds_every_nonzero_width() {
+        let (_, num) = FRAGMENTS.iter().find(|(name, _)| *name == "num").expect("the `std::num` fragment");
+        let bound: Vec<&str> = num
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("pub use crate::core::num::{"))
+            .flat_map(re_exported_names)
+            .collect();
+        assert!(bound.contains(&"Wrapping"), "the re-export line was not read at all: {bound:?}");
+
+        let widths: Vec<&str> = crate::pipeline::CORE_NUM
+            .lines()
+            .map(str::trim_start)
+            .skip_while(|line| !line.starts_with("nonzero_integers! {"))
+            .skip(1)
+            .take_while(|line| !line.starts_with('}'))
+            .filter_map(|line| line.strip_suffix(','))
+            .filter_map(|line| line.split('(').next())
+            .collect();
+        assert_eq!(widths.len(), 12, "the family is twelve widths, read {}", widths.len());
+        for width in widths {
+            assert!(bound.contains(&width), "`core::num::{width}` is built and `std::num` does not re-export it");
+        }
     }
 
     /// The two halves of the `std::rc` decision — the `"rc"` fragment and the

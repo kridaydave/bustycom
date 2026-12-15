@@ -1,0 +1,13 @@
+[package]
+name = "reexport_type_identity"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "reexport_type_identity"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

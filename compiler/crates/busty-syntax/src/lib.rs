@@ -6452,7 +6452,10 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
         span: lines.span_of(constant.span(), file),
         is_static: false,
         mutable: false,
-        visibility: Vis::Private,
+        // `pub const` inside an `impl` is a value a dependent may name, so the
+        // modifier is read here like any other item's rather than assumed away:
+        // the metadata writer publishes exactly the ones that say it.
+        visibility: vis_of(&constant.vis),
     }
 }
 
