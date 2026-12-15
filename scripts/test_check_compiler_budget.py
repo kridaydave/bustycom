@@ -132,7 +132,8 @@ class BudgetCheck(unittest.TestCase):
              "python3 scripts/test_head_to_head.py -v",
              "python3 scripts/test_check_bar.py -v",
              "python3 scripts/test_pr_memory_comment.py -v",
-             "python3 scripts/test_refuse_freshness.py -v"],
+             "python3 scripts/test_refuse_freshness.py -v",
+             "python3 scripts/test_tree_distance.py -v"],
             "the harness lane must be exactly the checked commands, nothing appended")
 
 

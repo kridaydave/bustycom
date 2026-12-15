@@ -80,20 +80,26 @@ rustc 1.99.0, `bustc` md5 `08405ab3…`, two reps reading the same row. The per-
 cargo's own `--message-format=json`: a status is whether an artifact was reported, a wall is the
 diagnostic's code and span.
 
+Re-measured at `9d861badd` — release `bustc` md5 `8ac4ad50…` (mtime 2026-12-15 09:11), on
+`poopmachine` at load 19, one rep, `--jobs 1`, cargo 1.100.1 / rustc 1.100.1 — the compiled set
+is the same five crates and four refusals now stop at a later wall than the rows below first
+named; the table carries those walls. The peaks and the ratio are the earlier quiet-host
+reading and are not re-claimed from this run.
+
 | crate | status | first wall | construct | rlib read by a dependent |
 | --- | --- | --- | --- | --- |
 | anstyle 1.0.15 | compiled | - | - | unproven |
-| anyhow 1.0.105 | refused | chain.rs:18 | `BUSTY002` a field of `ChainState::Linked` is `(dyn StdError + 'static)` | - |
+| anyhow 1.0.105 | refused | error.rs:723 | `BUSTY002` an instantiation of `ErrorImpl`, a type declared without a layout this build can build | - |
 | clap 4.6.10 | blocked (clap_lex) | - | - | - |
 | clap_builder 4.6.10 | blocked (clap_lex) | - | - | - |
 | clap_derive 4.6.9 | blocked (proc-macro2) | - | - | - |
-| clap_lex 1.1.2 | refused | lib.rs:228 | `BUSTY002` `remaining` returns `impl Iterator<Item = &OsStr>` over `OsString` elements | - |
+| clap_lex 1.1.2 | refused | lib.rs:392 | `E0277` the trait bound `Cow<str>: Display` is not satisfied | - |
 | csv 1.4.0 | blocked (memchr, serde_core) | - | - | - |
 | csv-core 0.1.13 | blocked (memchr) | - | - | - |
-| heck 0.5.0 | compiled | - | - | read, no method callable |
+| heck 0.5.0 | compiled | - | - | read and run |
 | itoa 1.0.19 | compiled | - | - | unproven |
 | json2csv 0.1.0 | blocked (anyhow, clap, csv, serde, serde_json) | - | - | - |
-| memchr 2.8.4 | refused | memchr.rs:132 | `E0277` `>=` is not applied to `*const u8` (`if start >= end`) | - |
+| memchr 2.8.4 | refused | packedpair/mod.rs:94 | `E0599` no method named `map_or` on `Option<&u8>` | - |
 | proc-macro2 1.0.107 | refused | detection.rs:2 | `BUSTY002` an import of `std::sync::Once`: `std::sync` ships as a module and `Once` is not built in it yet | - |
 | quote 1.0.47 | blocked (proc-macro2) | - | - | - |
 | ryu 1.0.23 | compiled | - | - | unproven |
@@ -103,16 +109,18 @@ diagnostic's code and span.
 | serde_json 1.0.157 | blocked (memchr, serde_core, zmij) | - | - | - |
 | syn 3.0.10 | blocked (proc-macro2) | - | - | - |
 | unicode-ident 1.0.27 | compiled | - | - | read and run |
-| zmij 1.0.23 | refused | lib.rs:547 | `BUSTY002` an array length that folds `f64::EXP_MASK as usize + 1` | - |
+| zmij 1.0.23 | refused | lib.rs:905 | `BUSTY002` constant expression required: `STATIC_DATA` is initialised with a call | - |
 
 22 crates, 5 compiled, 6 refused, 11 blocked by a refused dependency; 14 reached.
 attempt 4.4 s / reference 16.6 s, one rep each, `--jobs 1`.
 
-**A first wall is not a size.** Every refusal here is one to four errors, and behind five of the six
-there is a second mechanism that the first wall was hiding: patch-forward (copy the crate, shim the
-wall, rebuild) puts proc-macro2 at three mechanisms, serde_core at ~47 errors, clap_lex at one element
-type, zmij at a `Display` impl row, memchr at raw-pointer comparison. `anyhow` carries six mechanisms
-at once, 21 of its 46 errors being the `dyn Trait` representation.
+**A first wall is not a size.** Every refusal here is between one and eight errors (`anyhow` reports
+eight), and the wall a crate stops at is not where it would stop next: patch-forward (copy the crate,
+shim the wall, rebuild) took the stopping points of the earlier run to proc-macro2 at three
+mechanisms, serde_core at ~47 errors, clap_lex at one element type, zmij at a `Display` impl row, and
+`anyhow` to six mechanisms at once, 21 of its 46 errors being the `dyn Trait` representation. Four of
+the first walls that reading started from — `anyhow`, `clap_lex`, `memchr` and `zmij` — have since
+crossed, and each of those crates now stops deeper, at the wall the table names.
 
 **The ratio, and its scope.** Over the five crates both arms compile, the own-basis peak is **9.79x**
 (rep 1: rustc 115 268 kB, bustc 11 776 kB, `VmHWM`) and **9.77x** (rep 2: 116 100 / 11 880). Five crates
@@ -123,19 +131,22 @@ nothing compiles the tree through bustc, so there is no tree ratio to state (who
 ### What `compiled` does not say
 
 A compiled row means an `rlib` and an `rmeta` were emitted. It does not mean a dependent can **use**
-the crate, and this build's image is why: it carries the public functions, structs, constants, traits,
-modules and macros, and no impls or methods at all (`compiler/crates/busty-meta/src/lib.rs`, the
-module's own opening page). Measured on the two crates whose dependency-free APIs make the difference
-visible:
+everything the crate exports, and this build's image is why: it carries the public functions, structs,
+constants, traits, modules, macros and the methods its `method` and `trait-method` records can spell,
+and withholds the rest, by name, through a `withheld` record — an `impl` or method with type
+parameters, a signature naming a type only its own crate can name, a `type` alias, a `static`
+(`compiler/crates/busty-meta/src/lib.rs`, the module's own opening page). Measured on the two crates
+whose dependency-free APIs make the difference visible:
 
 - **`unicode-ident 1.0.27` — read and run.** A consumer built by bustc against `libunicode_ident.rlib`
   and run prints `true false true false`; the same program under cargo/rustc prints the same bytes.
   Its API is two free functions, which is the shape that crosses.
-- **`heck 0.5.0` — read, no method callable.** A consumer that calls `"FooBar".to_kebab_case()`
-  refuses `BUSTY002 … the impl such a call runs is that crate's own`. An inherent method is `E0599`,
-  a derived `Clone` is `E0599`, a derived `Debug` is `E0277`; a public field and a free function are
-  fine. So a dependency's *methods* are the wall behind every compiled crate that is then used, and it
-  is one mechanism, not a list of crates.
+- **`heck 0.5.0` — read and run.** A consumer built by bustc against `libheck…rlib` that calls
+  `"FooBar".to_kebab_case()` prints `foo-bar`, because `libheck…rmeta` carries one `trait-method` row
+  per heck trait — `trait-method ToKebabCase str to_kebab_case <symbol> &self 	String`. What the image
+  still withholds is heck's blanket `AsKebabCase`-family impls, whose names are `withheld … generic`:
+  a dependent that depends on one refuses `BUSTY002`, naming the shape, rather than answering a method
+  it cannot resolve.
 
 The `rlib read by a dependent` column of the table is the harness's own narrower question — is there
 a crate in *this tree* that compiles and depends on it — and it answers `unproven` for `itoa` and
