@@ -133,6 +133,11 @@ class BudgetCheck(unittest.TestCase):
              "python3 scripts/test_stub_body_audit.py -v",
              "python3 scripts/test_head_to_head.py -v",
              "python3 scripts/test_check_bar.py -v",
+             # #979 put the host settlement in front of the bar sweep and did not add it
+             # here, so the contract described a lane that had already grown a command and
+             # this check read red on master for a reason no branch had caused. It is a
+             # gate the graded sweep depends on, so it stays in the lane and it is listed.
+             "python3 scripts/test_settle_host.py -v",
              "python3 scripts/test_pr_memory_comment.py -v",
              "python3 scripts/test_refuse_freshness.py -v",
              "python3 scripts/test_tree_distance.py -v"],
