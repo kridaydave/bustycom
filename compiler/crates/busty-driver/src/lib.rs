@@ -281,7 +281,8 @@ busty compiler — a drop-in RUSTC
   --print file-names|cfg|sysroot|split-debuginfo|crate-name|busty-memory|busty-backend
   -vV  --version  --help
 
-Exit status: 0 finished, 1 compilation error, 101 internal error,
-             2 the invocation could not be served (bad input, or a host failure:
-               nothing about the program was decided). docs/exit-codes.md.
+Exit status: 0 finished, 1 compilation error (a program error, or a bad argument),
+             101 internal error, 2 the machine failed (an output that could not be
+               written, a file that could not be read, a linker that would not
+               run): nothing about the program was decided. docs/exit-codes.md.
 ";

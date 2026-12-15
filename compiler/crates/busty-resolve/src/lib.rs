@@ -14091,12 +14091,15 @@ fn ty_of(
                 // A zero-sized element has no byte to lay out — `[3 x void]` is not
                 // a type any backend accepts — so it is refused rather than reaching
                 // codegen as one.
-                // A zero-sized element has no byte to lay out and a slot for it
-                // addresses nothing; the two landings that taught this build to
-                // carry `[Z; 2]` are what made that true, and this arm is what
-                // used to refuse it. It is gone rather than kept behind a guard
-                // that cannot be taken: `res.layout` is empty on every path that
-                // reaches here — see the note on the slice arm below.
+                // No arm for a zero-sized element: the landings that taught this
+                // build to carry `[Z; 2]` made one placeable, and the refusal that
+                // used to sit here — "an array of the zero-sized type `Z`" — was
+                // answering a shape rustc builds. It is deleted rather than kept
+                // behind `res.layout(def).is_zst()`, which is *not* an unreachable
+                // guard: `len_intrinsic` pushes a layout on demand, so a crate that
+                // names `size_of::<Z>()` before this signature has the row and the
+                // arm fires. `conformance/corpus/arrays/zst_array_after_a_layout.rs`
+                // is that order, and it is the case this deletion is answerable to.
                 Some(elem) => Some(match len {
                     ArrayLength::Value(len) => Ty::Array { elem, len },
                     ArrayLength::Param(param) => Ty::ArrayParam { elem, param },
@@ -14110,14 +14113,11 @@ fn ty_of(
         TySrc::Slice { mutable, of } => {
             let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
             match ElemTy::of(store, inner) {
-                // `&[Z]`, for the reason the array arm above gives. Both arms read
-                // `res.layout(def)`, and at this point in the pass that table is
-                // still empty — `register` pushes an ADT's layout after the
-                // signatures that name it are resolved — so the guard was always
-                // false. Proven, not assumed: an instrumented build answering
-                // "no layout yet" for a same-file and a cross-module `[Z; 2]`
-                // signature, and neither refusal message printed by any of the 230
-                // programs the refusal table compiles.
+                // `&[Z]`, for the reason the array arm above gives: the guard was
+                // reachable whenever an earlier item had built the element's
+                // layout, and
+                // `conformance/corpus/arrays/zst_slice_after_a_layout.rs` is that
+                // order.
                 Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                 None => {
                     refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", res.ty_name(inner)));

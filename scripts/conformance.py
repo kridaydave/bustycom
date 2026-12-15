@@ -2457,10 +2457,13 @@ def host_failures(artifact):
     # case is a measurement.
     for row in rows:
         if (row.get("busty") or {}).get("status") == "host-failure":
+            busty = row.get("busty") or {}
             problems.append("%s: the compiler under test could not do this on this host (%s) — it reported "
                             "`%s` and exited 2, so there is no verdict about the program here, and `--write` "
                             "must not record it"
-                            % (row["case"], (row.get("busty") or {}).get("detail") or "no detail",
+                            % (row["case"],
+                               busty.get("detail") or row.get("detail") or busty.get("message")
+                               or "no detail",
                                HOST_FAILURE_CODE))
             break
     # The other side of the same doctrine: a host that cannot generate code with `bustc`

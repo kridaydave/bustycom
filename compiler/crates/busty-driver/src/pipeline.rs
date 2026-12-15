@@ -4490,51 +4490,70 @@ fn json_string(text: &str) -> String {
 /// is visible: the compiler produces **objects** and hands them to the system
 /// linker driver, exactly as rustc does when it is not given `-C linker-flavor`.
 pub trait Linker {
-    fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String>;
+    fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure>;
     /// Link the objects into a shared object: what a `dylib`, a `cdylib` and a
     /// `proc-macro` crate are, and the only shape a `dlopen` reads.
-    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String>;
+    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure>;
     /// Put a library's objects into one archive: an `.rlib` is an `ar` archive of
     /// the objects a crate emitted, beside the metadata `cargo` reads.
-    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String>;
+    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), LinkFailure>;
     /// Finish an archive whose member payloads were streamed into one pack
     /// file as each item was emitted (see `Session::stream_archive`): the
     /// in-process writer both linkers share. A linker that records rather
     /// than writes overrides this to count the pack's members instead.
-    fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, out: &Path) -> Result<(), String> {
-        pack.finish_into(out).map_err(|e| format!("{HOST}could not write {}: {e}", out.display()))
+    fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, out: &Path) -> Result<(), LinkFailure> {
+        pack.finish_into(out)
+            .map_err(|e| LinkFailure::Host(format!("could not write {}: {e}", out.display())))
     }
     /// Merge objects into one relocatable object: what `--emit=obj -o <path>`
     /// asks for, since one path holds one object and the objects that go in it
     /// are this crate's own items. A relocatable link, not a concatenation —
     /// two items each name their literals `.str.0`, so the symbols have to keep
     /// their identity rather than their spelling.
-    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure> {
         let _ = (objects, out, inv);
-        Err(format!("{}this linker cannot merge objects into one relocatable object", busty_codegen::CODEGEN_REFUSAL))
+        Err(LinkFailure::Declined("this linker cannot merge objects into one relocatable object".to_owned()))
     }
 }
 
-/// The prefix a [`Linker`] answers with when the machine, not the program and not
-/// this compiler, is what failed: `cc` or `ar` could not be started, or an output
-/// path could not be written or replaced. Spelled once, in `busty_codegen`, because
-/// the codegen step hands its failures back through the same `String`.
-const HOST: &str = busty_codegen::HOST_FAILURE_PREFIX;
+/// Why a link did not produce its artifact.
+///
+/// Typed rather than a message, because the code a failure carries is decided
+/// where the failure is *known*. A linker hands back its own stderr, and a text
+/// prefix read back at the report site is a classification the tool can forge: a
+/// linker whose first line is `host: …` would have this build exit 2 and claim the
+/// machine failed. Three variants, three actors, decided at the site that knows
+/// which one it is holding.
+pub enum LinkFailure {
+    /// The machine: a tool that could not be started, or an output that could not
+    /// be written. `BUSTY006`, exit 2 — nothing about the program was decided.
+    Host(String),
+    /// A shape this linker declines to build. `BUSTY002` — the sibling of
+    /// `busty_codegen::CODEGEN_REFUSAL`, and the one failure that is not a failure.
+    Declined(String),
+    /// The tool ran and rejected the objects this compiler produced. `BUSTY001`:
+    /// our objects are the only thing in that link, and the tool's own words are
+    /// carried, so `undefined reference to busty_map_insert` (ours) and `cannot
+    /// find -lc` (the host's) are both readable in the sentence.
+    OurObjects(String),
+}
+
+impl LinkFailure {
+    fn sentence(&self) -> &str {
+        match self {
+            LinkFailure::Host(text) | LinkFailure::Declined(text) | LinkFailure::OurObjects(text) => text,
+        }
+    }
+}
 
 /// Report a link that did not produce its artifact, under the code its cause
-/// deserves. Three causes reach this one message and they are three different
-/// actors, so the prefix decides: the machine (`BUSTY006`, exit 2), a shape the
-/// linker declined (`BUSTY002`), or the linker rejecting the objects this compiler
-/// built (`BUSTY001`) — our objects are the only thing in that link, and `cc`'s own
-/// words are carried, so "undefined reference to `busty_map_insert`" and "cannot
-/// find -lc" are both readable in the same sentence.
-fn report_link_failure(s: &mut Session, message: String) {
-    if let Some(what) = message.strip_prefix(HOST) {
-        s.diags.host_failure(Span::DUMMY, format!("linking failed: {what}"));
-    } else if let Some(what) = message.strip_prefix(busty_codegen::CODEGEN_REFUSAL) {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {what}"));
-    } else {
-        s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("linking failed: {message}"));
+/// deserves. The variant is the classification, so nothing here reads the text.
+fn report_link_failure(s: &mut Session, failure: LinkFailure) {
+    let message = format!("linking failed: {}", failure.sentence());
+    match failure {
+        LinkFailure::Host(_) => s.diags.host_failure(Span::DUMMY, message),
+        LinkFailure::Declined(_) => s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message),
+        LinkFailure::OurObjects(_) => s.diags.error(Code::NOT_BUILT, Span::DUMMY, message),
     }
 }
 
@@ -4542,7 +4561,7 @@ fn report_link_failure(s: &mut Session, message: String) {
 pub struct CcLinker;
 
 impl Linker for CcLinker {
-    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
+    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), LinkFailure> {
         let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_owned());
         // `ar crs` updates an archive that already exists, so a rebuild into the
         // same `--out-dir` would keep the members of an item that is gone and link
@@ -4550,7 +4569,7 @@ impl Linker for CcLinker {
         match std::fs::remove_file(out) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}could not replace {}: {e}", HOST, out.display())),
+            Err(e) => return Err(LinkFailure::Host(format!("could not replace {}: {e}", out.display()))),
         }
         let mut cmd = std::process::Command::new(&ar);
         cmd.arg("crs").arg(out);
@@ -4559,16 +4578,16 @@ impl Linker for CcLinker {
         }
         match cmd.output() {
             Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(format!("{} failed: {}", ar, String::from_utf8_lossy(&output.stderr))),
-            Err(e) => Err(format!("{HOST}could not run {ar}: {e}")),
+            Ok(output) => Err(LinkFailure::OurObjects(format!("{} failed: {}", ar, String::from_utf8_lossy(&output.stderr)))),
+            Err(e) => Err(LinkFailure::Host(format!("could not run {ar}: {e}"))),
         }
     }
 
-    fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+    fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure> {
         self.drive(objects, out, inv, None)
     }
 
-    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure> {
         self.drive(objects, out, inv, Some("-shared"))
     }
 }
@@ -4585,7 +4604,7 @@ impl CcLinker {
         out: &Path,
         inv: &Invocation,
         shared: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), LinkFailure> {
         let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
         let mut cmd = std::process::Command::new(&cc);
         for object in objects {
@@ -4626,11 +4645,11 @@ impl CcLinker {
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
                 match stderr.is_empty() {
-                    true => Err(format!("`{cc}` exited with {} and said nothing", output.status)),
-                    false => Err(stderr),
+                    true => Err(LinkFailure::OurObjects(format!("`{cc}` exited with {} and said nothing", output.status))),
+                    false => Err(LinkFailure::OurObjects(stderr)),
                 }
             }
-            Err(e) => Err(format!("{HOST}could not run `{cc}`: {e}")),
+            Err(e) => Err(LinkFailure::Host(format!("could not run `{cc}`: {e}"))),
         }
     }
 
@@ -4638,7 +4657,7 @@ impl CcLinker {
     /// objects in one file without resolving anything across crates. `-C linker`
     /// names the driver, as it does for the final link, so a project that pins
     /// one keeps it here too.
-    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> {
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure> {
         let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
         let mut cmd = std::process::Command::new(&cc);
         cmd.arg("-r");
@@ -4654,17 +4673,17 @@ impl CcLinker {
                     true => format!("`{cc} -r` exited with {} and said nothing", output.status),
                     false => stderr,
                 };
-                Err(format!(
+                Err(LinkFailure::OurObjects(format!(
                     "`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` \
 could not do it: {why}. `--emit=obj --out-dir <dir>` writes one object per item and needs no linker.",
                     out.display()
-                ))
+                )))
             }
-            Err(e) => Err(format!(
-                "{HOST}`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` could \
+            Err(e) => Err(LinkFailure::Host(format!(
+                "`--emit=obj -o {}` needs the crate's objects merged into one file, and `{cc} -r` could \
 not run: {e}. `--emit=obj --out-dir <dir>` writes one object per item and needs no linker.",
                 out.display()
-            )),
+            ))),
         }
     }
 }
@@ -5005,10 +5024,10 @@ pub fn select_linker() -> Box<dyn Linker> {
 }
 pub struct NativeLinker;
 impl Linker for NativeLinker {
-    fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link(objects, out, inv) }
-    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.link_shared(objects, out, inv) }
-    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), String> { CcLinker.merge_relocatable(objects, out, inv) }
-    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
+    fn link(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure> { CcLinker.link(objects, out, inv) }
+    fn link_shared(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure> { CcLinker.link_shared(objects, out, inv) }
+    fn merge_relocatable(&mut self, objects: &[Object], out: &Path, inv: &Invocation) -> Result<(), LinkFailure> { CcLinker.merge_relocatable(objects, out, inv) }
+    fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), LinkFailure> {
         // write_object empties Object.bytes and leaves the bytes in the .o file
         // named by Object.name. The archive streams those files straight to
         // the output -- one object resident at a time -- so a crate's .rlib
@@ -5022,7 +5041,8 @@ impl Linker for NativeLinker {
             bytes: &o.bytes,
             mtime: 0,
         }).collect();
-        busty_codegen::native::ar::archive_files_to(out, &members).map_err(|e| format!("{HOST}could not write {}: {e}", out.display()))
+        busty_codegen::native::ar::archive_files_to(out, &members)
+            .map_err(|e| LinkFailure::Host(format!("could not write {}: {e}", out.display())))
     }
 }
 
@@ -6454,8 +6474,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         // caller named. The merge runs here because the pass is the only place
         // that knows how many objects a crate has — an instantiation is one the
         // pass creates as it goes.
-        if let Err(message) = one_object_at(s, inv) {
-            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+        if let Err(failure) = one_object_at(s, inv) {
+            report_link_failure(s, failure);
         }
     }
 
@@ -10102,7 +10122,7 @@ fn single_object_dir(s: &mut Session, inv: &Invocation) -> Result<PathBuf, Strin
 /// A host whose linker is missing refuses the merged shape by name; `--emit=obj
 /// --out-dir` writes the objects and needs no linker, which is the alternative
 /// the message names.
-fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
+fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), LinkFailure> {
     let Some(dir) = s.single_object_dir.as_ref() else {
         // Not this shape, or no item produced an object (a crate of no items
         // emits none, as rustc emits none for it).
@@ -10110,7 +10130,7 @@ fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
     };
     let Some(named) = object_only_output(inv) else { return Ok(()) };
     let mut objects: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("could not read {}: {e}", dir.display()))?
+        .map_err(|e| LinkFailure::Host(format!("could not read {}: {e}", dir.display())))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
     objects.sort();
@@ -10118,7 +10138,7 @@ fn one_object_at(s: &mut Session, inv: &Invocation) -> Result<(), String> {
         0 => Ok(()),
         1 => std::fs::copy(&objects[0], named)
             .map(drop)
-            .map_err(|e| format!("could not write {}: {e}", named.display())),
+            .map_err(|e| LinkFailure::Host(format!("could not write {}: {e}", named.display()))),
         _ => s.linker.merge_relocatable(&object_views(&objects), named, inv),
     };
     if let Some(dir) = s.single_object_dir.take() {
@@ -10764,31 +10784,31 @@ mod tests {
     }
 
     impl Linker for DryLinker {
-        fn link(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
+        fn link(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), LinkFailure> {
             self.called += 1;
             self.objects = objects.len();
             Ok(())
         }
 
-        fn link_shared(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
+        fn link_shared(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), LinkFailure> {
             self.called += 1;
             self.objects = objects.len();
             Ok(())
         }
 
-        fn archive(&mut self, objects: &[Object], _out: &Path) -> Result<(), String> {
+        fn archive(&mut self, objects: &[Object], _out: &Path) -> Result<(), LinkFailure> {
             self.called += 1;
             self.objects = objects.len();
             Ok(())
         }
 
-        fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, _out: &Path) -> Result<(), String> {
+        fn archive_packed(&mut self, pack: busty_codegen::native::ar::PackWriter, _out: &Path) -> Result<(), LinkFailure> {
             self.called += 1;
             self.objects = pack.member_count();
             Ok(())
         }
 
-        fn merge_relocatable(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), String> {
+        fn merge_relocatable(&mut self, objects: &[Object], _out: &Path, _inv: &Invocation) -> Result<(), LinkFailure> {
             self.called += 1;
             self.objects = objects.len();
             Ok(())

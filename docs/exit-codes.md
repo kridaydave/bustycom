@@ -180,7 +180,7 @@ The `BUSTY003` const is now named `UNCODED` rather than `LITERAL_OUT_OF_RANGE`:
 it had been carrying five classes under the name of its first member, which is how
 the table came to promise "not implemented" for a program that does not parse.
 
-## Two rows deleted, and how each was proven dead
+## Two rows deleted, and what answers for the deletion
 
 `resolve::ty_of` refused an array and a slice of a zero-sized type:
 
@@ -188,26 +188,31 @@ the table came to promise "not implemented" for a program that does not parse.
 Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => { … }
 ```
 
-Both arms are gone. The proof is not that `[Z; 2]`, `&[Z]` and `Vec<Z>` compile —
-that was already true, and it is what made the arms suspicious — but that the
-guard can never be taken:
+Both arms are gone, and the reason is that a zero-sized element is now a shape this
+build carries rather than one it declines. Two corpus cases are what they are
+answerable to:
 
-- `register` pushes an ADT's layout **after** the signatures that name it are
-  resolved, so `res.layout(def)` is `None` on every path into `ty_of`'s array and
-  slice arms. An instrumented build answering "no layout yet" for a same-file and
-  a cross-module `[Z; 2]` signature showed the table empty at that point, and the
-  two refusal sentences printed for none of the 230 programs the refusal table
-  compiles;
-- with the arms deleted, all 230 rows still emit the same code and the same
-  sentence, `[Z; 2]` and `&[Z]` still compile in a signature and a body, and the
-  corpus is unchanged.
+- `conformance/corpus/arrays/zst_array_after_a_layout.rs` — `struct S { a: [u8;
+  size_of::<Z>()] }` beside `fn f(x: [Z; 2])`;
+- `conformance/corpus/arrays/zst_slice_after_a_layout.rs` — the same, with `fn g(x:
+  &[Z])`.
 
-A row a live case depends on would have changed behaviour on deletion, which is
-the check the deletion was run against.
+Each prints `0 2` under rustc, and each refused with the old sentence on a build of
+this tree with the arms restored behind a marker.
+
+**The guard was reachable, and saying otherwise was wrong.** `len_intrinsic` pushes
+an ADT's layout *on demand* (`busty-resolve/src/lib.rs`, the `res.layouts.push` in
+the constant evaluator), so a crate that names `size_of::<Z>()` earlier in the pass
+has the row in the table by the time a later signature's array or slice element is
+resolved. A probe that only wrote `fn f(x: [Z; 2])` in a crate where nothing had
+asked for `Z`'s layout sees an empty table and no refusal, which is what made an
+earlier draft of this document claim the arms were dead. They were not: the order is
+the whole of it, which is why the cases pin the order.
 
 ## What this does not cover
 
-`typeck` still refuses `let s: &[Z] = &arr;` where `arr: [Z; 2]` — "a reference to
-the zero-sized type" — and `rustc` builds it. That is a *live* surface gap (a
-zero-sized slice element has no bytes for a slot to address) and it stays
-`BUSTY002`, which is the right code for it.
+`typeck` still refuses `let r = &Z;` — a borrow of a zero-sized temporary — with "a
+borrow of a temporary", and `rustc` builds it. `let s: &[Z] = &[Z, Z];` compiles and
+prints the right length on both compilers, so the slice coercion is *not* the gap;
+the live one is the borrow of a temporary, which stays `BUSTY002` because a surface
+this build lacks is what it is.
