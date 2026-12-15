@@ -6658,6 +6658,22 @@ self.is_place(base)
         }
     }
 
+    /// Whether a name in this body stands for a value with no bytes: a unit
+    /// struct's own value (`Z`, which is how rustc spells the value of a struct
+    /// with no fields). Such a value has no storage to fill and nothing a slot
+    /// would fail to release, so `let r = &Z;` can have the slot rustc's
+    /// temporary-lifetime extension gives it at no cost. A constant, a call and a
+    /// variant with a tag are not this shape: each has bytes or runs something,
+    /// and the temporary-lifetime rule stays exactly as it was for them.
+    fn zero_sized_value_path(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path(payload) = &expr.kind else { return false };
+        let Some(def) = self.try_value_path(&payload.segments, payload.span) else { return false };
+        let Some(adt) = self.res.adt(def) else { return false };
+        let unit = adt.kind == AdtKind::Struct
+            && adt.variants.first().is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
+        unit && self.res.layout(def).is_some_and(|layout| layout.is_zst())
+    }
+
     /// Whether the enclosing body declares this name, which is what makes it a
     /// capture inside a closure.
     fn captured_name(&self, name: &str) -> bool {
@@ -31201,7 +31217,16 @@ self.function_item_of(segments)
                     // mutability is not what the slot's life depends on: a `&mut`
                     // slot holds nothing that needs a drop, exactly as an immutable
                     // one does not.
-                    if (self.temp_ref_ok || literal || array || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
+                    // A name whose value has no bytes — a unit struct's own value
+                    // (`let r = &Z;`), never a call — is rustc's temporary-lifetime
+                    // extension for free: the slot holds nothing and releases
+                    // nothing, so the reason the widening is otherwise confined to
+                    // an argument position ("the slot is never dropped") cannot
+                    // bite. Whether the named value has bytes is a question about
+                    // its type, so it is asked of the resolver here rather than
+                    // read off the syntax.
+                    let unit_value = self.zero_sized_value_path(inner);
+                    if (self.temp_ref_ok || literal || array || unit_value || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
                         // The expected reference's pointee settles an unsuffixed
                         // literal (`unwrap_or(&0)` against `&i64`): checked with
                         // no expectation it stays an open variable and has no
@@ -31218,17 +31243,16 @@ self.function_item_of(segments)
                         let value = self.check_expr(inner, pointee_hint)?;
                         let referent = self.representative(value.ty);
                         let borrowed = match referent {
-                            Ty::Adt(def) => {
-                                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
-                                    refusal(
-                                        self.diags,
-                                        span,
-                                        &format!("a reference to the zero-sized type `{}`", self.shown(referent)),
-                                    );
-                                    return Err(());
-                                }
-                                Some(Ty::Ref { def, mutable: *mutable })
-                            }
+                            // A zero-sized struct's value has no bytes to place and
+                            // nothing to drop, so the slot the widening gives it is
+                            // free and the borrow is the one-word reference a `&z`
+                            // of a place already is — `let r = &Z;` and `take(&Z)`
+                            // are rustc's shapes, and a slot that is never dropped
+                            // loses nothing it holds. Which other zero-sized shapes
+                            // this build builds (`Box<Z>`, `Vec<Z>`, `[Z; N]`, a
+                            // call passing one by value) is each of their own
+                            // units' question; a borrow needs none of them.
+                            Ty::Adt(def) => Some(Ty::Ref { def, mutable: *mutable }),
                             Ty::App(app) => Some(Ty::AppRef { app, mutable: *mutable }),
                             Ty::Option { .. } => Some(Ty::RefTo {
                                 pointee: self.store.intern_pointee(referent),
@@ -31491,9 +31515,10 @@ self.function_item_of(segments)
                 // pass or an identity read, so nothing here has to dereference it
                 // and the borrow needs no refusal. What a `*r` of a non-`Copy`
                 // pointee asks for is a move out of a borrow, which is refused
-                // further up with its own sentence. The other shapes keep their
-                // guards: `Box<Z>`, `Vec<Z>`, `[Z; N]` and a call passing one by
-                // value each need a size this build does not give a ZST.
+                // further up with its own sentence. A `&mut` borrow of a fresh
+                // value (`&mut Z`, `&mut ()`) is the same word: the slot it names
+                // is a temporary, and nothing is ever written through it that the
+                // statement would lose.
                 if *mutable {
                     self.check_place_can_write(&place, inner.span, false)?;
                 }
