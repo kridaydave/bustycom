@@ -1201,7 +1201,8 @@ impl Builder<'_, '_> {
         let Some(sig) = self.item.sig(def) else { return };
         let params: Vec<IrTy> = sig.params.iter().filter(|ty| moves_bytes(self.item, **ty)).map(|ty| self.ty(*ty)).collect();
         let ret = self.ty(sig.ret);
-        self.module.declares.push(Declare { ret, name: symbol.to_string(), params, variadic: false });
+        let c_abi = self.item.c_abi.get(def).is_some();
+        self.module.declares.push(Declare { ret, name: symbol.to_string(), params, variadic: false, c_abi });
     }
 
     /// The lowerer's type for one of this compiler's types, built rather than

@@ -1299,6 +1299,11 @@ pub struct Resolution {
     /// own def ids — so the image carries it and this table is the only place
     /// codegen may read it.
     pub extern_symbols: Vec<(DefId, String)>,
+    /// Every `extern "C"` declaration in this crate, by def. A def here is called
+    /// with another object's calling convention — SysV, not this compiler's — and
+    /// its symbol is the name the source wrote, which is the row `extern_symbols`
+    /// beside it holds.
+    pub c_abi: Table<()>,
     /// The macros a crate compiled by this compiler exported, by name, each with
     /// the module it was written in and whether `#[macro_export]` put it at the
     /// crate root. Only the exported ones are reachable from another crate, and
@@ -1522,11 +1527,16 @@ pub struct Resolution {
     /// impls are in and the answer is known.
     pub pending_sites: HashMap<DefId, Span>,
     /// The last template whose instantiation failed because one of its *fields*
-    /// names a type this build cannot form. The field walk of the declaration that
-    /// wrote the field names the field and its variant; this marker is how
-    /// [`report_instantiation_failure`] knows to leave that sentence to it instead
-    /// of answering with the wrapper's own member.
+    /// names a type this build cannot form: the field that stopped it, so a
+    /// refusal can say which one.
     pub unlaid_field: Option<(DefId, String)>,
+    /// Whether the caller asking for an instantiation is a declaration's own field
+    /// walk. That walk names the field the program wrote (`field `rest` of variant
+    /// `Buffered``), so it speaks for a type it cannot lay out and
+    /// [`report_instantiation_failure`] leaves the sentence to it. Every other
+    /// caller — a parameter, a return type, an annotation, a type argument — has
+    /// no field of the program's to name and is refused at the type it wrote.
+    pub in_layout_walk: bool,
     /// The enclosing item's own type while a length is folded: `Self::N` in a
     /// body is the impl's type, which only the checker knows.
     pub len_self_ty: Option<Ty>,
@@ -3052,7 +3062,7 @@ impl Resolution {
                 Some(Ty::Adt(clone))
             }
             None => {
-                report_instantiation_failure(store, self, def, span, diags);
+                report_instantiation_failure(store, self, def, concrete, span, diags);
                 None
             }
         }
@@ -5944,7 +5954,7 @@ impl Resolution {
                 // rustc's `E0507` instead of a copy this build would emit for an
                 // element it cannot know is `Copy` — the refusal
                 // `index_move_out_of_open_element` pins.
-                Some(row @ (Ty::Array { elem: ElemTy::Param(_), .. } | Ty::Box(_))) => {
+                Some(row @ (Ty::Array { elem: ElemTy::Param(_), .. } | Ty::Box(_) | Ty::Param(_) | Ty::Option { elem: ElemTy::Param(_) })) => {
                     let mapped = self.subst_ty(store, row, args)?;
                     Some(Ty::RefTo { pointee: store.intern_pointee(mapped), mutable })
                 }
@@ -6699,6 +6709,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A function pointer is concrete whatever its signature, like a scalar:
         // both sides named the same address type or the impls differ.
         ElemTy::FnPtr(_) => true,
+        // A raw pointer's row is the type itself, so the two sides compare as
+        // spellings of one address type.
+        ElemTy::RawPtr { pointee, .. } => store
+            .pointees
+            .get(pointee as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
     };
     match ty {
         Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } => false,
@@ -6859,6 +6875,80 @@ fn expand_alias(
     res.alias_ty(store, def, args, name, span, diags)
 }
 
+/// Record that `def` is a C-ABI declaration: the symbol it calls is the name the
+/// source wrote, and the calling convention is another object's, not this
+/// compiler's. Both facts are [`Resolution::extern_symbols`] and
+/// [`Resolution::c_abi`] for codegen, which is the same table a cross-crate call
+/// reaches its symbol through.
+///
+/// The forms this build cannot pass across that line are refused here, by name,
+/// rather than lowered into a call that reads the wrong registers: a calling
+/// convention other than `C`, a variadic declaration, and a signature with a
+/// value SysV passes in no single register (an aggregate, an `i128`, a `bool`,
+/// a `char`, a `&str`).
+fn declare_c_abi(res: &mut Resolution, def: DefId, f: &FnTree, sig: &FnSig, span: Span, diags: &mut Diags) -> bool {
+    if let busty_syntax::Abi::Named(other) = &f.abi {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("an `extern \"{other}\"` block is not implemented in this build; `extern \"C\"` is the one calling convention a symbol another object provides is called with here"),
+        );
+        return false;
+    }
+    if f.variadic {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("a variadic `extern \"C\"` declaration (`fn {}(…)`) is not implemented in this build", f.name),
+        );
+        return false;
+    }
+    for (position, ty) in sig.params.iter().enumerate() {
+        if !c_abi_register_value(*ty) {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!(
+                    "parameter {} of the `extern \"C\"` declaration `{}` has type `{}`, which is not a value this build passes in a register: a C-ABI declaration takes numbers, floats and pointers",
+                    position + 1,
+                    f.name,
+                    res.ty_name(*ty)
+                ),
+            );
+            return false;
+        }
+    }
+    if !matches!(sig.ret, Ty::Unit) && !c_abi_register_value(sig.ret) {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "the `extern \"C\"` declaration `{}` returns `{}`, which is not a value this build returns in a register: a C-ABI declaration returns nothing, a number, a float or a pointer",
+                f.name,
+                res.ty_name(sig.ret)
+            ),
+        );
+        return false;
+    }
+    res.c_abi.push(def, ());
+    res.extern_symbols.push((def, f.name.clone()));
+    true
+}
+
+/// Whether one value crosses the C ABI in a single register here: an integer
+/// narrower than 128 bits, a float, or an address. The predicate is the external
+/// call path's own set — `native/lower.rs` refuses an aggregate, an `i128` and a
+/// by-value struct at the call — so a declaration this answers `true` for is one
+/// that path can emit, and the two cannot drift without a call failing in a
+/// conformance case.
+fn c_abi_register_value(ty: Ty) -> bool {
+    match ty {
+        Ty::Int(int) => int.bits() < 128,
+        Ty::Float(_) | Ty::RawPtr { .. } | Ty::PrimRef { .. } | Ty::Ref { .. } | Ty::FnPtr(_) => true,
+        _ => false,
+    }
+}
+
 /// The def kind lowering writes for an item of this shape.
 fn def_kind_of(item: &ItemTree) -> u8 {
     match &item.data {
@@ -6908,8 +6998,11 @@ fn register_items<'a>(
                 if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, res, diags) {
                 register_name(store, res, module, def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
                 // A body's `fn main` is that body's, not the program's: only an
-                // item of the crate root is the entry point.
-                if f.name == "main" && module == CRATE_ROOT && res.main.is_none() && owner.is_none() {
+                // item of the crate root is the entry point. A declaration is not
+                // one: `extern "C" { fn main(); }` provides no entry point in rustc
+                // either (E0601), and reading it as this crate's `main` would emit
+                // a call to the C runtime's own.
+                if f.name == "main" && !f.foreign && module == CRATE_ROOT && res.main.is_none() && owner.is_none() {
                     res.main = Some(def);
                     // rustc's E0580: `main` is not allowed to be generic, and this
                     // build could not emit one symbol for it anyway.
@@ -10270,6 +10363,7 @@ impl Resolution {
         self.places.shrink_to_fit();
         self.impls.shrink_to_fit();
         self.traits.shrink_to_fit();
+        self.c_abi.shrink_to_fit();
         self.projections.shrink_to_fit();
         self.values.shrink_to_fit();
         self.copies.shrink_to_fit();
@@ -10408,10 +10502,12 @@ pub fn register(
         impls_read: false,
         instantiation_settled: false,
         unlaid_field: None,
+        in_layout_walk: false,
         pending_sites: HashMap::new(),
         len_self_ty: None,
         builtin: Builtins::default(),
         extern_symbols: Vec::new(),
+        c_abi: Table::new(),
         macros: Vec::new(),
         proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
@@ -10862,9 +10958,11 @@ pub fn register(
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
         let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied());
-        if let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) {
-            res.sigs.push(*def, sig);
+        let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) else { continue };
+        if f.foreign && !declare_c_abi(&mut res, *def, f, &sig, span, diags) {
+            continue;
         }
+        res.sigs.push(*def, sig);
     }
 
     // 6c. A trait the crate does not declare but the prelude provides (`From`,
@@ -11114,9 +11212,10 @@ pub fn register(
                         let what = format!("a field of `{adt_name}`");
                         // An instantiation inside this field may fail on a type
                         // the wrapper cannot form (`Wrap<T>` at `Wrap<&dyn E>`),
-                        // which records its own sentence in the scratch. This walk
-                        // is the one that can name the field the program wrote, so
-                        // it speaks whether or not that inner sentence was made.
+                        // which is refused where it is written. This walk is the
+                        // one caller that can name the field the program wrote, so
+                        // it says so instead of that sentence: it speaks whether or
+                        // not the inner one was made.
                         res.unlaid_field = None;
                         let field_ty = ty_of(store, &mut res, module, &field.ty, &scope, &what, field.span, &mut scratch);
                         let inner_unlaid = res.unlaid_field.is_some();
@@ -15234,7 +15333,14 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
     })
 }
 
-pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
+pub fn report_instantiation_failure(
+    store: &Store,
+    res: &mut Resolution,
+    template: DefId,
+    args: &[Ty],
+    span: Span,
+    diags: &mut Diags,
+) {
     // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would
     // otherwise print the same recursion twice.
@@ -15311,18 +15417,10 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     // Wrap<T> { inner: Vec<T> }` at `Wrap<&dyn E>`, or the shipped
     // `vec::IntoIter<&dyn E>` — is a construct missing from the language, not an
     // invariant this build broke, so it is answered under the code for a surface
-    // this build does not have. A caller that wrote the field (an aggregate's own
-    // field walk) says so at that field and drops this sentence; every other
-    // position — a parameter, an annotation — has no field of the program's to
-    // name, and this is the closest true sentence it can read.
-    if res.unlaid_field.take().map(|(unlaid, _)| unlaid) == Some(template) {
-        return;
-    }
-    // Say what is missing, not only what was asked for, and say it under the code
-    // for a surface this build does not have: a type declared without a layout is a
-    // construct missing from the language, not an invariant this compiler broke.
-    // The rest of this function's fallbacks are the compiler's own disagreement and
-    // stay `BUSTY001`.
+    // this build does not have. The declaration's own field walk is the one caller
+    // that can name the field the program wrote, and it says so itself; every
+    // other position is refused here, at the type it wrote.
+    //
     // The kind is read through the *origin* of the def: `instantiate` mints a clone
     // per argument list and the clone's own row is an instance rather than a
     // `struct`, which is what made the internal code below reachable for every
@@ -15330,6 +15428,7 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     // (`struct Wrap<T> { inner: Vec<T> }` at `Wrap<&dyn E>`) — a shape any crate can
     // write, not only one this build ships.
     let origin = res.instance(template).map(|row| row.template).unwrap_or(template);
+    let unlaid = res.unlaid_field.take().filter(|(unlaid, _)| *unlaid == template).is_some();
     let declared_without_layout = match store.defs.get(origin as usize).map(|row| row.kind) {
         Some(busty_store::def_kind::STRUCT)
         | Some(busty_store::def_kind::UNION)
@@ -15339,14 +15438,33 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
     if std::env::var("BUSTY_DEBUG_INST").is_ok() {
         eprintln!("[dbg] template={template} origin={origin} kind={:?} adt={} isinst={} settled={}", store.defs.get(origin as usize).map(|r| r.kind), res.adt(template).is_some(), res.instance(template).is_some(), res.instantiation_settled);
     }
-    if declared_without_layout {
-        // A declaration whose layout never settled is a construct this build does
-        // not have, and the sentence belongs to the declaration that wrote the
-        // field: the field walk one layer out names the field and its variant
-        // (`field `rest` of variant `Buffered``), which is a sentence about the
-        // program. Saying it here would name this declaration's own member instead
-        // (`inner`), a field the program never wrote — so this returns quietly and
-        // leaves that walk to speak.
+    if declared_without_layout || unlaid {
+        // A type whose declaration has no layout is a construct this build does
+        // not have, and the sentence is about the type the program wrote. Reporting
+        // it as silence instead is what made a written type answer `BUSTY001` one
+        // phase later: `ty_of` returned `None` with nothing said, so a signature
+        // was never registered (`registration and lowering disagree`) and a body
+        // was dropped with no diagnostic at all.
+        //
+        // Two callers keep this quiet, and neither is a defect. A declaration's own
+        // field walk names the field the program wrote, which is the better
+        // sentence. And before the field/alias fixpoint has settled, an
+        // instantiation can be missing its layout because the alias it names is
+        // read after the struct that uses it — `type Bytes = Bag<u8>` where `Bag`'s
+        // field is another alias — which is ordering rather than a program this
+        // build cannot form; `instantiation_settled` is exactly that line.
+        if res.in_layout_walk || !res.instantiation_settled {
+            return;
+        }
+        let written = match res.adt_name(origin) {
+            Some(_) => res.adt_name_given(origin, args),
+            None => named.clone(),
+        };
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("`{written}` has no layout in this build: a field of its declaration names a type this build cannot lay out"),
+        );
         return;
     }
     diags.error(
@@ -15749,7 +15867,14 @@ fn resolve_fields(
         if !visibility_is_plain(res, &field.visibility, module, field.span, diags) {
             return None;
         }
-        let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A declaration's own field walk is the one caller that can name the
+        // field the program wrote, so a type it cannot lay out is answered with
+        // that field's sentence (`the type of field `b` of `W` has no layout in
+        // this build`) rather than by the refusal for the type alone.
+        let outer_walk = std::mem::replace(&mut res.in_layout_walk, true);
+        let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags);
+        res.in_layout_walk = outer_walk;
+        let Some(ty) = ty else { return None };
         // A field whose *written* type holds the shipped unsized type by value has
         // no place: rustc is `E0277` for `a: [CStr; 1]` and for `a: (CStr, u8)`,
         // and the same rule reaches one level down through a generic argument. A
@@ -15811,7 +15936,7 @@ pub const BOX_OF_UNSIZED: &str = "a `Box` of a type with no size (`Box<core::ffi
 /// `Vec` are elements, and `Option<String>` is a payload, so a list naming four
 /// kinds told a reader their working program was impossible.
 pub const ELEMENT_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a struct, an enum, a `Vec` or an `Option`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a struct or an enum, a raw pointer, a struct, an enum, a `Vec` or an `Option`";
 
 /// What an `Option`'s payload may be: the element rows above, plus the one-word
 /// shapes an option carries beside its tag — a reference to a *sized* value (so
@@ -16361,6 +16486,40 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
     plain
 }
 
+/// [`ty_of`] for a signature position: a type that fails to form with no
+/// sentence of its own is a construct this build does not have, not an invariant
+/// of the compiler. Without this, a parameter or return type whose *instantiation*
+/// failed silently (`vec::IntoIter<Box<dyn E>>`: a container element this build
+/// has no row for) left the item with no registered signature, and the body's
+/// check answered `BUSTY001 registration and lowering disagree` — an internal code
+/// on a program a user can write. The sentence is under the code for a surface
+/// this build does not have.
+fn ty_of_in_signature(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    src: &TySrc,
+    scope: &Scope<'_>,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Ty> {
+    let mut scratch = Diags::new();
+    let built = ty_of(store, res, module, src, scope, what, span, &mut scratch);
+    let reported = scratch.has_errors();
+    for diagnostic in scratch.items() {
+        diags.push(diagnostic.clone());
+    }
+    if built.is_none() && !reported {
+        diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!("{what} cannot be built in this build: a type it names was refused where it was declared"),
+        );
+    }
+    built
+}
+
 fn signature_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -16377,16 +16536,8 @@ fn signature_of(
         params.push(receiver);
     }
     for param in &f.params {
-        let ty = ty_of(
-            store,
-            res,
-            module,
-            &param.ty,
-            scope,
-            &format!("the type of parameter `{}` of `{}`", param.name, f.name),
-            param.span,
-            diags,
-        )?;
+        let what = format!("the type of parameter `{}` of `{}`", param.name, f.name);
+        let ty = ty_of_in_signature(store, res, module, &param.ty, scope, &what, param.span, diags)?;
         params.push(ty);
         if !matches!(param.ty, TySrc::Named(_) | TySrc::Path(_)) {
             if let Some(name) = written_type_holds_unsized(store, res, module, &param.ty, param.span) {
@@ -16458,7 +16609,10 @@ fn signature_of(
             res.opaques.push(OpaqueInfo { owner, bounds: resolved, span: f.name_span, settled: None });
             Ty::Opaque(id)
         }
-        _ => ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?,
+        _ => {
+            let what = format!("the return type of `{}`", f.name);
+            ty_of_in_signature(store, res, module, &f.ret, scope, &what, f.name_span, diags)?
+        }
     };
     // A function returning a reference is a lifetime-annotated program, and this
     // build checks no lifetimes: a `&local` returned from a body would dangle, and

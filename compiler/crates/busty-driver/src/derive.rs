@@ -1543,6 +1543,13 @@ fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
         }
         None => match ty {
             TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str | TySrc::Ptr { .. } => Ok(()),
+            // A function pointer's `{:?}` is the function's address, which the
+            // formatter writes through the same one-word leaf a `*const T` takes
+            // — clap_builder's `deferred: Option<fn(Self) -> Self>`. Nothing
+            // about the signature has to be read: the address is the value, and
+            // how a caller reads the two ends of it is the type's business, not
+            // the printer's.
+            TySrc::Fn { .. } => Ok(()),
             // A reference prints the value it points at, which this build prints
             // for a `&str` (quoted and escaped) and for a reference to a type that
             // has a `Debug` impl of its own.
