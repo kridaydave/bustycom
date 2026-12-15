@@ -2716,6 +2716,31 @@ fn pattern_literals(pattern: &TPat) -> Vec<(i128, Span)> {
     }
 }
 
+/// The loop surfaces take a `for` head as the one name (or the two names of a
+/// pair) they bind while they walk. This is the head shape that answers them —
+/// a bare name, a `mut` one, `_`, or a tuple of two bare names — and `None` for
+/// every other head, which is a pattern the binder in `check_pattern` lowers.
+/// A `ref x` head is not one of these, because a binding by reference is a
+/// pattern question and not a name the loop can bind by value.
+fn simple_for_head(
+    head: &PatTree,
+) -> Option<(Option<(String, Span, bool)>, Option<(String, Span, bool)>)> {
+    fn name(pattern: &PatTree) -> Option<(String, Span, bool)> {
+        match pattern {
+            PatTree::Binding { name, mutable, by_ref: None, span } => Some((name.clone(), *span, *mutable)),
+            _ => None,
+        }
+    }
+    match head {
+        PatTree::Wild => Some((None, None)),
+        PatTree::Binding { by_ref: None, .. } => name(head).map(|binding| (Some(binding), None)),
+        PatTree::Tuple { elems, .. } if elems.len() == 2 => {
+            Some((Some(name(&elems[0])?), Some(name(&elems[1])?)))
+        }
+        _ => None,
+    }
+}
+
 /// Every local a pattern binds, once each: an or-pattern's alternatives write the
 /// same locals, so the local they share is one binding.
 pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
@@ -3226,6 +3251,93 @@ fn primitive_ty(name: &str) -> Option<Ty> {
         "bool" => Some(Ty::Bool),
         "char" => Some(Ty::Char),
         _ => None,
+    }
+}
+
+/// The containers this build models as shapes rather than as declared types, so
+/// their names reach no def and `Type::method(args)` has no type path to resolve
+/// through. `Box` is not here: every `Box::name` a program writes is a
+/// constructor or a raw-pointer conversion, and each is answered before a call
+/// is resolved at all.
+fn is_container_name(name: &str) -> bool {
+    matches!(name, "Vec" | "String" | "Option")
+}
+
+/// The shapes this build answers a trait's method for from its own dispatch rather
+/// than from an impl row: the containers it models as shapes, text, the scalars,
+/// and the aggregates it clones element by element. A declared type is not one —
+/// its traits are its impls.
+fn builtin_trait_shape(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::String
+            | Ty::Str
+            | Ty::Vec { .. }
+            | Ty::Slice { .. }
+            | Ty::Array { .. }
+            | Ty::Option { .. }
+            | Ty::Box(_)
+            | Ty::BoxSlice { .. }
+            | Ty::Int(_)
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Float(_)
+            | Ty::Unit
+            | Ty::Tuple(_)
+    )
+}
+
+/// What a container's own methods declare as their receiver. `Type::method(args)`
+/// does no autoref and no autoderef, so this is the only thing the first argument
+/// is checked against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerReceiver {
+    /// `&self`.
+    Shared,
+    /// `&mut self`.
+    Exclusive,
+    /// `self`.
+    ByValue,
+}
+
+/// The methods each modelled container declares, and the receiver each takes.
+///
+/// The set is what rustc's own inherent list holds for the type, not what the
+/// method spelling answers: `Vec`'s `sort`, `first`, `iter`, `get` and `to_vec`
+/// live on `[T]` and are reached through `Vec`'s deref, so a path call to one is
+/// `E0599` — `v.sort()` compiles and `Vec::sort(&mut v)` does not, under rustc
+/// too. Same for `String`'s `str` surface (`trim`, `chars`, `parse`).
+fn container_method(name: &str, item: &str) -> Option<ContainerReceiver> {
+    use ContainerReceiver::{ByValue, Exclusive, Shared};
+    match name {
+        "Vec" => match item {
+            "len" | "is_empty" | "capacity" | "as_slice" => Some(Shared),
+            "push" | "pop" | "clear" | "reserve" | "truncate" | "insert" | "remove" | "retain"
+            | "dedup" => Some(Exclusive),
+            _ => None,
+        },
+        "String" => match item {
+            "len" | "is_empty" | "capacity" | "as_str" | "as_bytes" => Some(Shared),
+            "push" | "push_str" | "clear" | "reserve" => Some(Exclusive),
+            _ => None,
+        },
+        "Option" => match item {
+            "is_some" | "is_none" | "as_ref" | "as_mut" => Some(Shared),
+            "take" | "replace" => Some(Exclusive),
+            "unwrap" | "unwrap_or" | "expect" => Some(ByValue),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `ty` is the container a bare `name` denotes.
+fn is_named_container(name: &str, ty: Ty) -> bool {
+    match name {
+        "Vec" => matches!(ty, Ty::Vec { .. }),
+        "String" => ty == Ty::String,
+        "Option" => matches!(ty, Ty::Option { .. }),
+        _ => false,
     }
 }
 
@@ -8002,37 +8114,86 @@ self.is_place(base)
         Some(target)
     }
 
-    /// Whether a written call type-argument names an unsized type by its *def* —
-    /// through an alias or a `use` as well as a written path. The written-path
-    /// test ([`names_unsized_cstr`]) misses `type C = core::ffi::CStr;` and a bare
-    /// `use core::ffi::CStr;`, both of which reach the same shipped def; a refusal
-    /// keyed on the def cannot be escaped by renaming.
-    fn type_arg_is_unsized(&self, arg: &TySrc, span: Span) -> bool {
-        if names_unsized_cstr(arg) {
-            return true;
-        }
-        // The recursive half: a tuple, an array or a generic argument that holds
-        // the unsized type by value is unsized too, so `size_of::<(CStr, u8)>()`
-        // is `E0277` rather than the `1` this build's layout would answer.
-        if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, arg, span).is_some() {
-            return true;
-        }
-        let def = match arg {
-            TySrc::Named(name) => self.lookup_type(name),
-            TySrc::Path(segments) => {
-                self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+    /// The written call type-argument that names a type with **no size at all**,
+    /// as rustc spells it, when the parameter it binds kept the implicit `Sized`.
+    ///
+    /// The question is rustc's: every type parameter promises `Sized` unless it is
+    /// written `?Sized`, and an argument that has no size cannot keep that promise.
+    /// `size_of::<[u8]>()` and `size_of::<dyn Tr>()` are both rustc's `E0277`; this
+    /// build read the first as the two-word reference it spells a slice with and
+    /// the second as the zero its object type is, so a program rustc refuses
+    /// compiled and printed a width.
+    ///
+    /// A reference, a raw pointer and a `Box` are an *address* whatever they point
+    /// at — `&str`, `&[u8]`, `&dyn Tr` and `Box<str>` are the pointers' own widths
+    /// and never this case — so only the bare spellings answer.
+    fn unsized_type_argument(&self, callee: Option<DefId>, args: &[TySrc], span: Span) -> Option<String> {
+        let params = callee.map(|def| self.res.params(def).to_vec()).unwrap_or_default();
+        for (index, arg) in args.iter().enumerate() {
+            // A parameter that wrote `?Sized` takes an unsized argument: that is
+            // what `Cow<'a, str>` and every `Wrapper<B: ?Sized>` field is.
+            if params.get(index).is_some_and(|param| param.markers.iter().any(|marker| marker == "?Sized")) {
+                continue;
             }
-            _ => None,
-        };
-        let Some(def) = def else { return false };
-        if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
-            return true;
+            if let Some(name) = self.unsized_written_type(arg, span) {
+                return Some(name);
+            }
         }
-        // An alias expands to the type it names; a chain of aliases ends at the
-        // same def the head predicate reads.
-        match self.res.aliases.get(def).copied() {
-            Some(alias) => self.ty_head_is_unsized(alias.rhs),
-            None => false,
+        None
+    }
+
+    /// The spelling of the type a written type names when it has no size, by its
+    /// shape rather than by its name — the def-based half ([`names_unsized_cstr`],
+    /// [`busty_resolve::written_type_holds_unsized`]) covers `core::ffi::CStr` and
+    /// anything holding one, through a `use` or an alias as well as a written path.
+    fn unsized_written_type(&self, ty: &TySrc, span: Span) -> Option<String> {
+        // The recursive half: a tuple, an array or a generic argument that holds
+        // an unsized type by value is unsized too, so `size_of::<(CStr, u8)>()` is
+        // `E0277` rather than the `1` this build's layout would answer.
+        if names_unsized_cstr(ty) {
+            return Some(ty.spelling());
+        }
+        match ty {
+            // One address, whatever the pointee's size: rustc sizes `&str` at 16
+            // bytes and `*const [u8]` at 16, so a reference is never this case.
+            TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
+            // `str` with no `&` in front of it.
+            TySrc::Str => Some("str".to_owned()),
+            // A bare `[T]`: the `&` was not written, so there is no pair of words
+            // to be — the slice's length has nowhere to live.
+            TySrc::Slice { bare: true, of, .. } => Some(format!("[{}]", of.spelling())),
+            // `dyn Trait` with no `&` or `Box` in front of it.
+            TySrc::Dyn { .. } => Some(ty.spelling()),
+            TySrc::Tuple(items) => items.iter().find_map(|item| self.unsized_written_type(item, span)),
+            TySrc::Array { elem, .. } => self.unsized_written_type(elem, span),
+            // `Box<T>` declares its parameter `?Sized` in rustc for exactly the
+            // reason it is exempt here; every other application keeps its
+            // arguments' rule.
+            TySrc::App { name, args } => match name.rsplit("::").next().unwrap_or(name) {
+                "Box" => None,
+                _ => args.iter().find_map(|arg| self.unsized_written_type(arg, span)),
+            },
+            _ => {
+                if busty_resolve::written_type_holds_unsized(self.store, self.res, self.module, ty, span).is_some() {
+                    return Some(ty.spelling());
+                }
+                let def = match ty {
+                    TySrc::Named(name) => self.lookup_type(name),
+                    TySrc::Path(segments) => {
+                        self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+                    }
+                    _ => None,
+                }?;
+                if busty_resolve::is_box_of_unsized(self.store, self.res, def) {
+                    return Some(ty.spelling());
+                }
+                // An alias expands to the type it names; a chain of aliases ends
+                // at the same def the head predicate reads.
+                match self.res.aliases.get(def).copied() {
+                    Some(alias) if self.ty_head_is_unsized(alias.rhs) => Some(ty.spelling()),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -8564,7 +8725,7 @@ self.is_place(base)
                     }
                 }
             }
-            TySrc::Slice { mutable, of } => {
+            TySrc::Slice { mutable, of, .. } => {
                 let inner = self.ty_of(of, span)?;
                 match ElemTy::of(self.store, inner) {
                     Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
@@ -10181,6 +10342,13 @@ self.is_place(base)
             return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
+        // `fn(..) -> ..`'s `Debug` is the address rustc's `Pointer` impl writes,
+        // the same one word and the same `0x…` spelling a `*const T` takes above.
+        // A function *item* is a different type in rustc (`fn(u8) -> u8 {one}`,
+        // whose `{:?}` is rustc's `E0277`) and is not admitted here: only the
+        // pointer spelling has the impl. `Display` has none for either, so the
+        // arm is `debug`'s only and `{}` keeps the refusal below.
+        Ty::FnPtr(_) if debug => TFmtPart::Ptr(Box::new(arg)),
         // `Option<&T>` — what `get` answers: `Some(&v)`'s Debug is the
         // payload's own, read through the pointer. A struct payload prints
         // through its own `Debug::fmt` with the address the payload already is,
@@ -11843,6 +12011,17 @@ self.is_place(base)
                 }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span, &[]);
             }
+            // `Vec::len(&v)`: the qualifier names a container this build models
+            // without a def, so no type path answers it and the module walk
+            // reported a name that plainly exists. The call is the container's own
+            // method — the one `v.len()` makes, which is why an inherent name still
+            // wins over a trait one — with the element the receiver settles, which
+            // `Vec`'s bare name cannot.
+            if qualifier.len() == 1 {
+                if let Some(call) = self.container_path_call(&qualifier[0], item, args, callee_span, hint, span)? {
+                    return Ok(call);
+                }
+            }
             // `String` is a built-in type this build models without a def, so a path
             // over it has no type to resolve through: `String::item(…)` used to be
             // walked as modules, and the miss was reported against the type itself —
@@ -12013,6 +12192,19 @@ self.is_place(base)
                     },
                 };
                 return self.check_assoc_on(self_ty, &qualifier.join("::"), item, callee_span, args, hint, span, written);
+            }
+            // A qualifier that names a trait rustc's prelude carries: no module and
+            // no declared type answers the name, and the prelude is why the path
+            // resolves at all — `Clone::clone(&s)`, `Ord::cmp(&a, &b)`,
+            // `Default::default()`. The prelude flag is the whole gate, so a bare
+            // `Borrow::borrow` still refuses exactly as rustc does.
+            if qualifier.len() == 1 {
+                if let Some(trait_def) = self.res.prelude_trait_def(self.store, &qualifier[0]) {
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
+                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span);
+                }
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
             // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
@@ -13854,6 +14046,120 @@ self.is_place(base)
         Ok(Some(TExpr { ty, span, kind }))
     }
 
+    /// `Vec::len(&v)`: a container called through its own name.
+    ///
+    /// `Vec`, `String` and `Option` are types this build models without a def, so
+    /// `Vec::…` names no type path to resolve through and the miss was reported
+    /// against the name itself. rustc reads the spelling as the container's own
+    /// item, and this form does **no autoref and no autoderef**: the first
+    /// argument is the receiver the method declares, so `Vec::len(v)` is `E0308`,
+    /// `Option::unwrap(&mut o)` is `E0308`, and a `[T]` method reached through
+    /// `Vec`'s deref — `Vec::sort`, `Vec::first` — is `E0599`, because it is not
+    /// `Vec`'s own. `container_method` is the whole of what `Vec`, `String` and
+    /// `Option` declare here, so the check and the call cannot disagree.
+    fn container_path_call(
+        &mut self,
+        name: &str,
+        item: &str,
+        args: &[ExprTree],
+        callee_span: Span,
+        hint: Option<Ty>,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        if !is_container_name(name) || self.lookup_type(name).is_some() {
+            return Ok(None);
+        }
+        let Some(declared) = container_method(name, item) else {
+            // Nothing else is read here: a name the table does not carry is not an
+            // item the container declares, and the form does not fall back to a
+            // trait the type may not implement (`Vec::next` reached `Iterator` and
+            // printed `Some(1)` — a `Vec` is not an iterator) or to a `[T]`/`str`
+            // method reached through the container's deref (`Vec::swap`,
+            // `Vec::sort`, `String::trim`). `String`'s associated items are the one
+            // exception: they are answered below by the reading that already knows
+            // `String::from` and `String::try_from`, so an item this table does not
+            // carry is handed back rather than refused here.
+            if name == "String" {
+                return Ok(None);
+            }
+            self.diags.error(
+                Code::NO_METHOD,
+                callee_span,
+                format!("no function or associated item named `{item}` found for `{name}` in the current scope"),
+            );
+            return Err(());
+        };
+        let Some((receiver, rest)) = args.split_first() else {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                callee_span,
+                "this function takes 1 argument but 0 were supplied".to_owned(),
+            );
+            return Err(());
+        };
+        let receiver_ty = match self.probe_rolled_back(|checker| checker.check_expr(receiver, None).ok().map(|found| found.ty)) {
+            Some(ty) => ty,
+            None => return Ok(None),
+        };
+        let receiver_ty = self.representative(receiver_ty);
+        let wanted = match declared {
+            ContainerReceiver::Shared => "&",
+            ContainerReceiver::Exclusive => "&mut ",
+            ContainerReceiver::ByValue => "",
+        };
+        let fits = match declared {
+            ContainerReceiver::Shared => self
+                .reference_pointee(receiver_ty)
+                .is_some_and(|pointee| is_named_container(name, pointee)),
+            ContainerReceiver::Exclusive => {
+                self.reference_mutability(receiver_ty) == Some(true)
+                    && self
+                        .reference_pointee(receiver_ty)
+                        .is_some_and(|pointee| is_named_container(name, pointee))
+            }
+            ContainerReceiver::ByValue => is_named_container(name, receiver_ty),
+        };
+        if !fits {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!(
+                    "mismatched types: expected `{wanted}{ty}`, found `{found}`",
+                    ty = match declared {
+                        ContainerReceiver::ByValue => self.shown(receiver_ty),
+                        _ => self
+                            .reference_pointee(receiver_ty)
+                            .filter(|pointee| is_named_container(name, *pointee))
+                            .map(|pointee| self.shown(pointee))
+                            .unwrap_or_else(|| self.shown(receiver_ty)),
+                    },
+                    found = self.shown(receiver_ty)
+                ),
+            );
+            return Err(());
+        }
+        // The written reference is the receiver the method's own autoref rebuilds,
+        // and a by-value receiver is the value itself.
+        let dispatch = match (&receiver.kind, declared) {
+            (ExprKind::Ref { inner, .. }, ContainerReceiver::Shared | ContainerReceiver::Exclusive) => &**inner,
+            _ => receiver,
+        };
+        self.check_method_call(dispatch, item, callee_span, &[], rest, span, hint).map(Some)
+    }
+
+    /// Whether `ty` is a reference, and whether it is a mutable one. `None` for a
+    /// type that is not a reference at all.
+    fn reference_mutability(&self, ty: Ty) -> Option<bool> {
+        match self.representative(ty) {
+            Ty::Ref { mutable, .. }
+            | Ty::AppRef { mutable, .. }
+            | Ty::PrimRef { mutable, .. }
+            | Ty::RefTo { mutable, .. }
+            | Ty::GenRef { mutable, .. } => Some(mutable),
+            _ => None,
+        }
+    }
+
     /// A primitive's own constant as an expression, at the type the store gives
     /// it. `i128::MIN` is the negation of its own magnitude, because 2^127 is one
     /// bit past what a positive `i128` literal holds; a float's value is
@@ -13914,7 +14220,7 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
-        let Some(decl) = self.res.trait_of(trait_def).and_then(|row| row.methods.iter().find(|m| m.name == item).cloned()) else {
+        let Some(member) = self.res.trait_member_receiver(self.store, trait_def, item) else {
             self.diags.error(
                 Code::NO_METHOD,
                 callee_span,
@@ -13922,13 +14228,28 @@ self.is_place(base)
             );
             return Err(());
         };
-        let Some(receiver_kind) = decl.receiver else {
-            refusal(
-                self.diags,
-                callee_span,
-                &format!("an associated function of trait `{trait_name}` called without a self type (`{trait_name}::{item}(…)` names no receiver type)"),
-            );
-            return Err(());
+        // An associated function names no receiver, so nothing in the arguments
+        // settles `Self`: the type the position expects does, exactly as rustc
+        // reads `let n: u8 = Default::default()`. With no expected type there is
+        // nothing to settle it and rustc asks for an annotation.
+        let Some(receiver_kind) = member else {
+            let Some(want) = hint.map(|ty| self.representative(ty)).filter(|ty| self.res.is_closed(*ty)) else {
+                self.diags.error(
+                    Code::AMBIGUOUS_SELF_TYPE,
+                    callee_span,
+                    format!("type annotations needed: `{trait_name}::{item}(…)` names no receiver type and the expected type does not settle `Self`"),
+                );
+                return Err(());
+            };
+            // `From::from(x)` is rustc's blanket over `Into`, and this build's
+            // conversions are written as that call: the value's own type decides
+            // which conversion answers, exactly as `x.into()` does.
+            if item == "from" && args.len() == 1 {
+                if let Some(call) = self.probe_without_moving(|c| c.into_call(&args[0], span, Some(want)))? {
+                    return Ok(call);
+                }
+            }
+            return self.check_assoc_on(want, &trait_name, item, callee_span, args, hint, span, &[]);
         };
         let Some((receiver_arg, rest)) = args.split_first() else {
             self.diags.error(
@@ -13938,8 +14259,18 @@ self.is_place(base)
             );
             return Err(());
         };
+        // The borrow this call's own receiver check takes is the same one the
+        // bridge below re-takes when it re-checks the receiver, so the bridge
+        // starts from the borrows the call found rather than the ones it made.
+        let borrows_before = self.borrows.len();
         let receiver_expr = self.check_expr(receiver_arg, None)?;
         let receiver_ty = self.representative(receiver_expr.ty);
+        // The reference written here is the call's receiver and not a binding: it
+        // lives for the call, exactly as the one a method call's autoref builds
+        // does. Keeping the note would make the receiver's place borrowed for the
+        // rest of the block — `Clone::clone(&inner)` followed by a read of
+        // `inner.name` reported E0505 on a program rustc runs.
+        self.borrows.truncate(borrows_before);
         // A receiver that is already an object of this trait dispatches through
         // its table, exactly as a method call on it does. In `Expected::fmt(self,
         // f)` with `self: &dyn Expected` the name is the object's own method, not
@@ -13955,41 +14286,105 @@ self.is_place(base)
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver_arg, local, item, callee_span, rest, span);
             }
         }
-        let Some((callee, inst)) = self.res.impl_method(receiver_ty, trait_def, item) else {
-            self.diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                callee_span,
-                format!(
-                    "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
-                    self.shown(receiver_ty)
-                ),
-            );
-            return Err(());
+        // This form does no autoref: the declared receiver is already written as
+        // the first argument, so `Self` is what that reference points at — rustc
+        // unifies the declared `&Self` with the argument's `&String` and settles
+        // `Self = String`, which is why `Clone::clone(&s)` clones the string —
+        // and an argument that is not the reference the method declares is
+        // `E0308`. `Clone::clone(s)` and `Clone::clone(5)` do not compile under
+        // rustc, and a `&self` method handed a `&mut` reads through it.
+        let already_ref = self.reference_mutability(receiver_ty);
+        let subject = match (receiver_kind, already_ref) {
+            (busty_syntax::ReceiverKind::Value, _) => receiver_ty,
+            (busty_syntax::ReceiverKind::MutRef, Some(false)) => {
+                let pointee = self.shown(self.reference_pointee(receiver_ty).unwrap_or(receiver_ty));
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `&mut {pointee}`, found `{}`", self.shown(receiver_ty)),
+                );
+                return Err(());
+            }
+            (_, Some(_)) => self.reference_pointee(receiver_ty).unwrap_or(receiver_ty),
+            (_, None) => {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `&{ty}`, found `{ty}`", ty = self.shown(receiver_ty)),
+                );
+                return Err(());
+            }
+        };
+        // The impl first: a written `impl Trait for T` is the lowering the rest of
+        // the checker already knows — a declared iterator's `next` is the chain's
+        // own call and not a method row — and only a shape this build answers
+        // without one falls through to the candidate table and then to the method
+        // spelling. Asked the other way round, a provided method whose *body*
+        // writes this form arrives with its receiver still open, the candidate
+        // table is empty, and the bound is answered where it should have deferred.
+        let implemented = self.res.impl_method(subject, trait_def, item).or_else(|| {
+            match self.applicable_method(subject, item, callee_span, true) {
+                Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
+                _ => None,
+            }
+        });
+        let (callee, inst) = match implemented {
+            Some((callee, inst)) => (callee, inst),
+            None => {
+                // `Into::into(x)` is the blanket over `From`: the value's own type
+                // and the expected one are what pick the conversion, exactly as
+                // they do for `x.into()`.
+                if trait_name == "Into" {
+                    if let Some(call) = self.probe_without_moving(|c| c.into_call(receiver_arg, span, hint))? {
+                        return Ok(call);
+                    }
+                }
+                // A shape this build answers without an impl row — `String`'s own
+                // `clone`, a vector's — is the call the method spelling makes. The
+                // receiver that spelling is read on is what the written `&` points
+                // at, because that is `Self`: `Clone::clone(&s)` clones the string,
+                // where `(&s).clone()` would clone the reference.
+                //
+                // A declared type is answered by its impls alone. A type with an
+                // inherent `clone` and no `Clone` impl is rustc's E0277, and the
+                // method spelling answering it is not the trait's answer.
+                if !builtin_trait_shape(self.representative(subject)) {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        callee_span,
+                        format!(
+                            "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                            self.shown(subject)
+                        ),
+                    );
+                    return Err(());
+                }
+                let lowered = match (&receiver_arg.kind, already_ref) {
+                    (ExprKind::Ref { inner, .. }, Some(_)) => (**inner).clone(),
+                    _ => receiver_arg.clone(),
+                };
+                self.borrows.truncate(borrows_before);
+                if self.probe_rolled_back(|c| c.check_method_call(&lowered, item, callee_span, &[], rest, span, hint).is_ok()) {
+                    return self.check_method_call(&lowered, item, callee_span, &[], rest, span, hint);
+                }
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    callee_span,
+                    format!(
+                        "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                        self.shown(subject)
+                    ),
+                );
+                return Err(());
+            }
         };
         let Some(found) = self.res.methods.iter().find(|method| method.def == callee).cloned() else {
             return Err(());
         };
         let shape = self.shape_of_sig(&found.sig, &inst);
-        // The receiver borrows the way the declared receiver says, exactly as a
-        // method call's does; a receiver already written as that reference is
-        // taken as it stands.
-        let already_ref = matches!(
-            receiver_ty,
-            Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
-        );
-        let autoref = match (receiver_kind, already_ref) {
-            (busty_syntax::ReceiverKind::Value, _) => None,
-            (busty_syntax::ReceiverKind::Ref, true) => None,
-            (busty_syntax::ReceiverKind::Ref, false) => Some(false),
-            (busty_syntax::ReceiverKind::MutRef, true) => None,
-            (busty_syntax::ReceiverKind::MutRef, false) => {
-                if self.is_place(receiver_arg) {
-                    let (place, _) = self.check_place(receiver_arg)?;
-                    self.check_place_can_write(&place, span, false)?;
-                }
-                Some(true)
-            }
-        };
+        // The receiver is the argument, already written as the reference the
+        // method declares: nothing is taken here, so no autoref is lowered.
+        let autoref = None;
         let args_sig = FnSig { unsafety: shape.unsafety,
             params: shape.params.iter().skip(1).copied().collect(),
             ret: shape.ret,
@@ -23087,8 +23482,7 @@ self.is_place(base)
             span,
             kind: ExprKind::For(Box::new(ForExpr {
                 label: None,
-                binding: Some((item.to_owned(), span, false)),
-                second: None,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
                 iter: Box::new(walk.clone()),
                 body: BodyTree {
                     stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
@@ -23108,6 +23502,7 @@ self.is_place(base)
         let saved_moves = self.move_flags();
         let saved_inits = self.init_flags();
         let saved_reads = self.param_reads.clone();
+        let saved_borrows = self.borrows.clone();
         let saved_vars = self.vars.clone();
         let saved_generic = self.generic.clone();
         let saved_locals = self.locals.len();
@@ -23116,6 +23511,11 @@ self.is_place(base)
         self.restore_move_flags(&saved_moves);
         self.restore_init_flags(&saved_inits);
         self.param_reads = saved_reads;
+        // A probe that checked a place borrowed it. That borrow was the probe's
+        // question and not the caller's answer, so it goes back with the rest:
+        // `Clone::clone(&inner)` checked a derived field through `&` inside a
+        // probe and then reported `E0505` on its own real check.
+        self.borrows = saved_borrows;
         self.vars = saved_vars;
         self.generic = saved_generic;
         self.diags.rewind(mark);
@@ -23831,15 +24231,68 @@ self.is_place(base)
         )))
     }
 
-    fn check_for(
+    /// `for PAT in iter { body }` where the head destructures the item: the loop
+    /// binds the item to a name only the desugaring can write and the head becomes
+    /// a `match` arm over it, which is rustc's own desugaring
+    /// (`loop { match it.next() { Some(PAT) => body, None => break } }`). The
+    /// reference, tuple and struct patterns are therefore `check_pattern`'s work
+    /// once, and nothing about a head is decided twice.
+    fn for_head_pattern(
         &mut self,
         label: Option<String>,
-        binding: &Option<(String, Span, bool)>,
-        second: &Option<(String, Span, bool)>,
+        head: &PatTree,
         iter: &ExprTree,
         body: &BodyTree,
         span: Span,
-    ) -> Result<TExpr, ()> {        // `for (i, x) in it.enumerate()` over a value with its own `impl Iterator`:
+    ) -> Result<TExpr, ()> {
+        let item = "<the item of this for loop>";
+        let read = ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], span })),
+        };
+        let destructured = ExprTree {
+            span,
+            kind: ExprKind::Match(Box::new(MatchExpr {
+                scrutinee: Box::new(read),
+                arms: vec![ArmTree {
+                    pattern: head.clone(),
+                    guard: None,
+                    body: ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) },
+                    span,
+                }],
+            })),
+        };
+        let desugared = ExprTree {
+            span,
+            kind: ExprKind::For(Box::new(ForExpr {
+                // The label stays on the loop the body still sits inside, so a
+                // `break 'a` reaches the same loop it names.
+                label,
+                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
+                iter: Box::new(iter.clone()),
+                body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(destructured)) },
+            })),
+        };
+        self.check_expr(&desugared, Some(Ty::Unit))
+    }
+
+    fn check_for(
+        &mut self,
+        label: Option<String>,
+        head: &PatTree,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        // A `for` head is a pattern. The shapes below are the loops that bind a
+        // bare name — or a pair of them — while they walk, so they read those names
+        // out of the head; every other head (`for &b in bytes`, `for (i, &b) in
+        // bytes.iter().enumerate()`) is destructured by the binder `match` uses
+        // rather than by a second copy of it here.
+        let Some((binding, second)) = simple_for_head(head) else {
+            return self.for_head_pattern(label, head, iter, body, span);
+        };
+        let (binding, second) = (&binding, &second);
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
@@ -23853,8 +24306,9 @@ self.is_place(base)
         let mut pre_loop: Vec<TStmt> = Vec::new();
         let mut kind = if let Some(second) = second {
             // `for (i, b) in xs.iter().enumerate()`: the chain's item is already the
-            // pair `(usize, T)`, so the loop binds two names — the index by value and
-            // the element the way `iter()` hands it — from one walk of the sequence.
+            // pair `(usize, &T)`, so the loop binds two names — the index by value and
+            // the element the way `iter()` hands it, a reference — from one walk of
+            // the sequence.
             if let Some(pair_kind) = self.for_over_char_indices(iter, binding, second, span)? {
                 pair_kind
             } else if let Some((pair_kind, prefix)) = self.for_over_pair_sequence(iter, binding, second, span)? {
@@ -24107,10 +24561,26 @@ self.is_place(base)
             ExprKind::MethodCall(payload)
                 if payload.args.is_empty()
                     && payload.name == "iter"
-                    && self.local_is_sequence(&payload.receiver) =>
+                    && (self.local_is_sequence(&payload.receiver)
+                        || matches!(payload.receiver.kind, ExprKind::Array { .. } | ExprKind::VecLit { .. })) =>
             {
                 let MethodCallExpr { receiver, .. } = &**payload;
-                let (place, ty) = self.check_place(receiver)?;
+                // A sequence written in place — `vec![…].iter()`, `[…].iter()` — is
+                // bound to a local *in front of* the loop, because the loop binds the
+                // **address** of each element and those addresses have to outlive
+                // every turn of the body: a temporary the chain block owned would be
+                // freed before the first one is read. rustc extends the temporary's
+                // life here too, and this is where that extension is written down.
+                let (place, ty) = match self.is_place(receiver) {
+                    true => self.check_place(receiver)?,
+                    false => {
+                        let value = self.check_expr(receiver, None)?;
+                        let ty = value.ty;
+                        let local = self.mint(ty, false, span);
+                        pre_loop.push(TStmt::Let { local, init: Some(value) });
+                        (crate::iter::place(local), ty)
+                    }
+                };
                 let (elem, slice) = match self.representative(ty) {
                     Ty::Vec { elem } => (
                         elem,
@@ -24137,10 +24607,8 @@ self.is_place(base)
                         return Err(());
                     }
                 };
-                let (var_ty, by_ref) = match elem {
-                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
-                };
+                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice {label: None, 
                     var,
@@ -24330,10 +24798,8 @@ self.is_place(base)
                 // scalar element was bound by value for want of a `&T` for a number
                 // — that type exists (`Ty::PrimRef`), and the copy was a wrong type
                 // on a legal program: `for x in &v { total += *x }` was `E0614`.
-                let (var_ty, by_ref) = match elem {
-                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
-                };
+                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { label: None, var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 }
@@ -25737,7 +26203,9 @@ self.is_place(base)
     /// with no `DerefMut` to modify it with.
     fn smart_pointer_writes(&self, ty: Ty) -> bool {
         let Some(template) = self.smart_pointer_template(ty) else { return false };
-        self.res.builtins.mutex_guard == Some(template) || self.res.builtins.ref_mut_guard == Some(template)
+        self.res.builtins.mutex_guard == Some(template)
+            || self.res.builtins.ref_mut_guard == Some(template)
+            || self.res.builtins.rwlock_write_guard == Some(template)
     }
 
     /// A smart pointer's own name for a diagnostic: `Arc`, `RefMut` — the
@@ -25776,7 +26244,9 @@ self.is_place(base)
         let word = match () {
             _ if self.res.builtins.arc == Some(template)
                 || self.res.builtins.rc == Some(template)
-                || self.res.builtins.mutex_guard == Some(template) => 0,
+                || self.res.builtins.mutex_guard == Some(template)
+                || self.res.builtins.rwlock_read_guard == Some(template)
+                || self.res.builtins.rwlock_write_guard == Some(template) => 0,
             _ if self.res.builtins.ref_guard == Some(template)
                 || self.res.builtins.ref_mut_guard == Some(template) => 1,
             _ => return None,
@@ -31652,19 +32122,21 @@ self.is_place(base)
                 return Err(());
             }
             // An unsized type argument is rustc's `E0277`: every item here carries
-            // rustc's implicit `T: Sized`, and `core::ffi::CStr` is the one type in
-            // the prelude whose body is unsized — rustc's is a slice of `c_char`
-            // behind a reference, and this build has no unsized type to give it one.
-            // `size_of::<CStr>()` and `f::<CStr>()` are refused where rustc refuses
-            // them instead of being answered with the 0 that this build's sized
-            // stand-in would otherwise report.
-            if !type_args.is_empty() && type_args.iter().any(|arg| self.type_arg_is_unsized(arg, span)) {
-                self.diags.error(
-                    Code::TRAIT_NOT_IMPLEMENTED,
-                    span,
-                    "the size for values of type `[i8]` cannot be known at compilation time: `core::ffi::CStr` is an unsized slice of `c_char`, and a call's type argument is `Sized`".to_owned(),
-                );
-                return Err(());
+            // rustc's implicit `T: Sized`, with a reference's pointee the exception
+            // rustc itself makes. `size_of::<[u8]>()`, `size_of::<dyn Trait>()` and
+            // `size_of::<CStr>()` are refused where rustc refuses them instead of
+            // being answered with the width this build spells the type with.
+            if !type_args.is_empty() {
+                if let Some(sizeless) = self.unsized_type_argument(callee_def, type_args, span) {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!(
+                            "the size for values of type `{sizeless}` cannot be known at compilation time: a call's type argument is `Sized`, and `{sizeless}` has no size of its own"
+                        ),
+                    );
+                    return Err(());
+                }
             }
             // `Some(value)` is the built-in option's constructor: it is not an
             // item, so it is read here, at the expected type.
@@ -33764,9 +34236,9 @@ self.function_item_of(segments)
                 (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
             }
             ExprKind::For(payload) => {
-                let ForExpr { label, binding, second, iter, body } = &**payload;
+                let ForExpr { label, head, iter, body } = &**payload;
 {
-                return self.check_for(label.clone(), binding, second, iter, body, span)
+                return self.check_for(label.clone(), head, iter, body, span)
             }
             }
             ExprKind::IndexAssign { base, index, value } => {
@@ -34225,7 +34697,17 @@ self.function_item_of(segments)
                 }
             }
             ExprKind::Unary(op, inner) => {
-                let inner = self.check_expr(inner, None)?;
+                // `!a` and `-a` have their operand's type, so the position's
+                // expectation is the operand's too. Without it a shift under the
+                // operator settles its literal on the `i32` fallback — `let m: u16
+                // = 5; m & !(1 << 1)` — where rustc reads the `1` as the `u16` the
+                // value is bound to. A dereference is the pointer's pointee and
+                // takes no expectation from the value's type, so it is left alone.
+                let hint = match (op, expected.map(|ty| self.representative(ty))) {
+                    (UnOp::Not | UnOp::Neg, Some(ty)) if ty.is_numeric() || ty == Ty::Bool => Some(ty),
+                    _ => None,
+                };
+                let inner = self.check_expr(inner, hint)?;
                 let inner_ty = self.representative(inner.ty);
                 // `-a` on a type that implements `Neg` is `Neg::neg(a)`, the same
                 // shape the binary operators take above.

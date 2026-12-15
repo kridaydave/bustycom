@@ -56,6 +56,7 @@ sync_atomic	`AtomicUsize`, `AtomicU64` and `AtomicBool`: `load`, `store`, `fetch
 sync_arc	`Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle
 sync_mutex	`Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks
 sync_oncelock	`OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone
+sync_rwlock	`RwLock<T>`: two readers holding at once, `try_write` reporting the readers, a writer excluding `try_read` and writing through its guard, and both sides free again once the guards go
 p37_reference_to_primitive	a reference to a primitive as a type: an annotated parameter and return, a `&mut` write through the caller's binding, and a struct field borrowed out of a place
 p38_build_script	the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time
 mem_ops	`core::mem`: `size_of` on a scalar, a `char`, a struct, an array, a `Vec`, a `String`, an enum with a payload and an `Option`; `align_of` on a scalar and an array; `size_of_val` on a borrow; `swap` on two scalars and on two structs; `replace` on a scalar and a struct; `take` on a scalar; `forget` on a `Box`; `drop` on a value with its own `Drop` impl; and `MaybeUninit` through `uninit`, `write` and `assume_init`. Every number is compared with rustc's, so the program is a claim that this build's layout and rustc's agree on these shapes
@@ -201,6 +202,7 @@ p_bytes_double_ended	`str::Bytes` is a `DoubleEndedIterator`: `next_back` shares
 p_chars_consumer_methods	`count`, `last`, `nth` and `size_hint` on the text iterators, the consumers rustc provides on `Iterator`
 p_char_indices_backward_walk	`str::CharIndices` from the back: the index `next_back` reports is the byte offset a front walk gives
 p_text_iterator_chain	`bytes()`/`chars()`/`char_indices()` as iterator chain heads — `count`, `collect`, `map`, and the byte offset in the pair
+p_unary_operand_expectation	`!a` and `-a` under a typed binding, with a shift literal under the operator
 labelled_loop_outer_exit	`break 'a` / `continue 'a` leave the loop the label names, from a `while` inside a `for` and a `for` inside a `while`, with the unlabelled jumps still innermost
 p_compound_assign_call_index	`a[f()] op= b` reads the place once, `+=` and `|=` through a call index
 p57_promoted_static	const promotion: a constructor, a unit struct and a struct literal handed back as `&'static dyn Trait`, and a `'static` binding in a body read twice
