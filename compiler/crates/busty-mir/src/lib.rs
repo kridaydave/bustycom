@@ -986,6 +986,30 @@ fn option_payload_place(place: &Place) -> Place {
     Place { local: place.local, projections }
 }
 
+/// The dereferences a reference scrutinee is read through before the patterns see
+/// it: rustc's default binding mode peels every reference layer, so a pattern over
+/// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
+/// payload's own address rather than the address of a pointer to it.
+fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
+    let mut projections = Vec::new();
+    let mut ty = ty;
+    loop {
+        let pointee = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::PrimRef { elem, .. } => elem.ty(store),
+            Ty::RefTo { pointee, .. } => match store.pointee_of(pointee) {
+                Some(pointee) => pointee,
+                None => break,
+            },
+            _ => break,
+        };
+        projections.push(Projection::Deref);
+        ty = pointee;
+    }
+    projections
+}
+
 /// Whether a pattern takes the matched value over: some binding of it by value
 /// that owns something, of the whole scrutinee (`x => …`) or of one of its fields
 /// (`E::A(n) => …`). A `_`, a tag-only variant arm (`E::B => …`) and a literal
@@ -2029,10 +2053,7 @@ impl Builder<'_> {
                             }
                         },
                     };
-                    let through = match init.ty {
-                        Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
-                        _ => Vec::new(),
-                    };
+                    let through = scrutinee_derefs(self.store, init.ty);
                     let place = Place { local: scrutinee_local, projections: through.clone() };
                     let bound_bb = self.new_block();
                     let otherwise_bb = self.new_block();
@@ -6324,10 +6345,7 @@ impl Builder<'_> {
         // that row is walked too — the option rvalues read through the operand's
         // own type and ignore this projection, which is why it was not needed until
         // a payload was borrowed rather than copied.
-        let through = match scrutinee.ty {
-            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } => vec![Projection::Deref],
-            _ => Vec::new(),
-        };
+        let through = scrutinee_derefs(self.store, scrutinee.ty);
         let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
         // A payload taken out of a place is a move: the place no longer holds it,
         // so the scope that owns the place does not release it a second time.

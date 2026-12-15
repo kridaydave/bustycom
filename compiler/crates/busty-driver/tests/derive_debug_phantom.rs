@@ -61,6 +61,29 @@ fn compile(source: &str, name: &str) -> (Option<i32>, String, Option<i32>, Strin
     )
 }
 
+/// The `PhantomData<…>` application a shape's declaration spells. The refusal
+/// names the innermost field type its walk reaches, which is this application in
+/// both shapes — the bare payload is it, and behind `Option` the walk steps inside
+/// and refuses on it there. Reading it out of the declaration keeps the expected
+/// text the source's own spelling instead of a copy of it.
+fn phantom_field(declaration: &str) -> &str {
+    let start = declaration.find("PhantomData<").expect("the shape spells a `PhantomData` argument");
+    let mut depth = 0usize;
+    for (offset, character) in declaration[start..].char_indices() {
+        match character {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &declaration[start..start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("the shape's `PhantomData` application closes: {declaration}");
+}
+
 /// The two payload shapes that reached the printer with the name unknown. Each is
 /// a refusal with the struct path's message — and the exit status is rustc's
 /// compilation error, not the 101 an internal error gets.
@@ -83,9 +106,13 @@ fn a_phantom_argument_only_resolution_can_name_is_refused_not_an_ice() {
         );
         assert!(!stderr.contains("panicked at"), "{shape}: the compiler panicked:\n{stderr}");
         assert!(stderr.contains("BUSTY002"), "{shape}: the refusal carries its code:\n{stderr}");
+        // The message quotes the field's type the way `describe` spells it: one
+        // pair of backticks around the source's own text. Building the phrase that
+        // way is what keeps it from carrying a backtick inside the quoted type.
+        let named = format!("with a field of type `{}`", phantom_field(declaration));
         assert!(
-            stderr.contains("with a field of type `PhantomData<`Foo`>`"),
-            "{shape}: the refusal names the payload's own type:\n{stderr}"
+            stderr.contains(&named),
+            "{shape}: the refusal names the payload's own type as {named}:\n{stderr}"
         );
     }
 }
