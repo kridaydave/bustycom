@@ -1825,13 +1825,19 @@ class SelfHostedLaneTest(unittest.TestCase):
                          "making `preflight` required would block every merge on a diagnostic")
 
     def test_the_watchdog_is_silent_while_the_box_is_busy(self):
-        """A one-runner box answers one lane at a time; the rest queue behind it.
+        """A box working for somebody else is not an absent box, and only one of them is red.
 
         The first version asked "is every lane off the queue" and failed at 18:40Z, while
         `memory` was 600 s into a step on the box: an offline-worker alarm about a worker
-        that was working. The question a watchdog can actually answer is "did anything
-        start", so this runs the step itself against three snapshots — busy, idle, offline —
-        with a stubbed clock, and reads its exit code.
+        that was working. The second asked "did anything in *this* run start", which is the
+        same answer for a dead box and for a saturated one — a three-runner box with two
+        10-minute corpus lanes in flight answers a new run nothing for ten minutes, and it
+        failed that way three times on 15 Dec while `poopmachine-1` was mid-step.
+
+        So the step asks the queue across the repository, which is the one fact that
+        separates them: a job in progress carrying `poopmachine` is a runner that exists.
+        This runs the step itself against five snapshots with a stubbed clock and a stubbed
+        `gh`, and reads both its exit code and the line it printed.
         """
         jobs = self.jobs()
         preflight = jobs["preflight"]
@@ -1845,36 +1851,66 @@ class SelfHostedLaneTest(unittest.TestCase):
             block = block[:stop.start()]
         script = textwrap.dedent("\n".join(
             line for line in block.split("\n") if line.strip()))
+        watched_done = """{"jobs": [
+            {"name": "build", "status": "completed", "conclusion": "success"},
+            {"name": "in-process", "status": "completed", "conclusion": "success"},
+            {"name": "memory", "status": "completed", "conclusion": "success"},
+            {"name": "refuse-freshness", "status": "completed", "conclusion": "success"},
+            {"name": "preflight", "status": "queued", "conclusion": null}]}"""
+        watched_working = """{"jobs": [
+            {"name": "build", "status": "completed", "conclusion": "success"},
+            {"name": "in-process", "status": "in_progress", "conclusion": null},
+            {"name": "refuse-freshness", "status": "queued", "conclusion": null},
+            {"name": "memory", "status": "in_progress", "conclusion": null},
+            {"name": "selftest", "status": "queued", "conclusion": null}]}"""
+        watched_waiting = """{"jobs": [
+            {"name": "build", "status": "queued", "conclusion": null},
+            {"name": "in-process", "status": "queued", "conclusion": null},
+            {"name": "memory", "status": "queued", "conclusion": null},
+            {"name": "refuse-freshness", "status": "queued", "conclusion": null},
+            {"name": "selftest", "status": "queued", "conclusion": null}]}"""
+        no_run = '{"workflow_runs": []}'
+        a_sibling = ('{"workflow_runs": [{"id": 2, "head_branch": "sibling", '
+                     '"path": ".github/workflows/busty.yml"}]}')
+        box_on_it = ('{"jobs": [{"name": "selftest", "status": "in_progress", "conclusion": null, '
+                     '"labels": ["poopmachine"], "runner_name": "poopmachine-1"}]}')
+        hosted_on_it = ('{"jobs": [{"name": "memory", "status": "in_progress", "conclusion": null, '
+                        '"labels": ["ubuntu-24.04"], "runner_name": "GitHub Actions 7"}]}')
+        other_label = ('{"jobs": [{"name": "selftest", "status": "in_progress", "conclusion": null, '
+                       '"labels": ["graded-runner"], "runner_name": "box-a"}]}')
         snapshots = {
-            "busy": """{"jobs": [
-                {"name": "build", "status": "completed", "conclusion": "success"},
-                {"name": "in-process", "status": "in_progress", "conclusion": null},
-                {"name": "refuse-freshness", "status": "queued", "conclusion": null},
-                {"name": "memory", "status": "in_progress", "conclusion": null},
-                {"name": "selftest", "status": "queued", "conclusion": null}]}""",
-            "idle": """{"jobs": [
-                {"name": "build", "status": "completed", "conclusion": "success"},
-                {"name": "in-process", "status": "completed", "conclusion": "success"},
-                {"name": "memory", "status": "completed", "conclusion": "success"},
-                {"name": "refuse-freshness", "status": "completed", "conclusion": "success"},
-                {"name": "preflight", "status": "queued", "conclusion": null}]}""",
-            "offline": """{"jobs": [
-                {"name": "build", "status": "queued", "conclusion": null},
-                {"name": "in-process", "status": "queued", "conclusion": null},
-                {"name": "memory", "status": "queued", "conclusion": null},
-                {"name": "refuse-freshness", "status": "queued", "conclusion": null}]}""",
+            # "busy" and "saturated" are the same answer for the box and different evidence:
+            # one has a lane of this run on it, the other has nothing of ours started at all.
+            "idle": (watched_done, no_run, no_run),
+            "busy": (watched_working, no_run, no_run),
+            "saturated": (watched_waiting, a_sibling, box_on_it),
+            "offline": (watched_waiting, a_sibling, hosted_on_it),
+            "label": (watched_waiting, a_sibling, other_label),
         }
         with tempfile.TemporaryDirectory() as tmp:
             bindir = os.path.join(tmp, "bin")
             os.mkdir(bindir)
-            jobs_json = os.path.join(tmp, "jobs.json")
             clock = os.path.join(tmp, "clock")
             with open(clock, "w", encoding="utf-8") as f:
                 f.write("0\n")
+            for name in ("own.json", "runs.json", "sibling.json"):
+                open(os.path.join(tmp, name), "w").write("{}")
+            # One stub for all three shapes the step asks for: this run's jobs, the
+            # in-progress runs, and the jobs of each of those runs. `--jq` is applied the
+            # way the real `gh` applies it, because the step sends that query to `gh`.
             gh = os.path.join(bindir, "gh")
-            open(gh, "w").write(
-                "#!/bin/sh\n"
-                "cat \"$FAKE_JOBS\"\n")
+            open(gh, "w").write(textwrap.dedent("""\
+                #!/bin/sh
+                jqexpr=""; prev=""
+                for a in "$@"; do [ "$prev" = "--jq" ] && jqexpr="$a"; prev="$a"; done
+                body="$FAKE_DIR/own.json"
+                case "$2" in
+                  *status=in_progress*) body="$FAKE_DIR/runs.json" ;;
+                  *"/actions/runs/1/jobs"*) body="$FAKE_DIR/own.json" ;;
+                  *"/actions/runs/"*) body="$FAKE_DIR/sibling.json" ;;
+                esac
+                if [ -n "$jqexpr" ]; then jq -r "$jqexpr" "$body"; else cat "$body"; fi
+                """))
             for name, body in (("sleep", "#!/bin/sh\nexit 0\n"),
                                ("date", "#!/bin/sh\nn=$(cat \"$FAKE_CLOCK\")\n"
                                         "n=$((n + 60))\necho $n > \"$FAKE_CLOCK\"\necho $n\n")):
@@ -1883,7 +1919,8 @@ class SelfHostedLaneTest(unittest.TestCase):
             for name in ("gh", "sleep", "date"):
                 os.chmod(os.path.join(bindir, name), 0o755)
             env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": tmp,
-                   "FAKE_JOBS": jobs_json, "FAKE_CLOCK": clock, "WATCH_S": "240",
+                   "FAKE_DIR": tmp, "FAKE_CLOCK": clock, "WATCH_S": "240",
+                   "PROBE_AFTER": "45", "MAX_RUNS": "40", "BOX_LABEL": "poopmachine",
                    "WATCHED": "build selftest refuse-freshness",
                    "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1",
                    "GITHUB_STEP_SUMMARY": os.devnull}
@@ -1891,8 +1928,10 @@ class SelfHostedLaneTest(unittest.TestCase):
             def write(path, body):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(body)
-            for name, body in snapshots.items():
-                write(jobs_json, body)
+            for name, (own, runs, sibling) in snapshots.items():
+                write(os.path.join(tmp, "own.json"), own)
+                write(os.path.join(tmp, "runs.json"), runs)
+                write(os.path.join(tmp, "sibling.json"), sibling)
                 write(clock, "0\n")
                 done = subprocess.run(["bash", "-c", script], env=env,
                                       capture_output=True, text=True, timeout=120)
@@ -1902,11 +1941,29 @@ class SelfHostedLaneTest(unittest.TestCase):
             self.assertEqual(outcomes["busy"][0], 0,
                              "`preflight` fails while the box is working through another lane: %s"
                              % outcomes["busy"][1])
+            self.assertEqual(outcomes["saturated"][0], 0,
+                             "`preflight` fails a run that is queued behind a box working for "
+                             "another pull request, which is what it did three times on 15 Dec: %s"
+                             % outcomes["saturated"][1])
+            self.assertIn("queued behind the box", outcomes["saturated"][1],
+                          "`preflight` passed a saturated run without saying the box is working, so "
+                          "the next reader cannot tell it from a run whose lanes were fine: %s"
+                          % outcomes["saturated"][1])
             self.assertEqual(outcomes["offline"][0], 1,
                              "`preflight` passes a run whose lanes were never picked up: %s"
                              % outcomes["offline"][1])
             self.assertIn("poopmachine", outcomes["offline"][1],
                           "the offline failure does not name the label")
+            self.assertIn("offline", outcomes["offline"][1],
+                          "the offline failure does not say the box is offline, which is the alarm "
+                          "this job exists for: %s" % outcomes["offline"][1])
+            self.assertEqual(outcomes["label"][0], 1,
+                             "`preflight` passes while a self-hosted runner wants a label set this "
+                             "lane does not carry, so the queue never moves and it is silent: %s"
+                             % outcomes["label"][1])
+            self.assertIn("different label set", outcomes["label"][1],
+                          "the label failure does not separate a wrong registration from an "
+                          "offline box: %s" % outcomes["label"][1])
 
     def test_a_tool_the_box_may_lack_is_named_rather_than_apt_failing(self):
         """`selftest` installs valgrind for one test, and on a box without sudo that fails.

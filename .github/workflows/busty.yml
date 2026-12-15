@@ -300,6 +300,13 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
+          # Named here as well as in `env`: a caller that leaves one of these out (the test
+          # that runs this step does) must get the same box question, not a step that
+          # silently never asks it and cannot tell a dead box from a busy one.
+          WATCH_S=${WATCH_S:-240}
+          PROBE_AFTER=${PROBE_AFTER:-45}
+          BOX_LABEL=${BOX_LABEL:-poopmachine}
+          MAX_RUNS=${MAX_RUNS:-40}
           # One query, split into what the box has answered and what waits behind it.
           # `skipped` is not an answer, and neither is a lane that is still queued; a
           # hosted lane is not this job's business at all.
