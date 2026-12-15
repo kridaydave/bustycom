@@ -997,15 +997,10 @@ fn option_payload_place(place: &Place) -> Place {
 /// `&&Option<T>` matches the option itself and a payload borrowed out of it is the
 /// payload's own address rather than the address of a pointer to it.
 fn scrutinee_derefs(store: &Store, ty: Ty) -> Vec<Projection> {
-    let mut projections = Vec::new();
-    let mut ty = ty;
-    // The layer map is the checker's own, so the projection the patterns are
-    // matched in is the type the checker typed them against.
-    while let Some(pointee) = busty_typeck::pattern_pointee_once(store, ty) {
-        projections.push(Projection::Deref);
-        ty = pointee;
-    }
-    projections
+    // The layer map is the checker's own — one walk in `busty-store`, so the
+    // projection the patterns are matched in is the type the checker typed them
+    // against and the backend's reads are at the same depth.
+    store.pattern_layers(ty).iter().map(|_| Projection::Deref).collect()
 }
 
 /// Whether a pattern takes the matched value over: some binding of it by value
@@ -4304,9 +4299,14 @@ impl Builder<'_> {
                     // form: `&str` *is* the `{ ptr, len }` pair, and the checker
                     // gives the callee that same pair as its `self`, so the value
                     // is handed over as it stands.
-                    Some(_) if matches!(receiver.ty, Ty::Str) => {
+                    // A slice is the same shape for the same reason: `Ty::Slice`
+                    // is the `{ ptr, len }` pair, and `impl Serialize for [T]`
+                    // gives its callee that pair as `self`. Borrowing the place
+                    // instead would hand the callee the *address* of the pair, and
+                    // `self.len()` would read the address's low word.
+                    Some(_) if matches!(receiver.ty, Ty::Str | Ty::Slice { .. }) => {
                         let value = self.lower_expr(receiver)?;
-                        let temp = self.temp(Ty::Str);
+                        let temp = self.temp(receiver.ty);
                         self.assign(temp, Rvalue::Use(value));
                         Operand::Copy(temp)
                     }
@@ -6789,7 +6789,7 @@ impl Builder<'_> {
         }
         for projection in &place.projections {
             match projection {
-                Projection::Deref => ty = busty_typeck::pattern_pointee_once(self.store, ty).unwrap_or(ty),
+                Projection::Deref => ty = busty_store::reference_layer(ty, &self.store.pointees).map_or(ty, |layer| layer.ty),
                 // A scalar test is made against the pattern's own place, whose only
                 // projections are the dereferences above; a field has its own local.
                 _ => {}
