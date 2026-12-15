@@ -7537,6 +7537,15 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     // would then read differently from the library's, so the
                     // image's structs keep their natural alignment.
                     align: 0,
+                    // A `repr(C)` promise is not in the image either, so this
+                    // struct takes rustc's default order — which is what the
+                    // library this image came from produced for every struct that
+                    // did not ask for `repr(C)`. A `repr(C)` struct that crosses a
+                    // crate boundary is therefore laid out in rustc's order by its
+                    // dependent, where the library laid it out in declaration
+                    // order: a known gap, and the repair is a `repr(C)` bit in the
+                    // image beside the symbol, not a guess here.
+                    c_order: false,
                 },
             );
         }
@@ -7603,6 +7612,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 variants,
                 transparent: false,
                 align: 0,
+                c_order: false,
             };
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
                 res.unit_structs.push(def);
@@ -8324,6 +8334,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
             }],
             transparent: false,
             align,
+            c_order: false,
         },
     ));
     opaques.known.insert((size, align), def);
@@ -15591,6 +15602,17 @@ fn repr_transparent(attrs: &busty_syntax::Attrs) -> bool {
         .any(|term| term.trim() == "transparent")
 }
 
+/// Whether `#[repr(C)]` asks for declaration order, read the same way
+/// [`repr_transparent`] reads transparency.
+fn repr_c(attrs: &busty_syntax::Attrs) -> bool {
+    attrs
+        .list
+        .iter()
+        .filter(|attr| attr.path == "repr")
+        .flat_map(|attr| attr.args.split(','))
+        .any(|term| term.trim() == "C")
+}
+
 fn repr_align(attrs: &busty_syntax::Attrs) -> u64 {
     let mut align = 0;
     for attr in &attrs.list {
@@ -15786,6 +15808,10 @@ fn resolve_adt(
                 name: s.name.clone(),
                 kind: AdtKind::Struct,
                 transparent: repr_transparent(&s.attrs),
+                // The one layout attribute this build already produced: `#[repr(C)]`
+                // lays the fields out in declaration order, and rustc's default
+                // representation, which reorders by alignment, must not touch it.
+                c_order: repr_c(&s.attrs),
                 variants: vec![VariantDef {
                     name: s.name.clone(),
                     fields,
@@ -15827,6 +15853,9 @@ fn resolve_adt(
                 // size" in a type whose fields are all at the same place.
                 transparent: false,
                 align: repr_align(&s.attrs),
+                // `#[repr(C)]` on a union says nothing a union does not already
+                // mean, and no union's layout is order-dependent.
+                c_order: true,
             })
         }
         PendingItem::Enum(e) => {
@@ -15907,6 +15936,9 @@ fn resolve_adt(
                 variants,
                 transparent: false,
                 align: repr_align(&e.attrs),
+                // A `#[repr(C)]` enum is refused where it is written, so every enum
+                // that reaches here is rustc's default representation.
+                c_order: false,
             })
         }
     }
@@ -16048,6 +16080,17 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
         has_tag: adt.kind == AdtKind::Enum && adt.variants.len() > 1,
         union: adt.kind == AdtKind::Union,
         variants: Vec::with_capacity(adt.variants.len()),
+        // rustc's default representation reorders a struct's fields by alignment;
+        // only `#[repr(C)]`, transparency and a union ask for something else, and
+        // each of those is a layout this build already produces.
+        //
+        // An **enum's** payload stays in declaration order: a place names an enum
+        // field by its member index plus the tag and cannot say which variant it is
+        // inside, so the member order the checker writes and the order the backend
+        // stores must be one order. The enum's own size already diverges from
+        // rustc's — this build is a tag beside every variant's payload, not beside
+        // the largest — so a reordered payload could not make that agree.
+        reorder: !adt.c_order && !adt.transparent && adt.kind == AdtKind::Struct,
         align: adt.align,
         // Set by the driver for the one prelude type whose body rustc declares
         // unsized (`core::ffi::CStr`); a declaration cannot say it here.
@@ -16472,6 +16515,9 @@ fn transparent_layout(
         has_tag: false,
         union: false,
         variants: vec![VariantLayout { first: 0, fields: fields.iter().map(|field| field.ty).collect(), tag: 0 }],
+        // The promise is the one sized field's layout, so there is nothing to
+        // reorder: every other field is a 1-ZST at alignment 1.
+        reorder: false,
         // `fields` keeps every declared field for the projection's sake; the
         // alignment is still the one non-trivial field's, because a 1-ZST is
         // alignment 1 and would only drag it down.
