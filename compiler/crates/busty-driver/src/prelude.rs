@@ -2306,9 +2306,9 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 loop {}
             }
 
-            /// One `write(2)` per call and no buffer between them, so there is
-            /// nothing left to push out: the bytes are the kernel's when `write`
-            /// returns, which is why this answers `Ok(())` instead of a call.
+            /// A `File` here holds no userspace buffer: `write` is one `write(2)`
+            /// straight to the descriptor, so there is nothing left to push and
+            /// this answers what rustc's unbuffered file answers.
             pub fn flush(&mut self) -> Result<(), Error> {
                 Result::Ok(())
             }
