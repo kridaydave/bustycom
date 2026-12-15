@@ -49,7 +49,8 @@ class TheBinaryIsNamedAndDated(unittest.TestCase):
         self._age(self.binary, 60)
         rec = identity.binary_identity(self.binary, self.tree)
         self.assertFalse(rec["stale"])
-        self.assertEqual(rec["path"], os.path.abspath(self.binary))
+        self.assertEqual(rec["path"], "bustc",
+                         "a path inside the tree is recorded relative to it")
         self.assertIsNotNone(rec["written"])
         self.assertIsNotNone(rec["newest_source"])
 

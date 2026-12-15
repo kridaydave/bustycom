@@ -56,7 +56,12 @@ def binary_identity(path, root):
     stamps = source_mtimes(root)
     newest = max(stamps) if stamps else None
     return {
-        "path": os.path.abspath(path),
+        # Relative to the tree when it is inside it, absolute when it is not: the same
+        # spelling `scripts/conformance.py` already publishes, so this module is a
+        # drop-in for its private copy rather than a second vocabulary.
+        "path": (os.path.relpath(os.path.abspath(path), os.path.abspath(root))
+                 if os.path.abspath(path).startswith(os.path.abspath(root) + os.sep)
+                 else os.path.abspath(path)),
         "md5": digest,
         "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)),
         "newest_source": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest))
