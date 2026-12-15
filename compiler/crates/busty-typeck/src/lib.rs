@@ -32800,9 +32800,18 @@ self.function_item_of(segments)
                                         .first()
                                         .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
                                 if unit {
-                                    let inst: Vec<Ty> = (0..self.res.params(value).len())
-                                        .map(|_| self.fresh_generic(span))
-                                        .collect();
+                                    // A generic unit struct's value is an
+                                    // instantiation whose arguments the context
+                                    // supplies: `W { h: ::std::marker::PhantomData }`
+                                    // on a field declared `PhantomData<u8>` is the
+                                    // field's argument, exactly as the bare spelling
+                                    // is. One open generic per parameter is what
+                                    // settles the ones nothing names.
+                                    let params = self.res.params(value).len();
+                                    let inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+                                        Some(Some((want, args))) if want == value && args.len() == params => args,
+                                        _ => (0..params).map(|_| self.fresh_generic(span)).collect(),
+                                    };
                                     let ty = if inst.is_empty() {
                                         Ty::Adt(value)
                                     } else {
