@@ -194,3 +194,5 @@ p_vec_of_zero_sized	`Vec<Empty>` of a zero-sized element: the length is the coun
 supertrait_obligation_on_scalar	`trait Label: Display` implemented for `u32`/`u64`/`char`: the supertrait obligation asks the same question every bound asks, beside the associated types the impls bind
 p_bytes_iterator_and_len	`str::Bytes` satisfies `I: Iterator<Item = u8>`, and `ExactSizeIterator::len` steps down as the walk consumes bytes
 assoc_const_expression_folds	an associated constant whose initialiser is an expression: a trait default and an impl's own, each folded by the layout pass and by the checker so the printed value and the length agree
+p_chars_iterator_bound	`str::Chars` satisfies a bound of `Iterator` with `Item` pinned to `char`
+p_char_indices_byte_index	`str::CharIndices` yields the **byte** index of each scalar, through a bound and through a loop

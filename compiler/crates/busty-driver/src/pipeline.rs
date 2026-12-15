@@ -1852,6 +1852,25 @@ const CORE_STR: &str = r#"
             }
         }
 
+        /// `CharIndices` is an `Iterator` whose item is the **byte** index of each
+        /// scalar and the scalar itself — the index a lexer records when it reports
+        /// where a token began, so it counts bytes and not `char`s. The inherent
+        /// `next` above takes the same step; this impl is what a generic consumer
+        /// bounded by `Iterator` asks for, and rustc spells the walk this way.
+        impl<'a> Iterator for CharIndices<'a> {
+            type Item = (usize, char);
+
+            fn next(&mut self) -> Option<(usize, char)> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let start = self.index;
+                let (c, len) = decode_at(self.text, start);
+                self.index += len;
+                Some((start, c))
+            }
+        }
+
         /// `core::str::Chars`: the scalars of a text, one per step.
         #[derive(Clone, Debug)]
         pub struct Chars<'a> {
@@ -1875,6 +1894,22 @@ const CORE_STR: &str = r#"
 
             pub fn peekable(self) -> PeekableChars<'a> {
                 PeekableChars { inner: self, peeked: None }
+            }
+        }
+
+        /// `Chars` is an `Iterator` over the text's scalars, one per step: the same
+        /// step the inherent `next` takes, written as the impl a bound on
+        /// `Iterator` with `Item` of `char` resolves to.
+        impl<'a> Iterator for Chars<'a> {
+            type Item = char;
+
+            fn next(&mut self) -> Option<char> {
+                if self.index >= self.text.len() {
+                    return None;
+                }
+                let (c, len) = decode_at(self.text, self.index);
+                self.index += len;
+                Some(c)
             }
         }
 
