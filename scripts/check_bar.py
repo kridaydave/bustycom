@@ -52,8 +52,9 @@ so a verdict can be diagnosed from the log rather than from a thread.
 Exit 0 when every priced rung clears the bar (a skip is not a pass, but it is not a
 failure either), 2 when a rung is under it or a recorded figure has drifted, 3 when
 nothing was priced, 4 when there is no compiler to measure, 5 when a reading
-straddles the bar and was not paired, and 6 when the host was too busy for a ratio to
-be claimed -- each of those last three is not decision-grade rather than a violation.
+straddles the bar and was not paired, 6 when the host was too busy for a ratio to be
+claimed, and 7 when the binary is older than the tree it is being read as -- each of
+those last four is not decision-grade rather than a violation.
 
 What is priced is every rung in the artifact this reads, so the sweep `measure()` takes
 has to contain the rungs the bar is stated on. It did not: `--portable ""` kept the two
@@ -674,6 +675,27 @@ def _produced_kb(row):
     return produced if isinstance(produced, (int, float)) and produced > 0 else None
 
 
+def _binary_problems(payload):
+    """Why the binary this sweep measured cannot be priced against this tree, or None.
+
+    `head_to_head.py` records the binary's `written` and `newest_source` beside its md5
+    (the same record `harness.core.identity` gives the corpus gate). Until 15 Dec the
+    gate read the md5 and nothing else, so a `bustc` older than the tree's newest source
+    was priced as though it were this tree's compiler -- a peak of a binary nobody built
+    from this checkout. It is not a violation of the bar, it is a reading about the wrong
+    object, so it is its own code (7) with the fix in the message: rebuild, re-run.
+    """
+    bustc = (payload or {}).get("bustc") or {}
+    if not bustc.get("stale"):
+        return None
+    return ("not this tree's compiler: %s was written %s and the newest source under "
+            "`compiler/` is %s, so this sweep measured a binary this checkout did not "
+            "produce. Rebuild it and re-run this lane"
+            % (bustc.get("path") or "the binary",
+               bustc.get("written") or "an unrecorded time",
+               bustc.get("newest_source") or "unrecorded"))
+
+
 def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     """The verdict on one artifact. Pure: no measurement, no filesystem.
 
@@ -690,6 +712,12 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     exempt = EXEMPT if exempt is None else exempt
     against = against or {}
     rows = (payload or {}).get("rows") or []
+    stale_problem = _binary_problems(payload)
+    if stale_problem:
+        return {"ok": False, "bar": bar, "basis": BASIS, "priced": 0, "skipped": [],
+                "rows": [], "not_covered": {}, "undecided": [], "refused_pairs": [],
+                "refused_ends": [], "unmeasured_binary": True,
+                "problems": _provenance_problems(payload) + [stale_problem]}
     host_problem = _host_problems(payload)
     if host_problem:
         return {"ok": False, "bar": bar, "basis": BASIS, "priced": 0, "skipped": [],
@@ -1264,6 +1292,9 @@ def _summary(ok, problems, extra):
     sees a lane go red needs to know which of those to argue with.
     """
     rows = (extra or {}).get("rows") or []
+    if (extra or {}).get("unmeasured_binary") or any(p.startswith("not this tree's compiler:")
+                                                     for p in (problems or ())):
+        return "not judged: the binary is older than this tree, so nothing was priced"
     if (extra or {}).get("unmeasurable") or any(p.startswith("not measurable:")
                                                 for p in (problems or ())):
         return "not measured: the host was too busy for a bar reading, so nothing was judged"
@@ -1302,6 +1333,9 @@ def _report(ok, problems, text, extra, undecided=()):
                          default=str))
     if ok:
         return 0
+    if (extra or {}).get("unmeasured_binary") or any(p.startswith("not this tree's compiler:")
+                                                     for p in problems):
+        return 7
     if any(p.startswith("not measurable:") for p in problems) or extra.get("unmeasurable"):
         # 6 is the host's answer, not the tree's: nothing was judged, and re-running on a
         # quiet host is the fix. It is deliberately not 3, whose callers report a lane

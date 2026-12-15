@@ -1862,6 +1862,20 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
                 loop {}
             }
 
+
+            /// `Display`: the text of whichever half is live, which is the view
+            /// `as_ref` answers — a `Cow` is written as the string it borrows or
+            /// owns, never as the enum. rustc declares this once over
+            /// `B: Display + ToOwned + ?Sized`; the only `B` this build lays out is
+            /// `str`, so the one instantiation is the whole of it and a `Cow` of
+            /// anything else is a bound that fails rather than an answer invented.
+            impl<'a> crate::core::fmt::Display for Cow<'a, str> {
+                pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+                    f.write_str(self.as_ref());
+                    crate::core::fmt::Result::Ok(())
+                }
+            }
+
         }
     }
 
@@ -6600,6 +6614,12 @@ pub fn names_text<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// item the splice left out — and `the_text_names_cover_every_item_the_module_declares`
 /// in the pipeline fails on it.
 pub const TEXT_NAMES: &[&str] = &[
+    // `String::from_utf8` and its unchecked sibling are floor functions in
+    // `core::string_bytes`, and they name `std::str::Utf8Error`: a crate that calls
+    // one reaches the text surface. `from_utf8`/`from_utf8_unchecked` are already
+    // listed below with the rest of the bytes the module declares; only the type
+    // is new here.
+    "FromUtf8Error",
     "FromStr",
     "ParseError",
     "ParseIntError",
