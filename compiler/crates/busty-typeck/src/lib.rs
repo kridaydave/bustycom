@@ -24306,8 +24306,9 @@ self.is_place(base)
         let mut pre_loop: Vec<TStmt> = Vec::new();
         let mut kind = if let Some(second) = second {
             // `for (i, b) in xs.iter().enumerate()`: the chain's item is already the
-            // pair `(usize, T)`, so the loop binds two names — the index by value and
-            // the element the way `iter()` hands it — from one walk of the sequence.
+            // pair `(usize, &T)`, so the loop binds two names — the index by value and
+            // the element the way `iter()` hands it, a reference — from one walk of
+            // the sequence.
             if let Some(pair_kind) = self.for_over_char_indices(iter, binding, second, span)? {
                 pair_kind
             } else if let Some((pair_kind, prefix)) = self.for_over_pair_sequence(iter, binding, second, span)? {
@@ -24560,10 +24561,26 @@ self.is_place(base)
             ExprKind::MethodCall(payload)
                 if payload.args.is_empty()
                     && payload.name == "iter"
-                    && self.local_is_sequence(&payload.receiver) =>
+                    && (self.local_is_sequence(&payload.receiver)
+                        || matches!(payload.receiver.kind, ExprKind::Array { .. } | ExprKind::VecLit { .. })) =>
             {
                 let MethodCallExpr { receiver, .. } = &**payload;
-                let (place, ty) = self.check_place(receiver)?;
+                // A sequence written in place — `vec![…].iter()`, `[…].iter()` — is
+                // bound to a local *in front of* the loop, because the loop binds the
+                // **address** of each element and those addresses have to outlive
+                // every turn of the body: a temporary the chain block owned would be
+                // freed before the first one is read. rustc extends the temporary's
+                // life here too, and this is where that extension is written down.
+                let (place, ty) = match self.is_place(receiver) {
+                    true => self.check_place(receiver)?,
+                    false => {
+                        let value = self.check_expr(receiver, None)?;
+                        let ty = value.ty;
+                        let local = self.mint(ty, false, span);
+                        pre_loop.push(TStmt::Let { local, init: Some(value) });
+                        (crate::iter::place(local), ty)
+                    }
+                };
                 let (elem, slice) = match self.representative(ty) {
                     Ty::Vec { elem } => (
                         elem,
@@ -24590,10 +24607,8 @@ self.is_place(base)
                         return Err(());
                     }
                 };
-                let (var_ty, by_ref) = match elem {
-                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
-                };
+                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice {label: None, 
                     var,
@@ -24783,10 +24798,8 @@ self.is_place(base)
                 // scalar element was bound by value for want of a `&T` for a number
                 // — that type exists (`Ty::PrimRef`), and the copy was a wrong type
                 // on a legal program: `for x in &v { total += *x }` was `E0614`.
-                let (var_ty, by_ref) = match elem {
-                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
-                };
+                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { label: None, var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 }

@@ -1416,6 +1416,18 @@ pub enum ElemTy {
     /// `&T`; the shape is its own element here because an element is laid out in
     /// a slot, and a slot cannot hold what it points at.
     Ref { def: DefId, mutable: bool },
+    /// `&T` where `T` is *not* a struct or an enum: a number, a `bool`, a `char`,
+    /// a `String`, or a container. One word, exactly as [`ElemTy::Ref`] is, with
+    /// the pointee in the [`Store::pointees`] row this names.
+    ///
+    /// It exists because a chain over a borrowed sequence hands `&T` — rustc's
+    /// item — for every element, not only the ones that own a buffer:
+    /// `needle.iter().enumerate()` is `(usize, &u8)`, and the loop's binding and
+    /// the pair it builds both hold that address. A slot can hold one word, so a
+    /// reference to an element that is not an `Adt` needs a row of its own; the
+    /// pointee is in the table rather than inline for the reason
+    /// [`ElemTy::Vec`]'s row is, an element being `Copy`.
+    RefTo(u32),
     /// `&str`: the pointer and length a string is. It is an element so that
     /// `Option<&str>` — what `Split::next` answers, and `env::var_os` — has a
     /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
@@ -1510,6 +1522,12 @@ impl ElemTy {
             // A nested option's payload is an element as well, and the row that
             // names it is what the layout walk reads: `{ i1, { i1, T } }`.
             Ty::Option { elem } => Some(ElemTy::Option(store.intern_pointee(Ty::Option { elem }))),
+            // A reference to anything but a struct or an enum is the row that
+            // names its pointee: `&u8` is one word, and the element has to stay
+            // `Copy`, so the pointee cannot travel inline.
+            other if other.is_reference() && !matches!(other, Ty::Ref { .. }) => {
+                Some(ElemTy::RefTo(store.intern_pointee(other)))
+            }
             // A raw pointer's element is its own row in the pointee table: an
             // element carries no second element, and the pointee is a `Ty` the
             // table already names.
@@ -1584,7 +1602,7 @@ impl ElemTy {
     /// payload it has no `Store` to intern through.
     pub fn inline(self) -> Option<Ty> {
         Some(match self {
-            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RawPtr { .. } => return None,
+            ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::RefTo(_) | ElemTy::RawPtr { .. } => return None,
             ElemTy::Bool => Ty::Bool,
             ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
@@ -1617,12 +1635,56 @@ impl ElemTy {
             Some(ty) => ty,
             None => match self {
                 ElemTy::Vec(id) | ElemTy::Option(id) => pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
-                // A raw pointer's row is the `Ty::RawPtr` itself, mutable flag and
-                // all, so the type this element stands for is the row verbatim.
-                ElemTy::RawPtr { pointee, .. } => pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit),
+                // A reference row and a raw pointer's row are the type itself,
+                // mutable flag and all, so the type this element stands for is the
+                // row verbatim.
+                ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
+                    pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
+                }
                 _ => unreachable!("only a container element is out of line"),
             },
         }
+    }
+
+    /// The element behind this one, when this one is a reference to it: `&T`'s
+    /// `T`. `None` for an element that is a value already, and for a reference
+    /// whose pointee is not an element this build lays out.
+    pub fn pointee(self, store: &Store) -> Option<ElemTy> {
+        self.pointee_in(&store.pointees)
+    }
+
+    /// [`pointee`](Self::pointee) against the pointee table alone, for a phase
+    /// that holds the table and not a `Store` to intern through.
+    pub fn pointee_in(self, pointees: &[Ty]) -> Option<ElemTy> {
+        match self {
+            ElemTy::Ref { def, .. } => Some(ElemTy::Adt(def)),
+            ElemTy::RefTo(id) => match *pointees.get(id as usize)? {
+                // A pointer to a scalar names the scalar itself.
+                Ty::PrimRef { elem, .. } => Some(elem),
+                // A reference to anything else names its own pointee's row.
+                Ty::RefTo { pointee, .. } => {
+                    let pointee = *pointees.get(pointee as usize)?;
+                    match pointee {
+                        // A container is its row in this same table, which is what
+                        // the checker interned when it made the element.
+                        Ty::Vec { .. } => {
+                            pointees.iter().position(|row| *row == pointee).map(|index| ElemTy::Vec(index as u32))
+                        }
+                        other => ElemTy::inline_of(other),
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether this element is a reference: `&T` to a struct or to anything else,
+    /// the `&[u8]` a slice view is, and the `&str` a string view is. A borrowed
+    /// sequence hands one of these, and a chain over it does not take the address
+    /// of an address.
+    pub fn is_reference(self) -> bool {
+        matches!(self, ElemTy::Ref { .. } | ElemTy::RefTo(_) | ElemTy::Str | ElemTy::Bytes)
     }
 
     /// Whether this element's value is carried out of line: a `String`'s or a
@@ -1658,8 +1720,10 @@ impl ElemTy {
             // placeholder `{struct}` and `{tuple}` already are.
             ElemTy::Vec(_) => "{vec}".to_owned(),
             ElemTy::Option(_) => "{option}".to_owned(),
-            // A raw pointer's row is the store's too, and the mood is part of its
-            // identity while the pointee is not readable without the table.
+            // The reference row and a raw pointer's row are the store's too, and
+            // the mood is part of a raw pointer's identity while its pointee is not
+            // readable without the table.
+            ElemTy::RefTo(_) => "{ref}".to_owned(),
             ElemTy::RawPtr { mutable: true, .. } => "*mut {pointee}".to_owned(),
             ElemTy::RawPtr { mutable: false, .. } => "*const {pointee}".to_owned(),
             other => other.ty_ignoring_store().name(),

@@ -2809,6 +2809,16 @@ impl Resolution {
         }
     }
 
+/// The element a sequence carries, read out of the store's pointee table: the
+/// shapes [`Resolution::builtin_iter_item`] cannot answer without a `Store` —
+/// a reference an element row names (`Vec<&i64>`), a container of containers.
+fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Vec { elem } | Ty::Array { elem, .. } => Some(elem.ty(store)),
+        _ => None,
+    }
+}
+
     /// The element a range *value* iterates, when `ty` is one of the floor's range
     /// types rustc walks: `Range<T>`, `RangeFrom<T>` and `RangeInclusive<T>`. The
     /// two shapes with an unwritten end (`RangeTo`, `RangeToInclusive`) and
@@ -4298,6 +4308,13 @@ impl Resolution {
             let is_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator");
             if (is_into_iter || is_iter) && name == "Item" {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
+                    return vec![item];
+                }
+                // An element row carried out of line — a reference landed by a
+                // chain (`Vec<&i64>`), a container of containers — is named by the
+                // store's pointee table, which `builtin_iter_item` has no `Store`
+                // to read and this question does.
+                if let Some(item) = Self::elem_item(store, self_ty) {
                     return vec![item];
                 }
                 // A range's item is its bound: rustc's `Range<i64>` walks `i64`,
@@ -6731,6 +6748,13 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
         ElemTy::Vec(_) => false,
+        // A reference names its pointee in the row, and is comparable exactly when
+        // that is — `&Self::Item` against `&u8` is the same question as
+        // `Self::Item` against `u8`.
+        ElemTy::RefTo(id) => store
+            .pointees
+            .get(id as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
         // A nested option is comparable exactly when what it holds is: the row
         // names the inner option, whose payload is compared by the same walk.
         ElemTy::Option(id) => store

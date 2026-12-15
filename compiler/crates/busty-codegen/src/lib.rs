@@ -6933,9 +6933,11 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
         ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
-        // A raw pointer's row is the `Ty::RawPtr` itself, so the slot's type is read
-        // from the table rather than guessed at: `ptr` for a sized pointee.
-        ElemTy::RawPtr { pointee, .. } => item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit),
+        // A reference row and a raw pointer's row are the type itself, so the slot's
+        // type is read from the table rather than guessed at.
+        ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
+            item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
+        }
         other => other.inline_ty().unwrap_or(Ty::Unit),
     }
 }
