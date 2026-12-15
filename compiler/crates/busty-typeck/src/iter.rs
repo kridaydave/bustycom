@@ -1277,7 +1277,7 @@ match name.as_str() {
 
     fn option_of(&mut self, item: ElemTy) -> (Ty, ElemTy) {
         match item.pointee(self.store) {
-            Some(behind) => (Ty::OptRef { elem: behind, mutable: false }, behind),
+            Some(behind) => (Ty::OptRef { elem: behind, mutable: false, raw: false }, behind),
             None => (Ty::Option { elem: item }, item),
         }
     }
