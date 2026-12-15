@@ -2099,7 +2099,7 @@ impl<'a> Parser<'a> {
             self.bump();
         }
         let tok = self.cur();
-        if matches!(tok.kind, Kind::Int | Kind::Byte | Kind::Char | Kind::Str) {
+        if matches!(tok.kind, Kind::Int | Kind::Byte | Kind::Char | Kind::Str | Kind::RawStr) {
             self.bump();
             let literal = match tok.kind {
                 Kind::Int => match parse_int(self.text(tok)) {
@@ -2127,6 +2127,18 @@ impl<'a> Parser<'a> {
                 },
                 Kind::Char => match parse_char(self.text(tok)) {
                     Ok(c) => PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Char(c) }),
+                    Err(_) => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
+                },
+                // `"text"`: the value is the text's own bytes, which the checker
+                // compares against a `&str` scrutinee the same way the `==`
+                // operator compares two of them. A raw spelling is the same
+                // literal with a different escape rule, so both arrive here.
+                Kind::Str => match unescape_str(inner_of(self.text(tok), 1)) {
+                    Ok(value) => PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Str(value) }),
+                    Err(_) => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
+                },
+                Kind::RawStr => match raw_str_value(self.text(tok)) {
+                    Ok(value) => PatTree::Literal(ExprTree { span: self.tok_span(tok), kind: ExprKind::Str(value) }),
                     Err(_) => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
                 },
                 _ => PatTree::Unsupported { what: format!("the pattern `{}`", self.text(tok)), span: self.tok_span(tok) },
@@ -2341,7 +2353,7 @@ impl<'a> Parser<'a> {
     /// upper bound, consumed so the refusal covers the whole range.
     fn skip_range_end(&mut self) -> Result<(), Refusal> {
         let tok = self.cur();
-        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Byte | Kind::Str) {
+        if matches!(tok.kind, Kind::Int | Kind::Char | Kind::Byte | Kind::Str | Kind::RawStr) {
             self.bump();
         } else if tok.kind == Kind::Ident {
             let _ = self.pattern_path()?;

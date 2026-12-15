@@ -1411,6 +1411,9 @@ pub enum TPat {
     /// The whole scrutinee bound to a local (`x => …`).
     Bind(LocalId),
     Bool(bool),
+    /// A `&str` literal pattern. The text is never covering: a string has no
+    /// value set this build could enumerate, so a `match` over one needs a `_`.
+    Str(String),
     /// A literal pattern. The span is carried so a scrutinee that was still an
     /// inference variable at check time can be range-checked once it resolves.
     Int { value: i128, span: Span },
@@ -1775,6 +1778,9 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // this build cannot enumerate an integer's range: the `_` arm is what
         // makes such a match exhaustive.
         TPat::Int { .. } => {}
+        // A `&str` literal covers one text out of the values a `&str` can hold, and
+        // those cannot be enumerated: `_` is what makes such a match exhaustive.
+        TPat::Str(_) => {}
         // A range covers a span of an integer or a `char`, and neither range can
         // be enumerated: `_` is what makes such a match exhaustive.
         TPat::IntRange { .. } => {}
@@ -2583,7 +2589,7 @@ fn shift_pat(pattern: &mut TPat) {
                 shift_local(local);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2681,7 +2687,7 @@ fn retarget_locals(pattern: &mut TPat, map: &[(LocalId, LocalId)]) {
                 retarget_locals(alternative, map);
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
 }
 
@@ -2741,7 +2747,7 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
                 }
             }
         }
-        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => {}
     }
     out
 }
@@ -27240,7 +27246,7 @@ self.is_place(base)
         match pattern {
             TPat::Wild => false,
             TPat::Bind(local) => !self.local_copies(*local),
-            TPat::Bool(_) | TPat::Int { .. } | TPat::IntRange { .. } => false,
+            TPat::Bool(_) | TPat::Str(_) | TPat::Int { .. } | TPat::IntRange { .. } => false,
             // A binding written `ref` takes a borrow of the field and leaves the
             // field its owner's, so the value is still there to be dropped.
             TPat::Variant { bindings, nested, .. } => {
@@ -27770,6 +27776,19 @@ self.is_place(base)
                         Code::TYPE_MISMATCH,
                         literal.span,
                         format!("mismatched types: expected `{}`, found `char`", self.shown(ty)),
+                    );
+                    Err(())
+                }
+                // `"text"`: a `&str` pattern, and its test is the byte comparison
+                // the `==` operator makes between two `&str`s. `Ty::Str` is this
+                // build's `&str`, so the scrutinee has to be one — rustc's
+                // "expected `String`, found `&str`" is a mismatch on the pattern.
+                (ExprKind::Str(text), Ty::Str) => Ok(TPat::Str(text.clone())),
+                (ExprKind::Str(_), ty) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        literal.span,
+                        format!("mismatched types: expected `{}`, found `&str`", self.shown(ty)),
                     );
                     Err(())
                 }
