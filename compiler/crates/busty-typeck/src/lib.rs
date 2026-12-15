@@ -9768,6 +9768,39 @@ self.is_place(base)
         Ok(made)
     }
 
+    /// A `{:?}` of a list or an option whose *element* is a `dyn` object.
+    ///
+    /// An object's own `Debug` is a slot in the table it carries, and this build's
+    /// element printer writes scalars and structs — it has no arm for an object, so
+    /// the backend answered `BUSTY001` on a program a user can write. The two
+    /// directions are told apart here, in the checker, where both are sentences:
+    /// an object with no `Debug` in its table is rustc's E0277, and one that has
+    /// it is a printer this build does not have, refused by name under the code
+    /// for a surface it does not have.
+    fn object_element_fmt(&mut self, elem: ElemTy, whole: Ty, span: Span) -> Result<(), ()> {
+        let ElemTy::Dyn { def: object, .. } = elem else { return Ok(()) };
+        let debug = self.res.builtins.debug;
+        if let Some(debug) = debug {
+            if self.res.vtable_slot_of(object, debug, "fmt").is_some() {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "formatting a `{}` with `{{:?}}` (an object's own `Debug` is written for a bare `&dyn` argument, not for an element this printer walks)",
+                        self.ty_text(whole)
+                    ),
+                );
+                return Err(());
+            }
+        }
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("`dyn {}` doesn't implement `Debug`", self.res.trait_name(self.store, object)),
+        );
+        Err(())
+    }
+
     /// The parts one formatting argument becomes. A tuple is several: its
     /// parentheses and one part per element, which is what rustc's builtin
     /// `Debug` for a tuple writes.
@@ -10077,11 +10110,13 @@ self.is_place(base)
                 }
                 other => other,
             };
+            self.object_element_fmt(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
         }
         // `Vec<T>` Debug: `[a, b, c]` with each element through Debug. Display
         // on a `Vec` has no rustc meaning and falls through to the refusal.
         Ty::Vec { elem } if debug => {
+            self.object_element_fmt(elem, ty, arg.span)?;
             return Ok(vec![TFmtPart::VecDbg { expr: Box::new(arg), elem }]);
         }
         Ty::RawPtr { .. } if debug => TFmtPart::Ptr(Box::new(arg)),
@@ -18209,6 +18244,30 @@ self.is_place(base)
             // `vtable_methods`, which is the same order the backend emits, so the
             // slot number is the whole contract.
             Ty::Dyn { def: trait_def, mutable, owned, .. } => {
+                // `&dyn` written by hand *is* the two-word object, but a view of
+                // one is a pointer to the pair: `v[0]` read through an address and
+                // the `for x in &v` binding are both `&(&dyn Trait)`, and the
+                // dispatch reads the value's address and its table out of the pair
+                // the pointer names. Handing the pointer itself to the table load
+                // read the slot's address as the object's two words.
+                //
+                // A shared pointer writes nothing through it, whatever the object
+                // in the pair was allowed to be: `for x in &w` over a
+                // `Vec<&mut dyn Trait>` binds `&(&mut dyn Trait)`, and a `&mut
+                // self` method on it is rustc's E0596 — the write permission is
+                // the *view's*, so a `&` layer takes it back.
+                let (receiver_expr, mutable) = match self.representative(receiver_expr.ty) {
+                    Ty::PrimRef { elem, mutable: view } if matches!(elem, ElemTy::Dyn { .. }) => {
+                        let pointee = elem.ty(self.store);
+                        let receiver = TExpr {
+                            ty: pointee,
+                            span: receiver_expr.span,
+                            kind: TExprKind::Deref(Box::new(receiver_expr)),
+                        };
+                        (receiver, mutable && view)
+                    }
+                    _ => (receiver_expr, mutable),
+                };
                 return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             // The same table, reached as the *pointee*: a `Deref` whose `Target`
