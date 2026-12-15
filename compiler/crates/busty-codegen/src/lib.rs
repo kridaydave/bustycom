@@ -5559,34 +5559,6 @@ fn intrinsic_call(
         ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
     };
     match name {
-        // `Cow::Owned(s)`: tag set, borrowed half zeroed, `s` in the owned
-        // half. The borrowed half's zero is the value no source body can
-        // write for a bare parameter `B`, which is why this is a leaf.
-        "__busty_cow_owned" => {
-            let (value, _) = argument(0, temps, ir)?;
-            let ret_ty = sig.as_ref().map(|sig| sig.ret).unwrap_or(Ty::Unit);
-            let ret_def = match ret_ty {
-                Ty::Adt(def) => def,
-                // An application reaches codegen only uninstantiated, which is
-                // this compiler's own bug elsewhere; `Cow::Owned`'s return is
-                // monomorphised to the `Adt` instantiation by then.
-                _ => return Err("`Cow::Owned` over a return type that is not a `Cow`".to_owned()),
-            };
-            let Some(layout) = item.layout(ret_def).cloned() else {
-                return Err("no layout for the `Cow` `Owned` returns".to_owned());
-            };
-            let adt_ty = item.llvm(ret_ty);
-            let borrowed_at = layout.llvm_index(0, 1).unwrap_or(1);
-            let owned_at = layout.llvm_index(0, 2).unwrap_or(2);
-            let borrowed_ty = layout.variants[0].fields.get(1).copied().unwrap_or(Ty::Unit);
-            let first = temps.next();
-            ir.push_str(&format!("  %{first} = insertvalue {adt_ty} undef, i1 true, 0\n"));
-            let second = temps.next();
-            ir.push_str(&format!("  %{second} = insertvalue {adt_ty} %{first}, {} zeroinitializer, {borrowed_at}\n", item.llvm(borrowed_ty)));
-            let third = temps.next();
-            ir.push_str(&format!("  %{third} = insertvalue {adt_ty} %{second}, {{ ptr, i64, i64 }} {value}, {owned_at}\n"));
-            store_result(ir, &adt_ty, &irwrite::ssa(&third));
-        }
         // The widths below eight bytes (`AtomicU8`/`I8`, `U16`/`I16`, `U32`/`I32`):
         // the same five operations the eight-byte family lowers, at the width's own
         // LLVM type and alignment. The alignment is not decoration — an `i32` atomic
@@ -8993,23 +8965,11 @@ fn emit_cow_into_owned(
     ir: &mut String,
 ) -> Result<(), String> {
     let (v, ty) = value_of(item, value, temps, ir)?;
-    let Ty::Adt(def) = ty else {
-        return Err(format!("`into_owned` on a `{}`", ty.name()));
-    };
-    let layout = item.layout(def).cloned().ok_or_else(|| "no layout for a `Cow`".to_string())?;
-    let adt_ty = item.llvm(ty);
-    let borrowed_slot = layout.llvm_index(0, 1).unwrap_or(1);
-    let owned_slot = layout.llvm_index(0, 2).unwrap_or(2);
-    let tag = temps.next();
-    ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
-    let borrowed = temps.next();
-    ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} {v}, {borrowed_slot}\n"));
-    let owned = temps.next();
-    ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} {v}, {owned_slot}\n"));
+    let (borrowed, owned, owned_flag) = cow_halves(item, ty, &v, temps, ir)?;
     let copy_lbl = temps.next();
     let owned_lbl = temps.next();
     let done_lbl = temps.next();
-    ir.push_str(&format!("  br i1 %{tag}, label %{owned_lbl}, label %{copy_lbl}\n"));
+    ir.push_str(&format!("  br i1 %{owned_flag}, label %{owned_lbl}, label %{copy_lbl}\n"));
     ir.push_str(&format!("{owned_lbl}:\n"));
     ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{owned}, ptr %l{}\n", dest.0));
     ir.push_str(&format!("  br label %{done_lbl}\n"));
@@ -9309,8 +9269,34 @@ fn emit_btree_or_insert(
     Ok(())
 }
 
+/// The two payload slots of the `Cow` enum — variant 0's `&B` and variant 1's
+/// `String` — and the tag's `i1`, which is the enum's `i32` tag compared against
+/// the `Borrowed` discriminant. rustc's `Cow` is an enum, so the halves are the
+/// variants' fields rather than two members of one struct.
+fn cow_halves(item: &CodegenItem<'_>, ty: Ty, v: &str, temps: &mut TempCounter, ir: &mut String) -> Result<(String, String, String), String> {
+    let Ty::Adt(def) = ty else {
+        return Err(format!("a `Cow` over a `{}`", ty.name()));
+    };
+    let Some(layout) = item.layout(def).cloned() else {
+        return Err(format!("no layout for def {def}"));
+    };
+    let adt_ty = item.llvm(ty);
+    let borrowed_slot = layout.llvm_index(0, 0).ok_or_else(|| "the `Cow` layout has no borrowed half".to_string())?;
+    let owned_slot = layout.llvm_index(1, 0).ok_or_else(|| "the `Cow` layout has no owned half".to_string())?;
+    let tag = temps.next();
+    ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
+    let owned_flag = temps.next();
+    ir.push_str(&format!("  %{owned_flag} = icmp ne i32 %{tag}, 0\n"));
+    let borrowed = temps.next();
+    ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} {v}, {borrowed_slot}\n"));
+    let owned = temps.next();
+    ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} {v}, {owned_slot}\n"));
+    Ok((borrowed, owned, owned_flag))
+}
+
 /// A `Cow` view (`as_ref`): the borrowed text or the owned text's view. The
-/// layout the prelude declares is tag, borrowed, owned; the tag decides.
+/// layout is the enum's — an `i32` tag, the borrowed variant's `&B`, the owned
+/// variant's `String` — and the variant decides.
 fn emit_cow_view(
     item: &CodegenItem<'_>,
     dest: Local,
@@ -9319,21 +9305,7 @@ fn emit_cow_view(
     ir: &mut String,
 ) -> Result<(), String> {
     let (v, ty) = value_of(item, value, temps, ir)?;
-    let Ty::Adt(def) = ty else {
-        return Err(format!("a `Cow` view over a `{}`", ty.name()));
-    };
-    let Some(layout) = item.layout(def).cloned() else {
-        return Err(format!("no layout for def {def}"));
-    };
-    let adt_ty = item.llvm(ty);
-    let borrowed_slot = layout.llvm_index(0, 1).unwrap_or(1);
-    let owned_slot = layout.llvm_index(0, 2).unwrap_or(2);
-    let tag = temps.next();
-    ir.push_str(&format!("  %{tag} = extractvalue {adt_ty} {v}, 0\n"));
-    let borrowed = temps.next();
-    ir.push_str(&format!("  %{borrowed} = extractvalue {adt_ty} {v}, {borrowed_slot}\n"));
-    let owned = temps.next();
-    ir.push_str(&format!("  %{owned} = extractvalue {adt_ty} {v}, {owned_slot}\n"));
+    let (borrowed, owned, owned_flag) = cow_halves(item, ty, &v, temps, ir)?;
     let owned_data = temps.next();
     ir.push_str(&format!("  %{owned_data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"));
     let owned_len = temps.next();
@@ -9343,7 +9315,7 @@ fn emit_cow_view(
     let view2 = temps.next();
     ir.push_str(&format!("  %{view2} = insertvalue {{ ptr, i64 }} %{view}, i64 %{owned_len}, 1\n"));
     let chosen = temps.next();
-    ir.push_str(&format!("  %{chosen} = select i1 %{tag}, {{ ptr, i64 }} %{view2}, {{ ptr, i64 }} %{borrowed}\n"));
+    ir.push_str(&format!("  %{chosen} = select i1 %{owned_flag}, {{ ptr, i64 }} %{view2}, {{ ptr, i64 }} %{borrowed}\n"));
     ir.push_str(&format!("  store {{ ptr, i64 }} %{chosen}, ptr %l{}\n", dest.0));
     Ok(())
 }

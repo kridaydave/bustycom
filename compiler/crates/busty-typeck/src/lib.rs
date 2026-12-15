@@ -8971,15 +8971,22 @@ self.is_place(base)
             TFmtPart::StringValue { expr: Box::new(arg), debug }
         }
         // `Cow<str>`'s `Display` is its view's: `Cow::Borrowed(s)` prints `s`,
-        // `Cow::Owned(s)` prints `s`'s text. The view is a `CowView` value,
-        // shaped exactly like the `&str` it answers, so format that.
-        Ty::Adt(def) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
+        // `Cow::Owned(s)` prints `s`'s text; `{:?}` is that text's own debug, the
+        // quoted form `Cow`'s derived `Debug` writes. The view is a `CowView`
+        // value, shaped exactly like the `&str` it answers, so format that.
+        Ty::Adt(def) if builtins.cow.is_some_and(|cow| self.res.decompose(Ty::Adt(def)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
             let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
-            TFmtPart::Str(Box::new(view))
+            match debug {
+                true => TFmtPart::StrDebug(Box::new(view)),
+                false => TFmtPart::Str(Box::new(view)),
+            }
         }
-        Ty::App(app) if !debug && builtins.cow.is_some_and(|cow| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
+        Ty::App(app) if builtins.cow.is_some_and(|cow| self.res.decompose(Ty::App(app)).is_some_and(|(template, args)| template == cow && args.len() == 1 && matches!(self.representative(args[0]), Ty::Str | Ty::StrPointee))) => {
             let view = TExpr { ty: Ty::Str, span: arg.span, kind: TExprKind::CowView { value: Box::new(arg) } };
-            TFmtPart::Str(Box::new(view))
+            match debug {
+                true => TFmtPart::StrDebug(Box::new(view)),
+                false => TFmtPart::Str(Box::new(view)),
+            }
         }
         // This build's `String` writes its bytes straight
         // into the sink: a `String` is a `&str` with a
@@ -14224,19 +14231,14 @@ self.is_place(base)
                             // argument, one answer, both backends.
                             let inst = vec![Ty::StrPointee];
                             let ty = self.res.app(cow, inst.clone());
+                            // `Cow::Borrowed(text)`: the borrowed variant's own
+                            // payload, not a struct's fields — the enum's tag is the
+                            // variant's, so the owned half stays unwritten.
+                            let variant = self.variant_of(cow, "Borrowed");
                             return Ok(TExpr {
                                 ty,
                                 span,
-                                kind: TExprKind::Struct {
-                                    def: cow,
-                                    inst,
-                                    variant: None,
-                                    fields: vec![
-                                        TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) },
-                                        text,
-                                        TExpr { ty: Ty::String, span, kind: TExprKind::StringNew },
-                                    ],
-                                },
+                                kind: TExprKind::Struct { def: cow, inst, variant, fields: vec![text] },
                             });
                         }
                     }

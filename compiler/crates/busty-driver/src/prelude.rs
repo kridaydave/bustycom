@@ -1837,36 +1837,17 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
         pub use crate::__busty_alloc_crate::alloc::Layout;
 
         pub mod borrow {
-            /// `alloc::borrow::Cow`: a borrowed or owned `B`, spelled by its
-            /// tag byte. rustc's `Cow` is an enum with the borrow in the
-            /// `Borrowed` variant; here the two shapes are a tag and two
-            /// fields, so a value is one struct either way and `as_ref`
-            /// answers this build's `&B` for the borrowed half and the owned
-            /// half's view for the other. `B` is `str` in every use this
-            /// build can lay out; the owned half carries a `String`.
-            pub struct Cow<B: ?Sized> {
-                owned_tag: bool,
-                borrowed: &B,
-                owned: String,
+            /// `alloc::borrow::Cow`: rustc's enum, two variants wide —
+            /// `Borrowed(&'a B)` and `Owned(<B as ToOwned>::Owned)`. `B` is `str`
+            /// in every use this build lays out, and the owned half is the
+            /// `String` a `str` owns, so an owned `Cow` holds one buffer. The tag
+            /// is the enum's own, which is what makes `Cow::Borrowed(s)` and
+            /// `Cow::Owned(s)` patterns a crate can write.
+            pub enum Cow<'a, B: ?Sized> {
+                Borrowed(&'a B),
+                Owned(String),
             }
 
-            // `Borrowed` is source; `Owned`'s half is the kernel's, because the
-            // borrowed field's default is the one value no source body can
-            // write for a bare `B`. The other constructors and views are the
-            // checker's, on this type by name.
-            impl<B: ?Sized> Cow<B> {
-                pub fn Borrowed(value: &B) -> Cow<B> {
-                    Cow { owned_tag: false, borrowed: value, owned: String::new() }
-                }
-
-                pub fn Owned(value: String) -> Cow<B> {
-                    __busty_cow_owned(value)
-                }
-            }
-
-            fn __busty_cow_owned<B: ?Sized>(value: String) -> Cow<B> {
-                loop {}
-            }
         }
     }
 
