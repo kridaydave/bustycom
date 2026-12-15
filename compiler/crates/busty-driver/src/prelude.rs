@@ -6074,6 +6074,15 @@ pub fn declared_row_names(body: &'static str) -> Vec<&'static str> {
     out
 }
 
+/// Whether a floor text that was built reaches a name the scalar rows define.
+///
+/// The text arrives already stripped of comment lines, so what is scanned is exactly
+/// what a crate parses: a doc comment that mentions `u8::default()` ships nowhere and
+/// imposes nothing.
+pub fn floor_text_reaches_scalar_rows(text: &str) -> bool {
+    floor_body_reaches_scalar_rows(text)
+}
+
 /// Whether a spliced `std` fragment reaches a name the scalar rows define.
 ///
 /// The floor is not the only text a body lives in: `Cell::take` is in the `cell`
@@ -8034,4 +8043,5 @@ mod tests {
         }
     }
 }
+
 
