@@ -3547,6 +3547,49 @@ impl Builder<'_> {
                 self.switch_to(join);
                 Ok(Operand::Copy(dest))
             }
+            TExprKind::OptionMapOr { option, default, f } => {
+                // The default is a *value*, lowered before the branch: `map_or`
+                // evaluates it whether or not the option has a payload, which is
+                // the whole difference between it and `map_or_else`.
+                let fallback = self.lower_expr(default)?;
+                let held_fallback = self.temp(default.ty);
+                self.assign(held_fallback, Rvalue::Use(fallback));
+                let value = self.lower_expr(option)?;
+                let held = self.temp(option.ty);
+                self.assign(held, Rvalue::Use(value));
+                let callee = self.lower_expr(f)?;
+                let callee_ty = f.ty;
+                // An `Option<&T>` payload is a reference, and the closure takes the
+                // reference the option holds rather than the pointee: the payload
+                // temp carries that reference's type, as `map`'s does.
+                let ref_ty = |elem: busty_store::ElemTy, mutable: bool| match elem {
+                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                    other => Ty::PrimRef { elem: other, mutable },
+                };
+                let payload_ty = match option.ty {
+                    Ty::Option { elem } => elem.ty(self.store),
+                    Ty::OptRef { elem, mutable } => ref_ty(elem, mutable),
+                    _ => return Err(()),
+                };
+                let some_bb = self.new_block();
+                let none_bb = self.new_block();
+                let join = self.new_block();
+                let dest = self.temp(expr.ty);
+                let tag = self.temp(Ty::Bool);
+                self.assign(tag, Rvalue::OptionTag { value: Operand::Copy(held), negated: false });
+                self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+                self.switch_to(some_bb);
+                let payload = self.temp(payload_ty);
+                self.assign(payload, Rvalue::OptionPayload(Operand::Copy(held)));
+                let callee = self.callable_callee(callee, callee_ty)?;
+                self.assign(dest, Rvalue::Call { callee, args: vec![Operand::Copy(payload)] });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_bb);
+                self.assign(dest, Rvalue::Use(Operand::Copy(held_fallback)));
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::OptionUnwrapOrElse { option, closure } => {
                 let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
