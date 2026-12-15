@@ -384,7 +384,14 @@ impl<'a> Checker<'a> {
                     return Ok(Some(TExpr { ty, span, kind: receiver.kind }));
                 }
                 Ty::Vec { elem } => {
-                    let source = self.vec_source(&mut prelude, &receiver, elem, false, span)?;
+                    // The vector a chain above this one built — `vec![…].into_iter()
+                    // .count()`, `xs.iter().collect::<Vec<_>>().into_iter()` — is
+                    // nobody else's: the block an inner chain lowered declares it,
+                    // marks it moved and answers it. Walking it by borrow would hand
+                    // a closure a copy of an element that owns a buffer, so the
+                    // buffer is taken over exactly as `v.into_iter()` takes a name's.
+                    let owned_temp = matches!(receiver.kind, TExprKind::Block(_));
+                    let source = self.vec_source(&mut prelude, &receiver, elem, owned_temp, span)?;
                     let bound = match &receiver.kind {
                         TExprKind::Local(local) => Some(place(*local)),
                         TExprKind::Read { place } => Some(place.clone()),
@@ -542,22 +549,47 @@ match name.as_str() {
     ) -> Result<Source, ()> {
         if by_move {
             let local = match &value.kind {
-                TExprKind::Local(local) => *local,
-                TExprKind::Read { place } if place.projections.is_empty() => place.local,
-                // A vector that is a field, or the temporary a materialising step
-                // built (`(0..3).rev().into_iter()`), has no binding to empty — the
-                // loop would free a buffer the field (or the expression that made it)
-                // still names.
+                TExprKind::Local(local) => {
+                    self.move_out(*local, span)?;
+                    *local
+                }
+                TExprKind::Read { place } if place.projections.is_empty() => {
+                    self.move_out(place.local, span)?;
+                    place.local
+                }
+                // A vector this expression *builds* — `vec![1, 2, 3].into_iter()`,
+                // `Vec::new()`, a call's answer, the vector a chain above
+                // materialised — is promoted to a local of the loop's own, exactly
+                // as `temp_place` promotes the temporary of a borrowed sequence.
+                // Nothing else names that local, so the loop takes the buffer rather
+                // than a second owner of it: the same handover `move_out` makes for
+                // a binding, without a binding to empty.
+                TExprKind::VecLit { .. }
+                | TExprKind::VecNew { .. }
+                | TExprKind::VecOnce { .. }
+                | TExprKind::VecFromSlice(_)
+                | TExprKind::Block(_)
+                | TExprKind::Call { .. }
+                | TExprKind::MethodCall { .. }
+                | TExprKind::CallValue { .. }
+                | TExprKind::Move { .. } => {
+                    let local = self.mint(Ty::Vec { elem }, false, span);
+                    prelude.push(TStmt::Let { local, init: Some(value.clone()) });
+                    self.locals[local as usize].moved = true;
+                    local
+                }
+                // Everything else reads the vector out of a place that still names
+                // the buffer — a field, an element, an address — so the loop would
+                // free what that place still owns.
                 _ => {
                     refusal(
                         self.diags,
                         span,
-                        "an `into_iter()` by value on a vector that is not a name (a field of a place, or the temporary a chain materialised), which has no binding to empty",
+                        "an `into_iter()` by value on a vector that is not a name (a field, an element or an address this build cannot empty), which has no binding to empty",
                     );
                     return Err(());
                 }
             };
-            self.move_out(local, span)?;
             return Ok(Source::Vec { value: read(local, Ty::Vec { elem }, span), elem });
         }
         let place = self.temp_place(prelude, value.clone(), span)?;
