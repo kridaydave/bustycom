@@ -7257,10 +7257,36 @@ impl<'a> Checker<'a> {
             return Ok(None);
         }
         let Ty::Int(dst) = self.representative(carrier) else { return Ok(None) };
+        // What the argument is, before any expected type can move it: a written
+        // `true` is a flag and only a `From<bool>` bound promises it, and an
+        // integer literal is a number this build's own `from` table would widen
+        // from any integer source. Probing with the expected type instead read
+        // `from(true)` as fitting `From<u8>` — a program rustc refuses — because
+        // the argument check coerces a flag to a number.
+        let Ok(written) = self.probe_rolled_back(|c| {
+            c.check_expr(&args[0], None).map(|value| c.representative(value.ty))
+        }) else {
+            return Ok(None);
+        };
+        let flag = written == Ty::Bool;
+        let numeric = matches!(written, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_));
+        if !flag && !numeric {
+            return Ok(None);
+        }
         let sources = self.assoc_bound_from_sources(base, assoc);
+        // The bound is the whole authority for a conversion reached through an
+        // associated type: rustc resolves `from` among the bounds the declaration
+        // wrote, so `SigType::from(true)` is refused even where the type the impl
+        // bound happens to have its own `From<bool>`. Answering it from the
+        // concrete type's table instead would compile a program rustc refuses.
+        if sources.is_empty() {
+            return Ok(None);
+        }
         let mut fitting: Option<Ty> = None;
-        for source in sources {
-            if !matches!(self.representative(source), Ty::Int(_) | Ty::Bool) {
+        for source in sources.iter().copied() {
+            let offers_flag = self.representative(source) == Ty::Bool;
+            let offers_number = matches!(self.representative(source), Ty::Int(_));
+            if (flag && !offers_flag) || (!flag && !offers_number) {
                 continue;
             }
             let fits = self.probe_rolled_back(|c| c.check_expr(&args[0], Some(source)).is_ok());
@@ -7268,7 +7294,32 @@ impl<'a> Checker<'a> {
                 return Ok(None);
             }
         }
-        let Some(source) = fitting else { return Ok(None) };
+        let Some(source) = fitting else {
+            let offered: Vec<String> =
+                sources.iter().map(|source| format!("`{}`", self.shown(self.representative(*source)))).collect();
+            let found = self.shown(written);
+            match sources.as_slice() {
+                [only] => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        callee_span,
+                        format!("mismatched types: expected `{}`, found {found}", self.shown(self.representative(*only))),
+                    );
+                }
+                _ => {
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        callee_span,
+                        format!(
+                            "the trait bound `{}: From<{found}>` is not satisfied: the bound on `{assoc}` promises a conversion from {} and nothing else",
+                            self.shown(carrier),
+                            offered.join(", ")
+                        ),
+                    );
+                }
+            }
+            return Err(());
+        };
         let value = self.check_expr(&args[0], Some(source))?;
         let value = self.coerce(callee_span, source, value)?;
         let ty = self.expect(span, Ty::Int(dst), hint)?;
@@ -12202,19 +12253,15 @@ self.is_place(base)
                 let Some(base) = self.assoc_type_in(&qualifier[0], &qualifier[1], callee_span) else {
                     return Err(());
                 };
-                // An impl for the type the binding answered is the first answer:
-                // `F::Sig::new()` where `impl UInt for u32` writes `new`.
-                let answered = self.probe_rolled_back(|c| {
-                    c.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args).is_ok()
-                });
-                if answered {
-                    return self.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args);
-                }
-                // A method the *bound* promises and no impl row spells — the
-                // conversions are the table `u32::from` reads, not `impl From<u8>
-                // for u32` — is answered from the bound, which is what names the
-                // argument's type.
-                if let Some(call) = self.assoc_bound_conversion(&qualifier[0], &qualifier[1], base, item, args, hint, span, callee_span)? {
+                // A conversion is the **bound's** to decide, before any impl row
+                // or table the concrete type happens to have: rustc resolves
+                // `from` among the bounds the declaration wrote, so `from(true)`
+                // is refused where the bound promises only `From<u8>`. It also
+                // is the answer `cargo` needs — the widening conversions are the
+                // table `u32::from` reads, not `impl From<u8> for u32`.
+                if let Some(call) =
+                    self.assoc_bound_conversion(&qualifier[0], &qualifier[1], base, item, args, hint, span, callee_span)?
+                {
                     return Ok(call);
                 }
                 return self.check_assoc_on(base, &qualifier.join("::"), item, callee_span, args, hint, span, type_args);
