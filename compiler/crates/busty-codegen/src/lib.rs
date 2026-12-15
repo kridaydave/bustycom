@@ -417,7 +417,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrFind { base, pat } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
-                    Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim(operand) | Rvalue::CowIntoOwned(operand) => vec![operand],
+                    Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
                     Rvalue::StrTest { base, pat, .. } => vec![base, pat],
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
                     Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
@@ -462,6 +462,16 @@ impl<'a> CodegenItem<'a> {
                         None => return Err(format!("a closure value of row {id}, which is not declared")),
                     },
                     _ => {}
+                }
+            }
+            // A body can *be* the address: `fn pick() -> fn(i32) -> i32 { double }`
+            // returns the function item's own symbol in its `ret`, with no
+            // statement in between. Nothing else in a body names a symbol outside
+            // a statement — a branch and a switch carry places, not operands — so
+            // the terminator is the one operand site left to read.
+            if let Some(Terminator::Return(Some(item))) = &block.terminator {
+                if let Operand::FnAddr(def) = item {
+                    addressed.push(*def);
                 }
             }
         }
@@ -1540,7 +1550,7 @@ impl LlvmBackend {
         let mut uses_elem_eq = false;
         // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
         // this module's, emitted below when a turn of a loop uses it.
-        let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim(_)))));
+        let used_str_trim = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTrim { .. }))));
         // A `LinkedList` module: a body that walks one (`for item in &list`) or
         // calls one of the model's leaves names the runtime's declarations.
         let mut uses_list = item.mir.blocks.iter().any(|block| {
@@ -1570,7 +1580,7 @@ impl LlvmBackend {
                     | Rvalue::StrPush { .. }
                     | Rvalue::StrReplace { .. }
                     | Rvalue::StrToString(_)
-                    | Rvalue::StrTrim(_)
+                    | Rvalue::StrTrim { .. }
                     | Rvalue::StrAsciiCase { .. }
                     | Rvalue::StrRepeat { .. }
                     | Rvalue::CowIntoOwned(_) => uses_string_heap = true,
@@ -2622,8 +2632,13 @@ impl LlvmBackend {
                         // allocates half what four pushes need and corrupts the heap
                         // on the fifth.
                         let (_, place_ty) = place_address(item, base, &mut temps, &mut ir)?;
-                        let Ty::Vec { elem } = place_ty else {
-                            return Err(format!("a reserve on `{}`, which holds no vector", place_ty.name()));
+                        // A `String`'s buffer is the same three words a `Vec<u8>`'s
+                        // is, so its element is one byte by definition rather than
+                        // read off anything: `reserve` on a string reserves bytes.
+                        let elem = match place_ty {
+                            Ty::Vec { elem } => elem,
+                            Ty::String => busty_store::ElemTy::Int(busty_store::IntTy::U8),
+                            _ => return Err(format!("a reserve on `{}`, which holds no vector", place_ty.name())),
                         };
                         let (_, len_slot, _, _) = vec_words(item, base, &mut temps, &mut ir)?;
                         let len = temps.next();
@@ -2639,16 +2654,16 @@ impl LlvmBackend {
                         let (left, element_ty) = checked_element(item, base, i, &mut temps, &mut ir)?;
                         let (right, _) = checked_element(item, base, j, &mut temps, &mut ir)?;
                         let slot = temps.next();
-                        ir.push_str(&format!("  %{slot} = alloca {}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{slot} = alloca {}\n", item.value_llvm(element_ty)));
                         let held = temps.next();
-                        ir.push_str(&format!("  %{held} = load {}, ptr {left}\n", item.llvm(element_ty)));
-                        ir.push_str(&format!("  store {} %{held}, ptr %{slot}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{held} = load {}, ptr {left}\n", item.value_llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{held}, ptr %{slot}\n", item.value_llvm(element_ty)));
                         let other = temps.next();
-                        ir.push_str(&format!("  %{other} = load {}, ptr {right}\n", item.llvm(element_ty)));
-                        ir.push_str(&format!("  store {} %{other}, ptr {left}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{other} = load {}, ptr {right}\n", item.value_llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{other}, ptr {left}\n", item.value_llvm(element_ty)));
                         let back = temps.next();
-                        ir.push_str(&format!("  %{back} = load {}, ptr %{slot}\n", item.llvm(element_ty)));
-                        ir.push_str(&format!("  store {} %{back}, ptr {right}\n", item.llvm(element_ty)));
+                        ir.push_str(&format!("  %{back} = load {}, ptr %{slot}\n", item.value_llvm(element_ty)));
+                        ir.push_str(&format!("  store {} %{back}, ptr {right}\n", item.value_llvm(element_ty)));
                         continue;
                     }
                     Statement::VecExtend { base, other } => {
@@ -3080,8 +3095,8 @@ impl LlvmBackend {
                     Rvalue::VecOrd { left, right, stride, kind, op } => {
                         emit_vec_ord(item, *dest, left, right, *stride, *kind, *op, &mut temps, &mut ir)?;
                     }
-                    Rvalue::StrTrim(base) => {
-                        emit_str_trim(item, *dest, base, &mut temps, &mut ir)?;
+                    Rvalue::StrTrim { base, mode } => {
+                        emit_str_trim(item, *dest, base, *mode, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrTest { base, pat, kind } => {
                         emit_str_test(item, *dest, base, pat, *kind, &mut temps, &mut ir)?;
@@ -3247,7 +3262,8 @@ impl LlvmBackend {
                         let Ty::Option { elem } = dest_ty else {
                             return Err("a first element read into a value that is not an option".to_owned());
                         };
-                        let elem_ty = item.llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let len = temps.next();
                         irwrite::load_ty(ir, &len, "i64", &len_slot);
                         let empty = temps.next();
@@ -3316,7 +3332,7 @@ impl LlvmBackend {
                             continue;
                         }
                         let elem_ty = match dest_ty {
-                            Ty::Option { elem } => item.llvm(elem_ty(item, elem)),
+                            Ty::Option { elem } => item.value_llvm(elem_ty(item, elem)),
                             _ => return Err("a pop into a value that is not an option".to_owned()),
                         };
                         let at = temps.next();
@@ -3379,8 +3395,8 @@ impl LlvmBackend {
                         let element = elem_ty(item, *elem);
                         let taken_at = element_address(item, element, &header.data, &at, &mut temps, &mut ir);
                         let taken = temps.next();
-                        ir.push_str(&format!("  %{taken} = load {}, ptr {taken_at}\n", item.llvm(element)));
-                        ir.push_str(&format!("  store {} %{taken}, ptr %l{}\n", item.llvm(element), dest.0));
+                        ir.push_str(&format!("  %{taken} = load {}, ptr {taken_at}\n", item.value_llvm(element)));
+                        ir.push_str(&format!("  store {} %{taken}, ptr %l{}\n", item.value_llvm(element), dest.0));
                         let next = temps.next();
                         ir.push_str(&format!("  %{next} = add i64 {at}, 1\n"));
                         let from = element_address(item, element, &header.data, &irwrite::ssa(&next), &mut temps, &mut ir);
@@ -3403,15 +3419,7 @@ impl LlvmBackend {
                         // through. The reference is one word and holds no tag to extract,
                         // so the tag is loaded from the field the option's own layout
                         // puts it in.
-                        let (pointee, through) = match ty {
-                            Ty::Ref { def, .. } => (Ty::Adt(def), true),
-                            Ty::AppRef { app, .. } => (Ty::App(app), true),
-                            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
-                                Some(pointee) => (pointee, true),
-                                None => return Err(format!("a tag read through pointee {pointee}, which is not declared")),
-                            },
-                            other => (other, false),
-                        };
+                        let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
                         let option_ty = match pointee {
                             Ty::Option { elem } => format!("{{ i1, {} }}", item.value_llvm(elem_ty(item, elem))),
                             Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
@@ -3445,7 +3453,8 @@ impl LlvmBackend {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("an array literal into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let base = temps.next();
                         ir.push_str(&format!(
                             "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
@@ -3472,14 +3481,20 @@ impl LlvmBackend {
                             ir.push_str(&format!(
                                 "  %{slot} = getelementptr {elem_ty}, ptr %{base}, i64 {index}\n"
                             ));
-                            ir.push_str(&format!("  store {elem_ty} {value}, ptr %{slot}\n"));
+                            // The *value* is spelled for its own type: a zero-sized
+                            // element answers `0` from `value_of`, and `store {} 0` is
+                            // a constant of the wrong type. `operand_llvm` is the one
+                            // place that knows a no-bytes value is `{} zeroinitializer`.
+                            let held = item.operand_llvm(element_ty, &value);
+                            ir.push_str(&format!("  store {held}, ptr %{slot}\n"));
                         }
                     }
                     Rvalue::ArrayRepeat { value, len } => {
                         let Ty::Array { elem, .. } = dest_ty else {
                             return Err("a repeat into a value that is not an array".to_owned());
                         };
-                        let elem_ty = item.llvm(elem_ty(item, elem));
+                        let element_ty = elem_ty(item, elem);
+                        let elem_ty = item.value_llvm(element_ty);
                         let (value, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let base = temps.next();
                         ir.push_str(&format!(
@@ -3513,7 +3528,10 @@ impl LlvmBackend {
                         ir.push_str(&format!(
                             "  %{address} = getelementptr {elem_ty}, ptr %{base}, i64 %{slot}\n"
                         ));
-                        ir.push_str(&format!("  store {elem_ty} {value}, ptr %{address}\n"));
+                        // Same as the literal above: the operand, not just the type,
+                        // has to be spelled for a value of no bytes.
+                        let held = item.operand_llvm(element_ty, &value);
+                        ir.push_str(&format!("  store {held}, ptr %{address}\n"));
                         ir.push_str(&format!("  %{next} = add i64 %{slot}, 1\n"));
                         ir.push_str(&format!("  store i64 %{next}, ptr %{counter}\n"));
                         ir.push_str(&format!("  br label %{head}\n"));
@@ -3607,7 +3625,7 @@ impl LlvmBackend {
                         let at = temps.next();
                         ir.push_str(&format!(
                             "  %{at} = getelementptr inbounds {}, ptr {data}, i64 {start_value}\n",
-                            item.llvm(elem)
+                            item.value_llvm(elem)
                         ));
                         let length = temps.next();
                         ir.push_str(&format!("  %{length} = sub i64 {end_value}, {start_value}\n"));
@@ -3632,7 +3650,7 @@ impl LlvmBackend {
                         let slot = temps.next();
                         ir.push_str(&format!(
                             "  %{slot} = getelementptr inbounds {}, ptr {element}, i32 0, i32 1\n",
-                            item.llvm(elem_ty)
+                            item.value_llvm(elem_ty)
                         ));
                         let len = temps.next();
                         irwrite::load_ty(ir, &len, "i64", &irwrite::ssa(&slot));
@@ -3642,8 +3660,8 @@ impl LlvmBackend {
                         let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;
                         if !irwrite::is_void(item, elem) {
                             let loaded = temps.next();
-                            ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.llvm(elem)));
-                            ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.llvm(elem), dest.0));
+                            ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.value_llvm(elem)));
+                            ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.value_llvm(elem), dest.0));
                         }
                     }
                     Rvalue::Deref(pointer) => {
@@ -3663,7 +3681,7 @@ impl LlvmBackend {
                     Rvalue::ElementGet { base, index, checked } => {
                         let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
                         let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
-                        let element_ty = item.llvm(elem);
+                        let element_ty = item.value_llvm(elem);
                         let address = temps.next();
                         match checked {
                             true => {
@@ -3766,7 +3784,7 @@ impl LlvmBackend {
                         let advanced = temps.next();
                         ir.push_str(&format!(
                             "  %{advanced} = getelementptr inbounds {}, ptr {base}, i64 {widened}\n",
-                            item.llvm(elem_ty(item, elem))
+                            item.value_llvm(elem_ty(item, elem))
                         ));
                         ir.push_str(&format!("  store ptr %{advanced}, ptr %l{}\n", dest.0));
                     }
@@ -3841,15 +3859,7 @@ impl LlvmBackend {
                         // The tag was read through the reference the scrutinee is, so
                         // the payload is too: a `&Option<T>`'s member is the field of
                         // the option it points at, not of the pointer.
-                        let (pointee, through) = match ty {
-                            Ty::Ref { def, .. } => (Ty::Adt(def), true),
-                            Ty::AppRef { app, .. } => (Ty::App(app), true),
-                            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
-                                Some(pointee) => (pointee, true),
-                                None => return Err(format!("a payload read through pointee {pointee}, which is not declared")),
-                            },
-                            other => (other, false),
-                        };
+                        let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
                         // An `OptRef` is `{ i1, ptr }`: its payload is the pointer.
                         let (elem, pointee_is_optref) = match pointee {
                             Ty::Option { elem } => (elem, false),
@@ -3880,7 +3890,15 @@ impl LlvmBackend {
                         let Ty::Option { elem } = ty else {
                             return Err(format!("`unwrap_or` on a `{}`", ty.name()));
                         };
-                        let payload_ty = item.llvm(elem_ty(item, elem));
+                        let payload_ty = item.value_llvm(elem_ty(item, elem));
+                        // A payload of no bytes has nothing to select between and
+                        // nothing to store: `select i1 …, {} %t, {} 0` is a constant
+                        // of the wrong type, the same shape the array literal's store
+                        // had one layer down. The answer is the value that occupies
+                        // no bytes, which is no instruction at all.
+                        if irwrite::is_void(item, elem_ty(item, elem)) {
+                            continue;
+                        }
                         // The payload slot of an `{ i1, T }` is field 1.
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
@@ -4799,7 +4817,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Deref(o) | Rvalue::ClosureFnPtr(o) | Rvalue::Heap(o)
         | Rvalue::MakeDyn { value: o, .. } | Rvalue::Cast { value: o, .. } | Rvalue::SliceDataPtr(o)
         | Rvalue::StringFrom(o) | Rvalue::OptionSome(o) | Rvalue::OptionPayload(o) | Rvalue::FloatMethod { value: o, .. }
-        | Rvalue::FloatFromBits { value: o, .. } | Rvalue::StrTrim(o) | Rvalue::CowIntoOwned(o) | Rvalue::StrToString(o)
+        | Rvalue::FloatFromBits { value: o, .. } | Rvalue::StrTrim { base: o, .. } | Rvalue::CowIntoOwned(o) | Rvalue::StrToString(o)
         | Rvalue::CowView(o) => note(o, site, uses),
         Rvalue::Binary(_, a, b) | Rvalue::UnwrapOr { value: a, default: b } | Rvalue::PtrOffset { value: a, count: b }
         | Rvalue::OptionUnwrapOr { option: a, default: b } => {
@@ -7851,7 +7869,7 @@ fn checked_element(
     let element = temps.next();
     ir.push_str(&format!(
         "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
-        item.llvm(elem)
+        item.value_llvm(elem)
     ));
     Ok((irwrite::ssa(&element), elem))
 }
@@ -8313,7 +8331,7 @@ fn element_address(
     ir: &mut String,
 ) -> String {
     let at = temps.next();
-    ir.push_str(&format!("  %{at} = getelementptr inbounds {}, ptr {data}, i64 {index}\n", item.llvm(elem_ty)));
+    ir.push_str(&format!("  %{at} = getelementptr inbounds {}, ptr {data}, i64 {index}\n", item.value_llvm(elem_ty)));
     irwrite::ssa(&at)
 }
 
@@ -8411,7 +8429,7 @@ fn emit_vec_insert(
     ir.push_str(&format!("  %{shifting} = sub i64 {}, {at}\n", header.len));
     let bytes = shift_bytes(item, element, &irwrite::ssa(&shifting), temps, ir);
     ir.push_str(&format!("  call void @llvm.memmove.p0.p0.i64(ptr {to}, ptr {from}, i64 {bytes}, i1 false)\n"));
-    ir.push_str(&format!("  store {} {written}, ptr {from}\n", item.llvm(element)));
+    ir.push_str(&format!("  store {} {written}, ptr {from}\n", item.value_llvm(element)));
     ir.push_str(&format!("  store i64 %{needed}, ptr {}\n", header.len_slot));
     Ok(())
 }
@@ -8624,9 +8642,9 @@ fn emit_vec_extend(
         data
     };
     let o_at = temps.next();
-    ir.push_str(&format!("  %{o_at} = getelementptr inbounds {}, ptr %{o_base}, i64 %{idx}\n", item.llvm(elem_ty)));
+    ir.push_str(&format!("  %{o_at} = getelementptr inbounds {}, ptr %{o_base}, i64 %{idx}\n", item.value_llvm(elem_ty)));
     let val = temps.next();
-    ir.push_str(&format!("  %{val} = load {}, ptr %{o_at}\n", item.llvm(elem_ty)));
+    ir.push_str(&format!("  %{val} = load {}, ptr %{o_at}\n", item.value_llvm(elem_ty)));
     // push val onto base (inline emit_push's shape over `val`)
     let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
     let len = temps.next();
@@ -9069,6 +9087,7 @@ fn emit_str_trim(
     item: &CodegenItem<'_>,
     dest: Local,
     base: &Operand,
+    mode: u8,
     temps: &mut TempCounter,
     ir: &mut String,
 ) -> Result<(), String> {
@@ -9078,7 +9097,7 @@ fn emit_str_trim(
     }
     let len_slot = temps.slot("i64");
     let buf = temps.next();
-    ir.push_str(&format!("  %{buf} = call ptr @busty_str_trim(ptr noundef {text_data}, i64 {text_len}, ptr noundef %{len_slot}, i64 0)\n"));
+    ir.push_str(&format!("  %{buf} = call ptr @busty_str_trim(ptr noundef {text_data}, i64 {text_len}, ptr noundef %{len_slot}, i64 {mode})\n"));
     let len = temps.next();
     irwrite::load_ty(ir, &len, "i64", &irwrite::ssa(&len_slot));
     let whole = temps.next();
@@ -10054,6 +10073,48 @@ pub(crate) fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty
 pub(crate) fn literal_label(item: &CodegenItem<'_>, index: u32) -> Result<String, String> {
     let literal = item.mir.literals.get(index as usize).ok_or_else(|| format!("a literal {index}, which is not in the table"))?;
     Ok(format!("@{}", literal.label()))
+}
+
+/// The pointer a value behind one or more reference layers points at, the type
+/// behind the last of them, and whether any layer was read through at all.
+///
+/// A pattern's scrutinee may be a reference — `match r { Some(v) => … }` with
+/// `r: &Option<T>`, which rustc's default binding mode reads through — and every
+/// layer is read: a `&&Option<T>` holds a pointer to a pointer, so the option's
+/// tag and payload are where the second one points, one `load` further on.
+fn through_references(
+    item: &CodegenItem<'_>,
+    value: String,
+    ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty, bool), String> {
+    let mut pointer = value;
+    let mut ty = ty;
+    let mut through = false;
+    loop {
+        let pointee = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+                Some(pointee) => pointee,
+                None => return Err(format!("a read through pointee {pointee}, which is not declared")),
+            },
+            // A value carried inline points at its own storage: the pointer already
+            // names the value, so the layer is read with no load of its own.
+            Ty::PrimRef { elem, .. } => elem_ty(item, elem),
+            other => return Ok((pointer, other, through)),
+        };
+        // Another reference layer under this one: the word this pointer holds is
+        // the next pointer, so the value behind it is one load further on.
+        if matches!(pointee, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }) {
+            let loaded = temps.next();
+            ir.push_str(&format!("  %{loaded} = load ptr, ptr {pointer}\n"));
+            pointer = irwrite::ssa(&loaded);
+        }
+        ty = pointee;
+        through = true;
+    }
 }
 
 /// One operand as an SSA value: a constant, or a load of the local it names.
