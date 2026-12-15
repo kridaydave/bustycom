@@ -8383,6 +8383,12 @@ fn ty_to_meta(
             // `Option<Option<T>>` in a signature is one a dependent has to
             // recognise, so it is written down rather than dropped.
             ElemTy::Option(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // A reference whose pointee is not a struct: `Ty::PrimRef` and
+            // `Ty::RefTo` have no spelling in this image either, and writing the
+            // pointee alone would record `Vec<&u8>` as `Vec<u8>` — a dependent
+            // that then hands the crate a value it never asked for. Kept out of
+            // the public surface for that reason.
+            ElemTy::RefTo(_) => None,
             // A trait object names the method table a dependent cannot read and a
             // private field of one is carried by its size and alignment like every
             // other opaque field.

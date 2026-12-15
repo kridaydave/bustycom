@@ -6686,6 +6686,13 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A container as an element: its row holds the inner element, which this
         // comparison does not read — the same rule the projection arm takes.
         ElemTy::Vec(_) => false,
+        // A reference names its pointee in the row, and is comparable exactly when
+        // that is — `&Self::Item` against `&u8` is the same question as
+        // `Self::Item` against `u8`.
+        ElemTy::RefTo(id) => store
+            .pointees
+            .get(id as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
         // A nested option is comparable exactly when what it holds is: the row
         // names the inner option, whose payload is compared by the same walk.
         ElemTy::Option(id) => store

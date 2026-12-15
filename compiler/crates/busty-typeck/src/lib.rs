@@ -23882,10 +23882,8 @@ self.is_place(base)
                         return Err(());
                     }
                 };
-                let (var_ty, by_ref) = match elem {
-                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
-                };
+                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice {
                     var,
@@ -24075,10 +24073,8 @@ self.is_place(base)
                 // scalar element was bound by value for want of a `&T` for a number
                 // — that type exists (`Ty::PrimRef`), and the copy was a wrong type
                 // on a legal program: `for x in &v { total += *x }` was `E0614`.
-                let (var_ty, by_ref) = match elem {
-                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
-                    other => (Ty::PrimRef { elem: other, mutable: false }, true),
-                };
+                let var_ty = crate::iter::reference_to(self.store, elem, false);
+                let by_ref = true;
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 }
